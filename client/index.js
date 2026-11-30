@@ -201,7 +201,7 @@ window.__ModuleLoader__.load({
 		const GALLERY_TOOL_NAMES = new Set(["comfy_generate", "comfy_edit", "comfy_outpaint", "comfy_video"]);
 		/* 0.7.8：客户端自报的版本号，只用于真机诊断（启动时打一行、合成拖动时带上）。
 		   它必须与 package.json 的 version 同步——tests/verify-client-report.mjs 钉着这条。 */
-		const CLIENT_DIAG_VERSION = "0.8.4";
+		const CLIENT_DIAG_VERSION = "0.8.5";
 		/* 0.7.7 真机诊断：把「客户端自己看到的事实」（本包版本、拖动时那份 File 的 name/type/size）
 		   记到服务端环形表里（GET /comfyui/client-report 读回）。宿主按 File.type 分桶，而 synthetic
 		   File 的 type 在浏览器侧与宿主侧未必一致，只有把实际塞进 DataTransfer 的那份记下来，才能
@@ -1917,7 +1917,7 @@ window.__ModuleLoader__.load({
 		素材版本号：换图（或改了 cards/*.webp 的内容）就把这里 bump 一次，浏览器自然当新资源取。
 		tests/verify-card-art.mjs 断言它等于 package.json 的 version，等于把「发版时别忘」变成断言。
 		路由只读 family 这个 query key，多带一个 v 对它完全透明（那边没动，也不在本轮改动范围内）。 */
-		const CARD_ART_ASSET_REV = "0.8.4";
+		const CARD_ART_ASSET_REV = "0.8.5";
 		const FAMILY_RULES = [
 			{ family: "index-tts", tokens: [], joinedPrefixes: ["indextts"] },
 			{ family: "minimax-h3", tokens: ["minimax", "hailuo"], joinedPrefixes: ["minimax", "hailuo"] },
@@ -4022,8 +4022,8 @@ window.__ModuleLoader__.load({
 			["outpaint", "扩图"],
 		];
 
-		function GeneralPanel({ state, save, changePosition, changeGalleryPosition }) {
-			const { baseUrl, effectiveBaseUrl, position, galleryPosition, status, source } = state;
+		function GeneralPanel({ state, save, changePosition, changeGalleryPosition, changeSaveCopies }) {
+			const { baseUrl, effectiveBaseUrl, position, galleryPosition, saveCopies, status, source } = state;
 			const statusText =
 				status === "loading"
 					? "读取设置…"
@@ -4094,6 +4094,18 @@ window.__ModuleLoader__.load({
 							text,
 						),
 					),
+				),
+				/* 0.8.5 BUG2 「ComfyUI 保存副本」：默认不勾选 = temp 模式 —— ComfyUI 自己不再往
+				output/dsh-comfyui/ 留中间副本（图像走核心 PreviewImage、音频走核心 PreviewAudio
+				——后者代价是音频一律变成 FLAC 128k、视频 VHS_VideoCombine 置 save_output=false），
+				工作副本落在 ComfyUI/temp/，随启停清空；勾选后 ComfyUI 才在 output/dsh-comfyui/<kind>/
+				留一份副本（保留作者原格式）。两种模式下你真正拿到的产物都在插件的会话归档里，不变。
+				latent（.latent/.audio.latent）不受影响，一律留在 output —— 二采要读它。 */
+				h(
+					"label",
+					{ style: { display: "flex", alignItems: "flex-start", gap: "6px", color: "var(--dsw-alias-label-primary)", fontSize: "13px" } },
+					h("input", { type: "checkbox", checked: saveCopies === true, onChange: (event) => changeSaveCopies(event.target.checked) }),
+					h("span", { style: { display: "flex", flexDirection: "column", gap: "2px" } }, "让 ComfyUI 在自己的 output 目录留一份副本", h("span", { style: labelStyle }, "默认不勾选：中间物只进 ComfyUI 的 temp 目录（随启停清理）。音频在 temp 里一律是 FLAC 128k。latent 不受影响，仍留在 output。")),
 				),
 				h("span", { style: { ...labelStyle, color: status === "error" ? "var(--dsw-alias-state-error-primary)" : labelStyle.color } }, statusText),
 				h("span", { style: labelStyle }, "工作流 JSON 上传与参数绑定见各 kind 分页；占位符 {{ph}} 机制对所有存储条目通用。"),
@@ -8400,6 +8412,7 @@ window.__ModuleLoader__.load({
 			// 0.5.0 t16：缺省值翻成 dialog（会话流内联画廊），跟模块 store 的
 			// GALLERY_POSITION_DEFAULT 一致；这里仍写死字面量，不引外部符号（段落 D 切片约束）。
 			const [galleryPosition, setGalleryPositionValue] = useState("dialog");
+			const [saveCopies, setSaveCopies] = useState(false); // 0.8.5 BUG2 「ComfyUI 保存副本」
 			const [imageMp, setImageMp] = useState(1);
 			const [imageMultiple, setImageMultiple] = useState(32);
 			const [editMp, setEditMp] = useState(1);
@@ -8441,6 +8454,7 @@ window.__ModuleLoader__.load({
 							没存过就按客户端缺省 dialog。不看 effective：服务端那条的缺省仍是 "strip"
 							（lib/settings.js 在本刀范围外），它把「没存值」压成 strip，照它读就翻不了默认。 */
 							setGalleryPositionValue(payload.stored && (payload.stored.galleryPosition === "dialog" || payload.stored.galleryPosition === "strip") ? payload.stored.galleryPosition : "dialog");
+							if (payload.effective.saveCopies !== undefined) setSaveCopies(payload.effective.saveCopies === true);
 							if (payload.effective.imageMp !== undefined) setImageMp(payload.effective.imageMp);
 							if (payload.effective.imageMultiple !== undefined) setImageMultiple(payload.effective.imageMultiple);
 							if (payload.effective.editMp !== undefined) setEditMp(payload.effective.editMp);
@@ -8488,6 +8502,7 @@ window.__ModuleLoader__.load({
 					.then((payload) => {
 						if (payload && payload.effective) {
 							setEffectiveBaseUrl(payload.effective.baseUrl || "");
+							if (payload.effective.saveCopies !== undefined) setSaveCopies(payload.effective.saveCopies === true);
 							if (payload.effective.imageMp !== undefined) setImageMp(payload.effective.imageMp);
 							if (payload.effective.imageMultiple !== undefined) setImageMultiple(payload.effective.imageMultiple);
 							if (payload.effective.editMp !== undefined) setEditMp(payload.effective.editMp);
@@ -8552,6 +8567,14 @@ window.__ModuleLoader__.load({
 				save({ galleryPosition: next });
 			};
 
+			/* 0.8.5 BUG2 「ComfyUI 保存副本」：与画廊位置同一套「即点即存」模式，但它没有模块 store
+			订阅（不实时改布局），勾选状态本身就是全部 UI。显式 false 也会 POST —— 不勾选（默认走
+			ComfyUI temp，不往 output 留副本）是用户的真实选择，必须落进 settings.json。 */
+			const changeSaveCopies = (next) => {
+				setSaveCopies(next === true);
+				save({ saveCopies: next === true });
+			};
+
 			return h(
 				"div",
 				{ style: { display: "flex", flexDirection: "column", gap: "10px", padding: "12px 0" } },
@@ -8584,7 +8607,7 @@ window.__ModuleLoader__.load({
 					),
 				),
 				tab === "general"
-					? h(GeneralPanel, { state: { baseUrl, setBaseUrl, effectiveBaseUrl, position, galleryPosition, status, source }, save, changePosition, changeGalleryPosition })
+					? h(GeneralPanel, { state: { baseUrl, setBaseUrl, effectiveBaseUrl, position, galleryPosition, saveCopies, status, source }, save, changePosition, changeGalleryPosition, changeSaveCopies })
 					: h(
 							"div",
 							{ style: { display: "flex", flexDirection: "column", gap: "10px" } },

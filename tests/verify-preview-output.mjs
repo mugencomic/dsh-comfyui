@@ -1,0 +1,506 @@
+#!/usr/bin/env node
+/* verify-preview-output — 0.6.0 T2「自动丢弃预览产物」离线验收
+   （任务卡 t4 §1 要求的离线断言：伪造 historyEntry，node 230 SaveImage → images:[{filename:"out.png"}]，
+   node 197 PreviewImage → images:[{filename:"preview.png"}]，graph 含两节点，断言 collectOutputs 只留
+   out.png；再钉「3 次重抽各带 PreviewImage+SaveImage → 累计 3 个文件、total 口径 3」「全预览图节点
+   工作流返回空结构不抛」「按 class_type 判定、不按节点号」）。
+
+   这套件全程离线：不发 HTTP、不连 ComfyUI、不读 store/。所有 graph 都是临时 JSON 对象（加一个真实
+   样例工作流 workflows/minimax-h3-edit.json 只读锚点，钉「节点保留、产物丢弃」）。落盘模拟写到
+   os.tmpdir() 的 mkdtemp 目录，只证明「三个文件」的口径，不写插件 tmp/、store/。
+
+   为什么必须落在收集层：预览文件对插件毫无价值（只给 ComfyUI 自己的画布看，走 temp/ 路由），一旦被
+   收集就会一路跟到资产托盘（ComfyClient.publish "artifacts"，F-28/F-33 之后每个落盘文件都进卡片画廊
+   并计入 total）与实时队列。真机 3 次重抽变 4/3 就是这么来的：3 个 SaveImage 产物 + 3 个 PreviewImage
+   产物里，只有 3 个是真交付。见 lib/runtime.js 里 PREVIEW_CLASS_RE 上方那段注释。 */
+import assert from "node:assert/strict";
+import { readFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, basename } from "node:path";
+
+let checks = 0;
+const ok = (cond, msg) => { checks += 1; assert.ok(cond, msg); };
+const eq = (a, b, msg) => { checks += 1; assert.equal(a, b, msg); };
+const deepEq = (a, b, msg) => { checks += 1; assert.deepEqual(a, b, msg); };
+const match = (value, re, msg) => { checks += 1; assert.match(String(value), re, msg); };
+/* 源码切片一律用「字面包含」而不是正则：正则里的 \/ \$ \( 转义在本仓库已三次咬人（见 verify-slots 的
+   教训），字面包含把源码原文钉死，改一个字符就红。 */
+const includes = (haystack, needle, msg) => { checks += 1; assert.ok(haystack.includes(needle), msg); };
+
+const runtimeSrc = readFileSync(new URL("../lib/runtime.js", import.meta.url), "utf8");
+const twopassSrc = readFileSync(new URL("../lib/twopass.js", import.meta.url), "utf8");
+
+/* 被测导出（契约 §1：「若 collectOutputs 签名改为异步/需 graph，测试按真实导出签名调用」——
+   0.6.0 的实现把 graph 作为可选 opts 追加，同步签名不变，所以这里按同步签名调用）。
+   t14 的贯通断言再加三件：聚合求和 + 唯一措辞 + 顺手计数（T2-A/T2-B），以及 index.js 的回执与片段
+   （drawSummary / 目录段 / comfy_inspect 渲染行都 import 真实现，不手抄字符串）。 */
+const { collectOutputs, countOutputs, countRawOutputs, previewNodeIdsFromGraph, previewDropNote, aggregatePreviewDrops, rawOutputsCountOf } = await import("../lib/runtime.js");
+const { drawSummary, workflowsCatalogSection, entrySettingsMarkFragment } = await import("../index.js");
+const { inspectWorkflows } = await import("../lib/inspect.js");
+const { createWorkflowStore, MAIN_IMAGE_SIZE_MARK } = await import("../lib/workflows.js");
+checks += 1;
+assert.ok(typeof collectOutputs === "function" && typeof countOutputs === "function"
+	&& typeof countRawOutputs === "function" && typeof previewNodeIdsFromGraph === "function", "四个导出都是函数");
+checks += 1;
+assert.ok(typeof previewDropNote === "function" && typeof aggregatePreviewDrops === "function" && typeof rawOutputsCountOf === "function", "t14 的三个新导出都是函数（措辞/求和/顺手计数各一处）");
+checks += 1;
+assert.ok(typeof drawSummary === "function" && typeof workflowsCatalogSection === "function" && typeof entrySettingsMarkFragment === "function", "index.js 的片段生成器是导出的：测试与两个界面用的是同一个函数");
+checks += 1;
+assert.ok(!runtimeSrc.includes("async function collectOutputs"), "collectOutputs 保持同步签名（旧调用方与旧测试不受影响）");
+
+const indexSrc = readFileSync(new URL("../index.js", import.meta.url), "utf8");
+/* 聚合层的取证窗口就是 runComfyUIInner 函数体：契约 §① 「聚合结果带 note」在这里钉挂载点，
+   §②「note 不进 Saved: 行、不改交付计数」在下面用真 drawSummary 的行为钉。 */
+const innerStart = runtimeSrc.indexOf("async function runComfyUIInner(");
+const innerEnd = runtimeSrc.indexOf("\n}\n", innerStart);
+const runComfyUIInnerSlice = runtimeSrc.slice(innerStart, innerEnd);
+checks += 1;
+assert.ok(innerStart > 0 && innerEnd > innerStart, "runComfyUIInner 的源码切片取到了（聚合层的断言不是空跑）");
+
+/* 目录段里条目是用 " · " 串在同一行的，所以按名字切出一片来断言，不按行切。 */
+const entryFragment = (catalog, name) => {
+	const at = catalog.indexOf(`"${name}"`);
+	if (at < 0) return "";
+	const rest = catalog.slice(at);
+	const cut = rest.search(/ · |\n/);
+	return cut < 0 ? rest : rest.slice(0, cut);
+};
+const node = (classType, inputs, title) => ({ class_type: classType, inputs, ...(title === undefined ? {} : { _meta: { title } }) });
+const quietLog = { warn() {}, error() {}, info() {}, debug() {}, log() {} };
+
+/* 伪造 history：trackPrompt 返回的就是 ComfyUI 的 history entry 本体（lib/runtime.js:355 判定
+   `entry?.outputs !== undefined` 后直接 return entry），所以 outputs 挂在顶层，按节点 id 挂输出。
+   每个节点输出里 images / gifs / audio / latents 是 ComfyUI 的字段名，want 用的是
+   images / videos / audios / latents 四个逻辑键（映射见 OUTPUT_FIELD_BY_KEY）。 */
+const history = (perNode) => ({ outputs: Object.fromEntries(Object.entries(perNode)) });
+const img = (filename, extra = {}) => ({ filename, subfolder: "", type: "output", ...extra });
+const names = (found, key = "images") => found[key].map((item) => item.filename);
+
+ok(runtimeSrc.includes("successSeen && entry?.outputs !== undefined)) return entry;"), "钉住夹具形状：trackPrompt 把 history entry 本体交给 collectOutputs，outputs 在顶层（不是 entry.history.outputs）");
+
+/* ── 1. 契约 §1 的主夹具：230 SaveImage 留、197 PreviewImage 弃 ────────────────── */
+{
+	const graph = {
+		"230": { class_type: "SaveImage", _meta: { title: "保存图像" }, inputs: { image: ["191", 0], filename_prefix: "ComfyUI" } },
+		"197": { class_type: "PreviewImage", _meta: { title: "预览图像" }, inputs: { images: ["191", 0] } },
+		"191": { class_type: "VAEDecode", _meta: { title: "VAE 解码" }, inputs: { samples: ["178", 0], vae: ["179", 0] } },
+	};
+	const entry = history({
+		"230": { images: [img("out.png")] },
+		"197": { images: [img("preview.png")] },
+	});
+	const found = collectOutputs(entry, { graph });
+	deepEq(names(found), ["out.png"], "混合图夹具：只有 out.png 进结果，preview.png 被丢（契约 §1 主断言）");
+	eq(found.images.length, 1, "混合图夹具：images 恰好一条");
+	eq(found.images[0].nodeId, "230", "留下的产物记的是 SaveImage 的节点号");
+	ok(!found.images.some((item) => item.nodeId === "197"), "结果里不存在来自 PreviewImage 节点的产物（artifact 记录不会带上预览节点）");
+	eq(countOutputs(found), 1, "countOutputs 与过滤后的 files 口径一致（画廊 total 就是这个数）");
+	eq(countRawOutputs(entry, ["images", "audios"]), 2, "同一 history 未过滤口径是 2（4/3 症状里的第二个产物）");
+	/* 按 class_type 判定，不按节点号：把两个类别挂到别的 id 上，结论必须跟着类别走。 */
+	const swapped = collectOutputs(history({
+		"5": { images: [img("preview-ish.png")] },
+		"99": { images: [img("keep.png")] },
+	}), { graph: { "5": { class_type: "PreviewImage", inputs: {} }, "99": { class_type: "SaveImage", inputs: {} } } });
+	deepEq(names(swapped), ["keep.png"], "同一类别换节点号，过滤结论跟着类别走（不按节点号黑名单）");
+}
+
+/* ── 2. /^Preview/i 整个家族 + 大小写 ────────────────────────────────────────── */
+{
+	const previewClasses = ["PreviewImage", "PreviewAudio", "PreviewAnimatedWebP", "PreviewVideo", "PreviewAny", "Preview3D", "previewimage"];
+	for (const classType of previewClasses) {
+		const found = collectOutputs(history({
+			"1": { images: [img("a.png")], gifs: [img("a.mp4")], audio: [img("a.flac")], latents: [img("a.latent")] },
+			"2": { images: [img("p.png")], gifs: [img("p.mp4")], audio: [img("p.flac")], latents: [img("p.latent")] },
+		}), { graph: { "1": { class_type: "SaveImage", inputs: {} }, "2": { class_type: classType, inputs: {} } }, want: ["images", "videos", "audios", "latents"] });
+		eq(countOutputs(found), 4, `${classType} 节点的四个通道输出全被丢（一条 skip 干掉所有 want 通道）`);
+		ok(!names(found).some((n) => n.startsWith("p.")), `${classType} 的 images 产物没漏`);
+		ok(!names(found, "videos").some((n) => n.startsWith("p.")), `${classType} 的 gifs 产物没漏`);
+		ok(!names(found, "audios").some((n) => n.startsWith("p.")), `${classType} 的 audio 产物没漏`);
+		ok(!names(found, "latents").some((n) => n.startsWith("p.")), `${classType} 的 latents 产物没漏`);
+	}
+	const neighbours = collectOutputs(history({
+		"1": { images: [img("keep1.png")] },
+		"2": { images: [img("keep2.png")] },
+		"3": { images: [img("keep3.png")] },
+		"4": { images: [img("keep4.png")] },
+	}), { graph: {
+		"1": { class_type: "PreprocessImage", inputs: {} },
+		"2": { class_type: "ImagePreprocessor", inputs: {} },
+		"3": { class_type: "Preview", inputs: {} },
+		"4": { class_type: "SaveImage", inputs: {} },
+	} });
+	deepEq(names(neighbours), ["keep1.png", "keep2.png", "keep4.png"], "名字里含 Preview 但不以 Preview 开头的类别不受影响；类名前缀就是规则（Preview 裸名也挡）");
+}
+
+/* ── 3. 判定只看 class_type，绝不看 title（队长钉的口径）────────────────────── */
+{
+	const entry = history({
+		"10": { images: [img("titled-preview-but-saved.png")] },
+		"11": { images: [img("titled-save-but-preview.png")] },
+	});
+	const found = collectOutputs(entry, { graph: {
+		"10": { class_type: "SaveImage", _meta: { title: "预览图像" }, inputs: {} },
+		"11": { class_type: "PreviewImage", _meta: { title: "保存图像（用户改名）" }, inputs: {} },
+	} });
+	deepEq(names(found), ["titled-preview-but-saved.png"], "标题写「预览图像」的 SaveImage 保留、标题写「保存图像」的 PreviewImage 丢弃（title 不作依据）");
+	/* 收集层里没有 title/_meta 参与判定（源码切片钉死，防止将来有人改用标题猜）。 */
+	const collectStart = runtimeSrc.indexOf("export function collectOutputs");
+	ok(collectStart > 0, "能定位 collectOutputs 源码");
+	const collectBody = runtimeSrc.slice(collectStart, runtimeSrc.indexOf("\nexport ", collectStart + 10));
+	checks += 1;
+	assert.ok(!/_meta|\.title/.test(collectBody), "collectOutputs 源码里不出现 _meta/title —— 判定只看 class_type");
+	const idsStart = runtimeSrc.indexOf("export function previewNodeIdsFromGraph");
+	const idsBody = runtimeSrc.slice(idsStart, runtimeSrc.indexOf("\nexport ", idsStart + 10));
+	checks += 1;
+	assert.ok(/class_type/.test(idsBody) && !/_meta|\.title/.test(idsBody), "previewNodeIdsFromGraph 同样只看 class_type");
+}
+
+/* ── 4. want 通道语义不变（视频/图片两种口径）+ metadata 透传 ───────────────── */
+{
+	const entry = history({
+		"30": { images: [img("pic.png")], audio: [img("voice.flac")], gifs: [img("movie.mp4", { metadata: { format: "mp4" }, video_args: { fps: 24 } })], latents: [img("keep.latent")] },
+		"31": { images: [img("pic-preview.png")], audio: [img("voice-preview.flac")], gifs: [img("movie-preview.mp4")], latents: [img("drop.latent")] },
+	});
+	const graph = {
+		"30": { class_type: "VHS_VideoCombine", _meta: { title: "视频合成" }, inputs: {} },
+		"31": { class_type: "PreviewVideo", inputs: {} },
+		"32": { class_type: "SaveLatent", inputs: {} },
+	};
+	const picture = collectOutputs(entry, { graph });
+	deepEq(names(picture), ["pic.png"], "默认 want（images+audios）口径不变：只收 images/audios");
+	eq(picture.videos, undefined, "默认 want 下不带 gifs 通道（0.4.x 起的行为，过滤不改变口径）");
+	const video = collectOutputs(entry, { graph, want: ["images", "videos", "audios", "latents"] });
+	deepEq(names(video), ["pic.png"], "video 口径下 images 仍留");
+	deepEq(names(video, "videos"), ["movie.mp4"], "video 口径下 VHS_VideoCombine 的 gifs 保留");
+	deepEq(names(video, "audios"), ["voice.flac"], "video 口径下 audios 保留");
+	deepEq(names(video, "latents"), ["keep.latent"], "SaveLatent 的 latent 保留（二采续跑要它，见 SPEC-video-twopass）");
+	eq(countOutputs(video), 4, "video 口径过滤后总数 4（预览产物 4 个已丢）");
+	eq(countRawOutputs(entry, ["images", "videos", "audios", "latents"]), 8, "同一 history 未过滤口径 8");
+	const moved = video.videos.find((item) => item.filename === "movie.mp4");
+	deepEq(moved.metadata, { format: "mp4" }, "过滤只删条目，不改写留下条目的 metadata（VHS 的真 width/height/duration/fps 一路到 sidecar，F-10/F-14）");
+	deepEq(Object.keys(moved).sort(), ["filename", "metadata", "nodeId", "subfolder", "type"], "留下条目的字段集合逐字不变：过滤不新增、不删减、不重排字段");
+	ok(!("video_args" in moved), "collectOutputs 本就不搬 video_args（0.5.x 起就不是，过滤没有改变这个口径）");
+	eq(moved.nodeId, "30", "nodeId 记账保留（二采按节点写 sidecar）");
+}
+
+/* ── 5. 真实样例图锚点：节点保留、产物丢弃（验收 5）──────────────────────── */
+{
+	const minimaxGraph = JSON.parse(readFileSync(new URL("../workflows/minimax-h3-edit.json", import.meta.url), "utf8"));
+	const previewIds = previewNodeIdsFromGraph(minimaxGraph);
+	deepEq([...previewIds].sort(), ["197"], "minimax-h3-edit 图里 Preview* 节点集合恰好 {\"197\"}");
+	ok(!previewIds.has("230"), "SaveImage #230 不在预览集合里");
+	checks += 1;
+	assert.equal(minimaxGraph["197"].class_type, "PreviewImage", "导入工作流的 PreviewImage 节点保留在图本体里（只丢产物，不删节点）");
+	ok(Object.values(minimaxGraph).some((node) => node.class_type === "LoadImage"), "minmax 示例保留 LoadImage");
+	ok(Object.values(minimaxGraph).some((node) => node.class_type === "SaveImage"), "minmax 示例保留 SaveImage");
+	const realRun = history({
+		"230": { images: [img("ComfyUI_00001_.png")] },
+		"197": { images: [img("seehi_00001_.png")] },
+	});
+	const kept = collectOutputs(realRun, { graph: minimaxGraph });
+	deepEq(names(kept), ["ComfyUI_00001_.png"], "真机口径：这张图跑完只交付 SaveImage 产物，seehi 预览不进托盘");
+	/* 预计算集合与 graph 两条路径必须逐字等价（调用点只算一次，重抽循环复用同一集合）。 */
+	const viaSet = collectOutputs(realRun, { previewNodeIds: previewIds });
+	deepEq(viaSet, kept, "opts.previewNodeIds 预计算路径与 opts.graph 路径结果完全一致");
+}
+
+/* ── 6. 三次重抽：交付 3 个、total 口径 3（契约 §1 补断言）───────────────── */
+{
+	const graph = {
+		"230": { class_type: "SaveImage", inputs: {} },
+		"197": { class_type: "PreviewImage", inputs: {} },
+	};
+	const scratch = mkdtempSync(join(tmpdir(), "dsh-preview-"));
+	try {
+		let delivered = 0;
+		let raw = 0;
+		const landed = [];
+		for (let draw = 0; draw < 3; draw += 1) {
+			const entry = history({
+				"230": { images: [img(`out-${draw + 1}.png`)] },
+				"197": { images: [img(`preview-${draw + 1}.png`)] },
+			});
+			const found = collectOutputs(entry, { graph });
+			eq(found.images.length, 1, `第 ${draw + 1} 次重抽过滤后只剩 1 个产物`);
+			delivered += countOutputs(found);
+			raw += countRawOutputs(entry, ["images", "audios"]);
+			/* 模拟 submitAndTrack 的落盘循环：found.images → files.push(savedPath)。
+			   收集层丢掉的东西不会进这个循环，所以磁盘上不可能出现预览文件。 */
+			for (const item of found.images) {
+				const path = join(scratch, item.filename);
+				writeFileSync(path, "x");
+				landed.push(path);
+			}
+		}
+		eq(delivered, 3, "3 次重抽累计交付 3 个文件（不是 6）");
+		eq(landed.length, 3, "落盘文件数 = 交付数 = 3（files 与 artifact.total 同口径，画廊显示 3/3）");
+		eq(raw, 6, "未过滤口径是 6 —— 4/3 症状的根源就是这多出来的 3 个预览产物");
+		ok(landed.every((path) => !/preview/.test(basename(path))), "磁盘上没有任何名字带 preview 的文件");
+	} finally { rmSync(scratch, { recursive: true, force: true }); }
+}
+
+/* ── 7. 纯预览图工作流：空结构、不抛；零交付分支由数据决定（验收 4）─────── */
+{
+	const entry = history({
+		"7": { images: [img("p1.png"), img("p2.png")] },
+		"8": { audio: [img("p3.flac")] },
+	});
+	const graph = { "7": { class_type: "PreviewImage", inputs: {} }, "8": { class_type: "PreviewAudio", inputs: {} } };
+	const found = collectOutputs(entry, { graph });
+	deepEq(Object.keys(found).sort(), ["audios", "images"], "默认 want 下返回完整空结构（四个键里 images/audios 都在，只是空）");
+	eq(found.images.length, 0, "images 为空数组而不是 undefined —— 调用方 .length 不会炸");
+	eq(found.audios.length, 0, "audios 为空数组");
+	eq(countOutputs(found), 0, "countOutputs 0 ⇒ 走到零交付分支");
+	eq(countRawOutputs(entry, ["images", "audios"]), 3, "countRawOutputs 3 ⇒ 这是「全是预览产物」的合法完成，不是没输出，所以不抛错");
+	const videoFound = collectOutputs(entry, { graph, want: ["images", "videos", "audios", "latents"] });
+	eq(countOutputs(videoFound), 0, "视频口径下同样是空结构");
+}
+
+/* ── 8. 真·无输出：仍然抛 0.4.x 那句（不误伤配错的工作流）──────────────── */
+{
+	const entry = { outputs: { "12": { widgets_values: ["x"] } } };
+	const graph = { "12": { class_type: "KSampler", inputs: {} } };
+	const found = collectOutputs(entry, { graph });
+	eq(countOutputs(found), 0, "无输出工作流：过滤后 0");
+	eq(countRawOutputs(entry, ["images", "audios"]), 0, "countRawOutputs 也是 0 ⇒ 分支选择抛错而不是零交付");
+	match(runtimeSrc, /throw new Error\(`ComfyUI finished prompt \$\{promptId\} with no image or audio outputs \(check the workflow's save node\)`\)/, "0.4.x 那句错误原文逐字保留（真机排错经验不受影响）");
+	const dropBranch = runtimeSrc.indexOf("rawOutputsCountOf(found) ?? countRawOutputs(historyEntry, wanted)");
+	const throwAt = runtimeSrc.indexOf("with no image or audio outputs");
+	ok(dropBranch > 0 && throwAt > dropBranch, "零交付分支排在抛错之前：先判丢弃、再判真无输出");
+	ok(runtimeSrc.indexOf("if (countOutputs(found) === 0) {") > 0, "空结果判定用 countOutputs 汇总，不再逐通道手写");
+	ok(runtimeSrc.slice(0, dropBranch).includes("const found = collectOutputs(historyEntry, { want: wanted, graph });"), "调用点把 graph 传进收集层（过滤发生在落盘/发布之前）");
+}
+
+/* ── 9. 不传 graph 的旧调用方：行为逐字不变（向后兼容）────────────────────── */
+{
+	const entry = history({
+		"230": { images: [img("out.png")] },
+		"197": { images: [img("preview.png")] },
+	});
+	const legacy = collectOutputs(entry, { want: ["images", "audios"] });
+	/* history 的节点键是整数字符串，JS 按数值序遍历（"197" 在 "230" 前），所以这里比较排序后的文件名，
+	   不把遍历顺序当契约（真机上顺序也不是契约，落盘名才是）。 */
+	deepEq([...names(legacy)].sort(), ["out.png", "preview.png"], "不传 graph/previewNodeIds 的调用不过滤（0.5.x 行为，旧测试与旧调用方不受影响）");
+	const nullGraph = collectOutputs(entry, { want: ["images", "audios"], graph: null });
+	deepEq([...names(nullGraph)].sort(), ["out.png", "preview.png"], "graph 为 null 同样不过滤，且不抛");
+	const bare = collectOutputs(entry);
+	deepEq([...names(bare)].sort(), ["out.png", "preview.png"], "完全不带 opts 也能跑");
+	deepEq(collectOutputs(entry, { want: ["images", "audios"] }), legacy, "同一入参两次调用结果完全一致（纯函数、不缓存、不吞条目）");
+}
+
+/* ── 10. 脏输入不崩 ─────────────────────────────────────────────────────── */
+{
+	const dirtyGraph = { "1": null, "2": undefined, "3": {}, "4": { class_type: 999, inputs: {} }, "5": { class_type: "PreviewImage", inputs: {} }, "6": { class_type: "PreviewImage" } };
+	const ids = previewNodeIdsFromGraph(dirtyGraph);
+	deepEq([...ids].sort(), ["5", "6"], "脏 graph：null 节点、缺 class_type、class_type 非字符串都不崩，只认出真正的预览节点");
+	eq(previewNodeIdsFromGraph({}).size, 0, "空 graph ⇒ 空集合");
+	eq(previewNodeIdsFromGraph(null).size, 0, "null graph ⇒ 空集合");
+	eq(previewNodeIdsFromGraph(undefined).size, 0, "undefined graph ⇒ 空集合");
+	const entry = history({ "5": { images: [img("x.png")] }, "7": { images: [img("y.png")] } });
+	deepEq(names(collectOutputs(entry, { graph: dirtyGraph })), ["y.png"], "脏 graph 仍正确过滤 #5");
+	eq(countOutputs(collectOutputs({}, { graph: dirtyGraph })), 0, "history 没有 outputs 键 ⇒ 空结构，不抛");
+	eq(countOutputs(collectOutputs(null, { graph: dirtyGraph })), 0, "history 为 null ⇒ 空结构，不抛");
+	eq(countOutputs(collectOutputs({ outputs: { "5": {} } }, { graph: dirtyGraph })), 0, "节点输出里没有 images 数组 ⇒ 该通道空，不抛");
+	/* 数字键的预计算集合匹配不上（history 的键永远是字符串）——钉住 String() 归一口径。 */
+	eq(countOutputs(collectOutputs(entry, { previewNodeIds: new Set([5]) })), 2, "预计算集合里放数字不生效：判定统一用字符串节点号");
+}
+
+/* ── 11. 源码切片：只有一处调用点、发布收到的是过滤后 files、二采链未动 ──── */
+{
+	const callSites = (runtimeSrc.match(/collectOutputs\(/g) ?? []).length;
+	/* 0.7.1 需求⑤：预览图那条链也读了一次 history（makeImagePreview 里的迷你图），所以总数从 3 变 4。
+	   0.8.0 需求①：大图的可拖副本（makeImageThumb）也读一次 history ⇒ 4 变 5。
+	   原意没松动：【正式跑图】仍然只有一处调用点——下面单独把 submitAndTrack 那段切出来数。 */
+	eq(callSites, 5, "collectOutputs( 在 lib/runtime.js 里出现 5 次：定义 + countRawOutputs + 正式跑图唯一调用点 + 超大产物的预览图迷你图 + 0.8.0 大图的可拖副本迷你图");
+	const runPipeline = runtimeSrc.slice(runtimeSrc.indexOf("async function submitAndTrack("), runtimeSrc.indexOf("async function saveUnique("));
+	eq((runPipeline.match(/collectOutputs\(/g) ?? []).length, 1, "正式跑图的 collectOutputs 调用点仍然只有一处（预览图那次不算进这条链，也不会把 files 变多）");
+	const publishes = (runtimeSrc.match(/publishLandedFiles\(bus, busJob\.id, files\)/g) ?? []).length;
+	eq(publishes, 4, "四处 publishLandedFiles 全部收到过滤后的 files（实时队列/画廊 total 不会虚高）");
+	includes(runtimeSrc, "if (!/^(VHS_VideoCombine|SaveAnimatedWEBP|SaveImage|PreviewImage)$/.test(classType)) continue;", "pruneStageOneOutputs 的 SAVE-vs-Preview 判定原样保留（一采清理是另一回事，二采保护链不动）");
+	ok(twopassSrc.includes('const PROTECTED_CLASSES = new Set(["SaveLatent", "LoadLatent", "SaveImage", "SaveAnimatedWEBP", "PreviewImage", "SaveAudio", "VHS_VideoCombine", "VAEDecode", "VAEDecodeAudio", "ShowText", "easy saveImage", "easy saveText"]);'), "lib/twopass.js 的 PROTECTED_CLASSES 原样（PreviewImage 仍在保护集合里，二采不删预览）");
+	ok(twopassSrc.includes("/^(VAEDecode|VAEDecodeAudio|SaveImage|PreviewImage)/"), "lib/twopass.js 的输出节点判定正则原样");
+	eq((runtimeSrc.match(/PREVIEW_CLASS_RE/g) ?? []).length, 2, "PREVIEW_CLASS_RE 全文件只出现 2 次：声明 + previewNodeIdsFromGraph 的唯一判定处（没有第二套判定逻辑）");
+	ok(runtimeSrc.includes("const PREVIEW_CLASS_RE = /^Preview/i;"), "家族判定就是 /^Preview/i：未来出现 PreviewAudio/PreviewVideo 自动挡");
+	ok(runtimeSrc.includes("previewDropped,"), "零交付结果带 previewDropped 字段（只在丢弃路径出现，正常出片的 receipt 逐字不变）");
+}
+
+/* ── 12. T2-A 聚合层：多抽求和 + 唯一措辞（t14 贯通断言 ①③）───────────── */
+{
+	/* 契约 §①：「3 抽 × 每次 1 个预览产物 ⇒ 聚合 3（不是 0，也不是 12）」。求和是纯函数，不需要真机：
+	   outcomes 就是 submitAndTrack 每次抽卡返回的结果本体，字段名一致（previewDropped）。 */
+	const three = aggregatePreviewDrops([{ previewDropped: 1 }, { previewDropped: 1 }, { previewDropped: 1 }]);
+	eq(three.previewDropped, 3, "三次抽卡各丢 1 个 ⇒ 求和 3（不是只读最后一次得到的 1，也不会把 6 个原始产物 × 通道数算成 12）");
+	includes(three.previewNote, "已丢弃 3 个预览产物", "说明里的数字与求和一致（用户看到几个就是几个）");
+	includes(three.previewNote, "（本次 3 次抽卡累计）", "多抽时说明点明是整轮累计，不是单次");
+	eq(three.previewNote, previewDropNote(3, 3), "聚合层与单抽分支共用同一措辞（两处不会各写一句中文）");
+	const mixed = aggregatePreviewDrops([{ previewDropped: 1 }, {}, { previewDropped: 2 }]);
+	eq(mixed.previewDropped, 3, "混合轮（正常出片 + 全预览）也按实际丢弃数求和");
+	for (const none of [[], null, undefined, [{}], [{ previewDropped: 0 }], [{ x: 1 }]]) {
+		eq(aggregatePreviewDrops(none), null, "没有丢弃 ⇒ null（结果对象不带 previewDropped/previewNote 两个字段，0.5.x 回执逐字不变）");
+	}
+	for (const dirty of [["3"], [1.5], [-2], [NaN], [null], [{ previewDropped: "3" }]]) {
+		eq(aggregatePreviewDrops(dirty), null, `脏值 ${JSON.stringify(dirty)} 不参与求和，也不会伪造出一条说明`);
+	}
+	eq(aggregatePreviewDrops([{ previewDropped: 2 }, { previewDropped: 1.5 }]).previewDropped, 2, "脏的一跳被忽略，干净的那跳照常计入");
+	const note = previewDropNote(1);
+	includes(note, "已丢弃 1 个预览产物", "单抽说明点名丢弃数量");
+	includes(note, "SaveImage", "说明给出可执行修法：加保存节点（提到 SaveImage）");
+	includes(note, "SaveAudio", "音频类工作流也给对口的修法（提到 SaveAudio）");
+	eq(note.includes("（本次"), false, "单抽（attempts 省略）不写累计括号");
+	includes(previewDropNote(2, 1), "已丢弃 2 个预览产物", "attempts=1 时即便一次里丢了 2 个也不写累计");
+	/* 说明绝不能把自己写成一条交付：它只解释「为什么没有」。 */
+	eq(note.includes("Saved:"), false, "措辞里不含 Saved: 字样（不会被 parseSavedPaths 之类的锚点误读成路径）");
+	includes(note, "没有可交付文件", "措辞直说本次没有可交付文件");
+	includes(previewDropNote(1, 2), "导入的工作流不必改结构", "告诉用户不必改导入的工作流（契约：节点保留，只丢产物）");
+}
+
+/* ── 13. T2-B（R1 low）：raw 计数在同一次遍历里顺手算完，不为求和再走一遍 ── */
+{
+	const graph = {
+		"230": { class_type: "SaveImage", inputs: {} },
+		"197": { class_type: "PreviewImage", inputs: {} },
+		"198": { class_type: "PreviewImage", inputs: {} },
+	};
+	const entry = history({
+		"230": { images: [img("out.png")] },
+		"197": { images: [img("p1.png")] },
+		"198": { images: [img("p2.png")] },
+	});
+	const found = collectOutputs(entry, { want: ["images", "audios"], graph });
+	eq(countOutputs(found), 1, "过滤后 1 个交付（SaveImage 那份）");
+	eq(rawOutputsCountOf(found), 3, "同一次遍历顺手记下的原始计数是 3 ⇒ 分支判定不必再收集一次 history");
+	eq(countRawOutputs(entry, ["images", "audios"]), rawOutputsCountOf(found), "两条尺子口径一致（fallback 与顺手计数不会给出两个数）");
+	const allPreview = collectOutputs(history({ "197": { images: [img("p.png")] } }), { want: ["images", "audios"], graph: { "197": { class_type: "PreviewImage", inputs: {} } } });
+	eq(countOutputs(allPreview), 0, "全预览 ⇒ 过滤后 0");
+	eq(rawOutputsCountOf(allPreview), 1, "全预览 ⇒ raw 仍是 1 ⇒ 走零交付分支而不是抛错");
+	const nothing = collectOutputs(history({ "12": { widgets_values: ["x"] } }), { want: ["images", "audios"], graph: { "12": { class_type: "KSampler", inputs: {} } } });
+	eq(rawOutputsCountOf(nothing), 0, "真无输出 ⇒ raw 是 0（不是 null），所以 ?? 不会退回二次收集，直接抛 0.4.x 那句");
+	eq(rawOutputsCountOf({ images: [] }), null, "手工构造的对象没有顺手计数 ⇒ null，调用方据此退回 fallback");
+	eq(rawOutputsCountOf(null), null, "null ⇒ null（不抛）");
+	/* 顺手计数必须是「隐形」的：任何按通道消费 found 的代码都不能看见它。 */
+	deepEq(Object.keys(found), ["images", "audios"], "Object.keys 里没有顺手计数的键（images/audios 之外不多东西）");
+	eq(JSON.stringify(found).includes("rawCount"), false, "JSON 序列化不带它（不会被写进任何 sidecar 或回执）");
+	eq(Object.values(found).every((list) => Array.isArray(list)), true, "Object.values 仍只有通道数组 ⇒ countOutputs 的口径不受影响");
+	deepEq(found, { images: found.images, audios: [] }, "与手工夹具 deepEqual 仍然成立（深比较忽略非枚举符号属性，旧断言不会因此红）");
+	const spread = { ...found };
+	deepEq(Object.keys(spread), ["images", "audios"], "展开 found 也不会带出顺手计数（消费方拷贝的是通道）");
+	includes(runtimeSrc, "const previewDropped = rawOutputsCountOf(found) ?? countRawOutputs(historyEntry, wanted);", "调用点优先用顺手计数，只有拿不到时才退回 fallback（不再默认二次遍历 history）");
+	eq((runtimeSrc.match(/rawOutputsCountOf\(found\)/g) ?? []).length, 2, "rawOutputsCountOf(found) 在 lib/runtime.js 只出现 2 次：定义 + 零交付分支的调用点（没有第二个消费者）");
+	eq((runtimeSrc.match(/countRawOutputs\(historyEntry, wanted\)/g) ?? []).length, 2, "countRawOutputs(historyEntry, wanted) 只出现 2 次：定义 + ?? 右侧的 fallback（不再是默认路径）");
+	eq((runtimeSrc.match(/rawCount \+= 1;/g) ?? []).length, 1, "raw 计数在 collectOutputs 里只加一次 ⇒ 一次遍历同时得到 filtered 与 raw");
+	includes(runtimeSrc, "Object.defineProperty(found, RAW_OUTPUT_COUNT, { value: rawCount, enumerable: false });", "顺手计数挂成非枚举 Symbol 属性（不是多一个通道键）");
+	includes(runtimeSrc, 'const RAW_OUTPUT_COUNT = Symbol("rawOutputCount");', "用 Symbol 而非字符串键：任何 Object.keys/entries/values 消费方都不会把它当第五个通道");
+	eq((runtimeSrc.match(/const droppedNode = previewNodeIds\.has\(String\(nodeId\)\);/g) ?? []).length, 1, "预览判定仍是唯一一处、按字符串节点号；跳过前先计数（跳过与否不影响 raw 口径）");
+	ok(!/for \(const key of wanted\)[\s\S]{0,400}?\brawCount \+= 1;[\s\S]{0,200}?collectOutputs\(/.test(runtimeSrc.slice(0, runtimeSrc.indexOf("export async function downloadView"))), "计数路径里没有再调一次 collectOutputs（不为求和重复走一遍）");
+}
+
+/* ── 14. T2-A 贯通：聚合层挂载点 + 回执落位（断言 ①②③）────────────────── */
+{
+	const inner = runComfyUIInnerSlice;
+	includes(inner, "const previewDrop = aggregatePreviewDrops(outcomes);", "聚合层调用求和函数（不是内联手写求和）");
+	includes(inner, "result.previewDropped = previewDrop.previewDropped;", "结果对象带聚合后的 previewDropped（index.js 的 drawSummary 据此出说明）");
+	includes(inner, "result.previewNote = previewDrop.previewNote;", "结果对象带说明文本");
+	const dropAt = inner.indexOf("const previewDrop = aggregatePreviewDrops(outcomes);");
+	const returnAt = inner.indexOf("return result;");
+	ok(dropAt > 0 && returnAt > dropAt, "说明挂在 return result 之前（真机上结果一定带得到）");
+	/* 交付计数器不能被说明污染：produced / artifacts / files 的累加段落里不许出现 previewDropped。 */
+	const counters = inner.slice(0, dropAt);
+	eq(counters.includes("previewDropped"), false, "求和挂在交付计数器之后，且不参与 files/artifacts/produced 的累加（3/3 仍是 3/3）");
+	eq((inner.slice(dropAt, returnAt).match(/artifacts\.push|produced \+=|files\.push/g) ?? []).length, 0, "求和段落不推文件、不加 produced（不会把预览产物重新算成交付）");
+	includes(runtimeSrc, "note: previewDropNote(previewDropped, 1),", "单抽分支也用同一个措辞函数（作业视图与回执不会漂）");
+	eq((runtimeSrc.match(/previewDropNote\(/g) ?? []).length, 3, "previewDropNote( 在 lib/runtime.js 只出现 3 次：定义 + aggregatePreviewDrops 内 + 单抽分支（文本只此一处生成，两处消费）");
+	eq((runtimeSrc.match(/aggregatePreviewDrops\(/g) ?? []).length, 2, "aggregatePreviewDrops( 只出现 2 次：定义 + 聚合层调用（求和逻辑不分叉）");
+
+	/* 回执落位：drawSummary 是真实现，值手工搭（全仓库套件都不联网，见文件头说明）。 */
+	const note = previewDropNote(3, 3);
+	const bare = { workflow: "preview-only", kind: "image", files: [], fileSeeds: [], attempts: 3, draws: 3, failures: [], attachments: [] };
+	const withNote = drawSummary({ ...bare, previewDropped: 3, previewNote: note });
+	const lines = withNote.split("\n");
+	includes(lines[0], "finished. Saved: ", "第 1 行仍是 Saved: 回执（parseSavedPaths 的锚点不动）");
+	eq(lines[0].endsWith("Saved: "), true, "零交付时 Saved: 后面是空的，且该行到此结束（说明没有混进这一行）");
+	eq(lines[0].includes("已丢弃"), false, "Saved: 行不含中文说明（客户端按这一行取路径，绝不能污染）");
+	ok(lines.length > 1 && lines[1].includes("已丢弃 3 个预览产物"), "说明落在 Saved: 之后的散文行（与 aspectRatioNote/pickNote 同一位置纪律）");
+	ok(lines[1].includes("（本次 3 次抽卡累计）"), "散文里带上「本次 3 次抽卡累计」，用户知道这是整轮而不是单次");
+	eq(lines[1].includes("产物已由插件自动交付进对话"), true, "交付纪律行仍在（说明插在散文段里，不会挤掉交付纪律或 zh note）");
+	/* 有交付的正常轮：加了说明也不改变交付文件列表与计数口径。 */
+	const two = { workflow: "mixed", kind: "image", files: ["tmp/s/image/a.png", "tmp/s/image/b.png"], fileSeeds: [7, 8], attempts: 3, draws: 3, failures: [], attachments: [], previewDropped: 3, previewNote: note };
+	const twoText = drawSummary(two);
+	includes(twoText.split("\n")[0], "Saved: tmp/s/image/a.png, tmp/s/image/b.png", "两文件轮的 Saved: 行照旧列出两个文件（说明不影响交付清单）");
+	eq((twoText.match(/tmp\/s\/image\//g) ?? []).length, 2, "回执里出现的产物路径数量 = 交付数 2（说明里没有假路径 ⇒ 画廊/统计不会虚高）");
+	eq(twoText.split("\n")[0].includes("已丢弃"), false, "有交付时说明同样不进 Saved: 行");
+	for (const dirty of [undefined, null, "", 42, {}, ["x"]]) {
+		eq(drawSummary({ ...bare, previewNote: dirty }), drawSummary(bare), `previewNote 是 ${JSON.stringify(dirty)} 时回执逐字节不变（脏值不打印、不占段）`);
+	}
+	includes(indexSrc, 'const previewNote = typeof value.previewNote === "string" ? value.previewNote : "";', "drawSummary 只接受字符串 previewNote（自证：脏值不进回执）");
+	includes(indexSrc, "const extras = [pickNote, aspectNote, drawn, failed, previewNote,", "说明排在 tally/失败段之后（段序钉的前半，与 verify-rebuilt-gallery-contract:323 的前缀钉不冲突）");
+	/* 0.6.1 T22（T9）在同一条 extras 里、previewNote 与 note 之间插了 editNote（comfy_edit 的
+	   「不要同轮重试」声明）。段序钉随代码合法搬家而搬家——搬家后仍然完整盯住「说明在 tally 之后、
+	   交付纪律与 zh note 之前」这条不变量，并额外要求两者之间只允许 editNote 一个槽位（不许再塞第二个）。 */
+	includes(indexSrc, "previewNote, editNote, note, delivery, passthroughZhNote(", "说明落在 tally 之后、交付纪律与 zh note 之前；previewNote 与 note 之间只有 t22 的 editNote 一个槽位（无第二份散文）");
+	eq((indexSrc.match(/previewNote, [a-zA-Z]+, note, delivery,/g) ?? []).length, 1, "previewNote→note 之间的槽位数固定为 1（日后再加散文段必须同时更新这里，不能静默插队）");
+	eq((indexSrc.match(/value\.previewNote/g) ?? []).length, 2, "index.js 只在 typeof 判定 + 读取里碰 value.previewNote 两次（同一行），别处不再读第二次（不会既进 Saved: 又进散文）");
+	eq((indexSrc.match(/previewNote, /g) ?? []).length, 1, "extras 段里 previewNote 只占一个槽位（只有一处落位）");
+	includes(indexSrc, "const receipt = `ComfyUI workflow \"${value.workflow}\" (${value.kind}) finished. Saved: ${value.files.join(\", \")}`;", "Saved: 行模板原样（未追加任何后缀）");
+	includes(indexSrc, "return extras.length === 0 ? head : `${head}\\n${extras.join(\" \")}`;", "散文段一律另起一行（head 之后拼接），说明不会与 Saved:/Seeds: 粘在同一行");
+}
+
+/* ── 15. OBS-C：comfy_inspect 渲染行与目录段共用同一个 [mp=… count=…] 片段 ── */
+{
+	const dir = mkdtempSync(join(tmpdir(), "dsh-preview-inspect-mark-"));
+	try {
+		const store = createWorkflowStore(join(dir, "store"), { log: quietLog });
+		const graph = { "1": node("TestNode", { in1: "x" }), "2": node("TestNode2", { in2: "y" }) };
+		const bindings = [{ node: "1", input: "in1", ph: "prompt" }];
+		store.save({ name: "img-marked", kind: "image", graph, bindings, defaults: {}, tags: [], order: 1, settings: { perWorkflow: true, mp: 2, count: 3 } });
+		store.save({ name: "vid-marked", kind: "video", graph, bindings, defaults: {}, tags: [], order: 2, settings: { perWorkflow: true, mp: 1.5, count: 3 } });
+		store.save({ name: "plain-marked", kind: "image", graph, bindings, defaults: {}, tags: [], order: 3 });
+		/* 再叠一条「同时命中 t6 主图尺寸链 + t7 条目设置」的条目：两段标记必须相邻且顺序固定，
+		   这条也是 MAIN_IMAGE_SIZE_MARK 这个常量在本套件里的落点（t6 的标记路径不被 t7 片段挤掉）。 */
+		const sizedGraph = {
+			"178": node("KSampler", { seed: 42, width: ["191", 0], height: ["191", 1] }),
+			"191": node("easy imageSize", { image: ["146", 0] }),
+			"146": node("ImageScaleToTotalPixels", { image: ["40", 0] }),
+			"40": node("LoadImage", { image: "example-ref.png" }),
+		};
+		store.save({ name: "both-marked", kind: "edit", graph: sizedGraph, bindings: [{ node: "178", input: "seed", ph: "seed" }], defaults: {}, tags: [], order: 4, settings: { perWorkflow: true, mp: 1.2 } });
+		const catalog = workflowsCatalogSection(store, {});
+		includes(catalog, " [mp=2 count=3]", "目录段：勾选了每工作流设置的 image 条目带 [mp=2 count=3]");
+		includes(catalog, " [mp=1.5]", "目录段：video 条目带 mp 片段");
+		eq(catalog.includes(" [mp=1.5 count=3]"), false, "目录段：video 条目不带 count（那个 kind 恒 1 抽，广告出去就是空头承诺）");
+		eq(entryFragment(catalog, "plain-marked").includes(" [mp="), false, "没勾选的条目不带片段（跟随全局值，不是这个条目的属性）");
+		/* inspect 的渲染行用的就是同一个函数、同一份 settingsRaw：片段必然逐字一致。 */
+		const payload = inspectWorkflows(store, {}, { settingsStore: null });
+		const rowImg = payload.entries.find((row) => row.name === "img-marked");
+		const rowVid = payload.entries.find((row) => row.name === "vid-marked");
+		eq(entrySettingsMarkFragment(rowImg.settingsRaw ?? null, rowImg), " [mp=2 count=3]", "comfy_inspect 渲染片段与目录段逐字一致（同一 helper，两份措辞不会漂）");
+		eq(entrySettingsMarkFragment(rowVid.settingsRaw ?? null, rowVid), " [mp=1.5]", "video 的 inspect 片段也不带 count（同一判定，一处改两处生效）");
+		ok(entryFragment(catalog, "img-marked").includes(entrySettingsMarkFragment(rowImg.settingsRaw ?? null, rowImg)), "两处片段可以直接互相断言相等（不需要各写一遍期望字符串）");
+		includes(entryFragment(catalog, "img-marked"), " [stored] [mp=2 count=3]", "片段紧贴 [stored] 之后（该条目没有主图尺寸链，两段相邻就是目录段的实际形状）");
+		includes(indexSrc, 'catalogMainImageMark(store, candidate.entry) : ""}${candidate.entry ? catalogRewriteMark(store, candidate.entry) : ""}${candidate.entry ? catalogEntrySettingsMark(store, candidate.entry) : ""}', "目录段拼装顺序钉死：[基于主图尺寸] → [含改写链，运行时旁路]（t30 插在中间）→ [mp=… count=…]，再往后才是 slots（t6/t7/t30 三段不互踩、也不会挤掉 slots）");
+		includes(entryFragment(catalog, "both-marked"), `${MAIN_IMAGE_SIZE_MARK} [mp=1.2]`, "同一条目上 t6 的 [基于主图尺寸] 与 t7 的 [mp=…] 相邻且顺序固定（主图链命中 + 勾选设置互不干扰）");
+		eq(entrySettingsMarkFragment(payload.entries.find((row) => row.name === "both-marked").settingsRaw ?? null, payload.entries.find((row) => row.name === "both-marked")), " [mp=1.2]", "只钉 mp 的条目在 inspect 渲染里也只出 mp（count 缺失不出现在片段里）");
+		/* 片段自身的真值表：任何一处放宽都会在回执里冒出来。 */
+		eq(entrySettingsMarkFragment(null, { kind: "image" }), "", "settingsRaw 为 null ⇒ 空串");
+		eq(entrySettingsMarkFragment(undefined, { kind: "image" }), "", "undefined ⇒ 空串");
+		eq(entrySettingsMarkFragment({ perWorkflow: false, mp: 2 }, { kind: "image" }), "", "没勾选 perWorkflow ⇒ 空串（即便存了 mp）");
+		eq(entrySettingsMarkFragment({ perWorkflow: true }, { kind: "image" }), "", "勾选但没钉任何值 ⇒ 空串（跟随全局）");
+		eq(entrySettingsMarkFragment({ perWorkflow: true, mp: 2 }, { kind: "image" }), " [mp=2]", "只钉 mp ⇒ 只出 mp");
+		eq(entrySettingsMarkFragment({ perWorkflow: true, count: 4 }, { kind: "edit" }), " [count=4]", "只钉 count ⇒ 只出 count");
+		/* tts 那一格在 t16 之后连 mp 都不出：lib/settings.js kindTakesEntryMp 把 tts 与 outpaint 一起判为
+		   「该 kind 没有百万像素口径」，片段随之降级为空串（比 t14 时期更严：那时有 mp 就喊 mp）。这一路本来
+		   不可达 —— store 层根本不收 tts 的 settings —— 留作第二道防线，只许更保守、不许更松。 */
+		eq(entrySettingsMarkFragment({ perWorkflow: true, mp: 2, count: 4 }, { kind: "tts" }), "", "tts kind 既不出 count 也不出 mp（t16 的 kindTakesEntryMp；第二道防线收紧了，不是放松）");
+		eq(entrySettingsMarkFragment({ perWorkflow: true, mp: 2 }, { kind: "tts" }), "", "tts 只钉 mp：整段不出（该 kind 没有像素尺寸这回事）");
+		eq(entrySettingsMarkFragment({ perWorkflow: true, mp: 2, count: 4 }, { kind: "video" }), " [mp=2]", "video kind 不显示 count（同上）");
+		/* 只有一个生成处：目录段与 comfy_inspect 都调它，别处再拼一份字符串就是漂移。 */
+		eq((indexSrc.match(/entrySettingsMarkFragment\(/g) ?? []).length, 3, "entrySettingsMarkFragment( 在 index.js 只出现 3 次：定义 + 目录段包装 + comfy_inspect 渲染行（没有第二处拼装）");
+		eq(indexSrc.split(' [${parts.join(" ")}]').length - 1, 1, "片段字符串只拼一次（字面包含，自证不存在第二处生成）");
+		includes(indexSrc, "${row.mainImageSized ? MAIN_IMAGE_SIZE_MARK : \"\"}${row.rewriteBypass ? REWRITE_BYPASS_MARK : \"\"}${entrySettingsMarkFragment(row.settingsRaw ?? null, row)}", "comfy_inspect 的条目行在 [基于主图尺寸] 之后、[含改写链，运行时旁路]（t30 插在中间）、tags= 之前插片段（与目录段的顺序一致）");
+		includes(indexSrc, "return entrySettingsMarkFragment(catalogFacts(store, meta).settingsRaw, meta);", "目录段也走同一个生成器，且读的是缓存里的 settingsRaw（预算阶梯命中缓存时不多读图）");
+		eq((indexSrc.match(/kindTakesEntryCount\(meta\.kind\)/g) ?? []).length, 1, "kind 门也只有一处（t7 的钉仍然成立）");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+console.log(`verify-preview-output: ${checks} checks passed`);

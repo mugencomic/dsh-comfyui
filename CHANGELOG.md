@@ -2,6 +2,18 @@
 
 本文件记录 dsh-comfyui 的对外变化。每个版本的安装包（`dsh-comfyui-<version>.tgz`）与源码一一对应；版本号同时钉在三处（`package.json`、客户端 `CARD_ART_ASSET_REV`、`__dshComfyDiag.version`），可从 GUI 控制台 `__dshComfyDiag.version` 反查当前加载的是哪一版。
 
+## 0.8.5 — 2026-11-30
+
+视频类任务的判决权交回用户；音画一体的视频二采现在能真正续上；ComfyUI 侧的中间产物默认不再留副本。
+
+- **视频不自评、不擅自重跑**：`comfy_video` 的回执与工具描述不再引导模型抽帧看图或「不满意就再抽一次」，只报状态与产物，判决权交给用户（三处真源同步：工具描述、纪律段、`kind==="video"` 的回执散文段）。视频渲染以分钟计，模型自评既不可靠又白烧 GPU。
+- **BUG1：一采不再崩 `NestedTensor`**：切点上只有「音画一体的痕迹」而无拆流节点时，形态守卫不再往一采图里注入 `SaveLatent`（核心 `SaveLatent` 拿到打包 AV latent 会报 `'NestedTensor' object has no attribute 'contiguous'`，`nodes.py:558`），并在回执里点名：这个切点上没有拆流节点可证已拆流、本轮二采 latent 不可用、一采照常出片。防白烧靠形态守卫，不靠把支路排到图尾——ComfyUI 0.46 的 `ux_friendly_pick_node` 会优先挑 `OUTPUT_NODE`，`SaveLatent` 本身就是 `OUTPUT_NODE`。
+- **视频二采现在能拿下 latent：插件自己注入拆流节点**（用户在 minimax-h3 真机实测的方案）。先用 `/object_info` 探测核心 `LTXVSeparateAVLatent` + `LTXVConcatAVLatent` 是否都在（不解析版本号、不用 `/system_stats`，每次运行最多探测一次、结果缓存 60 秒）；都在就在切点注入拆流节点，两份 latent 分别存成 `<stem>.latent` 与 `<stem>.audio.latent`，二采两路 `LoadLatent` → `LTXVConcatAVLatent` 回接原槽，**不重跑一采**。探测不过关 / 缺类 ⇒ 退回上一条的保守降级，一采照常出图。
+- **BUG2：ComfyUI 侧默认不留副本**：面板新增「ComfyUI 保存副本」复选框（默认不勾选）。不勾选时图像/音频交付节点整节点换成核心 `PreviewImage`/`PreviewAudio`（产物落 `ComfyUI/temp/dsh-comfyui/…`，0.46 在启动与关闭时都会清 temp），视频类 `VHS_VideoCombine` 强制 `save_output=false`；勾选才保留作者原本的交付节点与格式（落 `ComfyUI/output/dsh-comfyui/…`）。代价：图像 PNG 不带元数据、音频强制 FLAC 128k。latent 不受这个开关影响，始终落 `output/`（二采要读它）；插件不会删除 ComfyUI 侧任何文件。
+- **用户向 README + 四张实机截图 + 新图标**：包内 README 改为面向用户的特性介绍与安装/配置说明；仓库 `docs/screenshots/` 放四张实机截图（t2i 实机 / edit 实机 / 工作流设置 / 参数绑定），仓库根 `screenshots.json` 声明它们，新图标 `assets/icon.png`（官方 ComfyUI 标识 + 蓝色透视环）。
+- 已知限制：能力探测结果有 60 秒缓存（窗口内若 ComfyUI 重启并换了类集可能误判，失败可重试）；探测只证「拆流类可用」，不证该切点的形态确为 AV。
+- 测试基线：新增 `tests/verify-av-latent-channel.mjs`（145 条断言：探测五态真跑、注入档一采→二采 e2e、缺音频侧车点名、降级档 e2e、回执三写入方共存）与 `tests/verify-temp-sink-rewrite.mjs`（158 条断言）。全量离线基线 **75 套件（70 个 `verify-*.mjs` + 5 个 `*.cjs` fixture）/ 12,524 条断言 / 0 失败**，入口语法检查 24 个文件（`index.js` + `lib` 递归 22 + `client/index.js`）全部通过。
+
 ## 0.8.4 — 2026-11-30
 
 远端 ComfyUI 的行为修复：没有传参数的媒体输入，连节点一起摘掉。

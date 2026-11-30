@@ -77,7 +77,7 @@ ComfyUI 的任务进度（队列 / 采样步数 / 解码）以进度条形式显
 
 ### 步骤
 
-1. 下载本仓库根目录的 **`dsh-comfyui-0.8.4.tgz`**（已含运行时文件与卡面图，无需 `npm install`）。
+1. 下载本仓库根目录的 **`dsh-comfyui-0.8.5.tgz`**（已含运行时文件与卡面图，无需 `npm install`）。
 2. DSH GUI → **Settings → Plugins → Install from package**，选择该 tgz。
 3. 在插件管理里把 **ComfyUI 工作流**（bundle `dsh-comfyui`）**启用**（默认装完是关闭的），然后**刷新 GUI 页面**。
 
