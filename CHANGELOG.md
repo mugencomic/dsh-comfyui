@@ -2,6 +2,15 @@
 
 本文件记录 dsh-comfyui 的对外变化。每个版本的安装包（`dsh-comfyui-<version>.tgz`）与源码一一对应；版本号同时钉在三处（`package.json`、客户端 `CARD_ART_ASSET_REV`、`__dshComfyDiag.version`），可从 GUI 控制台 `__dshComfyDiag.version` 反查当前加载的是哪一版。
 
+## 0.8.2 — 2026-11-30
+
+文档与分发包形态调整，无行为变更。
+
+- **包内 README 换成用户手册**：插件详情页会渲染包内 `README.md`，之前装的是开发说明（66 KB，含测试与规范索引），所以设置面板被压在长文档下方。现在包内是约 9 KB 的用户手册（安装、首次配置、占位符、参数纪律、已知限制），开发说明移到仓库的 `docs/DEV-README.md`（不进包），完整手册在 `docs/GUIDE.md`。
+- **`package.json` 描述缩短**：详情页标题下的那段描述原先是一整段中英长文，现改为一行中文；详细摘要仍在 `dshhub.summary`。
+- **安装说明补两条**：装完需在插件管理里手动**启用**（默认关闭），以及"配置面板在说明文档下方"的提示。
+- 版本钉同步到 0.8.2（`package.json`、`CARD_ART_ASSET_REV`、`__dshComfyDiag.version`、`tests/verify-bundled-skill.mjs`）。
+
 ## 0.8.1 — 2026-11-27
 
 视频二采改「latent 通道 + 插件直跑」，并修掉新会话暴露的四个能力泄漏。

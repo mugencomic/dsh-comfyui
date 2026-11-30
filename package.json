@@ -1,7 +1,7 @@
 {
   "name": "dsh-comfyui",
-  "version": "0.8.1",
-  "description": "ComfyUI workflow bridge for DeepSeek Harness: model-facing tools (comfy_generate / comfy_edit / comfy_outpaint / comfy_video / comfy_inspect / comfy_tts_form) that submit API-format workflows with per-workflow placeholder params, plus a live progress bar under the composer. ComfyUI 工作流桥接插件:模型侧生图/图像编辑/扩图/生视频工具与只读查询,TTS 走表单勾选卡;按占位符向不同工作流发送参数,每条工作流可独立覆盖百万像素与抽卡数,DSH 客户端输入框下方显示 ComfyUI 进度条。",
+  "version": "0.8.2",
+  "description": "把 ComfyUI 工作流接进 DeepSeek Harness：模型侧生图 / 编辑 / 扩图 / 生视频 / TTS 工具，工作流按占位符驱动，进度条与产物画廊常驻输入框下方。",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -22,8 +22,7 @@
     "skills",
     "icon.svg",
     "cordis.patch.yml",
-    "README.md",
-    "HANDOFF-comfyui-plugin.md"
+    "README.md"
   ],
   "dependencies": {
     "@deepseek-ai/cosmokit": "1.8.6",
