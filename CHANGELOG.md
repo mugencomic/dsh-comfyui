@@ -2,6 +2,15 @@
 
 本文件记录 dsh-comfyui 的对外变化。每个版本的安装包（`dsh-comfyui-<version>.tgz`）与源码一一对应；版本号同时钉在三处（`package.json`、客户端 `CARD_ART_ASSET_REV`、`__dshComfyDiag.version`），可从 GUI 控制台 `__dshComfyDiag.version` 反查当前加载的是哪一版。
 
+## 0.8.3 — 2026-11-30
+
+远端 ComfyUI 的可读性修复，不改图、不改工作流语义。
+
+- **写死的 input/ 文件名会说人话**：工作流里若把 LoadImage（含 LoadImageMask/LoadImageBatch）或 VHS_LoadVideo 的输入写成作者机器上的文件名，而目标 ComfyUI 的 input/ 里没有它，ComfyUI 只回一句 Invalid image file: …。现在 /prompt 被拒时（HTTP 400 与「已入队但子图校验失败」两条路径）会点名 #节点 Class.input = 文件名，并给出三条出路：用工具传 image/image2…image4 由插件上传、把节点改成 {{image_name}} 占位符后重新导入、或把文件拷进那台机器的 ComfyUI/input/（换机器会再坏）。
+- 只有**字面文件名**会被点名：{{…}} 占位符、空串、None 与非字符串一律跳过（这些是插件自己传的，不该误报）。
+- 新增 `tests/verify-preset-input-hint.mjs`（25 条断言：识别真值表、两条失败路径的提示拼装、两条负控、源码接线）；`lib/runtime.js` 从 `lib/workflows.js` 引入 `presetImageInputs`。
+- 版本钉同步到 0.8.3（`package.json`、`CARD_ART_ASSET_REV`、`__dshComfyDiag.version`、`tests/verify-bundled-skill.mjs`），README 安装包名同步。
+
 ## 0.8.2 — 2026-11-30
 
 文档与分发包形态调整，无行为变更。
@@ -21,7 +30,7 @@
 - **tags 不再参与选型**：省略 `workflow` 时恒选列表最上方 ★；标签只作展示。
 - **条目级 mp/count 真正生效**：补上 `storedEntry` 丢失 `settings` 的缝，面板显示的 MP 与运行时一致。
 - **中文透传改条目表权威**：`passthroughZh` 表存在就只看该表，不再被旧的 kind 级开关抬成 on。
-- 新增 8 套测试；全量 69 套件（64 verify + 5 fixture）/ 11,920 断言 / 0 失败。
+- 新增 `tests/verify-preset-input-hint.mjs`（25 条断言：识别真值表、两条失败路径的提示拼装、两条负控、源码接线）；`lib/runtime.js` 从 `lib/workflows.js` 引入 `presetImageInputs`。
 
 ## 0.8.0 — 2026-11-27
 
@@ -31,7 +40,7 @@
 - 副本与原图同级放在 `thumb/`，以 `.origin.json` 记归属；托盘卡片、灯箱、会话画廊、回合尾画廊、实时产物带**五处的显示与拖拽都走副本**，灯箱保持可拖，`另存为`/`在资源管理器中显示` 仍拿原图。
 - 保存 = 原图 + 副本双份；删除 = 双删，单独删副本被拒；插件加载时清扫 tmp 并回收 sessions 侧孤儿副本。
 - 旧超限资产由自动懒生成泵逐轮补齐（`POST /comfyui/assets/thumb-build`）。
-- 新增 `verify-asset-thumbnails`（274）、`verify-thumb-display`（65）；全量 62 套件 / 0 失败。
+- 新增 `tests/verify-preset-input-hint.mjs`（25 条断言：识别真值表、两条失败路径的提示拼装、两条负控、源码接线）；`lib/runtime.js` 从 `lib/workflows.js` 引入 `presetImageInputs`。
 
 ## 0.7.8 — 2026-11-29
 

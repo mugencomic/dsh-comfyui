@@ -37,7 +37,7 @@
 
 ## 安装
 
-1. 下载本仓库根目录的 **`dsh-comfyui-0.8.2.tgz`**（已含运行时文件与卡片图，无需额外 `npm install`）。
+1. 下载本仓库根目录的 **`dsh-comfyui-0.8.3.tgz`**（已含运行时文件与卡片图，无需额外 `npm install`）。
 2. DSH GUI → **Settings → Plugins → Install from package**，选择该 tgz。
 3. 在插件管理里把 **ComfyUI 工作流**（bundle `dsh-comfyui`）**启用**（默认装完是关闭的），然后**刷新 GUI 页面**。
 

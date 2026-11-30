@@ -1,6 +1,6 @@
 {
   "name": "dsh-comfyui",
-  "version": "0.8.2",
+  "version": "0.8.3",
   "description": "把 ComfyUI 工作流接进 DeepSeek Harness：模型侧生图 / 编辑 / 扩图 / 生视频 / TTS 工具，工作流按占位符驱动，进度条与产物画廊常驻输入框下方。",
   "type": "module",
   "main": "index.js",
@@ -22,7 +22,8 @@
     "skills",
     "icon.svg",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "CHANGELOG.md"
   ],
   "dependencies": {
     "@deepseek-ai/cosmokit": "1.8.6",
