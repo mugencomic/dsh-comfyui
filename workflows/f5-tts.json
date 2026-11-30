@@ -1,0 +1,53 @@
+{
+  "2": {
+    "inputs": {
+      "text": "ถ้าใส่เซ็ตสายฟาร์ม จะอยู่ประมาณ 10 ล้าน\nถ้าเปลี่ยนเป็นเซ็ตตีแรง ดาเมจจะสูงกว่านี้",
+      "narrator_voice": "voices_examples/泰-男性-口播/泰_男性-高.wav",
+      "seed": 1696832829,
+      "enable_chunking": true,
+      "max_chars_per_chunk": 400,
+      "chunk_combination_method": "auto",
+      "silence_between_chunks_ms": 100,
+      "enable_audio_cache": true,
+      "batch_size": 0,
+      "TTS_engine": [
+        "8",
+        0
+      ]
+    },
+    "class_type": "UnifiedTTSTextNode",
+    "_meta": {
+      "title": "🎤 TTS Text"
+    }
+  },
+  "8": {
+    "inputs": {
+      "language": "local:F5-TH",
+      "device": "auto",
+      "temperature": 0.6,
+      "speed": 1,
+      "target_rms": 0.1,
+      "cross_fade_duration": 0.15,
+      "nfe_step": 32,
+      "cfg_strength": 1.2
+    },
+    "class_type": "F5TTSEngineNode",
+    "_meta": {
+      "title": "⚙️ F5 TTS Engine"
+    }
+  },
+  "10": {
+    "inputs": {
+      "filename_prefix": "audio/ComfyUI",
+      "format": "flac",
+      "audio": [
+        "2",
+        0
+      ]
+    },
+    "class_type": "SaveAudioAdvanced",
+    "_meta": {
+      "title": "保存音频（高级）"
+    }
+  }
+}

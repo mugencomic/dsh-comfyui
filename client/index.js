@@ -1,0 +1,8930 @@
+/**
+ * dsh-comfyui — Client half: ambient ComfyUI progress strip + plugin-card
+ * settings panel (tabbed: general + per-kind workflow management).
+ *
+ * Data comes from the host job bus through the DSH web server:
+ *   GET /comfyui/progress  — SSE stream of full job snapshots
+ *   GET /comfyui/jobs      — one-shot snapshot used for initial resync
+ * Workflow management talks to:
+ *   GET  /comfyui/workflows            — stored entry list (selection-priority order)
+ *   POST /comfyui/workflows/analyze    — candidates + auto-bindings
+ *   POST /comfyui/workflows/save       — persist store entry
+ *   POST /comfyui/workflows/delete     — remove store entry
+ *   POST /comfyui/workflows/graph      — fetch entry graph JSON
+ *   POST /comfyui/workflows/order      — drag-and-drop order of one kind tab
+ *   POST /comfyui/workflows/meta       — entry tags (chip editing, posts per change)
+ *   GET  /comfyui/card-art?family=    — bundled glass-card artwork per brand family
+ *
+ * Dynamic client chunks may only `require('react')`; styling uses the
+ * --dsw-alias-* theme tokens (light/dark safe), never literal colors.
+ *
+ * @module dsh-comfyui/client
+ */
+window.__ModuleLoader__.load({
+	id: "dsh-comfyui",
+	factory(require) {
+		console.log("dsh-comfyui: client factory executed");
+		const React = require("react");
+		const h = React.createElement;
+
+		const SLOT_BELOW = "conversation.composer.dock"; // "Ambient entries below the composer card."
+		const SLOT_ABOVE = "conversation.input.dock"; // "Full-width entries above the composer card."
+		const SLOT_SIDEBAR = "sidebar.footer.action"; // sidebar bottom actions (cost-meter uses this anchor)
+		const SLOT_BY_LAYOUT = { below: SLOT_BELOW, above: SLOT_ABOVE, sidebar: SLOT_SIDEBAR };
+		const KEEP_DONE_MS = 6000;
+		const RESYNC_MS = 8000;
+
+		/* Live layout switch bridge: the settings panel (plugin card) tells every
+		apply fiber to re-wire the progress entry without a page reload. (Two
+		fibers load per bundle — a single listener would leave the other's old
+		slot entry behind.) */
+		const liveLayoutWires = new Set();
+		const addLiveLayout = (fn) => {
+			liveLayoutWires.add(fn);
+			return () => liveLayoutWires.delete(fn);
+		};
+		const requestLiveLayout = (layout) => {
+			for (const wire of liveLayoutWires) {
+				try {
+					wire(layout);
+				} catch {
+					// ignore one fiber's failure, keep the others
+				}
+			}
+		};
+
+		const jobKey = (job) => `${job.promptId || job.id}|${job.workflow}`;
+
+		const percentOf = (job) => {
+			if (job.max > 0) return Math.min(100, Math.round((job.value / job.max) * 100));
+			return job.state === "done" ? 100 : 0;
+		};
+
+		const isTerminal = (job) => job.state === "done" || job.state === "error" || job.state === "canceled";
+
+		/** Drop terminal jobs older than KEEP_DONE_MS; stamp their seen time. */
+		const prune = (jobs, now) =>
+			jobs
+				.map((job) => (isTerminal(job) ? { ...job, seenAt: job.seenAt ?? job.endedAt ?? now } : job))
+				.filter((job) => !isTerminal(job) || now - (job.seenAt ?? now) <= KEEP_DONE_MS);
+
+		/* ---- 0.3.0 live-draw helpers (pure, DOM-free; tests/live_strip_fixture_test.cjs evals this exact block) ----
+		   实时逐张交付: 每抽 bus.finish 已带 files(落盘资产路径, lib/runtime.js :1626), SSE 快照重放保证刷新不丢。
+		   产物带比进度条活得更久(进度 chip 6s 衰减, 图预览留 10min), 窗口按 job.endedAt 判定——旧任务经
+		   snapshot 重放进来也不会复活。0.3.0 那会儿刻意不做会话过滤(dock 全局带, 回合内持久视图归
+		   turnTail gallery);0.4.x t2-A 起这一条改掉了:归属在 store 的快照层做(liveScopedFor),
+		   这里只留一枚纯比对 liveScopeMatches,空值一律放行以兜住没有 sessionId 的旧服务端。
+		   失败抽不出图(state!=="done" 即空), 按改动最小。 */
+		const LIVE_ARTIFACT_WINDOW_MS = 10 * 60 * 1000;
+		const LIVE_ARTIFACT_CAP = 16;
+		const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif)$/i;
+		const VIDEO_EXT_RE = /\.(?:mp4|webm|mov|mkv)$/i;
+		const AUDIO_EXT_RE = /\.(?:mp3|wav|ogg|flac)$/i;
+		const artifactFilesOf = (job) =>
+			job && job.state === "done" && Array.isArray(job.files)
+				? job.files.filter((file) => typeof file === "string" && file.trim() !== "")
+				: [];
+		const artifactStampOf = (job) => Number(job && job.endedAt) || 0;
+		const fileBaseOf = (path) => String(path).split(/[\\/]/).pop() || String(path);
+		const fileIconOf = (path) => (IMAGE_EXT_RE.test(path) ? "" : VIDEO_EXT_RE.test(path) ? "🎬 " : AUDIO_EXT_RE.test(path) ? "🔊 " : "📄 ");
+		/* 0.3.0 t4 (需求 11): 按来图分辨率出窗格 —— 固定高、宽按宽高比、两头 clamp，拿不到尺寸按 1:1。
+		纯函数、无 DOM：组件把 assetRow 的 width/height 或 img onLoad 的 naturalWidth/Height 喂进来。
+		clamp 是必要的：极端全景图会把装饰条撑爆，细长条又小到点不着。只返回 CSS 尺寸字符串，
+		所以调用方可以直接 spread 进 style（多余键会让 React 报未知样式）。 */
+		const STRIP_TILE_H = 96; // 实时产物带：固定高 96px
+		const STRIP_W_MIN = 64; // 窄图也至少 64px，不然点不着
+		const STRIP_W_MAX = 240; // 全景图最多 240px，不然一行放不下第二张
+		const STRIP_FILES_PER_JOB = 8; // 每抽最多 8 枚窗格，超出显示 +n
+		const GALLERY_TILE_H = 132; // 回合尾画廊：固定高 132px（原来是 132×132 死正方形）
+		const GALLERY_W_MIN = 80;
+		const GALLERY_W_MAX = 320;
+		const tileBoxOf = (width, height, baseHeight, minWidth, maxWidth) => {
+			const w = Number(width) || 0;
+			const hgt = Number(height) || 0;
+			const base = Number(baseHeight);
+			const ratio = w > 0 && hgt > 0 ? w / hgt : 1;
+			const raw = Math.round(base * ratio);
+			const clamped = Number.isFinite(raw) ? Math.min(Math.max(raw, Number(minWidth)), Number(maxWidth)) : Number(minWidth);
+			return { width: `${clamped}px`, height: `${base}px` };
+		};
+
+		// 0.4.x t2-A：作业归属的会话比对。owner 是服务端标在 job / 产物条目上的会话 id
+		// （merge 已把它归一成字符串），scope 是客户端当前会话 id。两侧都「知道」且不等才
+		// 判不属于 —— 任一侧为空一律放行，那是降级：旧服务端（0.4.x 之前 /comfyui/jobs 与
+		// SSE 载荷里根本没有 sessionId）以及宿主没把 sessionId 传进这个消费者的场景。
+		// 降级必须是放行而不是丢弃：否则旧服务端下实时行会整条空掉（t18 的回归）。
+		const liveScopeMatches = (owner, scope) => {
+			const o = typeof owner === "string" ? owner : "";
+			const s = typeof scope === "string" ? scope : "";
+			if (o === "" || s === "") return true;
+			return o === s;
+		};
+
+		// 0.4.x t6-C：本轮打算出几张 —— 服务端 0.4.x t5 在 bus 作业上挂 attempt:{index,total}
+		// （index 1-based、与 seed sidecar 第 N 张同号；total = 本轮 count），SSE 载荷原样带出。
+		// 读不到就 0：不猜格数，占位格干脆不铺（旧服务端没有这个字段的降级行为）。
+		// PLACEHOLDER_MAX 只是脏值兜底 —— 正常 count 到不了 16，真给出离谱数字也不能把 dock
+		// 撑成几百个格子，超出的部分由窗格行末尾那枚 +n 兜。
+		const PLACEHOLDER_MAX = 16;
+		const attemptTotalOf = (job) => {
+			const attempt = job && typeof job.attempt === "object" && job.attempt !== null ? job.attempt : null;
+			const raw = attempt ? Number(attempt.total) : 0;
+			if (!Number.isFinite(raw) || raw < 0) return 0;
+			return Math.min(Math.floor(raw), PLACEHOLDER_MAX);
+		};
+
+		/* 0.4.x t6-C：一条作业在 dock 里占哪些格子（strip 与 dialog 共用同一段渲染）。
+		withPlaceholders=false（strip）＝只给已落盘的那几张，格子数与 t2/t23 逐条相同；
+		true（dialog）按 attempt.total 补足格子，还没抽出来的那几格 file=null，由调用方画成
+		灰底「生成中」占位格 —— 用户抱怨的「结束才蹦出 4 张」有一半是【生成中看不见还剩几张】。
+		落盘一张就原位顶掉一格：服务端逐张 publishLandedFiles，files[i] 就是第 i+1 抽
+		（与 attempt.index 同号），按下标对齐就是「原位替换」，不需要额外的 id。
+		total 比已落盘数小（旧服务端只给过 files、或字段丢了）时按已落盘数出格，不会少格。 */
+		const tileSlotsOf = (artifact, withPlaceholders) => {
+			const files = Array.isArray(artifact && artifact.files) ? artifact.files : [];
+			if (withPlaceholders !== true) return files.map((file) => ({ file, index: 0 }));
+			const declared = Number(artifact && artifact.total);
+			const total = Number.isFinite(declared) && declared > files.length ? Math.min(Math.floor(declared), PLACEHOLDER_MAX) : files.length;
+			const slots = [];
+			for (let i = 0; i < total; i += 1) slots.push({ file: i < files.length ? files[i] : null, index: i + 1 });
+			return slots;
+		};
+
+		// 0.4.x t2-C：dialog 位置下，composer dock 在生成过程中唯一的产物来源 —— 还在跑的
+		// 作业已经落盘的那些文件。产物带（live.artifacts）只在作业 done 之后才有内容，dialog
+		// 又不渲染它（见 ComfyProgress 的 tileSources），所以「生成中完全没画廊，结束才蹦出
+		// 4 张」的修法就是从这里逐张出图。files 由服务端在每张落盘时挂到在飞 job 上
+		// （lib/runtime.js 的 publishLandedFiles），作业终态后交给回合尾画廊接管，dock 不再显示。
+		// 这里不判会话：能进 jobs 的已经按当前会话过滤过（liveScopedFor），dock 也不读产物带以外的东西。
+		const inFlightTileArtifacts = (jobs) => {
+			const out = [];
+			for (const job of (Array.isArray(jobs) ? jobs : [])) {
+				if (!job || typeof job !== "object") continue;
+				if (job.state === "done" || job.state === "error" || job.state === "canceled") continue;
+				// 不能借用 artifactFilesOf：它只认 done（产物带的语义），在飞作业会被它清空。
+				// 这里的过滤跟 liveFileSources 那条链同一套口径：只要非空字符串路径。
+				const files = Array.isArray(job.files)
+					? job.files.filter((file) => typeof file === "string" && file.trim() !== "")
+					: [];
+				// 0.4.x t6-C：一张都还没落盘但服务端报了本轮张数（attempt.total）时也要出条目 ——
+				// 这正是「生成中能看到还剩几张」的那一段，dock 里全是灰底占位格。旧服务端没有这个
+				// 字段（total=0）时保持 t2 的老行为：没落盘就不出条目。
+				const total = attemptTotalOf(job);
+				if (files.length === 0 && total === 0) continue;
+				out.push({
+					key: `inflight|${job.id || job.promptId || ""}`,
+					workflow: job.workflow || job.label || "ComfyUI",
+					endedAt: Number(job.startedAt) || 0,
+					files,
+					total,
+				});
+			}
+			return out;
+		};
+		/* ---- 0.5.0 t4（需求②）内联画廊：把生成画廊从 composer dock 搬进会话内容 ----
+		真机症状（用户 m00003 截图 1/2）：dialog 位置下画廊其实长在输入框上方的 dock 里，不在会话内容里；
+		有占位格但图不进格；重抽时第一轮的图混进重抽轮那一排。裁决见 docs/0.5.0-host-contract.md §0/§3
+		（走 A2）：插件自带一个 conversation Definition（kind = GALLERY_NODE_KIND，target "chat"），按
+		turn 号建 Context，buildViewNode 交一个 anchorSeq = 首条 Match.seq + GALLERY_ANCHOR_OFFSET 的 Chat
+		节点，渲染器经 conversation.chat.node 的同名 key 挂上。为什么不用 A1（tool.call.toolview）：
+		tool-call 行不带 groupTree，回合一结束就被折进过程组（CHAT:10441 / 3733 / 3753），做不到「回合
+		开头就出现、跑完还在」。turnTail 上那条 comfyui.gallery 更不可能出现在回合开头：tailData 没有
+		turn/end 就返回 null（CHAT:11094-11116），结构上只能存在于已关闭的回合。
+		下面这组函数全是纯函数（不读宿主对象、不碰 DOM）：tests/verify-inline-gallery.mjs 直接喂假事件流
+		和假作业表，断言 Definition 的 L1–L8 雷区、状态折叠、归属规则、重抽成轮、占位格原位填充。 */
+		const GALLERY_NODE_KIND = "comfyui-gallery";
+		// 只有这些工具会产出媒体文件；comfy_inspect / comfy_workflow / comfy_tts_form 不开画廊
+		//（勾选卡提交的音频由 POST /comfyui/tts/run 的直跑作业产出，走下面的 turnId / 时间带归属）。
+		/* 0.5.0 真机第 49 轮：TTS 的产物改由「表单卡结果区」呈现（克隆源 × 第 N 抽的音频控件），
+		   所以 comfy_tts 不再进内联画廊——模型若无视表单自己跑 comfy_tts，音频也不会以画廊格
+		   的形式顶在表格上方（产物仍在会话资产里，回合尾的交付块照常列出）。 */
+		const GALLERY_TOOL_NAMES = new Set(["comfy_generate", "comfy_edit", "comfy_outpaint", "comfy_video"]);
+		/* 0.7.8：客户端自报的版本号，只用于真机诊断（启动时打一行、合成拖动时带上）。
+		   它必须与 package.json 的 version 同步——tests/verify-client-report.mjs 钉着这条。 */
+		const CLIENT_DIAG_VERSION = "0.8.1";
+		/* 0.7.7 真机诊断：把「客户端自己看到的事实」（本包版本、拖动时那份 File 的 name/type/size）
+		   记到服务端环形表里（GET /comfyui/client-report 读回）。宿主按 File.type 分桶，而 synthetic
+		   File 的 type 在浏览器侧与宿主侧未必一致，只有把实际塞进 DataTransfer 的那份记下来，才能
+		   判定「为什么变成文件名芯片」——读 bundle 猜不出来（需求⑦ 已经返工五轮）。失败一律静默。 */
+		const reportClient = (payload) => {
+			try {
+				window
+					.fetch("/comfyui/client-report", {
+						method: "POST",
+						headers: { "content-type": "application/json" },
+						body: JSON.stringify(payload),
+						cache: "no-store",
+						keepalive: true,
+					})
+					.catch(() => {});
+			} catch {
+				// 诊断失败不影响拖动/渲染本身
+			}
+		};
+		// 直跑重抽（POST /comfyui/retry）只能回放这些工具；TTS 走表单矩阵，没有可回放的调用。
+		const REPLAYABLE_TOOL_NAMES = new Set(["comfy_generate", "comfy_edit", "comfy_outpaint", "comfy_video"]);
+		const GALLERY_TOOL_LABELS = { comfy_generate: "生成", comfy_edit: "编辑", comfy_outpaint: "扩图", comfy_tts: "语音", comfy_video: "视频" };
+		// 合成节点相对首条 Match（正常就是 turn/start）的 seq 余量。宿主自己那组余量（CHAT:7648-7654）
+		// 用了 -0.9 / -0.8 / -0.1 / +0.05 / +0.1，0.025 谁都不撞，位置正好落在用户输入行之后、助手行之前。
+		const GALLERY_ANCHOR_OFFSET = 0.025;
+		/* 0.5.0 真机（第 44 轮）：TTS 勾选卡原本走 A1（tool.call.toolview）。真机证明宿主把它按
+		   groupTree=process 折走：卡片确实挂上过（__dshComfyLastTtsCard 有值、lastTtsError 为空），
+		   但回合结束后整行被折进「过程」，用户看不到表，模型却以为表已经给到用户了。TTS 表单因此
+		   也升 A2：自带 conversation Definition，在 tool/call 那一刻 materialize 一个 chat 节点，
+		   groupTree:"turn" 让它不被 foldCompletedTurns 收走 —— 表单一直在会话流里、可反复提交。
+		   偏移 0.02 比画廊的 0.025 早一点点：画廊画的是这一回合的产物，表单是发起这次生成的那张表。 */
+		const TTS_FORM_NODE_KIND = "comfyui-tts-form";
+		const TTS_FORM_TOOL_NAME = "comfy_tts_form";
+		const TTS_FORM_ANCHOR_OFFSET = 0.02;
+		// 直跑重抽不开新回合（F-39 那条），服务端也没把 receiptId 挂到 bus job 上，所以「第 N 轮」只能
+		// 按落盘时间成簇：同一轮里几张抽张相隔几秒，两轮重抽之间至少隔着「用户看完回执再点一次按钮」。
+		const INLINE_ROUND_GAP_MS = 20000;
+		// 归属三件套（callId / turnId / origin）全缺时（旧服务端，以及表单直跑那批）退回时间带，前后各留余量。
+		const INLINE_SCOPE_SLACK_MS = 15000;
+		/* 0.7.1 需求①（docs/0.7.1-design.md §1.5-1）：时间带兜底不再有「无限上界」。旧写法在 node.endedAt
+		   缺失或不为正（这一回合的 turn/end 被历史窗口裁掉、或被压缩吃掉）时把上界写成 +Infinity ⇒ 这一
+		   回合的画廊从此无限期吞后面的回合，用户看到的正是「第二次生成的图挂到上一轮末尾、上一轮容量被
+		   改写」。现在缺 endedAt 就用 node.startedAt + 这个档位封顶。120s 不是拍脑袋：回合尾那条实时行的
+		   时间链用的就是同一档（下面 LIVE_ANCHOR_BEFORE_MS = 120_000 那组会话级上限），而一次正常生成
+		   （count ≤ 8 逐张抽、每张几十秒）也在它之内 —— 比这更晚落盘的作业只能是后一次任务的产物，
+		   宁可少挂一格也不能串轮。 */
+		const INLINE_SCOPE_OPEN_MS = 120000;
+		/* 0.7.1 需求①：来源带了 callId、本回合的 ComfyUI 清单里却一条 callId 都没有时（宿主没交 callId、
+		   或这一回合的 tool/call 被裁窗），不按宽时间带兜底，改按「这条抽张【开始】的时刻离本回合的调用
+		   证据有多远」判，只留 5s 容差：时钟抖动 + SSE 抖动用不完 5s，而两次任务只隔几秒时，宽窗口正是
+		   把后一轮产物吃进前一轮的那道缝（见 inlineSourceInTurn 的 1b）。 */
+		const INLINE_CALL_NEAR_MS = 5000;
+		// 内联画廊渲染出来之后，同一回合尾巴上那条「本次运行 · 未归档」实时行就收起，否则同一批图在同一
+		// 屏里出现两次。渲染器挂载时认领、卸载时释放（历史窗口把节点挤掉时自动退回原来的形态）。
+		const inlineGalleryTurns = new Set();
+		const inlineGalleryListeners = new Set();
+		let inlineGalleryVersion = 0;
+		const inlineGalleryTurnKey = (sessionId, turn) => `${sessionId ?? ""}|${turn ?? ""}`;
+		const notifyInlineGallery = () => {
+			inlineGalleryVersion += 1;
+			for (const listener of inlineGalleryListeners) {
+				try {
+					listener();
+				} catch {
+					// 一个订阅者炸了不拖累其它订阅者
+				}
+			}
+		};
+		const claimInlineGalleryTurn = (sessionId, turn) => {
+			if (turn === null || turn === undefined || turn === "") return false;
+			const key = inlineGalleryTurnKey(sessionId, turn);
+			if (inlineGalleryTurns.has(key)) return true;
+			inlineGalleryTurns.add(key);
+			notifyInlineGallery();
+			return true;
+		};
+		const releaseInlineGalleryTurn = (sessionId, turn) => {
+			const key = inlineGalleryTurnKey(sessionId, turn);
+			// 释放这一回合时，把「这一屏画过哪些文件」一起清掉 —— 回合尾的交付行要能原样回来。
+			const dropped = inlineGalleryTurns.delete(key);
+			const cleared = inlineGalleryShown.delete(key);
+			if (dropped || cleared) notifyInlineGallery();
+		};
+		const hasInlineGalleryTurn = (sessionId, turn) =>
+			turn === null || turn === undefined || turn === "" ? false : inlineGalleryTurns.has(inlineGalleryTurnKey(sessionId, turn));
+		const subscribeInlineGalleryTurns = (listener) => {
+			inlineGalleryListeners.add(listener);
+			return () => inlineGalleryListeners.delete(listener);
+		};
+		const inlineGalleryVersionOf = () => inlineGalleryVersion;
+		/* 0.5.0 t14：这一屏内联画廊【真正画出来的】那些文件路径，记在同一把回合键上。回合尾的交付行
+		   按这份清单去重：t4 的 inlineTurn 门只收起「本次运行 · 未归档」那条实时行，0.4.x 既有的
+		   「本回合生成的 ComfyUI 产物」那一行照样把同一批图再画一遍（m00003 抱怨的同一屏两处）。
+		   记的是渲染器交出去那一份，不是回合账本：产物带（LIVE_ARTIFACT_WINDOW_MS=10min）过期后内联
+		   那格空掉，清单跟着清空，回合尾那一行必须原样回来 —— 去重不能把图变没。 */
+		const inlineGalleryShown = new Map(); // 回合键 → 去重后的路径数组
+		const INLINE_GALLERY_NO_FILES = []; // 没这一项时回同一个引用，订阅方 setState 不会白渲染一次
+		const inlineGalleryShownFiles = (sessionId, turn) => {
+			if (turn === null || turn === undefined || turn === "") return INLINE_GALLERY_NO_FILES;
+			const listed = inlineGalleryShown.get(inlineGalleryTurnKey(sessionId, turn));
+			return Array.isArray(listed) ? listed : INLINE_GALLERY_NO_FILES;
+		};
+		/* 0.7.1 需求①（docs/0.7.1-design.md §1.2 P2 / §1.5-3）：同一条路径只归最早认领它的那个回合。
+		   归属降级时 turn7 与 turn8 会把同一张图各自认领一次（两份清单里都有它），两轮的容量都把它算进
+		   去、回合尾的去重清单也跟着串（探针里的 shown(turn7)=a2,a3,a3,b1 | shown(turn8)=a3,b1）。写清单
+		   之前先问一句「这条 path 是不是已经被更早的回合登记过」，是就不计入本回合 —— 先到先得。
+		   回合号拿不到数字就不硬判（退回旧行为）：渲染器只在 claimedTurn 是安全整数时才 publish，
+		   这条只用来兜「脏 turn 不该炸」的老约束。 */
+		const inlineGalleryClaimedEarlier = (sessionId, turn, file) => {
+			const mine = Number(turn);
+			if (!Number.isFinite(mine)) return false;
+			const session = String(sessionId ?? "");
+			for (const [key, listed] of inlineGalleryShown) {
+				if (!Array.isArray(listed) || listed.includes(file) !== true) continue;
+				const cut = key.lastIndexOf("|");
+				if (cut <= 0 || key.slice(0, cut) !== session) continue;
+				const other = Number(key.slice(cut + 1));
+				if (Number.isFinite(other) && other < mine) return true;
+			}
+			return false;
+		};
+		// 渲染器每帧都可能重算一遍格子，只有清单真的变了才惊动订阅者（否则形成渲染环）。
+		const publishInlineGalleryShown = (sessionId, turn, files) => {
+			if (turn === null || turn === undefined || turn === "") return false;
+			const key = inlineGalleryTurnKey(sessionId, turn);
+			const clean = [];
+			const seenFiles = new Set();
+			for (const file of Array.isArray(files) ? files : []) {
+				if (typeof file !== "string" || file === "" || seenFiles.has(file)) continue;
+				if (inlineGalleryClaimedEarlier(sessionId, turn, file)) continue; // 0.7.1：更早的回合已认领它，不再计入本回合容量
+				seenFiles.add(file);
+				clean.push(file);
+			}
+			const before = inlineGalleryShown.get(key);
+			if (before === undefined && clean.length === 0) return false; // 本来就没有，也不用惊动订阅者
+			if (before !== undefined && before.join("|") === clean.join("|")) return false;
+			if (clean.length === 0) inlineGalleryShown.delete(key);
+			else inlineGalleryShown.set(key, clean);
+			notifyInlineGallery();
+			return true;
+		};
+		// 一轮里所有文件（按轮序，脏值剔掉、去重交给 publish）——渲染器交格子和交清单同一口径。
+		const inlineGalleryRoundFiles = (rounds) => {
+			const files = [];
+			for (const round of Array.isArray(rounds) ? rounds : []) {
+				for (const file of Array.isArray(round && round.files) ? round.files : []) files.push(file);
+			}
+			return files;
+		};
+		// Definition + 渲染器是否真的挂上了：apply() 里两边都注册成功才置真。ComfyProgress 据此决定
+		// dialog 下 dock 还出不出窗格 —— 没挂上（宿主没有 uiConversation 服务）就退回原来的在飞窗格，
+		// 不让 dock 变成空白。
+		let inlineGalleryRegistered = false;
+		const setInlineGalleryRegistered = (on) => {
+			inlineGalleryRegistered = on === true;
+		};
+		const inlineGalleryReady = () => inlineGalleryRegistered;
+		// Definition 的状态折叠。start 与 update 共用这一个函数：宿主重放一个 Context 时会先
+		// start(matches[0]) 再逐条 update（CONV:2965 / 2971），同一个事件序列必须折叠出同一个 state。
+		// 任何事件都不抛 —— start/update 返回非对象会被 requireState 直接抛掉（备忘录 L4）。
+		const galleryInit = () => ({ turn: null, anchorSeq: null, startedAt: null, endedAt: null, closed: false, comfy: [] });
+		const galleryEventTurn = (event) => {
+			const raw = event && event.data ? event.data.turn : Number.NaN;
+			const turn = Number(raw);
+			return Number.isSafeInteger(turn) && turn >= 0 ? turn : null;
+		};
+		// 流式里最早能认出「这是一次 ComfyUI 生成」的信号：assistant/live-chunk 的 tool-call-delta 带上
+		// chunk.name（CHAT:10150-10157 里宿主自己也是靠这个字段建 root call 的）。真 tool/call 事件要等
+		// 参数流完才落地，晚一拍。
+		const galleryChunkTool = (event) => {
+			const chunk = event && event.data ? event.data.chunk : null;
+			if (!chunk || chunk.type !== "tool-call-delta") return "";
+			return typeof chunk.name === "string" ? chunk.name : "";
+		};
+		function galleryFold(state, event) {
+			const base = state ?? galleryInit();
+			const turn = galleryEventTurn(event);
+			if (turn === null) return base;
+			const time = Number.isFinite(Number(event.time)) ? Number(event.time) : null;
+			// 0.5.0 真机第 49 轮：锚点不再取 turn/start 的 seq。宿主把用户的可见消息渲染成一个
+			// anchorSeq = user/message.seq 的 chat node（CHAT:9844-9894），而 turn/start 永远排在它
+			// 前面（真机 ledger：turn/start seq=4 → step/start 6 → user/message 8）——照 turn/start
+			// 锚就会把画廊顶到用户这轮发言的上面，正是用户要修的「在会话顶端」。
+			// 我们最早能确认「这轮真的在生成 ComfyUI 内容」的时刻就是第一条 comfy 证据
+			// （assistant/live-chunk 的 tool-call-delta，或真 tool/call）：那个事件的 seq 必然在
+			// user/message 之后，锚在它上面 ⇒ 画廊落在用户发言下方、助手正文之前/之间。
+			const next = base.turn === null ? { ...base, turn, startedAt: time } : base;
+			const anchorAt = (state) =>
+				state.anchorSeq === null && Number.isFinite(Number(event.seq)) ? { ...state, anchorSeq: Number(event.seq) } : state;
+			const type = event ? event.type : "";
+			if (type === "turn/end") return { ...next, closed: true, endedAt: time === null ? next.endedAt : time };
+			if (type === "assistant/live-chunk") {
+				const name = galleryChunkTool(event);
+				if (!GALLERY_TOOL_NAMES.has(name) || next.comfy.some((entry) => entry.name === name)) return next;
+				return { ...anchorAt(next), comfy: [...next.comfy, { callId: "", name, when: time === null ? 0 : time }] };
+			}
+			if (type === "tool/call") {
+				const name = event.data && typeof event.data.name === "string" ? event.data.name : "";
+				if (!GALLERY_TOOL_NAMES.has(name)) return next;
+				const rawCallId = event.data ? event.data.callId : undefined;
+				const callId = rawCallId === undefined || rawCallId === null ? "" : String(rawCallId);
+				if (callId !== "" && next.comfy.some((entry) => entry.callId === callId)) return next;
+				// 先到的 tool-call-delta 只带工具名；真 tool/call 落地就把那一条升级成带 callId 的，
+				// 不追加第二条（否则同一次生成会出现两个标题）。
+				const slot = next.comfy.findIndex((entry) => entry.callId === "" && entry.name === name);
+				const comfy = slot < 0
+					? [...next.comfy, { callId, name, when: time === null ? 0 : time }]
+					: next.comfy.map((entry, index) =>
+							index === slot ? { callId, name, when: Number(entry.when) || (time === null ? 0 : time) } : entry,
+						);
+				return { ...anchorAt(next), comfy };
+			}
+			/* m03038①：工具这一轮报错（模型撞错参数、宿主再重试）时，把这枚条目标成 failed。
+			   不标的话它永远留在 comfy 清单里，下面的补格循环会为它补一个「准备中」占位轮 ——
+			   真机上就是首轮一次生成出现「两层画廊」，重试成功的那次落在第二层，回合结束才折回一层。 */
+			if (type === "tool/result") {
+				const data = event.data && typeof event.data === "object" ? event.data : {};
+				const failed =
+					data.ok === false ||
+					(typeof data.error === "string" && data.error !== "") ||
+					data.state === "error" ||
+					data.state === "canceled";
+				if (!failed) return next;
+				const name = typeof data.name === "string" ? data.name : "";
+				const rawCallId = data.callId;
+				const callId = rawCallId === undefined || rawCallId === null ? "" : String(rawCallId);
+				// callId 是权威键（宿主 tool/result 一定带）；拿不到才退回「同名且还没升级出 callId」那条。
+				const hit = (entry) =>
+					callId !== ""
+						? entry.callId === callId
+						: GALLERY_TOOL_NAMES.has(name) && entry.callId === "" && entry.name === name;
+				if (!next.comfy.some(hit)) return next;
+				return { ...next, comfy: next.comfy.map((entry) => (hit(entry) ? { ...entry, failed: true } : entry)) };
+			}
+			return next;
+		}
+		// 没有 ComfyUI 生成工具的回合不出节点（纯文本回合、别的插件的回合都不该多一块容器）。
+		const galleryNodeValue = (state) =>
+			state === null || state === undefined || state.turn === null || state.comfy.length === 0
+				? null
+				: {
+						turn: state.turn,
+						anchorSeq: Number.isFinite(state.anchorSeq) ? state.anchorSeq : 0,
+						startedAt: state.startedAt,
+						endedAt: state.endedAt,
+						closed: state.closed,
+						comfy: state.comfy,
+					};
+		// 节点交出去之后不能再收回：历史窗口把 Match 挤出去、buildViewNode 转脸返回 null，宿主会抛
+		// `withdrew materialized target … use hidden visibility`（CONV:3204，备忘录 L5）。所以记下交过
+		// 节点的 Context，之后再没数据就交一个同 key 的 visibility:"hidden" 节点，把收回改成隐藏。
+		const inlineGalleryMaterialized = new WeakMap();
+		/* 读回宿主 turn location 上我们自己发布的那条数据。0.5.0 真机第 46 轮的关键修正：
+		   context.start.location 是 {kind:"turn"|"step", turn, step?}，数据表挂在 **location.turn.data**
+		   （turn 对象上），而 data.get(KIND) 直接返回发布时的 value —— 不是 {owner,value} 信封。
+		   照抄宿主 turn-tail 的取法（CHAT:10666-10669、CHAT:11161），写成 helper 供画廊与 TTS 表共用。 */
+		const turnDataOf = (context) => {
+			const location =
+				context && context.start && context.start.location
+					? context.start.location
+					: context && context.matches && context.matches[0]
+						? context.matches[0].location
+						: null;
+			const turn = location && (location.kind === "turn" || location.kind === "step") ? location.turn : null;
+			const store = turn && turn.data && typeof turn.data.get === "function" ? turn.data : null;
+			return { location, store };
+		};
+		function comfyGalleryDefinition() {
+			const match = (event) => {
+				const type = event ? event.type : "";
+				if (type !== "turn/start" && type !== "turn/end" && type !== "tool/call" && type !== "assistant/live-chunk") return null;
+				if (type === "assistant/live-chunk" && !GALLERY_TOOL_NAMES.has(galleryChunkTool(event))) return null;
+				const turn = galleryEventTurn(event);
+				if (turn === null) return null;
+				// 一律 role:"start"（备忘录 L2）：历史窗口可能从回合中间开始喂事件，首条 Match 若不是
+				// start，之后真正的 turn/start 会撞上 `received an update before its start Match`
+				// （CONV:2877 / 2961）。已经 started 的 Context 再来 role:"start" 的 Match 只走 update
+				// 分支 —— CONV:2874 的 starting 要求 context.start === undefined。
+				return { id: String(turn), role: "start" };
+			};
+			return {
+				kind: GALLERY_NODE_KIND,
+				target: "chat",
+				match,
+				start: (_context, matched) => galleryFold(galleryInit(), matched.event),
+				update: (context, matched) => galleryFold(context.state, matched.event),
+				buildLocationData: (context, scope) => {
+					if (scope !== "turn") return null;
+					const value = galleryNodeValue(context.state);
+					// L8：key 必须等于 Definition kind、kind 必须等于 scope、turn 是非负整数
+					// （CONV:3210-3219）。
+					return value === null ? null : { kind: "turn", turn: value.turn, key: GALLERY_NODE_KIND, value };
+				},
+				buildViewNode: (context) => {
+					// 读回 buildLocationData 落到 turn location 上的那一条（照抄宿主 turn-tail 的写法，
+					// CHAT:11160-11163），不要自己再算一遍 anchorSeq。
+					const { location, store } = turnDataOf(context);
+					const published = store ? store.get(GALLERY_NODE_KIND) : undefined;
+					const value = published === undefined || published === null ? null : published;
+					if (value === null) {
+						if (inlineGalleryMaterialized.get(context) !== true) return null;
+						return {
+							key: context.key,
+							kind: GALLERY_NODE_KIND,
+							id: context.id,
+							target: "chat",
+							anchorSeq: GALLERY_ANCHOR_OFFSET,
+							location: location ?? { kind: "unresolved" },
+							visibility: "hidden",
+							groupTree: "turn",
+							data: null,
+						};
+					}
+					inlineGalleryMaterialized.set(context, true);
+					// L1：node.key 必须等于 context.key（CONV:3139）。groupTree:"turn" 让这一行不属于
+					// 过程组 ⇒ 回合结束后也不会被 foldCompletedTurns 折起来（CHAT:175-189 / 3733 / 3753），
+					// 这正是 A1 做不到、必须走 A2 的那件事。
+					return {
+						key: context.key,
+						kind: GALLERY_NODE_KIND,
+						id: context.id,
+						target: "chat",
+						anchorSeq: value.anchorSeq + GALLERY_ANCHOR_OFFSET,
+						location,
+						visibility: "visible",
+						groupTree: "turn",
+						data: value,
+					};
+				},
+			};
+		}
+		/* TTS 表单的 A2 折叠态：一个回合里可能调多次 comfy_tts_form，就按 callId 记成一张 list，
+		   每个 call 渲染一张独立的表（各自勾选、各自提交）。没有任何 comfy_tts_form 的回合不出节点。 */
+		const ttsFormInit = () => ({ turn: null, anchorSeq: null, calls: [] });
+		function ttsFormFold(state, event) {
+			const base = state ?? ttsFormInit();
+			const turn = galleryEventTurn(event);
+			if (turn === null) return base;
+			// 与画廊同一处修正（0.5.0 真机第 49 轮）：锚点取第一条 comfy_tts_form 的 tool/call
+			// seq，而不是 turn/start 的 seq —— 后者排在用户发言（user/message）前面，会把勾选表
+			// 顶到会话顶端；tool/call 一定发生在用户发言之后。
+			const next = base.turn === null ? { ...base, turn } : base;
+			if (!event || event.type !== "tool/call") return next;
+			const name = event.data && typeof event.data.name === "string" ? event.data.name : "";
+			if (name !== TTS_FORM_TOOL_NAME) return next;
+			const rawCallId = event.data ? event.data.callId : undefined;
+			const callId = rawCallId === undefined || rawCallId === null ? "" : String(rawCallId);
+			if (callId !== "" && next.calls.some((call) => call.callId === callId)) return next;
+			const argsRaw = typeof event.data.arguments === "string" ? event.data.arguments : "";
+			const anchorSeq =
+				next.anchorSeq === null && Number.isFinite(Number(event.seq)) ? Number(event.seq) : next.anchorSeq;
+			return { ...next, anchorSeq, calls: [...next.calls, { callId, argsRaw }] };
+		}
+		const ttsFormNodeValue = (state) =>
+			state === null || state === undefined || state.turn === null || state.calls.length === 0
+				? null
+				: {
+						turn: state.turn,
+						anchorSeq: Number.isFinite(state.anchorSeq) ? state.anchorSeq : 0,
+						calls: state.calls,
+					};
+		const ttsFormMaterialized = new WeakMap();
+		function comfyTtsFormDefinition() {
+			const match = (event) => {
+				const type = event ? event.type : "";
+				// 必须从 turn/start 就认领这个回合（0.5.0 真机第 45 轮）：只认 tool/call 的话，
+				// Context 的 start.location 会落在 step 上（tool/call 是 step 级事件），
+				// buildLocationData 拿到的 scope 就是 "step" 而不是 "turn" ⇒ 返回 null ⇒ 节点根本
+				// 不 materialize（__dshComfyLastTtsFormNode 一直是 undefined）。turn/start 的
+				// location 才是 turn 级；tool/call 之后以「role:start 其实是 update」的方式折进来。
+				if (type !== "turn/start" && type !== "turn/end" && type !== "tool/call" && type !== "assistant/live-chunk") return null;
+				if (type === "tool/call") {
+					const name = event.data && typeof event.data.name === "string" ? event.data.name : "";
+					if (name !== TTS_FORM_TOOL_NAME) return null;
+				}
+				const turn = galleryEventTurn(event);
+				if (turn === null) return null;
+				// 与画廊同理：一律 role:"start"（历史窗口可能从回合中间开始喂事件）。首个 match
+				// 若恰好是 tool/call（重放从回合中途开始），也会退化成 step 级 —— 这时宁可不出节点，
+				// 也不要把节点挂到 step 上再被宿主拒掉。
+				try {
+					window.__dshComfyTtsFormMatch = (window.__dshComfyTtsFormMatch ?? 0) + 1;
+					window.__dshComfyTtsFormLastMatchType = type;
+				} catch {
+					// 诊断写入失败不影响匹配
+				}
+				return { id: String(turn), role: "start" };
+			};
+			return {
+				kind: TTS_FORM_NODE_KIND,
+				target: "chat",
+				match,
+				start: (_context, matched) => ttsFormFold(ttsFormInit(), matched.event),
+				update: (context, matched) => ttsFormFold(context.state, matched.event),
+				buildLocationData: (context, scope) => {
+					if (scope !== "turn") return null;
+					const value = ttsFormNodeValue(context.state);
+					return value === null ? null : { kind: "turn", turn: value.turn, key: TTS_FORM_NODE_KIND, value };
+				},
+				buildViewNode: (context) => {
+					try {
+						window.__dshComfyTtsFormBuild = (window.__dshComfyTtsFormBuild ?? 0) + 1;
+					} catch {
+						// 诊断写入失败不影响构建
+					}
+					const { location, store } = turnDataOf(context);
+					const published = store ? store.get(TTS_FORM_NODE_KIND) : undefined;
+					const value = published === undefined || published === null ? null : published;
+					if (value === null) {
+						if (ttsFormMaterialized.get(context) !== true) return null;
+						return {
+							key: context.key,
+							kind: TTS_FORM_NODE_KIND,
+							id: context.id,
+							target: "chat",
+							anchorSeq: TTS_FORM_ANCHOR_OFFSET,
+							location: location ?? { kind: "unresolved" },
+							visibility: "hidden",
+							groupTree: "turn",
+							data: null,
+						};
+					}
+					ttsFormMaterialized.set(context, true);
+					return {
+						key: context.key,
+						kind: TTS_FORM_NODE_KIND,
+						id: context.id,
+						target: "chat",
+						anchorSeq: value.anchorSeq + TTS_FORM_ANCHOR_OFFSET,
+						location,
+						visibility: "visible",
+						groupTree: "turn",
+						data: value,
+					};
+				},
+			};
+		}
+		/* 同一次抽张的两条来源要认成同一条：SSE 在飞作业上有 promptId，产物带里只有 jobKey
+		（顶层那个 `jobKey = ${promptId || id}|${workflow}`）。所以归一出一个比对键：有 promptId 就用，
+		没有就从复合 key 里切前半段（ComfyUI 的 promptId 是 UUID，不含 |）。认不成就退回 key 本身，
+		最差是那一格出现两次，不会把两轮并成一轮。 */
+		const inlinePromptIdOf = (source) => {
+			const direct = source ? source.promptId : undefined;
+			if (typeof direct === "string" && direct.trim() !== "") return direct.trim();
+			if (direct !== undefined && direct !== null && typeof direct !== "object") {
+				const text = String(direct);
+				if (text !== "") return text;
+			}
+			const key = source ? source.key : undefined;
+			if (typeof key !== "string") return "";
+			const cut = key.indexOf("|");
+			return (cut > 0 ? key.slice(0, cut) : key).trim();
+		};
+		/* 一条实时来源 —— SSE 推来的在飞作业，或产物带里已经落定的那一条 —— 归一成同一个形状，
+		归属与成轮只读这些字段。服务端 0.5.0 起把 exec.callId / exec.name 摊进 bus job
+		（lib/runtime.js 的 busJobAttribution），所以 callId 是权威键：docs/0.5.0-host-contract.md
+		§3.4 的裁决是「宿主 exec 有 callId/rootCallId/name 但没有 turn，客户端能把 callId↔turn 对上」。
+		直跑重抽的 stand-in exec（index.js retryExec）两样都没有，落回 origin+turnId 那一条规则。 */
+		const inlineSourceOf = (source, fromBand) => {
+			const state = source && typeof source.state === "string" ? source.state : fromBand === true ? "done" : "";
+			const attempt = source && source.attempt && typeof source.attempt === "object" ? source.attempt : null;
+			const rawCallId = source ? source.callId : undefined;
+			const rawTurnId = source ? source.turnId : undefined;
+			return {
+				key: String((source && (source.key ?? source.promptId)) ?? ""),
+				promptId: inlinePromptIdOf(source),
+				callId: rawCallId === undefined || rawCallId === null ? "" : String(rawCallId),
+				toolName: source && typeof source.toolName === "string" ? source.toolName : "",
+				origin: source && typeof source.origin === "string" ? source.origin : "",
+				turnId: typeof rawTurnId === "string" ? rawTurnId : Number.isFinite(rawTurnId) ? String(rawTurnId) : "",
+				startedAt: Number(source && source.startedAt) || 0,
+				when: Number(source && (source.endedAt ?? source.startedAt)) || 0,
+				state,
+				running: state !== "done" && state !== "error" && state !== "canceled",
+				total: Number((attempt ? attempt.total : source ? source.total : 0)) || 0,
+				index: Number((attempt ? attempt.index : source ? source.index : 0)) || 0,
+				workflow: source ? String(source.workflow || source.label || "") : "",
+				files: Array.isArray(source && source.files) ? source.files.filter((file) => typeof file === "string" && file.trim() !== "") : [],
+			};
+		};
+		/* 归属判定（自上而下，命中即返回）：
+		1) 两边都有 callId → 只认这一回合里那几次 ComfyUI 工具调用。这是 0.5.0 的精确路径，别的回合、
+		   别的工具（comfy_workflow 之类不产媒体，压根不在 comfy 清单里）的产物一条都混不进来。
+		1b) 0.7.1 需求①的反向否决（docs/0.7.1-design.md §1.2 P2 / §1.5-1）：来源带了 callId、本回合清单里
+		   却一条 callId 都没有（宿主 tool/call 没交 callId，或这一回合的 turn/start + tool/call 被历史
+		   窗口裁掉）时【不能】直接落时间带 —— 那正是「第二次生成的图挂到上一轮末尾、上一轮容量被改写」
+		   的通道。改按时刻判：这条抽张【开始】的瞬间必须落在本回合事件窗口内（下界只留 INLINE_CALL_NEAR_MS
+		   的时钟容差；上界就是 turn/end，不再加 slack —— turn/end 在工具结果返回之后才发，本回合所有
+		   attempt 的开始必然早于它，晚于 turn/end 开始的只能是后一次任务），并且不早于本回合最早的
+		   ComfyUI 调用证据 ± 同一容差。对不上就不属于本回合：宁可少挂一格，也不能把后一轮吃进前一轮。
+		2) origin === "retry" 且服务端盖了 turnId → 只认那个 turnId 与本回合相等的那批（0.4.x F-34 那套
+		   直跑标记）。这条就是「第一轮图混进重抽轮」的正解：上一轮的批次 turnId 也是这个回合，但它归
+		   上一轮那个 cluster（下面 inlineCluster 按 attempt.index + 时间切），新一轮只拿自己那批文件。
+		   0.7.1：retry 却没带 turnId 的情况不再落时间带 —— 内联画廊本来就按 row.origin !== "retry"
+		   把整批重抽挡在外面（见 inlineRoundsFor 的来源过滤，0.5.0 真机第 49 轮），落到时间带只会串轮，
+		   不会再有「那一轮一格都不出现」的代价：重抽由回合尾那个重抽块呈现。
+		3) 其它带 turnId 的 → 同样只认相等。
+		4) 只剩「三件套（callId / turnId / origin）全缺【且】本回合清单里没有任何 callId 证据」才退回
+		   时间带：窗口 = 这一回合的首末事件时间 ± INLINE_SCOPE_SLACK_MS，node.endedAt 缺失时用
+		   node.startedAt + INLINE_SCOPE_OPEN_MS 封顶（不再是 +Infinity）。这是旧服务端与表单直跑的兜底，
+		   不是主路。 */
+		function inlineSourceInTurn(source, node) {
+			const turn = Number(node && node.turn);
+			const comfy = node && Array.isArray(node.comfy) ? node.comfy : [];
+			const known = comfy.filter((entry) => entry && entry.callId !== "");
+			if (source.callId !== "") {
+				if (known.length > 0) return known.some((entry) => entry.callId === source.callId);
+				// 1b) 反否决：节点侧一条 callId 证据都没有 ⇒ 走窄带，不落宽时间带（0.7.1 需求①）。
+				const began = source.startedAt > 0 ? source.startedAt : source.when;
+				const from = Number(node && node.startedAt);
+				if (!Number.isFinite(began) || began <= 0) return false;
+				if (!Number.isFinite(from) || from <= 0) return false;
+				const to = Number(node && node.endedAt);
+				const ceiling = Number.isFinite(to) && to > 0 ? to : from + INLINE_SCOPE_OPEN_MS;
+				if (began < from - INLINE_CALL_NEAR_MS || began > ceiling) return false;
+				const firstCall = comfy.reduce((min, entry) => {
+					const when = Number(entry && entry.when);
+					return Number.isFinite(when) && when > 0 && (min === 0 || when < min) ? when : min;
+				}, 0);
+				return firstCall === 0 || began >= firstCall - INLINE_CALL_NEAR_MS;
+			}
+			if (source.origin === "retry" && source.turnId !== "") return source.turnId === String(turn);
+			if (source.turnId !== "") return source.turnId === String(turn);
+			// 4) 时间带只留给「三件套全缺 + 本回合没有任何 callId 证据」那两种形状（旧服务端 / 表单直跑）。
+			if (known.length > 0 || source.origin !== "") return false;
+			const from = Number(node && node.startedAt);
+			if (!Number.isFinite(from) || from <= 0) return false;
+			const to = Number(node && node.endedAt);
+			const upper = Number.isFinite(to) && to > 0 ? to + INLINE_SCOPE_SLACK_MS : from + INLINE_SCOPE_OPEN_MS;
+			const when = source.when > 0 ? source.when : source.startedAt;
+			return Number.isFinite(when) && when > 0 && when >= from - INLINE_SCOPE_SLACK_MS && when <= upper;
+		}
+		/* 同一个桶里再切轮。服务端一次 runComfyUI 里每次抽张各有一条 bus job（lib/runtime.js:1150 那个
+		for (let attempt = 1; attempt <= count) 把 attemptIndex/attemptTotal 摊进 job.attempt，F-35），
+		所以「一轮」不能只看时间：一轮里的第 2 张往往在第 1 张落盘几十秒之后才开始。判据两条：
+		- indexAware：attempt.index 回绕（<= 上一条）就是新一轮开始 —— 同一轮里 index 严格递增，
+		  重抽第二次点「再来」时 index 从 1 重新开始。这条对 count=1 的连续重抽也成立。
+		- 时间：同一桶里间隔超过 INLINE_ROUND_GAP_MS 也切一轮（旧服务端没有 attempt 字段时只有这条）。
+		工具调用桶不走这里（见 inlineRoundsFor：同一 callId 就是同一次调用，永远一轮）。 */
+		function inlineCluster(sources, indexAware) {
+			const stamp = (source) => (source.startedAt > 0 ? source.startedAt : source.when);
+			const sorted = [...sources].sort((left, right) => stamp(left) - stamp(right) || left.index - right.index);
+			// 0.5.0 真机第 49 轮：只要每条来源都带 attempt.index（服务端 F-35 摊进来的），轮次边界
+			// 就只认 index 回绕，不再用时间间隔切 —— count=3 的一轮里三张是串行跑的，每张之间
+			// 可能隔几十秒，按时间切会把「一轮三抽」误判成三轮各一抽（用户看到的 3 轮 count=1）。
+			// 时间这条只留给没有 attempt 字段的旧服务端。
+			const everyIndexed = sorted.every((source) => source.index > 0);
+			const clusters = [];
+			let current = [];
+			for (const source of sorted) {
+				if (current.length > 0) {
+					const previous = current[current.length - 1];
+					const restarted = indexAware === true && source.index > 0 && source.index <= previous.index;
+					const drifted = everyIndexed !== true && stamp(source) - stamp(previous) > INLINE_ROUND_GAP_MS;
+					if (restarted || drifted) {
+						clusters.push(current);
+						current = [];
+					}
+				}
+				current.push(source);
+			}
+			if (current.length > 0) clusters.push(current);
+			return clusters;
+		}
+		/* 成轮：一个 tool call 一轮（多次抽张在同一 callId 下），直跑重抽按上面两条判据各成一轮。
+		每一轮自带 files / total —— 「上一轮的图混进这一轮」在结构上就不可能：一份清单里只有这一轮的
+		文件。files 按 attempt.index 排序，交给 tileSlotsOf(…, true) 就是「落一张顶一格」的原位填充，
+		这就是「有占位格但图不进格」的正解（占位与产物走同一份 attempt 作用域）。 */
+		function inlineRoundsFor(snapshot, node) {
+			const turn = Number(node && node.turn);
+			if (!Number.isSafeInteger(turn) || turn < 0) return [];
+			const comfy = node && Array.isArray(node.comfy) ? node.comfy : [];
+			const jobs = snapshot && Array.isArray(snapshot.jobs) ? snapshot.jobs : [];
+			const artifacts = snapshot && Array.isArray(snapshot.artifacts) ? snapshot.artifacts : [];
+			const sources = [];
+			const liveKeys = new Set();
+			for (const job of jobs) {
+				const source = inlineSourceOf(job, false);
+				const id = source.promptId !== "" ? source.promptId : source.key;
+				if (id !== "") liveKeys.add(id);
+				if (source.files.length > 0 || source.running) sources.push(source);
+			}
+			for (const artifact of artifacts) {
+				const source = inlineSourceOf(artifact, true);
+				// 同一抽的两条来源（在飞作业 + 产物带）只认作业那条，别把文件数翻倍。比对键用 promptId
+				// （产物带那条只有 jobKey，见上面 inlinePromptIdOf），拿不到才退回整条 key。
+				const id = source.promptId !== "" ? source.promptId : source.key;
+				if (id !== "" && liveKeys.has(id)) continue;
+				if (source.files.length > 0) sources.push(source);
+			}
+			const buckets = new Map();
+			// 0.5.0 真机第 49 轮：直跑重抽（origin:"retry"）不再进内联画廊。重抽是「这一轮之后
+			// 再来一次」，宿主没有新回合可挂，硬塞进本轮画廊就是用户说的「重抽图挤进首轮画廊」；
+			// 它们由回合尾的重抽结果块（turnTail，位置在本轮下方）按 receipt / live 卡片渲染。
+			for (const source of sources.filter((row) => inlineSourceInTurn(row, node) && row.origin !== "retry")) {
+				const bucket =
+					source.callId !== "" ? `call:${source.callId}` : source.origin === "retry" ? `retry:${source.turnId}` : source.toolName !== "" ? `tool:${source.toolName}` : "run";
+				const rows = buckets.get(bucket);
+				if (rows === undefined) buckets.set(bucket, [source]);
+				else rows.push(source);
+			}
+			const rounds = [];
+			for (const [bucket, rows] of buckets) {
+				// call:桶不再切簇（同一次工具调用的几张抽张本来就是一轮）；其它桶按 attempt.index + 时间切。
+				const clusters = bucket.startsWith("call:") ? [rows] : inlineCluster(rows, true);
+				for (const cluster of clusters) {
+					const ordered = [...cluster].sort((left, right) => left.index - right.index || left.when - right.when);
+					const files = [];
+					for (const source of ordered) files.push(...source.files);
+					const earliest = ordered.reduce((min, source) => {
+						const when = source.startedAt > 0 ? source.startedAt : source.when;
+						return when > 0 && (min === 0 || when < min) ? when : min;
+					}, 0);
+					// 格子数：服务端每次抽张都带 attempt.total（lib/runtime.js F-35），直接信它，取一轮里
+					// 报得最大的那个。没有那个字段的来源（旧服务端 / 一次给全的产物带）才估一个 —— 估法
+					// 不能把 index 加进来，否则一轮三张会被估成 4 格（最后一张 index=3 再加它自己那张）。
+					const declared = ordered.reduce((max, source) => {
+						const own = source.total > 0 ? source.total : source.files.length + (source.index > 0 ? 1 : 0);
+						return Math.max(max, own);
+					}, 0);
+					/* 0.7.1 需求①（docs/0.7.1-design.md §1.2 P4 / §1.5-2）：给容量补一条不变量
+					   total >= files.length。占位语义一点没动 —— 分子分母里的 total 仍是「服务端自报这一轮
+					   打算出几张」（一轮里报得最大的那个），这条只保证分母不小于已经落盘的张数。格子那边
+					   tileSlotsOf 明确不截断超额的文件（declared < files.length 时格子就是文件数），所以
+					   total 比 files.length 小就必然画出用户报的那副样子：标签「4/1 张」、格子却是 4 格。
+					   补上之后标签与格子同一口径（格子数还受 PLACEHOLDER_MAX 夹，那是布局上限，另说）。 */
+					const total = Math.max(declared, files.length);
+					rounds.push({
+						key: `${bucket}|${ordered.map((source) => source.key).sort()[0] ?? ""}`,
+						bucket,
+						retry: ordered.every((source) => source.origin === "retry"),
+						toolName: ordered.map((source) => source.toolName).find((name) => name !== "") ?? "",
+						running: ordered.some((source) => source.running),
+						failed: !ordered.some((source) => source.running) && ordered.some((source) => source.state === "error" || source.state === "canceled"),
+						pending: false,
+						total,
+						files,
+						earliest,
+					});
+				}
+			}
+			// tool/call 已经到了、SSE 第一帧还没到的那几次生成也要有一格 —— 这才是「回合一开始就生成
+			// 画廊」。回合已经关闭还不曾开跑的（工具报错、被取消）不再补格，免得留一张永远填不上的空卡。
+			for (const entry of comfy) {
+				// m03038①：报错过的条目不再补「准备中」占位轮（重试成功时它就是那层多出来的空画廊）。
+				if (!entry || entry.failed === true || node.closed === true) continue;
+				/* m03265①：failed 标不上时的兜底 —— 若已经有任何一轮真生成在这条调用之后开始，
+				   说明这一条不是「还在等 SSE」，而是失败后被新一轮取代了（模型撞错参数再重试就是
+				   这个形状）。不再为它补格，首轮就不会出现两层画廊。真实并行发起的两次调用此刻都
+				   还没有任何轮次，仍然各自占位。 */
+				const newestRoundStart = rounds.reduce((max, round) => Math.max(max, Number(round.earliest) || 0), 0);
+				if (Number(entry.when) > 0 && newestRoundStart > Number(entry.when)) continue;
+				const claimed = rounds.some(
+					(round) => (entry.callId !== "" && round.bucket === `call:${entry.callId}`) || (entry.callId === "" && round.toolName === entry.name),
+				);
+				if (claimed) continue;
+				rounds.push({
+					key: `pending:${entry.callId !== "" ? entry.callId : entry.name}`,
+					bucket: entry.callId !== "" ? `call:${entry.callId}` : `tool:${entry.name}`,
+					retry: false,
+					toolName: entry.name,
+					running: true,
+					failed: false,
+					pending: true,
+					// 占位轮的格子数：连 attempt.total 都还没来，先给一格「准备中」。等 SSE 第一帧带着
+					// attempt.total 到，这一轮会被同一个 bucket 的真作业接管并按真张数铺开。
+					total: 1,
+					files: [],
+					earliest: Number(node.startedAt) || 0,
+				});
+			}
+			rounds.sort((left, right) => left.earliest - right.earliest);
+			let retryRound = 0;
+			for (const round of rounds) {
+				round.label = round.retry ? `重抽第 ${(retryRound += 1)} 轮` : GALLERY_TOOL_LABELS[round.toolName] ?? round.toolName ?? "生成";
+			}
+			return rounds;
+		}
+		/* ---- 0.7.0 需求③⑤：灯箱 reveal / 二采 / 视频缩略图的纯函数（DOM-free，tests/verify-gallery-actions.mjs 直接求值这一段）----
+		   这三件事的【判断与文案】全放这里，组件只负责接线：托盘卡片、共享灯箱、内联画廊、回合尾画廊
+		   四处共用同一份，避免「一处改了另一处漂移」（0.7.0 的真机抱怨就是二采按钮只有托盘有、文案各写一份）。 */
+		const ASSET_REVEAL_ROUTE = "/comfyui/assets/reveal"; // 服务端契约：lib/routes/assets.js 的 ASSET_REVEAL_ROUTE_PATH
+		// POST body：只带 path，托管判定全在服务端（未托管 400/404，非 Windows 501，成功 {ok:true}）。
+		const assetRevealBodyOf = (path) => ({ path });
+		/* 失败那一行必须带 HTTP 状态（用户/队长都靠它定位），服务端给的 error 文案能拿到就一并显示
+		   （R1 契约：400 越过托管根 / 404 no such file / 501 unsupported platform）。 */
+		const assetRevealFailureNote = (status, errorText) => `在资源管理器中显示失败（HTTP ${Number(status) || 0}${typeof errorText === "string" && errorText !== "" ? `：${errorText}` : ""}）`;
+		const assetRevealTransportNote = () => "在资源管理器中显示失败（请求发不出去）";
+		// 成功给一句 1.5s 的小提示（R1 契约里标为可选）：灯箱常常一直开着，不能把提示钉在那儿。
+		const ASSET_REVEAL_SUCCESS_NOTE = "已在资源管理器中打开";
+		const ASSET_REVEAL_SUCCESS_MS = 1500;
+		/* 二采按钮的可见性：kind 必须是 video；stage 未知（undefined / null，包括实时「临时」条目和
+		   列表请求失败）→ 显示。已确认是二采结果 → 隐藏（再点只是白等几分钟，服务端会直接回 409
+		   「该视频已是二采结果」）。与托盘卡片那条判定同源，别再各写一份。
+		   0.8.1 需求①（t10）：判据换成【与服务端同一把尺】—— lib/routes/video.js 的 sidecarStageIsTwo
+		   用的是 `String(stage).trim() === "2"`，因为 lib/runtime.js 落盘的 sidecar 里 stage 是字符串
+		   "1"/"2"（0.8.0 既有格式），画廊那一行透传过来的值也可能是数字 2。客户端只认数字 2 的话，
+		   就会出现「路由已经拦了、按钮还挂着」这种最难查的错位：点了才知道白点。 */
+		const stage2ButtonVisible = (kind, stage) => kind === "video" && String(stage ?? "").trim() !== "2";
+		/* 0.8.1 需求1c (t4)：推进二采不再往对话里发一句话（0.7.x 那句 stage2MessageOf 已删），改成客户端
+		   直接 POST 这条插件路由 —— 服务端契约：lib/routes/video.js 的 VIDEO_STAGE2_ROUTE_PATH。body 只带
+		   sessionId + 那支一采视频在盘上的绝对路径：工作流名与一采参数（prompt / steps / cfg / seed /
+		   duration）都在它旁边那份 `<stem>.json` 归档里，服务端自己读回去。客户端这里一份都不传——第二份
+		   参数就是第二份会漂移的真相，而且「当前选中的工作流」和「这支视频当初用的那条」在回溯旧结果时
+		   根本不是同一个东西（planStageTwoRun 会按归档里的名字核对，用错条目就被拒）。 */
+		const STAGE2_RUN_ROUTE = "/comfyui/video/stage2";
+		const stage2RunBodyOf = (item, sessionId, cwd) => {
+			const body = {
+				sessionId: typeof sessionId === "string" ? sessionId : "",
+				videoPath: item && typeof item.path === "string" ? item.path : "",
+			};
+			if (typeof cwd === "string" && cwd !== "") body.cwd = cwd;
+			return body;
+		};
+		/* 失败那一行必须带 HTTP 状态（0.8.1 钉死的码位：400 body 不合法 / 404 视频或归档不在盘上、归档里的
+		   工作流查无此条目 / 409 已是二采结果、这次二采已在跑或已取消 / 502 执行失败），服务端给的中文 error
+		   能拿到就一并显示 —— 路由把 runtime 那句失败原样透出来，它就是「为什么没推进」的唯一线索。 */
+		const stage2RunFailureNote = (status, errorText) => `推进二采失败（HTTP ${Number(status) || 0}${typeof errorText === "string" && errorText !== "" ? `：${errorText}` : ""}）`;
+		const stage2RunTransportNote = () => "推进二采失败（请求发不出去）";
+		const STAGE2_RUN_BUSY_LABEL = "二采中";
+		const STAGE2_RUN_BUSY_TITLE = "这支视频的二采正在进行，别重复点";
+		const STAGE2_RUN_DONE_NOTE = "已提交二采，新视频会在画廊里出现";
+		const STAGE2_RUN_DONE_MS = 4000;
+		const STAGE2_BUTTON_TITLE = "用这支一采视频推进二采";
+		const STAGE2_BUTTON_LABEL = "二采";
+		/* 资产列表行 → path→stage 缓存。只用服务端给的 stage（1|2），其余行不进表（保持「未知」＝显示按钮）。
+		   rows 不是数组 / 行没有 path / stage 是脏值 → 一律不进表，绝不因为脏数据把按钮关掉。 */
+		const assetStageMapOf = (rows) => {
+			const stages = new Map();
+			for (const row of Array.isArray(rows) ? rows : []) {
+				if (!row || typeof row.path !== "string" || row.path === "") continue;
+				if (row.stage === 1 || row.stage === 2) stages.set(row.path, row.stage);
+			}
+			return stages;
+		};
+		const assetStageOf = (stages, path) => (stages instanceof Map ? stages.get(path) : undefined);
+		// 需求⑧ A4：卡片、灯箱、画廊都写这一个 raw 地址，谁都不许自己拼（拼错了句柄释放的比对就漏）。
+		const assetRawSrcOf = (file) => `/comfyui/assets/raw?path=${encodeURIComponent(file)}`;
+		/* ---- 0.8.0 §4.4/§4.5/J1：显示副本（服务端 ImageScale 出的 PNG）的纯函数 ------------------
+		   服务端契约：lib/routes/assets.js 的 attachThumbFacts 给每条 image 行添七个键
+		   （originPath / originBytes / scaled / displayPath / displayBytes / displayWidth / displayHeight），
+		   且【只有副本确实存在】才 scaled=true；thumb-src 是 prefix 路由，形状
+		   /comfyui/assets/thumb-src/<副本文件名>.png?path=<原图绝对路径>。两条硬规矩写在这里：
+		   ① 配对只能读行里的 originPath，绝不从副本文件名剥后缀反推 —— 撞名回退会切成 a.jpg.png
+		     （docs/0.8.0-thumb-design.md §4.3），那种名字不可逆推，剥后缀就指到一个不存在的 a.jpg；
+		   ② scaled !== true 一律回退 assetRawSrcOf(原图)。thumb-src 虽然也能降级服务原图，但那条 URL
+		     段里没有副本名，把原图名写进段里就会得到 filename=.jpg + Content-Type=image/png 的撒谎芯片
+		     （0.7.6 的成因：File.type 由最终文件名反推），所以没副本时根本不发 thumb-src。 */
+		const ASSET_THUMB_SRC_ROUTE = "/comfyui/assets/thumb-src"; // 服务端契约：ASSET_THUMB_SRC_ROUTE_PATH（prefix 路由）
+		const ASSET_THUMB_BUILD_ROUTE = "/comfyui/assets/thumb-build"; // 服务端契约：ASSET_THUMB_BUILD_ROUTE_PATH（exact 路由，POST）
+		// 原图路径：有 originPath 用 originPath，否则 path 自己就是原图（dock 实时件、scaled=false 的行）。
+		const assetOriginPathOf = (row) => {
+			if (!row || typeof row !== "object") return "";
+			if (typeof row.originPath === "string" && row.originPath !== "") return row.originPath;
+			return typeof row.path === "string" ? row.path : "";
+		};
+		// 副本地址；没有副本（scaled 不为 true / 没有 displayPath / 没有原图配对）⇒ null，调用方必须走 raw 回退。
+		const assetThumbSrcOf = (row) => {
+			if (!row || typeof row !== "object" || row.scaled !== true) return null;
+			const copy = typeof row.displayPath === "string" ? row.displayPath : "";
+			const origin = assetOriginPathOf(row);
+			if (copy === "" || origin === "") return null;
+			return `${ASSET_THUMB_SRC_ROUTE}/${encodeURIComponent(fileBaseOf(copy))}?path=${encodeURIComponent(origin)}`;
+		};
+		/* 四处显示地址（托盘卡片、托盘灯箱、对话内联画廊、回合尾画廊）唯一允许的出处：
+		   有副本就用副本（可拖，拖出去携带的就是副本字节），否则退回原图 raw —— 即 0.7.8 的行为。 */
+		const assetDisplaySrcOf = (row) => assetThumbSrcOf(row) || assetRawSrcOf(assetOriginPathOf(row));
+		/* 列表行 → path→副本事实（画廊那边只有解析出来的 path，得靠这张表把七个键补回 item）。
+		   只有 kind==="image" 且 path 干净的行进表：脏行不进，绝不让脏数据把显示地址指歪。 */
+		const assetThumbFactsMapOf = (rows) => {
+			const facts = new Map();
+			for (const row of Array.isArray(rows) ? rows : []) {
+				if (!row || typeof row.path !== "string" || row.path === "") continue;
+				if (row.kind !== "image") continue;
+				facts.set(row.path, {
+					path: row.path,
+					originPath: typeof row.originPath === "string" && row.originPath !== "" ? row.originPath : row.path,
+					originBytes: Number.isFinite(row.originBytes) ? row.originBytes : Number.isFinite(row.size) ? row.size : null,
+					originWidth: Number.isFinite(row.width) ? row.width : null,
+					originHeight: Number.isFinite(row.height) ? row.height : null,
+					scaled: row.scaled === true,
+					displayPath: typeof row.displayPath === "string" ? row.displayPath : "",
+					displayBytes: Number.isFinite(row.displayBytes) ? row.displayBytes : null,
+					displayWidth: Number.isFinite(row.displayWidth) ? row.displayWidth : null,
+					displayHeight: Number.isFinite(row.displayHeight) ? row.displayHeight : null,
+				});
+			}
+			return facts;
+		};
+		const assetThumbFactsOf = (facts, path) => (facts instanceof Map ? facts.get(path) : undefined);
+		/* 把副本事实并进一个只有 path 的 item（画廊的两处）。只添不覆盖：item 自带同名键时保留 item 的
+		   （托盘的行对象本来就带全套七个键，别再自我覆盖一遍）。facts 缺失 ⇒ 原样返回，行为等同 0.7.8。 */
+		const assetItemWithThumbFacts = (item, facts) => {
+			if (!item || typeof item !== "object") return item;
+			if (!facts || typeof facts !== "object") return { ...item, originPath: assetOriginPathOf(item) };
+			const merged = { ...item };
+			for (const key of ["originPath", "originBytes", "originWidth", "originHeight", "scaled", "displayPath", "displayBytes", "displayWidth", "displayHeight"]) {
+				if (merged[key] === undefined && facts[key] !== undefined) merged[key] = facts[key];
+			}
+			if (typeof merged.originPath !== "string" || merged.originPath === "") merged.originPath = assetOriginPathOf(item);
+			return merged;
+		};
+		/* 徽标「缩图」只在 scaled=true 出现：scaled=false 意味着服务端没能生成副本（或这张本来就没超闸门），
+		   那种行既没有副本也不该提示，否则就是让用户对着一个不存在的副本发呆（0.8.0 §4.7 / J4）。 */
+		const thumbBadgeVisible = (row) => !!row && typeof row === "object" && row.scaled === true;
+		// MB 数字（灯箱那行说明与徽标 title 都要给人看个量级）：读不出来打 "?"，绝不打 NaN。
+		const thumbMegabytesOf = (bytes) => (Number.isFinite(bytes) ? (bytes / (1024 * 1024)).toFixed(1) : "?");
+		const thumbBytesTextOf = (bytes) => (Number.isFinite(bytes) ? `${thumbMegabytesOf(bytes)} MB` : "大小未知");
+		// 副本长边：displayWidth/displayHeight 里取大的那个（服务端 THUMB_MAX_SIDE=2048，等比所以恒有一边等于它）。
+		const thumbSideOf = (row) => {
+			const w = row && Number.isFinite(row.displayWidth) ? row.displayWidth : 0;
+			const hgt = row && Number.isFinite(row.displayHeight) ? row.displayHeight : 0;
+			return Math.max(w, hgt);
+		};
+		const thumbPixelsTextOf = (width, height) => (Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0 ? `${Math.round(width)}×${Math.round(height)}` : "尺寸未知");
+		/* 徽标 title：原图的字节/像素 + 副本的字节/长边，一行看完（验收④）。scaled=false 不会走到这里。
+		   原图那两头数字有两个来源：托盘的行自带 width/height/size，画廊那边并进来的事实是
+		   originWidth/originHeight/originBytes —— 两边都认，读不到才写「尺寸未知」，绝不 NaN。 */
+		const thumbBadgeTitleOf = (row) => {
+			if (!thumbBadgeVisible(row)) return "";
+			const side = thumbSideOf(row);
+			const ow = Number.isFinite(row.originWidth) ? row.originWidth : row.width;
+			const oh = Number.isFinite(row.originHeight) ? row.originHeight : row.height;
+			return `原图 ${thumbBytesTextOf(Number.isFinite(row.originBytes) ? row.originBytes : row.size)} / ${thumbPixelsTextOf(ow, oh)}；显示副本 ${thumbBytesTextOf(row.displayBytes)} / ${side > 0 ? `长边 ${side}px` : "尺寸未知"}。拖拽与显示走的都是副本，「另存为」与「在资源管理器中显示」取的是原图。`;
+		};
+		/* 灯箱那行说明（验收②）：说清楚「现在看到的这张就是拖动会带走的这张」，并把原图的两个出口点名。
+		   数字一律来自服务端事实，读不出来就写 "?"，绝不自己编。无副本（scaled=false）时返回空串 ⇒ 不显示。 */
+		const thumbDisplayNoteOf = (row) => {
+			if (!thumbBadgeVisible(row)) return "";
+			const side = thumbSideOf(row);
+			return `当前显示 ${side > 0 ? `${side}px ` : ""}显示副本（${thumbMegabytesOf(row.displayBytes)} MB）——拖动携带这张；原图 ${thumbBytesTextOf(Number.isFinite(row.originBytes) ? row.originBytes : row.size)}，见『另存为』/『在资源管理器中显示』`;
+		};
+		// 懒生成的请求体：只带原图 path，闸门与配额判定全在服务端（GET thumb-src 里绝不生成）。
+		const thumbBuildBodyOf = (path) => ({ path });
+		/* ---- /0.8.0 thumb-display helpers ---- */
+		/* 视频首帧缩略图：#t=0.1 让浏览器取第 0.1 帧（只 preload 元数据，不解码整段），muted + playsInline
+		   才不会被自动播放策略拦掉。取不到（文件已删 → 404）时各画廊在 onError 里降级回 KIND_MEDIA_ICON 图标。 */
+		const videoThumbSrcOf = (file) => `${assetRawSrcOf(file)}#t=0.1`;
+		const VIDEO_THUMB_STYLE = { width: "100%", height: "100%", objectFit: "cover", display: "block" };
+		/* ---- /0.7.0 gallery-action helpers ---- */
+		/* ---- /live-draw helpers ---- */
+
+		/* ---- 0.3.0 t4 (需求 11) 画廊位置 store：strip = 产物窗格紧贴进度条（composer dock），
+		dialog = 产物窗格收进会话流（0.5.0 起：回合开头那一格内联画廊，dock 只留进度行）。
+		0.5.0 t16：缺省值从 strip 翻成 dialog —— 需求② 的交付形态就是内联画廊，第一次装的
+		用户不该看到一个 0.4.x 的旧布局。翻的是【客户端】的缺省：服务端 lib/settings.js 的
+		resolveGalleryPosition 缺省仍是 "strip"（lib 在本刀范围外，见给 captain 的汇报），
+		而它的 effective 信封分不出「用户真存过 strip」与「没存值」，所以客户端改按 stored 读：
+		存过就照存的那个，没存过按 GALLERY_POSITION_DEFAULT。GET /comfyui/settings 的信封带
+		stored（原始存值表，脏值已被服务端剔掉），client-config 只带已解析值 ⇒ 那条退化成
+		路由不可用时的兜底。进度装饰条与内联画廊订阅同一个 store ⇒ 设置面板选完立刻生效，不用
+		刷新。（与 liveLayoutWires 同一已知限制：一个 bundle 会被装进两个 fiber，各自一份模块
+		作用域，跨 fiber 靠刷新对齐。） */
+		const gallerySubscribers = new Set();
+		const GALLERY_POSITION_DEFAULT = "dialog";
+		// 认值：只有这两个字符串算数，其余（含 undefined / 服务端脏值）一律回落缺省。
+		const galleryPositionChoice = (value, fallback = GALLERY_POSITION_DEFAULT) => (value === "strip" || value === "dialog" ? value : fallback);
+		let galleryPosition = GALLERY_POSITION_DEFAULT;
+		const getGalleryPosition = () => galleryPosition;
+		const setGalleryPosition = (value) => {
+			const next = galleryPositionChoice(value);
+			if (next === galleryPosition) return;
+			galleryPosition = next;
+			for (const listener of gallerySubscribers) {
+				try {
+					listener(next);
+				} catch {
+					// 一个订阅者炸了不拖累其它订阅者
+				}
+			}
+		};
+		const subscribeGalleryPosition = (listener) => {
+			gallerySubscribers.add(listener);
+			try {
+				listener(galleryPosition);
+			} catch {
+				// ignore
+			}
+			return () => gallerySubscribers.delete(listener);
+		};
+
+		/* ---- 0.3.0 t4 (需求 11) 实时状态 store：一条 SSE + 一份快照 + 订阅者集合 ----
+		进度装饰条（comfyui.progress）与回合尾画廊（comfyui.gallery，dialog 位置）共用同一份
+		job/artifact 状态，所以 EventSource 全文件只此一条：两个组件各自 subscribeLive，不各开一条
+		（浏览器对同一 URL 的 SSE 有连接数上限，两份快照也会互相打架：各自的 artifactRef 会把同一抽
+		算两遍、衰减时序也不同）。
+		merge / seenRef / artifactRef / setJobs / setArtifacts 刻意留在模块作用域且名字不变 ——
+		tests/live_strip_fixture_test.cjs 按这些锚点切真代码求值（它注入自己的假 ref / setter，
+		语义与组件真实形态一致）。 */
+		const liveSubscribers = new Map();
+		const seenRef = { current: /* @__PURE__ */ new Map() };
+		// 0.3.0 live-draw: {key, endedAt, workflow, files[]}，独立于进度行的 6s 衰减
+		const artifactRef = { current: /* @__PURE__ */ new Map() };
+		let liveJobs = [];
+		let liveArtifacts = [];
+		let liveSource = null;
+		let liveFeedStarted = false;
+		// 0.4.x t2-A：实时通道是模块级单例（一条 SSE 喂所有挂载点），宿主却只有一份会话列表 ——
+		// 切到别的会话时这条通道还在收别的会话的作业。t23 之前的写法是把收到的作业原样给出去，
+		// 于是「切到别的会话，带临时标的画廊出现在旧会话；切回来又消失」。修法：raw 队列原样保留
+		// （切回来当场恢复，不用重新等一轮 SSE），按 scope 派生快照。scope 由带 sessionId 的
+		// 消费者申报（见 subscribeLive 的第二实参）。
+		let liveSessionScope = "";
+		const claimLiveScope = (sessionId) => {
+			const scope = typeof sessionId === "string" ? sessionId : "";
+			if (scope === "" || scope === liveSessionScope) return false;
+			liveSessionScope = scope;
+			return true;
+		};
+		// scope 优先取消费者自己的 sessionId（组件申报的那一份），没申报时退回模块 scope —— 即
+		// 「最近一个申报过会话的消费者」＝当前会话。两侧都为空（旧宿主不传 session + 旧服务端不带
+		// sessionId）时一律放行，等价于 t23 的旧行为，这就是缺失 sessionId 时的降级。
+		const liveScopedFor = (sessionId) => {
+			const scope = typeof sessionId === "string" && sessionId !== "" ? sessionId : liveSessionScope;
+			return {
+				jobs: liveJobs.filter((job) => liveScopeMatches(job.sessionId, scope)),
+				artifacts: liveArtifacts.filter((item) => liveScopeMatches(item.sessionId, scope)),
+			};
+		};
+		const liveSnapshot = () => liveScopedFor(liveSessionScope);
+		const publishLive = () => {
+			for (const [listener, sessionId] of liveSubscribers) {
+				try {
+					listener(liveScopedFor(sessionId));
+				} catch {
+					// ignore
+				}
+			}
+		};
+		// 兼容 React 的 updater 形态（RESYNC_MS 定时器走的是 setJobs((previous) => …)）
+		const setJobs = (next) => {
+			liveJobs = typeof next === "function" ? next(liveJobs) : next;
+			publishLive();
+		};
+		const setArtifacts = (next) => {
+			liveArtifacts = typeof next === "function" ? next(liveArtifacts) : next;
+			publishLive();
+		};
+
+		const merge = (incoming) => {
+			const now = Date.now();
+			for (const job of incoming) {
+				if (isTerminal(job)) {
+					if (!seenRef.current.has(jobKey(job))) seenRef.current.set(jobKey(job), now);
+				} else {
+					seenRef.current.delete(jobKey(job));
+				}
+			}
+			// 0.4.x t2：服务端（t1）给每条 bus job 标了 sessionId / turnId / origin。这里一次性归一成
+			// 字符串（turnId 可能是数字），下游 —— 会话过滤、dock 窗格、回合尾归属判定 —— 只读这三个
+			// 字段，不再各自去猜 session/sessionId。缺字段时留空串：那是旧服务端，空串在下游一律按
+			// 「归属未知」放行，而不是当成「不属于本会话」。
+			const stamped = incoming.map((job) => ({
+				...job,
+				seenAt: isTerminal(job) ? seenRef.current.get(jobKey(job)) : undefined,
+				sessionId: typeof job.session === "string" ? job.session : typeof job.sessionId === "string" ? job.sessionId : "",
+				turnId: typeof job.turnId === "string" ? job.turnId : Number.isFinite(job.turnId) ? String(job.turnId) : "",
+				origin: typeof job.origin === "string" ? job.origin : "",
+			}));
+			setJobs(prune(stamped, now));
+			// 0.3.0 live-draw: done+files 进独立产物带(endedAt 窗口过滤, 重放不复活旧产物)
+			for (const job of stamped) {
+				if (job.state !== "done") continue;
+				// 0.4.x t2-B（F-39 延伸）：当年这里对 retry 一律 continue，因为终态重抽作业一进产物带就
+				// 会冒到 strip 实时带上，看起来就是「上一轮重抽的图又冒出来」。0.5.0 内联画廊之后这样
+				// 不对了：作业只活 KEEP_DONE_MS（6 秒），重抽轮跑完就连同它的归属信息一起被 prune 掉，
+				// 重抽那一轮的内联画廊当场消失、只剩回执文本。现在让终态重抽也进产物带（带 10 分钟窗口），
+				// 「别串到别的界面」改成在消费端按 origin 显式过滤：strip 带（ComfyProgress）与回合尾
+				// 的未归档行（liveGroupsOwned 规则 1）各自跳过 retry。
+				if (job.origin === "retry" && inlineGalleryReady() === false) continue;
+				const files = artifactFilesOf(job);
+				if (files.length === 0) continue;
+				const when = artifactStampOf(job) || now;
+				if (when > now + 60_000 || now - when > LIVE_ARTIFACT_WINDOW_MS) continue;
+				artifactRef.current.set(jobKey(job), {
+					key: jobKey(job),
+					endedAt: when,
+					workflow: job.workflow || job.label || "ComfyUI",
+					sessionId: job.sessionId,
+					turnId: job.turnId,
+					origin: job.origin,
+					// 0.5.0 内联画廊的归属键：作业被 prune 之后，产物带这条就是它的全部身份 ——
+					// 没有 callId/startedAt/attempt 就只能退回时间带兜底。
+					callId: job.callId ?? "",
+					toolName: job.toolName ?? "",
+					startedAt: Number(job.startedAt) || 0,
+					/* m03265②：作业被 prune 之后，这条产物带仍要能认出「属于哪一击重抽」——
+					   同一 retryBatch 的多个 attempt 才能合并成一行，而不是跑完后又分成两层。 */
+					retryBatch: typeof job.retryBatch === "string" ? job.retryBatch : "",
+					total: Number(job.attempt && job.attempt.total) || 0,
+					index: Number(job.attempt && job.attempt.index) || 0,
+					files,
+				});
+			}
+			setArtifacts(
+				[...artifactRef.current.values()]
+					.sort((a, b) => b.endedAt - a.endedAt)
+					.slice(0, LIVE_ARTIFACT_CAP),
+			);
+		};
+
+		const connectLiveFeed = () => {
+			if (liveSource !== null) return;
+			try {
+				liveSource = new EventSource("/comfyui/progress");
+			} catch {
+				return;
+			}
+			liveSource.onmessage = (event) => {
+				try {
+					const payload = JSON.parse(event.data);
+					if (Array.isArray(payload.jobs)) merge(payload.jobs);
+				} catch {
+					/* ignore malformed frames */
+				}
+			};
+			liveSource.onerror = () => {
+				liveSource?.close();
+				liveSource = null;
+				// 断线重连只在还有人订阅时做（订阅者归零＝页面正在卸载）
+				if (liveFeedStarted) setTimeout(connectLiveFeed, 5000);
+			};
+		};
+
+		const startLiveFeed = () => {
+			if (liveFeedStarted) return;
+			liveFeedStarted = true;
+			// 首帧快照：刷新页面也不丢正在跑的任务（SSE 只推变化）
+			void fetch("/comfyui/jobs", { cache: "no-store" })
+				.then((response) => (response.ok ? response.json() : { jobs: [] }))
+				.then((payload) => Array.isArray(payload.jobs) && merge(payload.jobs))
+				.catch(() => {});
+			connectLiveFeed();
+			// keep terminal chips decaying even between SSE frames
+			setInterval(() => {
+				setJobs((previous) => prune(previous, Date.now()));
+				const now = Date.now();
+				let purged = false;
+				for (const [key, artifact] of artifactRef.current) {
+					if (now - artifact.endedAt > LIVE_ARTIFACT_WINDOW_MS) {
+						artifactRef.current.delete(key);
+						purged = true;
+					}
+				}
+				if (purged) {
+					setArtifacts(
+						[...artifactRef.current.values()]
+							.sort((a, b) => b.endedAt - a.endedAt)
+							.slice(0, LIVE_ARTIFACT_CAP),
+					);
+				}
+			}, RESYNC_MS);
+		};
+
+		/** 订阅实时快照：立刻拿到当前快照，顺手拉起（且只拉起一条）SSE。返回退订函数。
+		第二实参 sessionId 是消费者申报的「我这一屏属于哪个会话」（t2-A）：申报了就按它过滤，
+		并且它成为模块 scope（最后一个申报者＝当前会话 —— turnTail 上的 gallery/retry 与资产
+		托盘一定拿得到 sessionId；composer dock 尽力申报：注册处把宿主 inject 递来的 sessionId 转给
+		组件，宿主对这个槽不给就留空串，此时由前者代表当前会话）。
+		不申报（无 sessionId 的旧挂载点）就继承模块 scope；两条都没有＝旧宿主 + 旧服务端，原样放行。
+		退订不清 scope：切会话的瞬间 store 里全是旧会话的东西，清掉会闪成空快照，而且下一个申报者
+		紧接着就会覆盖它。 */
+		const subscribeLive = (listener, sessionId) => {
+			liveSubscribers.set(listener, typeof sessionId === "string" ? sessionId : "");
+			const claimed = claimLiveScope(sessionId);
+			try {
+				listener(liveScopedFor(sessionId));
+			} catch {
+				// ignore
+			}
+			if (claimed) publishLive();
+			startLiveFeed();
+			return () => liveSubscribers.delete(listener);
+		};
+
+		/** SSE 这条链此刻通不通：onerror 会把它置 null 并排 5s 重连，所以断开期间
+		资产托盘自动退回 4s 兜底轮询，连上之后又自己收敛回去，不用额外记账。 */
+		const liveFeedAlive = () => liveSource !== null;
+
+		const useLiveSnapshot = (sessionId) => {
+			const { useEffect, useState } = React;
+			const [live, setLive] = useState(() => liveScopedFor(sessionId));
+			useEffect(() => subscribeLive(setLive, sessionId), [sessionId]);
+			return live;
+		};
+
+		/* 0.7.0 需求③：灯箱里的「在资源管理器中显示」（📂）。服务端 POST /comfyui/assets/reveal
+		（t2/T6 + R1 复审交付）只认插件自己 store 里的文件：未托管 400、不存在 404、非 Windows 501、
+		成功 {ok:true}，失败一律 {ok:false,error:"…"}。客户端把失败写成灯箱内的一行（HTTP 状态 +
+		服务端那句 error），成功只给 1.5s 小提示；这一行绝不挡「关闭」，也不弹窗、不写全局状态 ——
+		状态放组件自己的 useState，四个调用方（dock 窗格 / 两个画廊 / 托盘灯箱）都不用记账。
+		绝不用 window.open / 客户端 shell 替代：统一走那条路由（托管闸门在服务端）。 */
+		function AssetRevealButton({ item }) {
+			const { useState, useEffect, useRef } = React;
+			const [note, setNote] = useState(null); // null | { text, bad }
+			const [busy, setBusy] = useState(false);
+			const timerRef = useRef(0);
+			useEffect(() => () => window.clearTimeout(timerRef.current), []);
+			const flashSuccess = () => {
+				window.clearTimeout(timerRef.current);
+				setNote({ text: ASSET_REVEAL_SUCCESS_NOTE, bad: false });
+				timerRef.current = window.setTimeout(() => setNote(null), ASSET_REVEAL_SUCCESS_MS);
+			};
+			// 服务端那句 error 是「为什么没开起来」的唯一线索，拿不到（非 JSON / 网络断）就只报状态码。
+			const revealErrorText = async (response) => {
+				try {
+					const payload = await response.json();
+					return payload && typeof payload.error === "string" ? payload.error : "";
+				} catch {
+					return "";
+				}
+			};
+			const reveal = async () => {
+				/* 0.8.0 验收③：reveal 只能指向原图。读资产行的 originPath（服务端 attachThumbFacts 给的
+				   配对），拿不到才退回 item.path 自己 —— 绝不从副本文件名剥后缀去「还原」原图名：撞名回退
+				   那条副本叫 a.jpg.png，剥后缀会指到一个不存在的 a.jpg 上（docs/0.8.0-thumb-design.md §4.3）。
+				   scaled=false 的行 originPath 就是 path，行为与 0.7.8 逐字一致。 */
+				const target = assetOriginPathOf(item);
+				if (busy || target === "") return;
+				setBusy(true);
+				setNote(null);
+				try {
+					const response = await window.fetch(ASSET_REVEAL_ROUTE, {
+						method: "POST",
+						headers: { "content-type": "application/json" },
+						body: JSON.stringify(assetRevealBodyOf(target)),
+					});
+					if (response.ok) flashSuccess();
+					else setNote({ text: assetRevealFailureNote(response.status, await revealErrorText(response)), bad: true });
+				} catch {
+					setNote({ text: assetRevealTransportNote(), bad: true });
+				} finally {
+					setBusy(false);
+				}
+			};
+			return h(
+				"span",
+				{ style: { display: "inline-flex", alignItems: "center", gap: "8px", flexWrap: "wrap", marginRight: "auto" } },
+				h(
+					"button",
+					{
+						type: "button",
+						"aria-label": "在资源管理器中显示",
+						title: "在资源管理器中显示",
+						disabled: busy,
+						onClick: () => {
+							void reveal();
+						},
+						style: buttonStyle,
+					},
+					"📂 资源管理器",
+				),
+				note === null ? null : h("span", { role: "status", style: { fontSize: "11px", color: note.bad ? "var(--dsw-alias-state-error-primary)" : "var(--dsw-alias-label-secondary)" } }, note.text),
+			);
+		}
+		/* 0.8.1 需求1c (t4)：「二采」按钮 = 直跑 POST /comfyui/video/stage2，零对话回合（0.7.x 那是拼一句
+		中文丢回对话，让模型再调一次 comfy_video）。与 AssetRevealButton 同一个形状：busy 与提示放组件自己的
+		useState —— 请求期间按钮禁用（防双击队列两次 GPU 活），失败/成功那一行就显示在按钮旁边，绝不弹窗、
+		不往会话里写东西，四个调用方（托盘卡片 / 共享灯箱 / 内联画廊 / 回合尾画廊）也都不用记账。
+		拿不到 sessionId（旧宿主没给、或灯箱那条 actions 为空的预览挂载点）就没有按钮：二采的新视频要落到
+		那一采所在的会话目录，没有会话 id 连落哪儿都不知道 —— 与 0.7.x「没有 sendUser 就没有按钮」同源，
+		只是条件换成了这次真正需要的东西。成功后不自己插卡片：新视频走 bus 进度 + 资产列表那条既有通道进画廊。 */
+		function AssetStage2Button({ item, stage, sessionId, styleOverride }) {
+			const { useState, useEffect, useRef } = React;
+			const [note, setNote] = useState(null); // null | { text, bad }
+			const [busy, setBusy] = useState(false);
+			const timerRef = useRef(0);
+			useEffect(() => () => window.clearTimeout(timerRef.current), []);
+			// 服务端那句中文 error 是「为什么没推进」的唯一线索，拿不到（非 JSON / 网络断）就只报状态码。
+			const stage2ErrorText = async (response) => {
+				try {
+					const payload = await response.json();
+					return payload && typeof payload.error === "string" ? payload.error : "";
+				} catch {
+					return "";
+				}
+			};
+			const runStage2 = async () => {
+				if (busy) return;
+				const body = stage2RunBodyOf(item, sessionId);
+				if (body.videoPath === "" || body.sessionId === "") return;
+				setBusy(true);
+				setNote(null);
+				try {
+					const response = await window.fetch(STAGE2_RUN_ROUTE, {
+						method: "POST",
+						headers: { "content-type": "application/json" },
+						body: JSON.stringify(body),
+					});
+					if (response.ok) {
+						setNote({ text: STAGE2_RUN_DONE_NOTE, bad: false });
+						timerRef.current = window.setTimeout(() => setNote(null), STAGE2_RUN_DONE_MS);
+					} else {
+						setNote({ text: stage2RunFailureNote(response.status, await stage2ErrorText(response)), bad: true });
+					}
+				} catch {
+					setNote({ text: stage2RunTransportNote(), bad: true });
+				} finally {
+					setBusy(false);
+				}
+			};
+			const visible = stage2ButtonVisible(item && item.kind, stage) && typeof sessionId === "string" && sessionId !== "";
+			return visible
+				? h(
+						"span",
+						{ style: { display: "inline-flex", alignItems: "center", gap: "6px", flexWrap: "wrap" } },
+						h(
+							"button",
+							{
+								type: "button",
+								title: busy ? STAGE2_RUN_BUSY_TITLE : STAGE2_BUTTON_TITLE,
+								"aria-label": busy ? STAGE2_RUN_BUSY_TITLE : STAGE2_BUTTON_TITLE,
+								disabled: busy,
+								onClick: (event) => {
+									if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+									void runStage2();
+								},
+								style: { ...buttonStyle, fontSize: "11px", padding: "1px 6px", ...(styleOverride || {}) },
+							},
+							busy ? STAGE2_RUN_BUSY_LABEL : STAGE2_BUTTON_LABEL,
+						),
+						note === null ? null : h("span", { role: "status", style: { fontSize: "11px", color: note.bad ? "var(--dsw-alias-state-error-primary)" : "var(--dsw-alias-label-secondary)" } }, note.text),
+					)
+				: null;
+		}
+		/* ---- 0.7.0 gallery-action builders（只依赖 h + buttonStyle + KIND_MEDIA_ICON + 上面那段纯函数）----
+		   0.8.1 需求1c (t4)：这一段里原来的 assetStage2Button 已经删掉 —— 二采不再往对话里发话，那个按钮换成
+		   上面的 AssetStage2Button 组件（它要 useState 管 busy/提示，纯 builder 装不下）。判定（kind=video 且
+		   stage 未知/1）与文案仍然只在 0.7.0 纯函数段那一份，托盘卡片 / 共享灯箱 / 内联画廊 / 回合尾画廊四处
+		   共用同一个组件，改一处全跟着变（0.7.0 的真机抱怨就是「二采只有托盘有、文案各写一份」）。
+		   styleOverride 仍然只写位置差异（画廊那两处的绝对定位），基础外观（含 buttonStyle）留在组件里统一给。
+		   这一段整块仍可被测试 new Function 求值（tests/verify-gallery-actions.mjs、
+		   tests/gallery_fixture_test.cjs 都是切这一段，不抄副本）。 */
+		/* 需求⑧ A4（0.7.0）：媒体读不进来（文件被删 → raw 404、被别的标签删掉）就换成图标占位块，
+		不露碎图和黑块。判定与占位块只此一份，托盘卡片 / 灯箱 / 两个画廊都调它；「哪些路径坏了」仍然
+		记在各组件自己的 state 里（灯箱坏了不代表卡片也坏了，反之也一样）。 */
+		const ASSET_MEDIA_BROKEN_NOTE = "文件已不可读（可能已被删除）";
+		const assetMediaBrokenOf = (broken, path) => !!(broken && path && broken[path] === true);
+		const assetMediaFallback = (item, note) =>
+			h(
+				"div",
+				{
+					style: {
+						display: "flex",
+						flexDirection: "column",
+						alignItems: "center",
+						justifyContent: "center",
+						gap: "6px",
+						width: "100%",
+						height: "100%",
+						minHeight: "60px",
+						padding: "6px",
+						background: "var(--dsw-alias-bg-layer-2)",
+						color: "var(--dsw-alias-label-secondary)",
+						fontSize: "11px",
+						textAlign: "center",
+					},
+					title: note,
+				},
+				h("span", { style: { fontSize: "28px", lineHeight: 1 } }, KIND_MEDIA_ICON[(item && item.kind) || ""] || "📄"),
+				h("span", { style: { maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, (item && item.name) || ""),
+				h("span", null, note),
+			);
+		/* ---- /0.7.0 gallery-action builders ---- */
+
+		/* 灯箱：实时产物带与回合尾画廊共用同一份 markup（需求 11 要求两处点击行为一致）。
+		item = { path, name, kind, size?, width?, height? }；size 缺位时 formatBytes 自己返回 ""。
+		0.8.1 actions = { sessionId?, stage?, broken?, onMediaError? }：sessionId 决定这一处能不能出「二采」
+		（两个画廊有、dock 窗格与预览浮层那条没有——二采要把新视频落到那一采所在的会话目录），stage 决定这支
+		视频是否已是二采结果（未知 → 出按钮）。📂 按钮对 image/video/audio/未知 kind 一视同仁。 */
+		const assetLightbox = (item, close, actions) =>
+			item
+				? h(
+						"div",
+						{
+							role: "dialog",
+							"aria-modal": "true",
+							style: { position: "fixed", inset: 0, background: "rgba(0,0,0,0.55)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 9999, padding: "24px" },
+							onClick: (event) => {
+								if (event.target === event.currentTarget) close();
+							},
+						},
+						h(
+							"div",
+							{ style: { background: "var(--dsw-alias-bg-layer-1)", color: "var(--dsw-alias-label-primary)", borderRadius: "10px", padding: "12px", maxWidth: "min(860px, 92vw)", maxHeight: "90vh", display: "flex", flexDirection: "column", gap: "10px" } },
+							h(
+								"div",
+								{ style: { display: "flex", justifyContent: "space-between", gap: "12px", alignItems: "baseline" } },
+								h("strong", { style: { fontSize: "13px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, item.name),
+								h("span", { style: { fontSize: "12px", color: "var(--dsw-alias-label-secondary)" } }, formatBytes(item.size) || (item.width && item.height ? `${item.width}×${item.height}` : "")),
+							),
+							/* 0.7.0 需求⑧ A4：资产可能在别处被删掉（另一个标签、清理任务），
+							灯箱是最后看到它的地方。调用方（两个画廊）把手里的坏媒体标记与 onError 通过
+							actions 递进来，这里就换同一份占位块，不露碎图，也不留未捕获 rejection。 */
+							actions && actions.broken === true
+								? assetMediaFallback(item, ASSET_MEDIA_BROKEN_NOTE)
+								: item.kind === "image"
+									/* 0.8.0 J1（推翻 0.7.8「灯箱禁拖原图」那半句）：灯箱里也显示显示副本，而且
+									   保持可拖 —— 这里没写 draggable，浏览器默认就是可拖，拖出去的就是被服务
+									   的那份字节（有副本 ⇒ 副本 PNG，无副本 ⇒ 原图）。不写 draggable:false 才是
+									   验收要的「四处都能拖、带的都是副本」。 */
+									? h("img", { src: assetDisplaySrcOf(item), alt: item.name, onError: actions ? actions.onMediaError : undefined, style: { display: "block", maxWidth: "100%", maxHeight: "64vh", margin: "0 auto" } })
+									: item.kind === "video"
+										? h("video", { src: assetRawSrcOf(item.path), controls: true, autoPlay: true, onError: actions ? actions.onMediaError : undefined, style: { display: "block", maxWidth: "100%", maxHeight: "64vh", margin: "0 auto" } })
+										: h("audio", { src: assetRawSrcOf(item.path), controls: true, autoPlay: true, onError: actions ? actions.onMediaError : undefined, style: { width: "100%", padding: "16px" } }),
+							// 0.8.0 验收②：只有真有副本（scaled=true）才给这一行；无副本时一个字都不添。
+							item.kind === "image" && thumbDisplayNoteOf(item) !== ""
+								? h("div", { style: { fontSize: "12px", color: "var(--dsw-alias-label-secondary)", lineHeight: "1.5" }, title: thumbBadgeTitleOf(item) }, thumbDisplayNoteOf(item))
+								: null,
+							h(
+								"div",
+								{ style: { display: "flex", gap: "8px", justifyContent: "flex-end", alignItems: "center", flexWrap: "wrap" } },
+								h(AssetRevealButton, { item }),
+								h(AssetStage2Button, { item, stage: actions ? actions.stage : undefined, sessionId: actions && typeof actions.sessionId === "string" ? actions.sessionId : "" }),
+								h("button", { type: "button", onClick: close, style: buttonStyle }, "关闭"),
+							),
+						),
+					)
+				: null;
+
+		function ComfyProgress(props) {
+			const layout = (props && props.layout) || "below";
+			const { useEffect, useState } = React;
+			// t2-A：能拿到 sessionId 就申报（宿主对 conversation.* 这一族槽的 inject 会给 sessionId：
+			// 资产托盘 sidebar.right.pane.tab 那侧 inject:(sessionId) 已在用）。拿不到就留空串——
+			// 空串不申报，等于继承模块 scope，也就是「最近一个申报过会话的消费者」（turnTail 上的
+			// gallery / retry 与资产托盘都申报得到）所代表的当前会话。两条路都到不了（旧宿主 +
+			// 旧服务端）时才退化成不过滤的旧行为，所以这里绝不会把实时行清空。
+			const live = useLiveSnapshot(typeof props?.sessionId === "string" ? props.sessionId : "");
+			// 画廊位置（需求 11）：dialog 时这里只留进度 chip，产物窗格搬到回合尾画廊的「实时」分组。
+			const [position, setPosition] = useState(getGalleryPosition);
+			useEffect(() => subscribeGalleryPosition(setPosition), []);
+			// SSE 的 files 只有路径没有尺寸 → 尺寸从 img onLoad 的 naturalWidth/Height 补（拿不到按 1:1）。
+			const [dims, setDims] = useState({});
+			const [preview, setPreview] = useState(null);
+			const jobs = live.jobs;
+			const artifacts = live.artifacts;
+			const showTiles = position !== "dialog";
+			// 0.4.x t2-C → 0.5.0 内联画廊：窗格来源按位置分岔。strip = 产物带，但要显式剔掉 retry 那几条
+			// ——产物带从今天起会把终态重抽也收进来（内联重抽画廊要能在作业被 prune 之后继续画那一轮），
+			// strip 的行为不能跟着变。dialog = 图长在会话流里那一格（ComfyInlineGallery，A2 Definition），
+			// dock 这里只留进度/状态行；inlineGalleryReady() 是没注册成功时的兜底（宿主不给 uiConversation
+			// 之类），那时退回 0.4.x 的「dock 出在飞图」，别让画面上彻底没有图。
+			const tileSources = showTiles
+				? artifacts.filter((artifact) => artifact.origin !== "retry")
+				: inlineGalleryReady() === true
+					? []
+					: inFlightTileArtifacts(jobs);
+
+			if (jobs.length === 0 && tileSources.length === 0) return null;
+
+			// 需求 11：SSE/assetRow 只给路径，没有尺寸 → 先按未知（tileBoxOf 走 1:1），
+			// img 加载完再用 naturalWidth/Height 修正比例（未知/没变就不 setState，避免回环）。
+			const noteDims = (file, element) => {
+				const width = Number(element && element.naturalWidth) || 0;
+				const height = Number(element && element.naturalHeight) || 0;
+				if (width <= 0 || height <= 0) return;
+				const known = dims[file];
+				if (known && known.width === width && known.height === height) return;
+				setDims((current) => ({ ...current, [file]: { width, height } }));
+			};
+
+			/* 0.3.0 live-draw: 每抽完成立刻出图(新在前)。需求 11：窗格不再按 job 分行 ——
+			所有产物窗格进同一个 flex 行、放不下就换行流动；窗格按来图分辨率（高固定 96px，
+			宽 clamp 64–240px）。workflow 名不再占一整列，挪进每张窗格的 title。 */
+			const tiles = [];
+			// 0.4.x t2-C：循环源是 tileSources —— strip 下＝产物带（与 t23 完全一致），dialog 下＝
+			// inFlightTileArtifacts(jobs)（生成中逐张出图）。循环体两边共用：窗格尺寸、title、灯箱
+			// 都走同一套 STRIP_* / tileBoxOf / noteDims，不另开一条渲染路径。
+			for (const artifact of tileSources) {
+				// 0.4.x t6-C：格子清单由 tileSlotsOf 给 —— strip 传 false，slots 就是已落盘那几张
+				// （与 t2/t23 的 files 逐条一模一样）；dialog 传 true，按 attempt.total 补出还没抽
+				// 出来的格子，slot.file===null 就是其中一格，画成灰底「生成中」占位格。落盘一张就
+				// 按下标原位顶掉一格，所以「第 3 张出来了」不会让已出的两张跳动换位。
+				const slots = tileSlotsOf(artifact, !showTiles);
+				const shown = slots.slice(0, STRIP_FILES_PER_JOB);
+				for (const slot of shown) {
+					if (slot.file === null) {
+						tiles.push(
+							h(
+								"div",
+								{
+									key: `${artifact.key}|pending|${slot.index}`,
+									title: `${artifact.workflow} · 第 ${slot.index} 张还在生成`,
+									"aria-label": `${artifact.workflow} 第 ${slot.index} 张还在生成`,
+									style: {
+										width: `${STRIP_W_MIN}px`,
+										height: `${STRIP_TILE_H}px`,
+										borderRadius: "8px",
+										border: "1px dashed var(--dsw-alias-border-l1)",
+										background: "var(--dsw-alias-bg-layer-2)",
+										color: "var(--dsw-alias-label-secondary)",
+										fontSize: "11px",
+										display: "flex",
+										alignItems: "center",
+										justifyContent: "center",
+										flex: "0 0 auto",
+									},
+								},
+								"生成中",
+							),
+						);
+						continue;
+					}
+					const file = slot.file;
+					const known = dims[file];
+					const tileTitle = `${artifact.workflow} · ${fileBaseOf(file)}`;
+					if (IMAGE_EXT_RE.test(file)) {
+						tiles.push(
+							h("img", {
+								key: `${artifact.key}|${file}`,
+								src: assetRawSrcOf(file), // 0.8.0：这一格的数据源是 SSE 的 files 列表，只有路径没有资产行 ⇒ 走 raw 回退（同 0.7.8）；地址仍走 assetRawSrcOf，不许自己拼
+								alt: fileBaseOf(file),
+								title: tileTitle,
+								loading: "lazy",
+								onLoad: (event) => noteDims(file, event.currentTarget),
+								onClick: () => setPreview({ path: file, name: fileBaseOf(file), kind: "image" }),
+								style: {
+									...tileBoxOf(known && known.width, known && known.height, STRIP_TILE_H, STRIP_W_MIN, STRIP_W_MAX),
+									objectFit: "cover",
+									borderRadius: "8px",
+									display: "block",
+									cursor: "zoom-in",
+									border: "none",
+									padding: "0",
+									background: "transparent",
+								},
+							}),
+						);
+					} else if (VIDEO_EXT_RE.test(file) || AUDIO_EXT_RE.test(file)) {
+						const mediaKind = VIDEO_EXT_RE.test(file) ? "video" : "audio";
+						tiles.push(
+							h(
+								"button",
+								{
+									key: `${artifact.key}|${file}`,
+									type: "button",
+									title: tileTitle,
+									onClick: () => setPreview({ path: file, name: fileBaseOf(file), kind: mediaKind }),
+									style: { ...buttonStyle, maxWidth: `${STRIP_W_MAX}px` },
+								},
+								`${KIND_MEDIA_ICON[mediaKind] || "♪"} ${fileBaseOf(file)}`,
+							),
+						);
+					} else {
+						tiles.push(
+							h(
+								"span",
+								{
+									key: `${artifact.key}|${file}`,
+									title: tileTitle,
+									style: { fontSize: "11px", color: "var(--dsw-alias-label-secondary)", maxWidth: `${STRIP_W_MAX}px`, alignSelf: "center", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+								},
+								`${fileIconOf(file)}${fileBaseOf(file)}`,
+							),
+						);
+					}
+				}
+				// 0.4.x t6-C：计数口径从 files 换成 slots —— strip 下两者等长（+N 语义不变），
+				// dialog 下超出 STRIP_FILES_PER_JOB 的是「格子」（含还没抽出来的那几格）。
+				const rest = slots.length - shown.length;
+				if (rest > 0) {
+					tiles.push(
+						h(
+							"span",
+							{ key: `rest-${artifact.key}`, title: `${artifact.workflow} 还有 ${rest} 个产物`, style: { fontSize: "11px", color: "var(--dsw-alias-label-secondary)", alignSelf: "center" } },
+							`+${rest}`,
+						),
+					);
+				}
+			}
+
+			const rows = jobs.slice(0, 4).map((job) => {
+				const percent = percentOf(job);
+				const running = job.state === "queued" || job.state === "uploading" || job.state === "running";
+				const stageText =
+					job.state === "queued"
+						? "排队中…"
+						: job.state === "uploading"
+							? "上传图片…"
+							: job.state === "running"
+								? `生成中${job.max > 0 ? ` ${percent}%` : "…"}`
+								: job.state === "done"
+									? "已完成 ✓"
+									: job.state === "canceled"
+										? "已取消"
+										: `失败：${String(job.error || "").slice(0, 60)}`;
+				const barColor =
+					job.state === "error"
+						? "var(--dsw-alias-state-error-primary)"
+						: job.state === "done"
+							? "var(--dsw-alias-state-success-primary)"
+							: "var(--dsw-alias-brand-primary)";
+				return h(
+					"div",
+					{
+						key: jobKey(job),
+						style: { display: "flex", alignItems: "center", gap: "8px", minWidth: 0 },
+					},
+					h("span", { style: { fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, "ComfyUI"),
+					h(
+						"span",
+						{
+							title: job.label || job.workflow,
+							style: {
+								maxWidth: "16rem",
+								overflow: "hidden",
+								textOverflow: "ellipsis",
+								whiteSpace: "nowrap",
+								color: "var(--dsw-alias-label-secondary)",
+							},
+						},
+						job.label || job.workflow,
+					),
+					h(
+						"div",
+						{
+							role: "progressbar",
+							"aria-valuenow": percent,
+							"aria-valuemin": 0,
+							"aria-valuemax": 100,
+							style: {
+								flex: "1 1 auto",
+								minWidth: "80px",
+								height: "6px",
+								borderRadius: "3px",
+								background: "var(--dsw-alias-bg-layer-2)",
+								overflow: "hidden",
+							},
+						},
+						h("div", {
+							style: {
+								width: `${job.state === "queued" ? 8 : Math.max(4, percent)}%`,
+								height: "100%",
+								borderRadius: "3px",
+								background: barColor,
+								opacity: running && job.max === 0 ? 0.55 : 1,
+								transition: "width 0.4s ease",
+							},
+						}),
+					),
+					h(
+						"span",
+						{ title: job.stage || stageText, style: { fontVariantNumeric: "tabular-nums", color: "var(--dsw-alias-label-secondary)", whiteSpace: "nowrap" } },
+						stageText,
+					),
+				);
+			});
+
+			return h(
+				"div",
+				{
+					style: {
+						display: "flex",
+						flexDirection: "column",
+						gap: "4px",
+						paddingBlock: "4px",
+						paddingInline: "8px",
+						fontSize: "12px",
+						borderTop: "1px solid var(--dsw-alias-border-l1)",
+						boxSizing: "border-box",
+						// Match the composer card body width (same token dsh-cost-meter's
+						// qstrip row uses: --dsh-chat-content-width, fallback 720px).
+						...(layout === "sidebar"
+							? { width: "100%", maxWidth: "230px", marginInline: "0" }
+							: { width: "min(100%, var(--dsh-chat-content-width, 720px))", marginInline: "auto" }),
+					},
+				},
+				tiles.length > 0
+					? h(
+							"div",
+							{ key: "live-tiles", style: { display: "flex", flexWrap: "wrap", alignItems: "flex-start", gap: "6px", paddingBlock: "2px" } },
+							...tiles,
+						)
+					: null,
+				...rows,
+				jobs.length > 4 ? h("span", { style: { fontSize: "11px", color: "var(--dsw-alias-label-secondary)" } }, `+${jobs.length - 4} 个任务`) : null,
+				// 灯箱用 fixed 定位（脱离这个 column 容器），点窗格即预览 —— 与回合尾画廊同一份 markup。
+				preview ? assetLightbox(preview, () => setPreview(null)) : null,
+			);
+		}
+
+		/* ---------------- shared bits for the settings panel ---------------- */
+
+		const labelStyle = { color: "var(--dsw-alias-label-secondary)", fontSize: "12px" };
+		const buttonStyle = {
+			padding: "4px 10px",
+			borderRadius: "6px",
+			border: "1px solid var(--dsw-alias-border-l1)",
+			background: "var(--dsw-alias-bg-layer-1)",
+			color: "var(--dsw-alias-label-primary)",
+			fontSize: "12px",
+			cursor: "pointer",
+		};
+		const inputStyle = {
+			padding: "6px 8px",
+			borderRadius: "6px",
+			border: "1px solid var(--dsw-alias-border-l1)",
+			background: "var(--dsw-alias-bg-layer-1)",
+			color: "var(--dsw-alias-label-primary)",
+			fontSize: "12px",
+			boxSizing: "border-box",
+		};
+
+		const jsonPost = async (path, body) => {
+			const response = await window.fetch(path, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify(body),
+			});
+			const data = await response.json().catch(() => null);
+			if (!response.ok) throw new Error((data && data.error) || `HTTP ${response.status}`);
+			return data;
+		};
+
+		/* t21：重抽直跑要按状态码分流（202/409/404），jsonPost 会把非 2xx 折成 Error 并丢掉状态码，
+		所以另开一个带状态的版本；jsonPost 本身一个字没改，既有调用方与 fixture 都不受影响。 */
+		const jsonPostStatus = async (path, body) => {
+			const response = await window.fetch(path, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify(body),
+			});
+			const data = await response.json().catch(() => null);
+			return { status: response.status, ok: response.ok, data };
+		};
+
+		/* ---------------- workflow management (per kind tab) ---------------- */
+
+		const KIND_LABELS = { image: "生图", edit: "图片编辑", video: "生视频", tts: "TTS", outpaint: "扩图" };
+		const PH_VOCAB = [
+			"prompt",
+			"negative",
+			"seed",
+			"width",
+			"height",
+			"steps",
+			"cfg",
+			"denoise",
+			"left",
+			"right",
+			"top",
+			"bottom",
+			"text",
+			"voice",
+			"image_name",
+			"image_name2",
+			"image_name3",
+			"image_name4",
+			"image_subfolder",
+			"megapixel",
+			"multiple",
+			// 0.2.1: ResolutionSelector aspect ratio, 二采 upscaler multiplier, 一采 steps
+			"aspect_ratio",
+			"upscale",
+			"stage1_steps",
+			"duration",
+			"video_name",
+			"video_name2",
+			"audio_name",
+			"audio_name2",
+		];
+		const PH_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+		/* 0.6.3 C7（需求①客户端）：占位符词表按 kind 分发。PH_VOCAB 一字未改，仍是 image/edit/outpaint/video
+		四类的词表，同时也是 kind 缺失/未知时的兜底——phVocabFor 对这四类返回【同一个数组引用】，
+		所以下面 renderCandidateRow 能用 `=== PH_VOCAB` 判出「没被收窄」，非 tts 的下拉逐字节不变。
+		tts 那份取自 F5 / IndexTTS / MOSS 语音节点的 inputs：文本、音色、种子、两条切割参数、三条采样参数，
+		再加 MOSS 的八枚情绪开关；最后八个的首字母大写必须与节点 inputs 逐字一致（占位符名最终要落到图里的
+		输入名，写错就绑不上）。旧 TTS 条目里绑过、但已不在新表里的 ph 不会被吞：phOptionsFor 把它补成一条
+		可选项，下拉里原样显示并保持选中。表本身由 tests/verify-tts-binding-vocab.mjs 逐条钉住。 */
+		const PH_VOCAB_TTS = [
+			"text",
+			"voice",
+			"narrator_voice",
+			"seed",
+			"max_chars_per_chunk",
+			"max_text_tokens_per_segment",
+			"temperature",
+			"top_p",
+			"top_k",
+			"Happy",
+			"Angry",
+			"Sad",
+			"Surprised",
+			"Afraid",
+			"Disgusted",
+			"Calm",
+			"Melancholic",
+		];
+		const phVocabFor = (kind) => (kind === "tts" ? PH_VOCAB_TTS : PH_VOCAB);
+		/* 下拉的完整选项表：（不绑定）/ 该 kind 的词表 / 旧条目里已绑定但不在词表的 ph / 自定义…。
+		bound 传空串或非字符串时只剩前后三档，跟 0.6.2 的表一致（tts 之外词表本来就没收窄）。 */
+		const phOptionsFor = (kind, bound) => {
+			const vocab = phVocabFor(kind);
+			const list = [{ value: "", label: "（不绑定）" }, ...vocab.map((ph) => ({ value: ph, label: ph }))];
+			if (typeof bound === "string" && bound !== "" && bound !== "__custom" && !vocab.includes(bound)) list.push({ value: bound, label: bound });
+			list.push({ value: "__custom", label: "自定义…" });
+			return list;
+		};
+
+		/* ---------------- 0.4.0 玻璃卡片列表的共用小件（t2） ----------------
+		卡面按「品牌家族」取图：GET /comfyui/card-art?family=<key>（图就是仓库根
+		cards/<key>.webp，640×320＝2:1；右半是品牌 mark，所以卡面文字只占左边，右侧留 38% 不给文字用）。
+		family 优先用条目行里的 entry.family（lib/routes/workflows.js 现成字段，服务端可能稍后才落地）；
+		缺就本地按名字判——规则与 lib/families.js 的 NAME_RULES 一字对齐：tokens＝名字切段后整段相等
+		（允许「token＋纯数字尾巴」，如 qwen2 / krea2 / ltx2），joinedPrefixes＝去掉分隔符后的整名做
+		前缀（只给不会误伤英文词的复合 token，所以 z-image / z image / zimageturbo 都算 zimage，而
+		animation-helper 不会被认成 anima）。先列出的家族先赢（所以 flux-krea-distill 归 krea2）。
+		都不中就是 "blank"（中性玻璃卡，永远有图）；图 class_type 那一层只有服务端看得见，客户端不做。 */
+		const CARD_ART_ROUTE = "/comfyui/card-art";
+		/* F-11（t10）：路由那边是 Cache-Control: public, max-age=86400（tests/verify-card-art.mjs 把
+		这条当契约钉着），URL 又不带版本，换一张卡面图最长得被旧缓存黏住 24h。所以 URL 上带一枚
+		素材版本号：换图（或改了 cards/*.webp 的内容）就把这里 bump 一次，浏览器自然当新资源取。
+		tests/verify-card-art.mjs 断言它等于 package.json 的 version，等于把「发版时别忘」变成断言。
+		路由只读 family 这个 query key，多带一个 v 对它完全透明（那边没动，也不在本轮改动范围内）。 */
+		const CARD_ART_ASSET_REV = "0.8.1";
+		const FAMILY_RULES = [
+			{ family: "index-tts", tokens: [], joinedPrefixes: ["indextts"] },
+			{ family: "minimax-h3", tokens: ["minimax", "hailuo"], joinedPrefixes: ["minimax", "hailuo"] },
+			{ family: "zimage", tokens: ["zimage"], joinedPrefixes: ["zimage"] },
+			{ family: "krea2", tokens: ["krea"], joinedPrefixes: ["krea"] },
+			{ family: "ltx2-3", tokens: ["ltx"], joinedPrefixes: ["ltx"] },
+			{ family: "moss", tokens: ["moss"], joinedPrefixes: ["moss", "mossimage"] },
+			{ family: "qwen", tokens: ["qwen"], joinedPrefixes: ["qwen"] },
+			{ family: "flux", tokens: ["flux"], joinedPrefixes: ["flux"] },
+			{ family: "anima", tokens: ["anima"], joinedPrefixes: [] },
+		];
+		const familyOfName = (text) => {
+			const segments = String(text || "").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+			if (!segments.length) return "";
+			const joined = segments.join("");
+			for (const rule of FAMILY_RULES) {
+				for (const token of rule.joinedPrefixes || []) {
+					if (joined.startsWith(token)) return rule.family;
+				}
+				for (const segment of segments) {
+					for (const token of rule.tokens) {
+						if (segment === token) return rule.family;
+						if (segment.startsWith(token) && /^[0-9]+$/.test(segment.slice(token.length))) return rule.family;
+					}
+				}
+			}
+			return "";
+		};
+		const familyOf = (entry) => {
+			const stated = String((entry && entry.family) || "").trim().toLowerCase();
+			if (stated === "blank") return "blank"; // 服务端明说认不出就别再拿名字猜一遍
+			return familyOfName(stated) || familyOfName(entry && entry.name) || "blank";
+		};
+		const cardArtSrc = (family) => `${CARD_ART_ROUTE}?family=${encodeURIComponent(family)}&v=${encodeURIComponent(CARD_ART_ASSET_REV)}`;
+
+		/* 无输入框上传：名字只能来自文件名，所以这里把名字清洗成服务端认的那条
+		/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/（lib/workflows.js 的 NAME_RE）：去扩展名，
+		连续非法字符换一枚 -，掐掉首尾非字母数字（服务端会剥但不能剥光），截到 64；
+		清洗空了给 "workflow"。重名按 -2、-3… 递增，且递增后缀要留在 64 字符以内。 */
+		const cleanWorkflowName = (raw) => {
+			const stem = String(raw || "").replace(/\.[A-Za-z0-9]+$/, "");
+			const dashed = stem.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[^A-Za-z0-9]+/, "").replace(/[^A-Za-z0-9]+$/, "");
+			return dashed.slice(0, 64) || "workflow";
+		};
+		const uniqueWorkflowName = (base, taken) => {
+			const names = new Set((taken || []).map((name) => String(name)));
+			if (!names.has(base)) return base;
+			for (let n = 2; n < 1000; n += 1) {
+				const suffix = `-${n}`;
+				const candidate = `${base.slice(0, 64 - suffix.length)}${suffix}`;
+				if (!names.has(candidate)) return candidate;
+			}
+			return `${base.slice(0, 59)}-999`;
+		};
+
+		/* 拖拽落子后的乐观显示序：names 里的条目按新序排在前面，没点到的（含新加的）
+		保持服务端原序跟在后面。POST /order 失败就把它清空＝显示序回滚到服务端序。 */
+		const applyLocalOrder = (list, names) => {
+			if (!Array.isArray(names) || !names.length) return list;
+			const wanted = names.map((name) => String(name));
+			const rest = list.filter((entry) => !wanted.includes(String(entry && entry.name)));
+			const head = wanted.map((name) => list.find((entry) => String(entry && entry.name) === name)).filter(Boolean);
+			return head.concat(rest);
+		};
+
+		/* 0.6.1 C4（需求④再改版）：抽屉不再进网格 ⇒ 0.6.0 那套「插到行尾格（rowEndSlotAfter）＋
+		按列数取模落列（drawerColumnOf）」的机制整体撤掉，抽屉改成锚在被点卡片 wrapper 底下的浮层
+		（见 renderCard 的 wrapper 与 renderDrawer 的 absolute 定位）。这两条纯函数已删，
+		回归钉见 tests/verify-drawer-align.mjs 的负向断言（抽屉不参与网格 ⇒ 别的卡片永不被推动）。 */
+		const DRAWER_ROW_H = 44; // 单行操作区的紧凑高度；卡片上浮量＝它，抽屉正好盖在卡片原处
+		/* 抽屉那条行只用图案：笔／标签／垃圾桶 ＋ 提示词技能的文件图标。图案本身 aria-hidden，
+		动作名走按钮的 aria-label 与 title（读屏软件与鼠标 hover 都还读得到中文）。 */
+		const drawerIcon = (paths) =>
+			h(
+				"svg",
+				{ width: "15", height: "15", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "1.8", strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true", "data-icon": "drawer", style: { display: "block", flex: "0 0 auto" } },
+				paths.map((d) => h("path", { key: d, d })),
+			);
+		const DRAWER_ICON_PATHS = {
+			pencil: ["M4 20h4L20 8l-4-4L4 16v4z", "M14 6l4 4"],
+			tags: ["M3 3h8l10 10-8 8L3 11V3z", "M7.5 7.5h.01"],
+			trash: ["M4 7h16", "M9 7V4h6v3", "M6 7l1 13h10l1-13", "M10 11v6", "M14 11v6"],
+			skill: ["M6 3h9l4 4v14H6z", "M15 3v4h4", "M9 12h7", "M9 16h7"],
+		};
+		const drawerIconButtonStyle = { display: "inline-flex", alignItems: "center", justifyContent: "center", width: "30px", height: "30px", padding: "0", flex: "0 0 auto", border: "1px solid var(--dsw-alias-border-l1)", borderRadius: "8px", background: "var(--dsw-alias-bg-layer-2)", color: "var(--dsw-alias-label-primary)", cursor: "pointer" };
+		const drawerZhChipStyle = { display: "inline-flex", alignItems: "center", gap: "4px", flex: "0 0 auto", color: "var(--dsw-alias-label-primary)", fontSize: "12px", whiteSpace: "nowrap" };
+		/* 0.6.5 T15（用户 0.6.5 需求②）：抽屉里的「提示词技能」面板压成【一条行高】并改 fixed 锚定。
+		旧形态是 absolute 浮在卡片底下（textarea 140px 高＋「保存技能」按钮），而网格那层带
+		overflow:hidden（C4 为卡片上浮加的边界）⇒ 面板下半截连按钮一起被裁掉，用户点不到保存。
+		现在面板渲染在网格【之外】（见下面 renderDrawer 之后、上传 file input 旁边的挂载），用触发按钮的
+		getBoundingClientRect 换算视口坐标，因此与网格裁切彻底无关。卡片 wrapper 有 transform，
+		在里面写 fixed 反而会被 transform 变成「相对卡片」并被网格裁掉 —— 这是它必须挂在网格外的原因。
+		下面四段算术全是纯函数（不碰 DOM、不读全局），切片边界给 tests/verify-drawer-skill.mjs 真跑。 */
+		const SKILL_PANEL_MIN_W = 220; // 契约：技能浮层最小宽度 220px
+		const SKILL_PANEL_H = 38; // 契约：单行高度（36–44 之间，与操作区同量级）
+		const skillBaseNameOf = (skillPath) => {
+			if (typeof skillPath !== "string") return "";
+			const parts = skillPath.split(/[\\/]+/).filter(Boolean); // 服务端 skill 是 "skills/edit/Minimax-H3--API.md"；反斜杠形态也认
+			return parts.length ? parts[parts.length - 1] : "";
+		};
+		const skillHasFile = (entry) => !!(entry && typeof entry.skill === "string" && entry.skill !== "");
+		// 两个请求体的形状（服务端只认这三个键：lib/routes/workflows.js:455-545）
+		const skillDeleteBodyOf = (entryName, kindValue) => ({ name: String(entryName ?? ""), kind: String(kindValue ?? "") });
+		const skillSaveBodyOf = (entryName, kindValue, text) => ({ ...skillDeleteBodyOf(entryName, kindValue), text: typeof text === "string" ? text : "" });
+		const skillPanelRectOf = (anchor, viewportWidth, panelWidth = SKILL_PANEL_MIN_W) => {
+			const vw = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : SKILL_PANEL_MIN_W * 2;
+			const want = Number.isFinite(panelWidth) && panelWidth > 0 ? panelWidth : SKILL_PANEL_MIN_W;
+			// 优先取 220 下限；视口不够宽就收到 vw-16（左右各留 8px 边距），再窄有个 160px 的地板（比这更窄的视口浏览器自己也放不下）
+			const width = Math.max(160, Math.min(Math.max(want, SKILL_PANEL_MIN_W), vw - 16));
+			const left = anchor && Number.isFinite(anchor.left) ? anchor.left : 8;
+			const bottom = anchor && Number.isFinite(anchor.bottom) ? anchor.bottom : 8;
+			return { left: Math.round(Math.max(8, Math.min(left, vw - width - 8))), top: Math.round(bottom + 4), width: Math.round(width) };
+		};
+		const skillPanelStyleOf = (rect) => {
+			const r = rect && typeof rect === "object" ? rect : { left: 8, top: 8, width: SKILL_PANEL_MIN_W };
+			return {
+				position: "fixed", left: r.left, top: r.top, width: r.width, height: SKILL_PANEL_H, zIndex: 40,
+				display: "flex", alignItems: "center", gap: "6px", flexWrap: "nowrap", padding: "0 8px",
+				borderRadius: "10px", border: "1px solid var(--dsw-alias-border-l1)", background: "var(--dsw-alias-bg-layer-1)",
+				boxShadow: "0 10px 24px rgba(0, 0, 0, 0.38)", boxSizing: "border-box", minWidth: 0,
+			};
+		};
+
+		/* 编辑区（需求 3/4/5/6/7）：即改即存的 debounce 时长与「二采放大倍率」的取值域。
+		debounce 280ms 落在需求给的 250–300ms 区间里：连着换 select、敲数字，只发一次
+		POST /comfyui/workflows/save。upscale 的上下限跟服务端一个来源（lib/workflows.js:88-89
+		UPSCALE_MIN/UPSCALE_MAX = 1/4）；UPSCALE_STEP 只是【退回值】：手输数字框真正吸附的步长取服务端下发的
+		upscaleDomain.step（lib/workflows.js:92-96 PARAM_OPTIONS.upscale，实测 0.05），拿不到才按 0.5；
+		定值走 preset 按钮、一点不吸附（F-13，见下面 clampUpscaleValue 的注释）。 */
+		/* 0.6.0 C2（需求⑤：编辑页候选按节点分组 + ComfyUI 原生节点样式与社区配色）：
+		节点主色按 class_type 归到社区习惯的六档，都没命中走白。判定先按 class_type，
+		class_type 空（图里没 _meta 也没写 class）才退回节点的 title；六档顺序固定为
+		紫 → 黄 → 红 → 蓝 → 绿 → 灰：CLIPTextEncode 不撞黄（黄只认 *CLIP…Loader 这几条），
+		所以它自然落到绿（提示词）；VAELoader／VAEDecode／各种 Latent 走红；LoadImage 走灰。 */
+		const NODE_ACCENT_RULES = [
+			["purple", /UNETLoader|CheckpointLoader|LoraLoader|ModelLoader|ModelPatch|unet/i],
+			["yellow", /CLIPLoader|DualCLIPLoader|CLIPVisionLoader|TripleCLIPLoader|clip.*loader/i],
+			["red", /VAELoader|VAE(?:Decode|Encode)|VAEDecodeAudio|Latent|EmptyLatent|SaveLatent|LoadLatent/i],
+			["blue", /KSampler|SamplerSelect|SamplerCustom|BasicScheduler|Scheduler|RandomNoise|BasicGuider|Guider|Sigma/i],
+			["green", /PrimitiveString|String|Prompt|^Text|CLIPTextEncode/i],
+			["gray", /LoadImage|LoadImageMask|VHS_Load|LoadVideo|LoadAudio/i],
+		];
+		const nodeAccentOf = (classType, title) => {
+			const classText = String(classType === null || classType === undefined ? "" : classType);
+			const hintText = classText === "" ? String(title === null || title === undefined ? "" : title) : "";
+			const probe = classText + hintText;
+			for (const rule of NODE_ACCENT_RULES) if (rule[1].test(probe)) return rule[0];
+			return "white";
+		};
+		/* 节点卡的三件套色值：header 底（ComfyUI 那种深灰条）、header 文字、以及左侧 3px 竖条的类别色。
+		集中放这里，renderEditor 里只引常量，不散落色值。 */
+		const NODE_ACCENT_COLOR = { purple: "#9a6ce0", yellow: "#d4a72c", red: "#e06666", blue: "#6aa6e0", green: "#57b06a", gray: "#8f9aa8", white: "#d9dee6" };
+		const NODE_HEADER_BG = "#2a2d34";
+		const NODE_HEADER_TEXT = "#e9ecf2";
+		/* 候选按【源节点】分组：一张节点卡一组。组序＝候选在图里第一次出现的顺序（服务端 graph 序，
+		稳定不重排），组内按 input 名排。node 缺失的候选照样成组（key 是空串，卡头写「未标注节点」），
+		一个都不丢：各组 items 加起来永远等于传进来的候选数（编辑区那行「N 个候选」按这个数写）。 */
+		const groupCandidatesByNode = (candidates) => {
+			const list = Array.isArray(candidates) ? candidates : [];
+			const groups = [];
+			const seen = new Map();
+			for (const candidate of list) {
+				const node = candidate && candidate.node !== null && candidate.node !== undefined ? String(candidate.node) : "";
+				let group = seen.get(node);
+				if (!group) {
+					group = { node, classType: "", title: "", items: [] };
+					seen.set(node, group);
+					groups.push(group);
+				}
+				group.items.push(candidate);
+				if (!group.classType && candidate && candidate.class) group.classType = String(candidate.class);
+				if (!group.title && candidate && candidate.title) group.title = String(candidate.title);
+			}
+			for (const group of groups) group.items.sort((left, right) => String(left && left.input ? left.input : "").localeCompare(String(right && right.input ? right.input : "")));
+			return groups;
+		};
+		/* 0.6.2 C6：服务端两份「这张图不会照原样跑」的答案进编辑区后怎么落地——
+		rewriteBypass（改写链旁路，形状就是 lib/workflows.js detectRewriteChain 的答案：detected /
+		targets[].{node,input,injected,chain,reason} / 顶层 chain、injected；reason 为 "self-encode"
+		时只注入不剪）与 opaqueNodes（未安装节点的 id 数组）。所有判断都收在这几个纯函数里，
+		renderEditor 只引结果、JSX 里不留条件。两份都空（0.6.1 那种旧条目）时一律给空答案：
+		候选原样返回（连数组引用都不换），提示整块不渲染。 */
+		const rewriteBypassOf = (source) => {
+			const info = source && typeof source === "object" ? source.rewriteBypass : null;
+			if (info === null || typeof info !== "object" || Array.isArray(info) || info.detected !== true) return null;
+			const ids = (list) => (Array.isArray(list) ? list.map((id) => String(id)) : []);
+			const targets = (Array.isArray(info.targets) ? info.targets : [])
+				.filter((target) => target !== null && typeof target === "object" && typeof target.node === "string" && target.node !== "")
+				.map((target) => ({ node: target.node, input: typeof target.input === "string" ? target.input : "", injected: typeof target.injected === "string" ? target.injected : "", chain: ids(target.chain) }));
+			if (targets.length === 0) return null;
+			return { reason: info.reason === "self-encode" ? "self-encode" : "rewrite-chain", targets, chain: ids(info.chain), injected: ids(info.injected) };
+		};
+		const opaqueNodeIdsOf = (source) => (source && Array.isArray(source.opaqueNodes) ? source.opaqueNodes.map((id) => String(id)) : []);
+		/* 不提供候选行、也不出节点卡的那批 id：被剪掉的改写节点（顶层 chain 并上每个目标自己的 chain）
+		加上未安装节点。注入节点只活在运行时那份图里，面板拿到的图里没有它，这里也不必放行。 */
+		const hiddenNodeIdsOf = (source) => {
+			const ids = new Set();
+			const bypass = rewriteBypassOf(source);
+			if (bypass !== null) {
+				for (const id of bypass.chain) ids.add(id);
+				for (const target of bypass.targets) for (const id of target.chain) ids.add(id);
+			}
+			for (const id of opaqueNodeIdsOf(source)) ids.add(id);
+			return ids;
+		};
+		const visibleAnalyzeCandidatesOf = (source) => {
+			const list = source && Array.isArray(source.candidates) ? source.candidates : [];
+			const hidden = hiddenNodeIdsOf(source);
+			if (hidden.size === 0) return list; // 旧条目：分组与计数走的是同一个引用，DOM 不会变
+			return list.filter((candidate) => !hidden.has(candidate && candidate.node !== null && candidate.node !== undefined ? String(candidate.node) : ""));
+		};
+		const rewriteBypassNoticeOf = (source) => {
+			const bypass = rewriteBypassOf(source);
+			if (bypass === null) return "";
+			const where = bypass.targets.map((target) => `#${target.node}${target.input === "" ? "" : `.${target.input}`}`);
+			const cut = new Set(bypass.chain);
+			for (const target of bypass.targets) for (const id of target.chain) cut.add(id);
+			const tail = cut.size === 0 ? "这条链只注入、不剪上游节点" : `原链的 ${cut.size} 个节点运行时会从图里剪掉`;
+			return `已旁路提示词改写链，运行时用注入的字符串节点替换原链${where.length === 0 ? "" : `（提示词写进 ${where.join("、")}）`}；${tail}。`;
+		};
+		const opaqueNoticeOf = (source) => {
+			const ids = opaqueNodeIdsOf(source);
+			if (ids.length === 0) return "";
+			const shown = ids.slice(0, 4).map((id) => `#${id}`).join("、");
+			return `含未安装节点，运行时会被剔除（${shown}${ids.length > 4 ? ` 等 ${ids.length} 处` : ""}）；这些节点不提供绑定。`;
+		};
+		const bypassNoticesOf = (source) => [rewriteBypassNoticeOf(source), opaqueNoticeOf(source)].filter((line) => line !== "");
+
+		/* 0.6.0 C3（需求⑦）：条目级百万像素 / 重抽数。count 那把尺跟服务端 lib/settings.js 完全同一条
+		（COUNT_MIN/COUNT_MAX）；mp 则有两把尺，0.7.1 需求④ 拍板（docs/0.7.1-decisions.md D1）：
+		全局那把是 MP_MIN/MP_MAX＝0.5–4，因为那个数是【每一次该 kind 的调用】没指定尺寸时的默认，
+		填大了等于每次调用都多烧一遍 GPU，所以故意留得温和；条目那把是 MP_MIN/NODE_MP_MAX＝0.5–16，
+		因为「为该工作流单独设置」是用户点名给某一条 API 的决定，它能驱动的只有 ResolutionSelector
+		那个节点，而那个节点自己的硬上限就是 16（lib/pixels.js 的 NODE_MP_MAX）——上限取节点上限，
+		下限仍与全局同一个 0.5，条目永远不可能低于全局下限。客户端把条目那两枚数字框按【条目尺】
+		校验（下面 ENTRY_MP_*），服务端 normalizeEntrySettings 是同一把尺的权威；非法值不写进草稿、
+		不排保存，错误当场写在内联提示上，服务端 400 只是兜底。kind=tts 没有这套设置（语音合成
+		没有像素尺寸，抽卡数走 ttsCount），服务端对 tts 的任何 settings 都回 400。
+		下面三个纯函数是 tests/verify-per-entry-ui.mjs 切片求值的对象：注释里不放花括号，
+		这样按花括号配对切出来的片段能直接 new Function 求值。 */
+		const ENTRY_MP_MIN = 0.5;
+		// 条目尺：上限是节点硬上限 NODE_MP_MAX（服务端 lib/pixels.js），不是全局滑杆的 MP_MAX=4。
+		const ENTRY_MP_MAX = 16;
+		const ENTRY_MP_STEP = 0.1;
+		const ENTRY_COUNT_MIN = 1;
+		const ENTRY_COUNT_MAX = 8;
+		const ENTRY_COUNT_STEP = 1;
+		// 服务端 lib/settings.js 里可吃条目级设置的 kind 同集合。
+		const ENTRY_SETTINGS_KINDS = ["image", "edit", "outpaint", "video"];
+		/* 控件该不该出现、开不开、框里显示什么数，一个纯函数说完：没勾选时框里显示的是 effective
+		（＝此刻真正生效的全局值），所以「首次勾选」＝把 effective 那份值原样接过来当初始值。
+		video 没有重抽数这一问（服务端 effective.count 恒 1）；tts 整块不渲染，show=false。
+		C3-B（t17）新增 showMp：这一档适不适用只认服务端给的 settingsEffective.mp——它明确是 null
+		就说明这个 kind 根本没有百万像素口径（lib/settings.js 的 kindTakesEntryMp=false，例如 outpaint
+		与 tts），客户端不许自己按 kind 字符串再推一遍；字段缺失（老服务端没这个键）算【适用】，
+		免得把那边给过的数字吞掉。settingsRaw 里可能还留着历史 mp，只如实回读，不据它判适用性。 */
+		const perEntryControlsOf = (entryKind, settingsStored, effective) => {
+			const k = typeof entryKind === "string" ? entryKind : "";
+			const stored = settingsStored && typeof settingsStored === "object" ? settingsStored : null;
+			const eff = effective && typeof effective === "object" ? effective : {};
+			const perWorkflow = stored !== null && stored.perWorkflow === true;
+			const showCount = k !== "video";
+			const showMp = eff.mp !== null;
+			const mpPick = showMp ? (perWorkflow && Number.isFinite(Number(stored.mp)) ? Number(stored.mp) : Number(eff.mp)) : null;
+			const countPick = perWorkflow && Number.isFinite(Number(stored.count)) ? Number(stored.count) : Number(eff.count);
+			return {
+				show: ENTRY_SETTINGS_KINDS.includes(k),
+				enabled: perWorkflow,
+				perWorkflow,
+				showCount,
+				showMp,
+				mp: Number.isFinite(mpPick) ? mpPick : null,
+				count: showCount ? (Number.isFinite(countPick) ? countPick : 1) : 1,
+				source: eff.source === "entry" ? "entry" : "global",
+			};
+		};
+		/* 提交前的即时校验：mp 是条目尺 0.5–16 的数值（上限＝节点硬上限，不是全局滑杆的 4，理由见上面
+		那段两把尺的说明），count 是 1–8 的整数（video 不校验 count，
+		showMp=false 那一侧同样不校验，因为那一栏压根没有控件）。errors 按字段分开回报，
+		调用方按栏挂提示：哪一栏非法就只挡哪一栏的写入，另一栏的合法改动照常提交（C3-A，t17）。 */
+		const perEntrySettingsIssue = (entryKind, mpText, countText, showMp = true) => {
+			const k = typeof entryKind === "string" ? entryKind : "";
+			const errors = {};
+			if (showMp !== false) {
+				const mp = Number(mpText);
+				if (mpText === null || mpText === undefined || String(mpText).trim() === "" || !Number.isFinite(mp)) errors.mp = `百万像素必须是 ${ENTRY_MP_MIN}–${ENTRY_MP_MAX} 之间的数值`;
+				else if (mp < ENTRY_MP_MIN || mp > ENTRY_MP_MAX) errors.mp = `百万像素只能是 ${ENTRY_MP_MIN}–${ENTRY_MP_MAX}（收到 ${mp}）`;
+			}
+			if (k !== "video") {
+				const count = Number(countText);
+				if (countText === null || countText === undefined || String(countText).trim() === "" || !Number.isInteger(count)) errors.count = `重抽数只能是 ${ENTRY_COUNT_MIN}–${ENTRY_COUNT_MAX} 的整数`;
+				else if (count < ENTRY_COUNT_MIN || count > ENTRY_COUNT_MAX) errors.count = `重抽数只能是 ${ENTRY_COUNT_MIN}–${ENTRY_COUNT_MAX}（收到 ${count}）`;
+			}
+			return { ok: Object.keys(errors).length === 0, errors };
+		};
+		/* 要写给服务端的那份 settings：tts／未知 kind 一律不带这个键；没勾选只带 perWorkflow:false
+		（服务端规定 mp/count 只能在勾选时携带）；勾选带 perWorkflow:true 加 mp，video 连 count 都不带
+		（服务端 video 的 count 恒 1）。跟库里已存的那份一模一样就返回 null＝这次连 settings 键都不发
+		（服务端：省略＝保留原值），免得每存一次都往 index.json 塞一份没人改过的设置；从没勾过、
+		现在也没勾 → 同样 null（0.5.0 条目的 index.json 因此保持字节不变）。 */
+		const perEntrySettingsPayload = (entryKind, draft, stored) => {
+			const k = typeof entryKind === "string" ? entryKind : "";
+			if (!ENTRY_SETTINGS_KINDS.includes(k)) return null;
+			const d = draft && typeof draft === "object" ? draft : null;
+			const payload = {};
+			if (d !== null && d.perWorkflow === true) {
+				payload.perWorkflow = true;
+				/* C3-B（t17）：不适用那一档时草稿里 mp 就是 null——这里不能 Number(null)＝0 地把它当成
+				一个数字塞进 payload（服务端会照着存 0 或直接 400）。count 同理，null 不算整数。 */
+				const mp = d.mp === null || d.mp === undefined ? Number.NaN : Number(d.mp);
+				if (Number.isFinite(mp)) payload.mp = Math.round(mp * 100) / 100;
+				if (k !== "video") {
+					const count = d.count === null || d.count === undefined ? Number.NaN : Number(d.count);
+					if (Number.isInteger(count)) payload.count = count;
+				}
+			} else payload.perWorkflow = false;
+			const prev = stored && typeof stored === "object" ? stored : null;
+			const prevOn = prev !== null && prev.perWorkflow === true;
+			if (!prevOn && payload.perWorkflow === false) return null;
+			if (prevOn && payload.perWorkflow === true) {
+				const prevMp = Number(prev.mp);
+				const prevCount = Number(prev.count);
+				const sameMp = payload.mp === undefined ? !Number.isFinite(prevMp) : Number.isFinite(prevMp) && prevMp === payload.mp;
+				const sameCount = payload.count === undefined ? !Number.isFinite(prevCount) : Number.isFinite(prevCount) && prevCount === payload.count;
+				if (sameMp && sameCount) return null;
+			}
+			return payload;
+		};
+		/* 只读回显那一行（没勾选时它就是「当前生效的全局值」那句说明）：video 不提重抽次数。
+		两处 Number 之前都先判 null／undefined——Number(null) 是 0，不判就会在【压根没量到数】的时候
+		摆出一句「百万像素 0 MP」这种假数字。 */
+		const perEntryReadoutOf = (controls) => {
+			const c = controls && typeof controls === "object" ? controls : {};
+			const mpKnown = !(c.mp === null || c.mp === undefined) && Number.isFinite(Number(c.mp));
+			const mpText = mpKnown ? String(Math.round(Number(c.mp) * 100) / 100) : "未设置";
+			const tail = c.perWorkflow === true ? "（该工作流）" : "（全局）";
+			if (c.showMp === false) {
+				const altCountKnown = !(c.count === null || c.count === undefined) && Number.isFinite(Number(c.count));
+				const altCount = altCountKnown ? String(Number(c.count)) : "未设置";
+				return c.showCount === false ? `该类型不适用百万像素 · 视频重抽固定 1 次${tail}` : `该类型不适用百万像素 · 重抽 ${altCount} 次${tail}`;
+			}
+			if (c.showCount === false) return `百万像素 ${mpText} MP · 视频重抽固定 1 次${tail}`;
+			const countKnown = !(c.count === null || c.count === undefined) && Number.isFinite(Number(c.count));
+			const countText = countKnown ? String(Number(c.count)) : "未设置";
+			return `百万像素 ${mpText} MP · 重抽 ${countText} 次${tail}`;
+		};
+		const AUTOSAVE_DEBOUNCE_MS = 280;
+		const UPSCALE_MIN = 1;
+		const UPSCALE_MAX = 4;
+		const UPSCALE_STEP = 0.5;
+		const UPSCALE_PRESETS_FALLBACK = [1.25, 1.5, 1.75, 2];
+		/* F-04（t10）：二采放大倍率的取值换算，客户端跟服务端同一把尺（UPSCALE_MIN/MAX 就是
+		lib/workflows.js:88-89 那对常量的副本）。以前输入框只有 min/max 两个属性，手输 99 / 0 一路
+		存进 store，直到跑图才在 lib/workflows.js:618 抛「upscale must be a number 1–4」——那时一张
+		图已经跑废了。现在当场按【调用方给的步长】吸附再夹进 [MIN,MAX]（步长口径见下面 F-13 那条注释）；空值／非数字返回 null，调用方
+		按「删掉这个键，回到图内原值」处理（跟 patchDefault 清空别的键一个语义）。
+		服务端 /workflows/save 现在也会挡（lib/routes/workflows.js 的 assertStorableDefaults → 400），
+		但客户端先夹一遍，用户就不会看到「存进去了又被打回」。 */
+		/* F-13（t11）：step 参数决定要不要吸附网格。step===null＝【只夹区间、不吸附】——服务端下发的
+		preset（1.25／1.75）本身就在合法域里，硬按 0.5 吸一遍会把「按钮上印的数」跟「存进去的数」
+		变成两回事（实测 1.25 存成 1.5、1.75 存成 2）。手输数字框传服务端取值域的 step
+		（lib/workflows.js:94 PARAM_OPTIONS.upscale.step，实测 0.05）；不传 step 参数仍按 UPSCALE_STEP
+		吸附，保持 t10 的行为。 */
+		const clampUpscaleValue = (value, step) => {
+			if (value === undefined || value === null || value === "") return null;
+			const raw = Number(value);
+			if (!Number.isFinite(raw)) return null;
+			const snap = step === null ? null : Number.isFinite(step) && step > 0 ? step : UPSCALE_STEP;
+			const stepped = snap === null ? raw : snap > 0 ? Math.round(raw / snap) * snap : raw;
+			const bounded = Math.min(UPSCALE_MAX, Math.max(UPSCALE_MIN, stepped));
+			return Math.round(bounded * 1000) / 1000; // 0.1+0.2 这类浮点尾巴别带进 store
+		};
+		/* F-13（t11）：手输路径的吸附步长从服务端下发的 upscale 取值域取（没给就退回 UPSCALE_STEP）。 */
+		const upscaleStepOf = (options) => {
+			const domain = (options && options.upscale) || {};
+			return Number.isFinite(domain.step) && domain.step > 0 ? domain.step : UPSCALE_STEP;
+		};
+		/* F-14（t11）：存量条目里可能躺着越界的 defaults.upscale——t3–t9 客户端还没 clamp 时存进去的，
+		或者 cordis.patch.yml 的 defaults 迁移（那条路从不校验这个键）。服务端 /workflows/save 现在会挡
+		（assertStorableDefaults → 400），而编辑区是【整份草稿回送】⇒ 之后改任何一处都 400，F-03 又不让
+		带着未存改动退出编辑区，人就永久卡死。装载时先把这个键夹进 [MIN,MAX]（只夹不吸附，1.25 这类
+		合法预设原样保留；读不出数的键直接删＝回到图内原值），下一次写入自然自愈。 */
+		const normalizeStoredDefaults = (defaults) => {
+			if (!defaults || typeof defaults !== "object" || Array.isArray(defaults)) return {};
+			const next = { ...defaults };
+			if (next.upscale !== undefined && next.upscale !== null && next.upscale !== "") {
+				const bounded = clampUpscaleValue(next.upscale, null);
+				if (bounded === null) delete next.upscale;
+				else next.upscale = bounded;
+			}
+			return next;
+		};
+		/* F-17（t13）：二采倍率数字框「显示文本 → 提交值」的判定，抽成纯函数（fixture 能切这段真源码
+		求值，不用造 DOM 事件）。旧写法是每键受控：手输小数按下「.」那一下 type=number 的 DOM 回报
+		value="" ⇒ 当场 patchDefault("upscale", undefined) 把键删掉＋排一次保存，接着敲「5」变成 5
+		再夹成 4 —— 用户想输 2.5，落库 4。现在打字期间只更新本地文本（跟本文件 CountRow 那处
+		multiple／count 同一范式：onChange 只 setLocal，onBlur／回车才 commit），判定全在这里。
+		返回 {commit, reason, value, text}：commit=false 一律不动 defaults、不排保存，text 是回填进框
+		的显示值（退回当前已存值）；reason 只给人看：badInput | empty | partial | garbage | unchanged。 */
+		const upscaleTextOf = (value) => (value === undefined || value === null || value === "" ? "" : String(value));
+		const resolveUpscaleText = (text, current, step, badInput) => {
+			const back = upscaleTextOf(current);
+			// 兜底两条（需求给的最低限）：框里是空、或 validity.badInput —— 直接 return，什么都不动。
+			if (badInput === true) return { commit: false, reason: "badInput", text: back };
+			// t16：逗号当小数点处理 —— inputMode=decimal 在小数逗号区域打出来的就是「，」，
+			// 不换过来「2,」会被判成乱码、文本被回填，等于把同一个洞从点号搬到逗号。只换第一个逗号。
+			const raw = upscaleTextOf(text).trim().replace(",", ".");
+			if (raw === "") return { commit: false, reason: "empty", text: back };
+			if (!/^\d+(?:\.\d+)?$/.test(raw)) {
+				// 「2.」「.5」是没输完的中间态；「abc」这类是乱码。两种都不提交，只把文本回填成已存值。
+				return { commit: false, reason: /^[\d.]+$/.test(raw) ? "partial" : "garbage", text: back };
+			}
+			const value = clampUpscaleValue(raw, step); // 吸附＋夹区间：跟 patchDefault／服务端同一把尺
+			if (value === null) return { commit: false, reason: "garbage", text: back };
+			if (value === Number(current)) return { commit: false, reason: "unchanged", text: upscaleTextOf(value) };
+			return { commit: true, reason: null, value, text: upscaleTextOf(value) };
+		};
+		/* 编辑区玻璃容器：半透明只能拿 token 换算（color-mix 把 bg-layer token 掺进
+		transparent）。调用处会先写一条实色 token 兜底，再写这条，不认识 color-mix 的内核
+		只丢掉后一条，不会变成全透明。 */
+		const glassMix = (token, alpha) => `color-mix(in srgb, var(--dsw-alias-${token}) ${alpha}%, transparent)`;
+		/* 悬浮栏在窄容器里改挂右下角的宽度阈值（需求 4：窄的时候别遮内容）。 */
+		const RAIL_NARROW_PX = 640;
+
+		/* 条目级中文透传（SPEC-host-settings.md 补记2）：zhMap 是 settings GET/POST 信封里
+		effective.passthroughZh 的整表快照（条目名→布尔；没有这一行＝关）。saveZh(条目名, 布尔)
+		把改动并进当前整表后以 {passthroughZh: 整表} POST（整表替换，不是单键 patch），
+		zhStatus 是那次写入的状态（saving|saved|error），沿用其它行的提示文案样式。
+		勾选某条目＝宿主的动态 section 要求模型把用户明示的中文提示词原样作为该工具的
+		prompt/text 传入（跑批回执也会点名这一条目）；不勾选＝不要求，模型可自行翻译。
+		旧的五枚 kind 级开关（每个 kind 一枚布尔）已从面板整体移除：面板既不读也不写那些
+		legacy 键——真机里已有的旧勾选仍靠服务端回退链（map 行 → legacy kind → false）生效，
+		面板在某条目上点一次就写该条目的 map 行，完成这一条目的换算（取消勾选必须写显式 false，
+		删行会退回 legacy 层＝又变成开）。 */
+		function WorkflowPanel({ kind, zhMap, zhStatus, saveZh }) {
+			const { useCallback, useEffect, useRef, useState } = React;
+			const [entries, setEntries] = useState(null); // null = loading
+			const [status, setStatus] = useState("");
+			const [statusKind, setKindStatus] = useState("info"); // info|error|ok
+			/* editor：null＝列表模式；否则 {name, family, graph, slots, defaults, candidates,
+			bindings, customMode, options, busy}。需求 6 起 graph 存的是 /workflows/graph 拿回来的
+			原对象（编辑态不再把图序列化成可编辑文本），只在即改即存 POST /save 时原样回传；
+			defaults 也从 JSON 文本改成真对象——编辑区里没有任何 JSON 框了。 */
+			const [editor, setEditor] = useState(null);
+			/* 即改即存（需求 7）：saveState = {status: ""|saving|saved|error, message}，驱动编辑区
+			顶部那枚 chip；saveTimer 是 debounce 句柄；editorRef 让 debounce 到点时读到最新的 editor
+			（闭包里那份会过期）；pendingRef 是【本 debounce 窗口改过的字段表】(Map，见 F-02 注释)——
+			POST 失败整表回滚，错误写在 chip 上，不静默。 */
+			const [saveState, setSaveState] = useState({ status: "", message: "" });
+			const saveTimer = useRef(null);
+			const editorRef = useRef(null);
+			const pendingRef = useRef(null);
+			/* F-08（t10）：面板自己起的 UI 定时器（「已保存」chip 1.5s 复位、上传新卡 1.6s 高亮）都登记
+			在这里，卸载时统一 clearTimeout —— 以前这两个没人管，切页签后还会打一次 setState。 */
+			const uiTimers = useRef([]);
+			/* F-05（t10）：卡片可按键盘操作，关掉抽屉时要把焦点送回那张卡，所以留一张 name→节点 的表。 */
+			const cardRefs = useRef(new Map());
+			/* F-05（t10）：抽屉展开后把焦点送进第一个动作。这里不用 autoFocus：抽屉挂载那一帧
+			maxHeight 还是 0（展开动画），autoFocus 会在动画前抢焦点、顺带把页面滚一下。 */
+			const drawerActionRef = useRef(null);
+			/* 悬浮栏（需求 4）：editorShellRef 是编辑区外壳；实测宽度 < RAIL_NARROW_PX 时悬浮栏从
+			sticky 侧挂改成挂右下角。回到顶部要滚的是最近的可滚祖先，不一定是 window。 */
+			const editorShellRef = useRef(null);
+			const [railNarrow, setRailNarrow] = useState(false);
+			/* F-17（t13）：二采倍率数字框的【本地文本】。打字期间只动这个，不碰 defaults、不排保存；
+			失焦或回车才解析提交（见 resolveUpscaleText）。跟着已存值同步的那个 effect 在下面。 */
+			const [upscaleText, setUpscaleText] = useState("");
+			/* 0.6.0 C3（需求⑦）：条目级百万像素 / 重抽数两个数字框的【本地文本】，套路跟 upscale 那两处
+			一样（F-17）：打字期间只动这里，失焦或回车才校验提交；还有块内那行越界提示。 */
+			const [entryMpText, setEntryMpText] = useState("");
+			const [entryCountText, setEntryCountText] = useState("");
+			const [entryMpError, setEntryMpError] = useState("");
+			const [entryCountError, setEntryCountError] = useState("");
+
+			/* ---- 卡片列表本体的本地 UI 态（0.4.0：拖拽排序 + 抽屉 + 无输入框上传） ----
+			localOrder：拖拽落子的乐观显示序（名字数组）。POST /order 成功 → reload 后清空；
+			失败 → 也清空＝显示序回滚到服务端序（服务端那边一次都没写进去）＋ flash。
+			drag：{name, over, side} — 正在拖的卡 / 当前落点卡 / 插到它左半(before)还是右半(after)。
+			openName：抽屉同时只开一个；再点同一张卡、点网格空白处、或进编辑态都收起。
+			hoverName：悬停抬起（translateY(-2px)）靠本地态驱动，CSS :hover 在同一元素上跟
+			transform 过渡打架（DSH 面板没有可挂钩的 hover token）。"__add__"＝首格虚线卡。
+			（0.6.2 L1：这里曾有一个「现量出来的网格列数」state，C4 把抽屉改成锚定浮层后没人读它，已删。） */
+			const [localOrder, setLocalOrder] = useState(null);
+			const [drag, setDrag] = useState(null);
+			const [openName, setOpenName] = useState(null);
+			const [hoverName, setHoverName] = useState("");
+			const [drawerIn, setDrawerIn] = useState(false); // 抽屉展开动画的 0→1
+			/* 抽屉里两块内联编辑（都不是弹窗）：标签 chips 每改一次就 POST /meta；
+			提示词技能（0.6.5 T15 改版）＝一条 fixed 单行浮层，只认服务端那份技能文件：面板里没有任何
+			可编辑文本框，.md 只出现在这里，不进编辑区也不进上传流程。 */
+			const [tagEdit, setTagEdit] = useState(null); // {name, tags, value, busy}
+			const [skillEdit, setSkillEdit] = useState(null); // 0.6.5 T15：{name, busy, rect}——没有文本内容字段，技能正文只在插件 store/skills/ 的文件里
+			/* 0.6.5 T15：技能浮层渲染在网格之外（卡片 wrapper 有 transform，在里面写 fixed 会被 transform
+			接管、照样被网格 overflow 裁掉），所以需要三个 ref：触发按钮＝落位锚点；面板自身＝「点外面」判定；
+			隐藏的 .md 选择器＝「选择技能文件」按钮弹它。 */
+			const skillAnchorRef = useRef(null);
+			const skillPanelRef = useRef(null);
+			const skillFileInput = useRef(null);
+			/* 0.6.5 T15（契约③）：浮层脱离文档流 ⇒ 关闭只能挂在事件上。Escape、点在面板与触发按钮之外、
+			页面滚动、窗口尺寸变化都收起它（契约允许「关闭」或「重算」二选一，这里选关闭：卡片正在上浮动画里
+			时重算出来的位置反而更飘）。scroll 必须 capture —— 面板可能被任何可滚的容器带着走，只订阅 window 会漏。 */
+			useEffect(() => {
+				if (!skillEdit) return undefined;
+				const inside = (node) => {
+					if (!node || typeof node !== "object") return false;
+					const panel = skillPanelRef.current;
+					const anchor = skillAnchorRef.current;
+					if (panel && typeof panel.contains === "function" && panel.contains(node)) return true;
+					// 触发按钮自己负责 toggle，不能先被这里关掉再被它打开
+					return !!(anchor && typeof anchor.contains === "function" && anchor.contains(node));
+				};
+				const onKey = (event) => {
+					if (event.key === "Escape") setSkillEdit(null);
+				};
+				const onPointerDown = (event) => {
+					if (!inside(event.target)) setSkillEdit(null);
+				};
+				const dismiss = () => setSkillEdit(null);
+				window.addEventListener("keydown", onKey);
+				window.addEventListener("pointerdown", onPointerDown, true);
+				window.addEventListener("scroll", dismiss, true);
+				window.addEventListener("resize", dismiss);
+				return () => {
+					window.removeEventListener("keydown", onKey);
+					window.removeEventListener("pointerdown", onPointerDown, true);
+					window.removeEventListener("scroll", dismiss, true);
+					window.removeEventListener("resize", dismiss);
+				};
+			}, [skillEdit]);
+			/* 无输入框上传：hidden file input（点虚线卡直接弹它）＋ 上传中标志 ＋ 新卡高亮。 */
+			const uploadInput = useRef(null);
+			const [uploading, setUploading] = useState(false);
+			const [highlight, setHighlight] = useState("");
+
+			const flash = (message, level) => {
+				setStatus(message);
+				setKindStatus(level || "info");
+			};
+
+			const reload = useCallback(async () => {
+				try {
+					const response = await window.fetch("/comfyui/workflows", { cache: "no-store" });
+					if (response.status === 404) {
+						setEntries([]);
+						flash("工作流接口未安装：需要重载插件（或重启客户端）后生效。", "error");
+						return;
+					}
+					const payload = await response.json();
+					setEntries(Array.isArray(payload.entries) ? payload.entries : []);
+				} catch {
+					setEntries([]);
+					flash("读取工作流列表失败。", "error");
+				}
+			}, []);
+
+			useEffect(() => {
+				void reload();
+			}, [reload]);
+
+			/* F-05（t10）：抽屉展开后把焦点送进第一个动作（编辑）；收起时由 toggleDrawer/closeDrawer 把焦点
+			送回来源卡片。effect 而不是 autoFocus——抽屉挂载那一帧 maxHeight 还是 0（展开动画），
+			autoFocus 会在动画前抢焦点、顺带把页面滚一下。 */
+			useEffect(() => {
+				if (openName === null) return;
+				const node = drawerActionRef.current;
+				if (node && typeof node.focus === "function") node.focus();
+			}, [openName]);
+
+			/* F-17（t13）：数字框里显示的是【本地文本】，它跟着「已存值」同步：进编辑态、POST 失败回滚、
+			服务端刷回列表后都走这里。依赖取 defaults.upscale 这个原始值而不是 editor 对象——
+			否则每次 setEditor 换个对象就会把用户正在打的字重置掉（本文件 CountRow 那两处同理）。 */
+			const upscaleStored = editor && editor.defaults && editor.defaults.upscale !== undefined ? editor.defaults.upscale : undefined;
+			useEffect(() => {
+				setUpscaleText(upscaleTextOf(upscaleStored));
+			}, [upscaleStored]);
+			/* 0.6.0 C3（需求⑦）：条目级百万像素 / 重抽数同理——依赖取草稿里那两个【原始数值】而不是
+			editor 对象，否则每次 setEditor 换个新对象就把用户正在打的字重置掉（同 F-17 的教训）。
+			服务端刷回来、或写失败回滚之后，框里的字会跟着这两个值自动对齐，不用额外定时器。 */
+			const entryMpStored = editor && editor.entrySettings ? editor.entrySettings.mp : null;
+			const entryCountStored = editor && editor.entrySettings ? editor.entrySettings.count : null;
+			useEffect(() => {
+				setEntryMpText(entryMpStored === null || entryMpStored === undefined ? "" : String(entryMpStored));
+			}, [entryMpStored]);
+			useEffect(() => {
+				setEntryCountText(entryCountStored === null || entryCountStored === undefined ? "" : String(entryCountStored));
+			}, [entryCountStored]);
+
+			const autoBindFor = async (graph, kindValue) => {
+				try {
+					// /analyze 两种 graph 形态都接（lib/routes/workflows.js:112-120），编辑态直接给对象
+					const result = await jsonPost("/comfyui/workflows/analyze", { kind: kindValue, graph });
+					const map = {};
+					for (const b of result.bindings || []) map[`${b.node}|${b.input}`] = b.ph;
+					/* 0.6.2 C6：/analyze 顺带给出两份「这图不会照原样跑」的答案——opaqueNodes（t29）与
+					rewriteBypass（t30），都是 additive 字段；原样带进编辑态，渲染只读它们、不自己判图。 */
+					return { candidates: result.candidates || [], bindings: map, options: result.options || null, opaqueNodes: Array.isArray(result.opaqueNodes) ? result.opaqueNodes : [], rewriteBypass: result.rewriteBypass ?? null };
+				} catch (error) {
+					flash(`解析失败：${error.message}`, "error");
+					return null;
+				}
+			};
+
+			/* 进编辑态（需求 6）：只带 name / family / graph（对象）/ slots / 已存 bindings / defaults，
+			顺手 POST /analyze 取候选与取值域（options）。自动绑定只补没绑过的位子，已存绑定优先——
+			合并规则跟改之前一个样，只是不再经过可编辑的 JSON 文本。 */
+			const openEditor = async ({ name, family, graph, slots, bindings, defaults, settingsRaw, settingsEffective, rewriteBypass, source }) => {
+				setOpenName(null); // 进编辑态就离开列表：抽屉别在返回后又弹出来
+				setDrag(null);
+				const storedDefaults = normalizeStoredDefaults(defaults); // F-14（t11）：存量越界的二采倍率装载即收敛，否则下一次写入永久 400
+				const rawUpscale = defaults && typeof defaults === "object" ? defaults.upscale : undefined;
+				const fixedUpscale = storedDefaults.upscale;
+				if (rawUpscale !== undefined && rawUpscale !== null && (fixedUpscale === undefined || Number(rawUpscale) !== fixedUpscale)) {
+					flash(
+						fixedUpscale === undefined
+							? `这条目的二采倍率原来是「${rawUpscale}」，读不出数，已清掉＝回到图内原值；接着改任何一处就会存上。`
+							: `这条目的二采倍率原来是 ${rawUpscale}，超出 ${UPSCALE_MIN}–${UPSCALE_MAX}，已按 ${fixedUpscale} 收敛；接着改任何一处就会存上。`,
+						"info",
+					);
+				}
+				/* 0.6.0 C3（需求⑦）：条目级设置进编辑态一次到位——settingsRaw 是服务端原样给的那份
+				（null＝没有这份＝跟随全局），settingsEffective 是「此刻生效值 + 它来自哪一层」，
+				entrySettings 是编辑区控件自己的草稿（tts／非 store 条目＝null，整块不渲染），
+				settingsPending 是等这次 debounce 要写给服务端的补丁（null＝不发 settings 键）。
+				换条目就是整份重建，所以不会出现「上一条目的勾选状态串到这一条」。 */
+				const entryControls = perEntryControlsOf(kind, settingsRaw ?? null, settingsEffective ?? null);
+				const canEntrySettings = entryControls.show && (source || "") === "store";
+				setEditor({ name: name || "", family: family || "", graph: graph || null, slots: Array.isArray(slots) ? slots : [], defaults: storedDefaults, candidates: null, bindings: bindings || {}, customMode: {}, options: null, busy: false, settingsRaw: settingsRaw ?? null, settingsEffective: settingsEffective ?? null, entrySettings: canEntrySettings ? { perWorkflow: entryControls.perWorkflow, mp: entryControls.mp, count: entryControls.count } : null, settingsPending: null, rewriteBypass: rewriteBypass ?? null, opaqueNodes: [] });
+				setSaveState({ status: "", message: "" });
+				pendingRef.current = null;
+				flash("");
+				const result = await autoBindFor(graph || {}, kind);
+				/* 0.6.2 C6：/analyze 那份是这两位的权威来源（opaqueNodes 只有它给）；/graph 已经带来的
+				rewriteBypass 用 ?? 兜底，别让异步返回把它擦掉。 */
+				if (result) setEditor((previous) => (previous ? { ...previous, candidates: result.candidates, options: result.options, bindings: { ...result.bindings, ...previous.bindings }, opaqueNodes: result.opaqueNodes, rewriteBypass: result.rewriteBypass ?? previous.rewriteBypass ?? null } : previous));
+			};
+
+			const editEntry = async (entry) => {
+				try {
+					const result = await jsonPost("/comfyui/workflows/graph", { name: entry.name });
+					// /graph 一并给出 family 与 slots（lib/routes/workflows.js:217-224）：家族徽标和
+					// 「这张图到底有没有 upscale 槽」就用它，不在面板里重推一遍
+					await openEditor({
+						name: entry.name,
+						family: result.family || entry.family || "",
+						graph: result.graph,
+						slots: result.slots,
+						bindings: Object.fromEntries((entry.bindings || []).map((b) => [`${b.node}|${b.input}`, b.ph])),
+						defaults: entry.defaults,
+						// 0.6.0 C3（需求⑦）：条目级百万像素/重抽数两份答案都从服务端拿（列表行与 /graph
+						// 同源：settingsRaw＝原样存的那份，settingsEffective＝生效值＋来源），面板不自己推。
+						settingsRaw: result.settingsRaw ?? entry.settingsRaw ?? null,
+						settingsEffective: result.settingsEffective ?? entry.settingsEffective ?? null,
+						/* 0.6.2 C6：改写链旁路的判定一并从服务端拿（/graph 与列表行同源，见
+						lib/routes/workflows.js 里的 rewriteBypassEntryFields）。面板不自己认改写链。 */
+						rewriteBypass: result.rewriteBypass ?? null,
+						source: entry.source,
+					});
+				} catch (error) {
+					flash(`读取图失败：${error.message}`, "error");
+				}
+			};
+
+			/* debounce 到点时得读到最新的 editor：事件处理里的 editor 是那次渲染的快照。
+			（卸载时要不要补存见下面那条清理：0.4.0 t10 起改成「补存一次」，不再是丢掉。） */
+			useEffect(() => {
+				editorRef.current = editor;
+			}, [editor]);
+			/* F-07 + F-08（t10）：卸载路径（切 kind 页签会真的重挂：调用点带 key: tab；关面板同理）。
+			以前这里只 clearTimeout(saveTimer)，于是 debounce 那 280ms 里的改动被静默吞掉。
+			现在先把挂起的改动补存一次（quiet＝组件已经不在了，别再 setState；reload:false＝不重拉
+			别人的列表），失败只留在 pendingRef 里，不当成已存。清理函数不能 await，所以这是
+			fire-and-forget，但它至少不再丢。顺手把面板自起的 UI 定时器一起清掉（F-08）。 */
+			useEffect(
+				() => () => {
+					if (saveTimer.current !== null) {
+						window.clearTimeout(saveTimer.current);
+						saveTimer.current = null;
+					}
+					if (editorRef.current && pendingRef.current && pendingRef.current.size > 0) void persistEditor({ keepDraftOnFailure: true, reload: false, quiet: true });
+					for (const timer of uiTimers.current) window.clearTimeout(timer);
+					uiTimers.current = [];
+				},
+				[],
+			);
+
+			const removeEntry = async (entry) => {
+				if (!window.confirm(`删除存储的工作流「${entry.name}」？（不可撤销）`)) return;
+				setOpenName(null); // 条目没了，抽屉（连同里面的标签/技能编辑）跟着收起
+				setTagEdit(null);
+				setSkillEdit(null);
+				try {
+					await jsonPost("/comfyui/workflows/delete", { name: entry.name });
+					flash(`已删除「${entry.name}」。`, "ok");
+					await reload();
+				} catch (error) {
+					flash(`删除失败：${error.message}`, "error");
+				}
+			};
+
+			/* 抽屉展开动画：挂载后推到下一帧再给终值，maxHeight/opacity 才走得出过渡；
+			prefers-reduced-motion: reduce 时不动画，直接以终值出现。 */
+			const reduceMotion = () => {
+				try {
+					return !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+				} catch {
+					return false; // 没有 matchMedia 就当不减弱动效，动画照常（不会因此报错）
+				}
+			};
+			useEffect(() => {
+				if (!openName) {
+					setDrawerIn(false);
+					return undefined;
+				}
+				if (reduceMotion()) {
+					setDrawerIn(true);
+					return undefined;
+				}
+				setDrawerIn(false);
+				const raf = window.requestAnimationFrame(() => setDrawerIn(true));
+				return () => window.cancelAnimationFrame(raf);
+			}, [openName]);
+
+			/* 拖拽排序（取代 ↑/↓ 按钮，需求 4）：落点分目标卡的左半／右半，插入指示就是那一侧
+			的 2px 内描边＋一点点让位。提交仍打 POST /comfyui/workflows/order，body 形状一字不差
+			{ kind, names }：服务端按数组下标写 order=(index+1)*10，排的是这一 kind 的全部存储条目。
+			乐观显示新序；失败 flash ＋ 回滚显示序（服务端一次都没写进去，所以不 reload）。 */
+			const onCardDragStart = (event, entry) => {
+				setOpenName(null);
+				setDrag({ name: entry.name, over: "", side: "before" });
+				if (event.dataTransfer) {
+					event.dataTransfer.effectAllowed = "move";
+					try {
+						event.dataTransfer.setData("text/plain", entry.name);
+					} catch {
+						/* 有些实现对 setData 的方言不一样，拖拽本身不依赖这份数据 */
+					}
+				}
+			};
+			const onCardDragOver = (event, entry) => {
+				if (!drag || drag.name === entry.name) return;
+				event.preventDefault();
+				if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+				const node = event.currentTarget;
+				const rect = node && typeof node.getBoundingClientRect === "function" ? node.getBoundingClientRect() : null;
+				const side = rect && rect.width > 0 && event.clientX > rect.left + rect.width / 2 ? "after" : "before";
+				if (drag.over === entry.name && drag.side === side) return;
+				setDrag({ ...drag, over: entry.name, side });
+			};
+			const onCardDragLeave = (entry) => {
+				if (drag && drag.over === entry.name) setDrag({ ...drag, over: "" });
+			};
+			const onCardDrop = (event, entry) => {
+				event.preventDefault();
+				const from = drag ? drag.name : "";
+				const side = drag && drag.over === entry.name ? drag.side : "before";
+				setDrag(null);
+				void commitOrder(from, entry.name, side);
+			};
+			const onCardDragEnd = () => setDrag(null);
+			const commitOrder = async (fromName, targetName, side) => {
+				if (!fromName || !targetName || fromName === targetName) return;
+				const names = visible.map((entry) => entry.name);
+				const index = names.indexOf(fromName);
+				const target = names.indexOf(targetName);
+				if (index < 0 || target < 0) return;
+				names.splice(index, 1);
+				let at = names.indexOf(targetName);
+				if (at < 0) return;
+				if (side === "after") at += 1;
+				names.splice(Math.max(0, Math.min(names.length, at)), 0, fromName);
+				setLocalOrder(names);
+				try {
+					await jsonPost("/comfyui/workflows/order", { kind, names });
+					await reload();
+					setLocalOrder(null); // 服务端序已到位，用回它
+				} catch (error) {
+					setLocalOrder(null); // 回滚显示序
+					flash(`排序失败：${error.message}`, "error");
+				}
+			};
+
+			/* 标签（需求 7）：抽屉里内联 chips，回车加、× 删，每改一枚就立刻 POST /meta
+			（服务端只动元数据，不动图）。上限跟服务端校验取 8 枚，多出来的输入直接丢掉。 */
+			const TAG_MAX = 8;
+			const tagDraft = (entry) => (tagEdit && tagEdit.name === entry.name ? tagEdit : { name: entry.name, tags: (entry && entry.tags) || [], value: "", busy: false });
+			const openTags = (entry) => setTagEdit({ name: entry.name, tags: (entry.tags || []).slice(), value: "", busy: false });
+			const closeTags = () => setTagEdit(null);
+			const writeTags = async (entryName, previousTags, tags) => {
+				setTagEdit({ name: entryName, tags, value: "", busy: true });
+				try {
+					await jsonPost("/comfyui/workflows/meta", { name: entryName, tags });
+					await reload();
+					setTagEdit({ name: entryName, tags, value: "", busy: false });
+				} catch (error) {
+					setTagEdit({ name: entryName, tags: previousTags, value: "", busy: false }); // 回滚到改动前
+					flash(`标签保存失败：${error.message}`, "error");
+				}
+			};
+			const addTag = (entry, raw) => {
+				const draft = tagDraft(entry);
+				const parts = String(raw === undefined ? draft.value : raw)
+					.split(/[,，\s]+/)
+					.map((tag) => tag.trim())
+					.filter(Boolean);
+				if (!parts.length) return;
+				const tags = draft.tags.slice();
+				for (const tag of parts) if (!tags.includes(tag) && tags.length < TAG_MAX) tags.push(tag);
+				void writeTags(entry.name, draft.tags, tags);
+			};
+			const removeTag = (entry, tag) => {
+				const draft = tagDraft(entry);
+				void writeTags(entry.name, draft.tags, draft.tags.filter((item) => item !== tag));
+			};
+
+			/* 提示词技能（0.6.5 T15 改版，用户 0.6.5 需求②）：抽屉里那枚技能图标点开＝一条单行浮层，
+			面板里没有任何可编辑文本框 —— 有技能就只显示文件名 ＋ ×，没技能就只显示「未启用技能」＋ 选文件。
+			这里不再 GET /comfyui/workflows/skill：列表行本来就带服务端下发的技能路径（storeRow 的 skill 字段），
+			没有技能时那个 GET 只会 404，白等一个来回。所以 openSkillArea 只负责算落位：锚点是触发按钮，
+			宽度从它的自然宽度起算（30px 的图标必然落到 220px 下限），右边界由 skillPanelRectOf 收进视口。 */
+			const openSkillArea = (entry) => {
+				if (skillEdit && skillEdit.name === entry.name) {
+					setSkillEdit(null);
+					return;
+				}
+				const box = skillAnchorRef.current && typeof skillAnchorRef.current.getBoundingClientRect === "function" ? skillAnchorRef.current.getBoundingClientRect() : null;
+				setSkillEdit({ name: entry.name, busy: false, rect: skillPanelRectOf(box, window.innerWidth) });
+			};
+			/* 契约①：× ＝ POST /comfyui/workflows/skill/delete，body 只有 name/kind（服务端只认这两个键）。
+			成功先收起面板再 flash ＋ 重载 —— 重载后条目的 skill 字段空掉，面板即使还开着也只会显示未启用。 */
+			const deleteSkillFile = async (entry) => {
+				const draft = skillEdit && skillEdit.name === entry.name ? skillEdit : { name: entry.name, busy: false };
+				setSkillEdit({ ...draft, busy: true });
+				try {
+					await jsonPost("/comfyui/workflows/skill/delete", skillDeleteBodyOf(entry.name, kind));
+					setSkillEdit(null);
+					flash(`已删除「${entry.name}」的提示词技能。`, "ok");
+					await reload();
+				} catch (error) {
+					setSkillEdit((previous) => (previous ? { ...previous, busy: false } : previous));
+					flash(`删除技能失败：${error.message}`, "error");
+				}
+			};
+			/* 契约②：选完 .md/.txt 立刻读文本 POST /comfyui/workflows/skill（body 是 name/kind/text），
+			中间没有编辑框、也没有二次确认。成功后面板【不关】：用户要亲眼看到文件名换成了新那份；失败才留在那里报错。 */
+			const saveSkillFile = async (entry, text, fileName) => {
+				const draft = skillEdit && skillEdit.name === entry.name ? skillEdit : { name: entry.name, busy: false };
+				setSkillEdit({ ...draft, busy: true });
+				try {
+					await jsonPost("/comfyui/workflows/skill", skillSaveBodyOf(entry.name, kind, text));
+					flash(`已为「${entry.name}」启用技能 ${fileName || skillBaseNameOf(entry.skill)}（模型调用该工作流时会收到提醒）。`, "ok");
+					await reload();
+					setSkillEdit((previous) => (previous && previous.name === entry.name ? { ...previous, busy: false } : previous));
+				} catch (error) {
+					setSkillEdit((previous) => (previous ? { ...previous, busy: false } : previous));
+					flash(`保存技能失败：${error.message}`, "error");
+				}
+			};
+
+			/* 无输入框上传（需求 1）：网格首格就是虚线卡，点它直接弹文件选择（accept .json）→
+			FileReader 读文本 → POST /analyze（顺手把自动绑定结果拿到手）→ 名字取自文件名清洗＋
+			重名递增 → POST /save（bindings＝自动绑定结果，defaults 先空）→ reload 并高亮新卡。
+			全程没有名字框、没有 JSON 框；失败只 flash，绝不动已存在的条目。 */
+			const clickUpload = () => {
+				if (uploadInput.current && typeof uploadInput.current.click === "function") uploadInput.current.click();
+			};
+			const readTextAs = (file) =>
+				new Promise((resolve, reject) => {
+					const reader = new window.FileReader();
+					reader.onload = () => resolve(String(reader.result || ""));
+					reader.onerror = () => reject(new Error("文件读不出来"));
+					reader.readAsText(file);
+				});
+			const onUploadFile = async (file) => {
+				if (!file) return;
+				setUploading(true);
+				try {
+					const graph = JSON.parse(await readTextAs(file));
+					const analysed = await jsonPost("/comfyui/workflows/analyze", { kind, graph });
+					const name = uniqueWorkflowName(cleanWorkflowName(file.name), visible.map((entry) => entry.name));
+					await jsonPost("/comfyui/workflows/save", { name, kind, graph, bindings: (analysed && analysed.bindings) || [], defaults: {} });
+					setOpenName(null);
+					await reload();
+					setHighlight(name); // 新卡点名高亮一圈，1.6s 后自己退
+					// F-08b（t11）：这处也走登记 —— t10 只把「已保存」chip 那枚定时器收进 uiTimers，
+					// 上传高亮这处漏了：切页签／关面板时它会打在已经不存在的组件上。
+					registerUiTimeout(window.setTimeout(() => setHighlight((current) => (current === name ? "" : current)), 1600));
+					flash(`已上传「${name}」，模型现在可以用 workflow="${name}"。`, "ok");
+				} catch (error) {
+					flash(`上传失败：${error.message}`, "error");
+				} finally {
+					setUploading(false);
+				}
+			};
+
+
+			/* 即改即存（需求 7）：编辑态没有「保存」按钮，也没有 JSON 框／文件框——绑定 select、
+			自定义占位符 input、已绑定区的 × 解绑、二采放大倍率，一改就进 280ms debounce，到点
+			POST /comfyui/workflows/save，body 形状一字不差 { name, kind, graph, bindings, defaults }
+			（graph 就是 /workflows/graph 拿回来的那份原对象，编辑态一个字都不改它）。成功 → 顶部
+			chip 闪「已保存」＋ reload 让卡片上的绑定数跟着变；失败 → 回滚这次窗口里改过的【全部】字段
+			（pendingRef 那张表，见 F-02 注释），错误写在 chip 上，不静默。标签与中文透传在抽屉里本来
+			就是每改一次直接 POST /meta / settings——四处都是即改即存，没有统一的「保存」动作。 */
+			const scheduleSave = () => {
+				if (saveTimer.current !== null) window.clearTimeout(saveTimer.current);
+				saveTimer.current = window.setTimeout(() => {
+					saveTimer.current = null;
+					void persistEditor();
+				}, AUTOSAVE_DEBOUNCE_MS);
+			};
+			/* F-08（t10）：面板自起的 UI 定时器（「已保存」chip 1.5s 复位、上传新卡 1.6s 高亮）都登记
+			进 uiTimers，卸载时统一 clearTimeout —— 见上面那条清理，以前这俩没人管。 */
+			const registerUiTimeout = (timer) => {
+				uiTimers.current.push(timer);
+				return timer;
+			};
+			/* F-02（t10）：pendingRef 从「这一处」换成【本 debounce 窗口改过的字段表】（Map，槽位键
+			`${type}:${key}`）。每个字段只记【第一次】改动前的值＝上一份真正写进服务端的草稿；同一字段
+			连着改两次也只留第一条（退回中途值＝退回一个服务端从没存过的值）。写入成功＝整表清空（回滚
+			基线往前推）；写入失败＝整表逐条退回。旧实现只有一条记录、后一次覆盖前一次：同一个 280ms
+			窗口里改了绑定又改了倍率，POST 失败只回滚后改的那处，前一处停在界面上、服务端却一个字都没
+			写过——界面跟服务端就这么悄悄分叉。 */
+			const rememberPending = (record) => {
+				if (pendingRef.current === null) pendingRef.current = new Map();
+				const slot = `${record.type}:${record.key}`;
+				if (!pendingRef.current.has(slot)) pendingRef.current.set(slot, record);
+			};
+			/* persistEditor(options)：options = { keepDraftOnFailure?, reload?, quiet? }
+			- keepDraftOnFailure：失败时不回滚、不清 pendingRef —— 退出编辑区／卸载走这条：改动留在编辑
+			区里，下一次写入会把整份草稿（连带这次没落盘的改动）再发一遍，等于自愈。
+			- reload:false：调用方自己决定什么时候重拉列表（返回列表要只在 await 之后重拉一次）。
+			- quiet:true：卸载路径专用，组件已经不在了，别再 setState。
+			返回 true＝这次改动确实落到服务端（F-03 靠这个返回值决定要不要退出编辑区）。 */
+			const persistEditor = async (options) => {
+				const opts = options || {};
+				const note = (state) => {
+					if (!opts.quiet) setSaveState(state);
+				};
+				const busy = (value) => {
+					if (!opts.quiet) setEditor((previous) => (previous ? { ...previous, busy: value } : previous));
+				};
+				/* F-14（t11）：服务端那把门回的是英文原文（defaults.upscale must be a number 1–4），
+				chip 上必须点名「二采倍率」，否则用户不知道是哪个键被拒、去哪儿改。 */
+				const failText = (error) => {
+					const raw = error && error.message ? String(error.message) : "未知错误";
+					if (/defaults\.upscale/.test(raw)) return `二采倍率（defaults.upscale）不在 ${UPSCALE_MIN}–${UPSCALE_MAX} 之内，服务端没收：${raw}`;
+					return `保存失败：${raw}`;
+				};
+				const draft = editorRef.current;
+				if (!draft) return false;
+				if (!draft.graph || typeof draft.graph !== "object") {
+					// 需求 6：编辑态没有 JSON 框能补图，graph 只能从 /workflows/graph 来。拿不到就
+					// 当场说清楚并回滚这次改动，别让服务端在 isApiGraph 那回一句看不懂的原因。
+					if (!opts.keepDraftOnFailure) rollbackPending();
+					note({ status: "error", message: "图没读到（配置文件类条目不能在这编辑），这次改动没写入" });
+					return false;
+				}
+				const bindings = [];
+				const bad = [];
+				for (const [key, ph] of Object.entries(draft.bindings)) {
+					const [node, input] = key.split("|");
+					if (ph && ph !== "__custom" && PH_RE.test(ph)) bindings.push({ node, input, ph });
+					else if (ph && ph !== "__custom") bad.push(`${key} → ${ph}`);
+				}
+				if (bad.length) {
+					if (!opts.keepDraftOnFailure) rollbackPending();
+					note({ status: "error", message: `占位符名不合法：${bad.join("，")}` });
+					return false;
+				}
+				note({ status: "saving", message: "" });
+				busy(true);
+				try {
+					/* 0.6.0 C3（需求⑦）：settings 只在【这次真有待写的条目级设置】时捎上，键名与形状按
+					服务端契约那三份：perWorkflow 必带，勾选时才带 mp 与 count——perEntrySettingsPayload
+					算出 null 就连键都不发（服务端：省略＝保留原值），所以没有条目级改动的每一次保存，
+					body 与 0.5.0 逐字相同。写成功后把这份补丁当成本地已存的那份挂回草稿，
+					UI 立刻按「该工作流」回显，不用等刷新。 */
+					const settingsPatch = draft.settingsPending && typeof draft.settingsPending === "object" ? draft.settingsPending : null;
+					const saveBody = { name: draft.name, kind, graph: draft.graph, bindings, defaults: draft.defaults || {} };
+					if (settingsPatch) saveBody.settings = settingsPatch;
+					await jsonPost("/comfyui/workflows/save", saveBody);
+					pendingRef.current = null; // F-02：这一窗口的改动都落库了，回滚基线往前推
+					if (settingsPatch) setEditor((previous) => (previous ? { ...previous, settingsRaw: settingsPatch, settingsPending: null } : previous));
+					note({ status: "saved", message: "已保存" });
+					// 「已保存」1.5s 后自己退；期间的下一次写入会直接把 chip 换成新状态，不用定时器排队
+					registerUiTimeout(window.setTimeout(() => setSaveState((current) => (current.status === "saved" ? { status: "", message: "" } : current)), 1500));
+					if (opts.reload !== false) await reload();
+					return true;
+				} catch (error) {
+					if (opts.keepDraftOnFailure) {
+						// F-03：退出／卸载时写失败，改动原样留在编辑区（pendingRef 不清），chip 说清原因。
+						note({ status: "error", message: `${failText(error)}（改动仍留在编辑区，接着改任何一处都会重试）` });
+					} else {
+						rollbackPending();
+						note({ status: "error", message: failText(error) });
+					}
+					return false;
+				} finally {
+					busy(false);
+				}
+			};
+			/* F-02：回滚＝把本窗口【改过的每一个字段】各自退回改动前的值，不是只退最后一处。退的是
+			上一份成功写入的草稿状态，所以不会抹掉这个窗口之前已经落盘的改动。一条 binding 连带它的
+			自定义占位符态；defaults 里则是单个键（value===undefined＝原来没这个键，删回去）。 */
+			const rollbackPending = () => {
+				const records = pendingRef.current;
+				pendingRef.current = null;
+				if (!records || records.size === 0) return;
+				setEditor((previous) => {
+					if (!previous) return previous;
+					const bindings = { ...previous.bindings };
+					const customMode = { ...previous.customMode };
+					const defaults = { ...previous.defaults };
+					let touchedBinding = false;
+					let settingsRollback = null; // 0.6.0 C3（需求⑦）：这一窗口若动过条目级设置，整份退回改动前
+					for (const record of records.values()) {
+						if (record.type === "binding") {
+							touchedBinding = true;
+							if (record.ph === "") delete bindings[record.key];
+							else bindings[record.key] = record.ph;
+							if (record.custom) customMode[record.key] = true;
+							else delete customMode[record.key];
+						} else if (record.type === "settings") {
+							settingsRollback = { raw: record.value, draft: record.draft, pending: record.pending };
+						} else if (record.value === undefined) delete defaults[record.key];
+						else defaults[record.key] = record.value;
+					}
+					if (settingsRollback) return { ...previous, defaults, settingsRaw: settingsRollback.raw, entrySettings: settingsRollback.draft, settingsPending: settingsRollback.pending };
+					return touchedBinding ? { ...previous, bindings, customMode, defaults } : { ...previous, defaults };
+				});
+			};
+			/* F-03 + F-07（t10）：「补存」只此一份。返回列表、切 kind 页签、卸载三条路都先跑它，
+			不给「改了但没存」留机会。返回 true＝没有待写的改动，或者已经写成功。 */
+			const flushPendingSave = async (options) => {
+				if (saveTimer.current !== null) {
+					window.clearTimeout(saveTimer.current);
+					saveTimer.current = null;
+				}
+				if (pendingRef.current === null || pendingRef.current.size === 0) return true;
+				return persistEditor(options);
+			};
+			/* 返回列表：先把挂起的改动落盘，【成功才退出】并重拉条目——列表里的绑定数／defaults／二采
+			徽标都得跟着这次写入变。重拉只在 await 之后一次（旧的 fire-and-forget ＋两次 reload 会先画
+			一帧改动前的列表，t7 的 F-09 那个成因按 F-03 的要求收敛掉，等于顺带修了它）。
+			写失败就不退出：编辑区留着，chip ＋ 顶部 flash 两处可见，pendingRef 不清＝下一次改动连带重试。 */
+			const backToList = async () => {
+				const flushed = await flushPendingSave({ keepDraftOnFailure: true, reload: false });
+				if (!flushed) {
+					flash("改动没存上：编辑区先不关，接着改任何一处会自动重试（原因见右上角那枚红色提示）。", "error");
+					return;
+				}
+				setEditor(null);
+				setSaveState({ status: "", message: "" });
+				pendingRef.current = null;
+				await reload();
+			};
+
+			const setBinding = (key, ph) => {
+				rememberPending({ type: "binding", key, ph: (editor.bindings || {})[key] || "", custom: !!(editor.customMode || {})[key] }); // F-02：攒进这张表，不再互相覆盖
+				setEditor((previous) => {
+					const bindings = { ...previous.bindings };
+					const customMode = { ...previous.customMode };
+					if (ph === "") delete bindings[key];
+					else bindings[key] = ph;
+					if (ph === "__custom") customMode[key] = true;
+					else delete customMode[key];
+					return { ...previous, bindings, customMode };
+				});
+				scheduleSave();
+			};
+			/* 已绑定变量区那枚 × ＝ 解绑，走的还是 setBinding(key, "")，一样即改即存。 */
+			const unbindVariable = (key) => setBinding(key, "");
+
+			/* defaults 存的是真对象（需求 6：JSON 文本框已经没了，也没有东西会「不是合法 JSON」）。
+			改一个键＝即改即存；undefined／空串＝删掉这个键，回到「用工作流图内原值」。
+			F-04（t10）：upscale 这个键进门就先过 clampUpscaleValue（吸附＋夹进 [1,4]）——
+			数字框的 min/max 挡不住手输 99／0，那种值过去会一路落库，直到跑图才在拼装阶段炸
+			（lib/workflows.js 的 upscale 校验）。服务端 /workflows/save 现在也按同一对常量兜底。
+			F-13（t11）：第三个参数 options.noSnap 是给 preset 按钮那条路的——服务端给的细档
+			（1.25／1.75）本来就在合法域里，只许夹区间、不许再按步长吸一遍（否则按钮印 1.25、
+			存进去变 1.5）。手输数字框不传这个参数，按服务端取值域的步长吸附（upscaleStepOf）。 */
+			const patchDefault = (key, value, options) => {
+				const next = key === "upscale" ? clampUpscaleValue(value, options && options.noSnap ? null : upscaleStepOf(editor.options)) : value;
+				rememberPending({ type: "default", key, value: (editor.defaults || {})[key] }); // F-02
+				setEditor((previous) => {
+					if (!previous) return previous;
+					const defaults = { ...previous.defaults };
+					if (next === undefined || next === null || next === "") delete defaults[key];
+					else defaults[key] = next;
+					return { ...previous, defaults };
+				});
+				scheduleSave();
+			};
+			/* 0.6.0 C3（需求⑦）：条目级百万像素／重抽数的三处动作（勾选、mp、count）走的还是同一套即改即存
+			——rememberPending 记下改动前的基线（写失败要按它回滚），scheduleSave 排那 280ms 的 debounce，
+			要写给服务端的 settings 补丁由上面的纯函数现算好挂在草稿的 settingsPending 上，
+			persistEditor 只负责把它捎进那次 POST，自己不做任何取值判断。 */
+			const patchEntrySettings = (nextDraft) => {
+				rememberPending({ type: "settings", key: "settings", value: editor.settingsRaw ?? null, draft: editor.entrySettings ?? null, pending: editor.settingsPending ?? null });
+				setEditor((previous) => {
+					if (!previous) return previous;
+					return { ...previous, entrySettings: nextDraft, settingsPending: perEntrySettingsPayload(kind, nextDraft, previous.settingsRaw) };
+				});
+				scheduleSave();
+			};
+			/* 勾选／取消：勾上的那一刻框里的初始值就是此刻生效的那一份（未勾选时显示的就是服务端给的
+			settingsEffective），所以首次勾选以全局生效值初始化不需要额外取数；取消时草稿退回没勾选，
+			补丁只剩 perWorkflow:false（服务端规定没勾选不许带 mp/count）。 */
+			const toggleEntrySettings = (checked) => {
+				const controls = perEntryControlsOf(kind, editor.settingsRaw ?? null, editor.settingsEffective ?? null);
+				setEntryMpError("");
+				setEntryCountError("");
+				if (checked) {
+					setEntryMpText(controls.showMp === false || controls.mp === null ? "" : String(controls.mp));
+					setEntryCountText(controls.count === null ? "" : String(controls.count));
+				}
+				/* showMp=false 那一侧草稿里压根不带 mp：客户端不替用户抹掉 settingsRaw 里存过的历史 mp
+				（服务端 kindTakesEntryMp 已经不把百万像素报给这一档，也不该由前端偷偷删键）。 */
+				patchEntrySettings(checked ? { perWorkflow: true, mp: controls.showMp === false ? null : controls.mp, count: controls.count } : { perWorkflow: false, mp: null, count: null });
+			};
+			/* 数字框失焦或回车才提交（打字中间态不进草稿，同 upscale 的 F-17 套路）。
+			C3-A（t17）：一次校验两栏，但提示按栏各挂各的、阻塞也只阻塞那一栏。本栏的值非法：只挂本栏
+			提示，草稿一个字不动、也不排保存（非法值进不了 payload，服务端的 400 只剩兜底，见 persistEditor
+			的失败分支），敲进去的那串字符留在框里。本栏合法而兄弟栏非法：本栏照常提交，兄弟栏那份非法文本
+			不进草稿（它的值退回上次已提交的合法值），提示挂在兄弟栏自己那一行、不会因为这次失焦被抹掉。
+			两栏都非法时两条提示同时可见。 */
+			const commitEntryNumber = (field, rawText) => {
+				const controls = perEntryControlsOf(kind, editor.settingsRaw ?? null, editor.settingsEffective ?? null);
+				const mpText = field === "mp" ? String(rawText) : entryMpText;
+				const countText = field === "count" ? String(rawText) : entryCountText;
+				if (field === "mp") setEntryMpText(mpText);
+				else setEntryCountText(countText);
+				const issue = perEntrySettingsIssue(kind, mpText, countText, controls.showMp);
+				setEntryMpError(controls.showMp === false ? "" : issue.errors.mp || "");
+				setEntryCountError(issue.errors.count || "");
+				if (issue.errors[field]) return; // 本栏非法：这一栏不写草稿、不排保存，提示已经在它自己那一行
+				const draft = editor.entrySettings;
+				if (!draft) return;
+				const mpValue = issue.errors.mp === undefined ? Number(mpText) : draft.mp; // 兄弟栏非法 → 用它上次已提交的值
+				const countValue = issue.errors.count === undefined && String(countText).trim() !== "" ? Number(countText) : draft.count;
+				patchEntrySettings({ perWorkflow: true, mp: controls.showMp === false ? null : mpValue, count: countValue });
+			};
+
+			/* ---- render: list mode ---- */
+			const scoped = (entries || []).filter((entry) => entry.kind === kind);
+			// visible＝拖拽落子后的乐观显示序（localOrder 为空就是服务端序）
+			const visible = applyLocalOrder(scoped, localOrder);
+			/* ---- 编辑态（需求 3/4/5/6/7）：玻璃面板 + 置顶「已绑定变量」/「二采放大倍率」+ 即改即存 ----
+			没有 JSON 编辑框、也没有保存按钮：graph 用 /workflows/graph 拿回来的对象原样回传，
+			任何控件改完都走 AUTOSAVE_DEBOUNCE_MS debounce 的 POST /workflows/save。 */
+			const renderEditor = () => {
+				/* 0.6.1 C5（需求⑤再改版）：一行参数只剩【参数名 ＋ 值预览 ＋ 占位符下拉/自定义输入】——
+				节点名与 #<id> . <input> 那截坐标文字不再摆在参数旁边（窄卡里它最占宽，而且卡顶已经写了节点名，
+				重复一遍只会把卡撑宽）。参数名、已含 {{...}} 标记、值预览、绑定状态（下拉里的当前值）都还在；
+				绑定 key 与 setBinding 调用一字未改，#<id> 只留在悬停 title 里。 */
+				const renderCandidateRow = (candidate) => {
+					const key = `${candidate.node}|${candidate.input}`;
+					const bound = editor.bindings[key] || "";
+					const options = [{ value: "", label: "（不绑定）" }, ...PH_VOCAB.map((ph) => ({ value: ph, label: ph })), { value: "__custom", label: "自定义…" }];
+					/* 0.6.3 C7：下拉的词表按当前 tab 的 kind 取。phVocabFor 对 image/edit/outpaint/video 与未知 kind
+					返回 PH_VOCAB 本身（同一引用），所以 kindOptions 就是上面那份 options，非 tts 一行都没变；
+					只有 tts 换成收窄后的那份，且旧绑定不在表里时 phOptionsFor 会把它补进选项，
+					下拉原样显示并保持选中（不再退化成自定义输入框，也不清空 editor.bindings[key]）。 */
+					const kindOptions = phVocabFor(kind) === PH_VOCAB ? options : phOptionsFor(kind, bound);
+					const boundInVocab = kindOptions === options ? PH_VOCAB.includes(bound) : kindOptions.some((option) => option.value === bound);
+					const selValue = bound === "" ? "" : boundInVocab ? bound : "__custom";
+					return h(
+						"div",
+						{
+							key,
+							style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "4px 6px", padding: "4px 0", borderTop: "1px solid var(--dsw-alias-border-l1)", fontSize: "12px", minWidth: "0" },
+						},
+						h("span", { style: { color: "var(--dsw-alias-label-primary)", fontWeight: 600, maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }, title: `${candidate.input}（图内节点 #${candidate.node}）` }, candidate.input),
+						candidate.ph ? h("span", { style: { color: "var(--dsw-alias-brand-primary)" } }, `已含 {{${candidate.ph}}}`) : null,
+						h("span", { style: { ...labelStyle, maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }, title: candidate.valuePreview }, `= ${candidate.valuePreview ?? ""}`),
+						h(
+							"select",
+							{ value: selValue, onChange: (event) => setBinding(key, event.target.value), style: { ...inputStyle, maxWidth: "100%" } },
+							...kindOptions.map((option) => h("option", { key: option.value, value: option.value }, option.label)),
+						),
+						editor.customMode[key] || (bound !== "" && !boundInVocab)
+							? h("input", { type: "text", value: bound === "__custom" ? "" : bound, placeholder: "自定义占位符名", onChange: (event) => setBinding(key, event.target.value), style: { ...inputStyle, width: "110px", maxWidth: "100%" } })
+							: null,
+					);
+				};
+				/* 0.6.1 C5（需求⑤再改版）：每节点一卡不变（组序/组内序/候选总数都没动），变的是样式三件事：
+				(1) 整卡底色＝该节点类别主色的浅色渐层（不再是只靠左侧 3px 竖条撑配色），边框同色；
+				(2) 卡顶只写节点名（_meta.title 优先，没有才退 class_type，再没有写「未标注节点」），
+				#<id> 与 class_type 只留在悬停 title 里；header 仍是 ComfyUI 那种深灰条，靠同色下边框与主色底衬托；
+				(3) 卡片不再各占整行——下面容器换成 auto-fill 网格，卡片自己不再管 marginTop，交给网格 gap。 */
+				/* 0.6.2 C6：候选先过一遍服务端派生的「不可绑定」名单（被剪掉的改写链节点 + 未安装节点）。
+				两份信息都没有（0.6.1 的旧条目）时这两个变量与改之前完全等价：纯函数原样返回同一个数组。 */
+				const visibleCandidates = visibleAnalyzeCandidatesOf(editor);
+				const bypassNoticeLines = bypassNoticesOf(editor);
+				const nodeGroups = groupCandidatesByNode(visibleCandidates);
+				const candidateCount = nodeGroups.reduce((sum, group) => sum + group.items.length, 0);
+				const renderNodeCard = (group, groupIndex) => {
+					const accentColor = NODE_ACCENT_COLOR[nodeAccentOf(group.classType, group.title)] || NODE_ACCENT_COLOR.white;
+					const rows = group.items.map(renderCandidateRow);
+					return h(
+						"div",
+						{
+							key: `node:${group.node || "?"}:${groupIndex}`,
+							title: `${group.classType || "未标注节点"} #${group.node || "?"}：这张卡里 ${group.items.length} 个可绑定输入`,
+							style: {
+								display: "flex",
+								flexDirection: "column",
+								minWidth: "0",
+								border: `1px solid ${accentColor}`,
+								borderRadius: "8px",
+								overflow: "hidden",
+								background: `linear-gradient(180deg, ${accentColor}40, ${accentColor}1f)`,
+							},
+						},
+						h(
+							/* 卡顶那行只有节点名：nowrap ＋ 省略号，宽度再窄也不会把卡撑开。 */
+							"div",
+							{
+								style: {
+									display: "flex",
+									alignItems: "center",
+									gap: "6px",
+									padding: "4px 8px",
+									backgroundColor: NODE_HEADER_BG,
+									borderBottom: `1px solid ${accentColor}`,
+									color: NODE_HEADER_TEXT,
+									fontSize: "11px",
+									lineHeight: "16px",
+									whiteSpace: "nowrap",
+									overflow: "hidden",
+								},
+							},
+							h("span", { style: { flex: "1 1 auto", fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis" }, title: `#${group.node || "?"} ${group.classType || ""}` }, group.title || group.classType || "未标注节点"),
+						),
+						h(
+							"div",
+							{ style: { display: "flex", flexDirection: "column", minWidth: "0", padding: "0 8px 4px" } },
+							...rows,
+						),
+					);
+				};
+				/* 已绑定变量块（需求 3）：bindings 的 key 就是 "node|input"，chip 上那行灰字直接摆坐标。 */
+				const boundChips = Object.keys(editor.bindings || {})
+					.filter((key) => {
+						const ph = editor.bindings[key];
+						return typeof ph === "string" && ph !== "" && ph !== "__custom";
+					})
+					.map((key) => ({ key, ph: editor.bindings[key], node: key.split("|")[0], input: key.split("|")[1] || "" }));
+				/* 二采放大倍率块（需求 5）：图里只要出现过 upscale（绑定 / 槽位 / defaults / 候选任一）就给，
+				   不再要求它已经绑定——服务端 deriveSlots 把图内自带的 {{upscale}} 也报了出来。 */
+				const hasUpscale =
+					boundChips.some((chip) => chip.ph === "upscale") ||
+					(editor.slots || []).some((slot) => slot && slot.ph === "upscale") ||
+					Object.prototype.hasOwnProperty.call(editor.defaults || {}, "upscale") ||
+					visibleCandidates.some((candidate) => candidate.ph === "upscale");
+				const upscaleDomain = (editor.options && editor.options.upscale) || {};
+				const upscaleMin = typeof upscaleDomain.min === "number" ? upscaleDomain.min : UPSCALE_MIN;
+				const upscaleMax = typeof upscaleDomain.max === "number" ? upscaleDomain.max : UPSCALE_MAX;
+				/* F-13（t11）：数字框的步进取服务端取值域（upscaleDomain.step，实测 0.05），没给才退回
+				设计稿的 0.5；preset 按钮那条路完全不吸附（patchDefault 第三参 noSnap）——点 1.25 就存 1.25。 */
+				const upscaleStep = upscaleStepOf(editor.options);
+				const upscalePresets = Array.isArray(upscaleDomain.presets) && upscaleDomain.presets.length ? upscaleDomain.presets : UPSCALE_PRESETS_FALLBACK;
+				/* F-17（t13）：只有失焦／回车才提交，打字期间一个字都不写进 defaults（判定全在
+				resolveUpscaleText 那个纯函数里）。提交值已经过吸附＋夹区间，patchDefault 再走一遍
+				同一把尺是幂等的；键不存在时 resolveUpscaleText 的 current 是 undefined ⇒ 照样提交。 */
+				const commitUpscale = (rawText, badInput) => {
+					const result = resolveUpscaleText(rawText, upscaleStored, upscaleStep, badInput);
+					setUpscaleText(result.text);
+					if (!result.commit) return; // 空／半截／乱码／badInput／跟已存值相同 ⇒ 不动、不排保存
+					patchDefault("upscale", result.value);
+				};
+				// type=number 输入非数字时 DOM 的 value 是空串，靠 validity.badInput 才分得清「清空」跟「乱码」
+				const upscaleBadInput = (node) => Boolean(node && node.validity && node.validity.badInput === true);
+				const editorChipStyle = {
+					border: "1px solid var(--dsw-alias-border-l1)",
+					borderRadius: "999px",
+					padding: "1px 8px",
+					fontSize: "11px",
+					color: "var(--dsw-alias-label-secondary)",
+					backgroundColor: "transparent",
+				};
+				/* 玻璃块（需求 4）：先写一条 solid token，再写 color-mix——老内核不认 color-mix 时
+				   浏览器丢弃后一条，实心底色还在，不会整块透明。 */
+				const glassBlock = {
+					display: "flex",
+					flexDirection: "column",
+					gap: "6px",
+					padding: "10px 12px",
+					border: "1px solid var(--dsw-alias-border-l1)",
+					borderRadius: "12px",
+					backgroundColor: "var(--dsw-alias-bg-layer-2)",
+					background: glassMix("bg-layer-2", 55),
+				};
+				/* 0.6.0 C3（需求⑦）：条目级百万像素／重抽数这一整块（tts 与配置文件类条目整块不出，
+				判据就是草稿里那份 entrySettings 是不是 null——建草稿时 openEditor 已经按 kind 与 source
+				筛过一遍，切换条目会整体重建，所以这里不需要再判一次）。
+				未勾选时两个框照样在，但带 disabled、框里显示的是此刻生效的那份全局值，上面那行灰字把
+				同一份值写成一句人话；勾上才激活可编辑。video 只有百万像素这一问，重抽那格换成一句说明。
+				取值域、校验、要发给服务端的补丁全在上面那三个纯函数里，这层只摆控件与那行内联错误。
+				两个框跟 upscale 同一个理由用 type=text ＋ inputMode=decimal：type=number 的 value getter
+				在「1.»这种中间态会回报空串，受控 value 会把用户正在敲的字吞掉（F-17 的教训）。
+				min/max/step 在 type=text 下不生效，留着是取值域的机器可读副本，测试也钉着它们。 */
+				const entryControls = perEntryControlsOf(kind, editor.settingsRaw ?? null, editor.settingsEffective ?? null);
+				const entrySettingsBlock = editor.entrySettings
+					? h(
+							"div",
+							{ style: glassBlock },
+							h(
+								"label",
+								{ htmlFor: "per-entry-workflow-switch", style: { display: "flex", gap: "8px", alignItems: "center", cursor: "pointer" } },
+								h("input", {
+									id: "per-entry-workflow-switch",
+									type: "checkbox",
+									checked: entryControls.perWorkflow,
+									onChange: (event) => toggleEntrySettings(event.target.checked),
+								}),
+								h("span", { style: { ...labelStyle, fontWeight: 600 } }, "为该工作流单独设置"),
+							),
+							h("span", { style: { ...labelStyle, opacity: 0.8 } }, perEntryReadoutOf(entryControls)),
+							h(
+								"span",
+								{ style: { display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap" } },
+								entryControls.showMp
+									? h("label", { htmlFor: "per-entry-mp-input", style: labelStyle }, "百万像素 MP")
+									: h("span", { style: { ...labelStyle, opacity: 0.75 } }, "百万像素：该类型不适用这一档（服务端未给这个 kind 开百万像素口径）"),
+								entryControls.showMp
+									? h("input", {
+									id: "per-entry-mp-input",
+									type: "text",
+									inputMode: "decimal",
+									pattern: "[0-9]*[.,]?[0-9]*",
+									min: String(ENTRY_MP_MIN),
+									max: String(ENTRY_MP_MAX),
+									step: String(ENTRY_MP_STEP),
+									value: entryMpText,
+									placeholder: "1",
+									disabled: !entryControls.enabled,
+									onChange: (event) => setEntryMpText(event.target.value), // 打字期间只更新本地文本，不进草稿
+									onBlur: (event) => commitEntryNumber("mp", event.target.value),
+									onKeyDown: (event) => {
+										if (event.key === "Enter") {
+											event.preventDefault();
+											commitEntryNumber("mp", event.target.value);
+										} else if (event.key === "Escape") {
+											event.preventDefault();
+											setEntryMpText(entryMpStored === null || entryMpStored === undefined ? "" : String(entryMpStored)); // Esc＝丢掉正在打的字，回到已提交值
+											setEntryMpError("");
+											event.target.blur();
+										}
+									},
+									style: { ...inputStyle, width: "90px", opacity: entryControls.enabled ? 1 : 0.6 },
+								})
+								: null,
+								entryControls.showMp && entryMpError ? h("span", { style: { ...labelStyle, color: "var(--dsw-alias-state-error-primary)" } }, entryMpError) : null,
+								entryControls.showCount
+									? h(
+											"label",
+											{ htmlFor: "per-entry-count-input", style: labelStyle },
+											"重抽数",
+										)
+									: null,
+								entryControls.showCount
+									? h("input", {
+											id: "per-entry-count-input",
+											type: "text",
+											inputMode: "numeric",
+											pattern: "[0-9]*",
+											min: String(ENTRY_COUNT_MIN),
+											max: String(ENTRY_COUNT_MAX),
+											step: String(ENTRY_COUNT_STEP),
+											value: entryCountText,
+											placeholder: "3",
+											disabled: !entryControls.enabled,
+											onChange: (event) => setEntryCountText(event.target.value),
+											onBlur: (event) => commitEntryNumber("count", event.target.value),
+											onKeyDown: (event) => {
+												if (event.key === "Enter") {
+													event.preventDefault();
+													commitEntryNumber("count", event.target.value);
+												} else if (event.key === "Escape") {
+													event.preventDefault();
+													setEntryCountText(entryCountStored === null || entryCountStored === undefined ? "" : String(entryCountStored));
+													setEntryCountError("");
+													event.target.blur();
+												}
+											},
+											style: { ...inputStyle, width: "64px", opacity: entryControls.enabled ? 1 : 0.6 },
+										})
+									: h("span", { style: { ...labelStyle, opacity: 0.8 } }, "视频重抽固定 1 次（服务端按 kind 定，条目改不了）"),
+								entryCountError ? h("span", { style: { ...labelStyle, color: "var(--dsw-alias-state-error-primary)" } }, entryCountError) : null,
+								entryControls.enabled
+									? h("span", { style: { ...labelStyle, opacity: 0.75 } }, entryControls.showMp === false ? `这一档不适用百万像素；重抽 ${ENTRY_COUNT_MIN}–${ENTRY_COUNT_MAX} 的整数，失焦或回车才存，打字途中不写入` : `百万像素 ${ENTRY_MP_MIN}–${ENTRY_MP_MAX}（按 ${ENTRY_MP_STEP} 步进）、重抽 ${ENTRY_COUNT_MIN}–${ENTRY_COUNT_MAX} 的整数；失焦或回车才存，打字途中不写入`)
+									: h("span", { style: { ...labelStyle, opacity: 0.75 } }, "不勾选就跟随全局设置（上面那些框现在是只读的当前生效值）；勾上才改这一条工作流自己的。"),
+							),
+						)
+					: null;
+				const railCapsule = {
+					display: "flex",
+					flexDirection: "column",
+					gap: "8px",
+					padding: "8px",
+					border: "1px solid var(--dsw-alias-border-l1)",
+					borderRadius: "999px",
+					backgroundColor: "var(--dsw-alias-bg-layer-2)",
+					background: glassMix("bg-layer-2", 72),
+					boxShadow: "0 10px 24px rgba(0, 0, 0, 0.16)",
+					backdropFilter: "blur(12px) saturate(1.2)",
+					WebkitBackdropFilter: "blur(12px) saturate(1.2)",
+				};
+				const railButtonStyle = {
+					width: "34px",
+					height: "34px",
+					borderRadius: "50%",
+					border: "1px solid var(--dsw-alias-border-l1)",
+					backgroundColor: "transparent",
+					color: "var(--dsw-alias-label-primary)",
+					cursor: "pointer",
+					fontSize: "15px",
+					lineHeight: "1",
+				};
+				/* 面板自己不是滚动容器：往上找第一个真能滚的祖先，找不到就滚窗口。 */
+				const scrollToEditorTop = () => {
+					const behavior = reduceMotion() ? "auto" : "smooth";
+					let node = editorShellRef.current;
+					while (node) {
+						if (node.scrollHeight > node.clientHeight + 4) {
+							if (typeof node.scrollTo === "function") node.scrollTo({ top: 0, behavior });
+							else node.scrollTop = 0;
+							return;
+						}
+						node = node.parentElement;
+					}
+					if (typeof window.scrollTo === "function") window.scrollTo({ top: 0, behavior });
+				};
+				const saveChipTone =
+					saveState.status === "error"
+						? "var(--dsw-alias-state-error-primary)"
+						: saveState.status === "saved"
+							? "var(--dsw-alias-state-success-primary)"
+							: "var(--dsw-alias-label-secondary)";
+				/* 名字不再可编辑（需求 1）：编辑区标题只读显示名字 + kind 徽标 + 家族徽标；重命名入口整个删掉。 */
+				const editorFamily = editor.family || familyOf({ name: editor.name });
+				return h(
+					"div",
+					{
+						ref: editorShellRef,
+						// F-06（t10）：position:relative ＝悬浮栏的定位参照（它自己就是那块的包含块）；窄档再
+						// 加 flexWrap，让悬浮栏换到主列下面那一行，主列 flex:"1 1 100%" 占满整行——不挤内容宽。
+						style: { display: "flex", alignItems: "flex-start", gap: "12px", padding: "8px 0", position: "relative", flexWrap: railNarrow ? "wrap" : "nowrap" },
+					},
+					h(
+						// 需求 4：编辑区是一块独立玻璃面板，跟下面的卡片列表明显分开
+						"div",
+						{
+							style: {
+								flex: railNarrow ? "1 1 100%" : "1 1 auto",
+								minWidth: "0",
+								display: "flex",
+								flexDirection: "column",
+								gap: "10px",
+								padding: "12px",
+								border: "1px solid var(--dsw-alias-border-l1)",
+								borderRadius: "16px",
+								backgroundColor: "var(--dsw-alias-bg-layer-1)",
+								background: glassMix("bg-layer-1", 72),
+								boxShadow: "0 12px 30px rgba(0, 0, 0, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.35)",
+								backdropFilter: "blur(14px) saturate(1.25)",
+								WebkitBackdropFilter: "blur(14px) saturate(1.25)",
+							},
+						},
+						h(
+							// 需求 4：返回按钮钉在编辑区右上（sticky top 12px），右边留给悬浮栏
+							"div",
+							{
+								style: {
+									position: "sticky",
+									top: "12px",
+									zIndex: 3,
+									display: "flex",
+									flexWrap: "wrap",
+									alignItems: "center",
+									gap: "8px",
+									padding: "2px 0",
+								},
+							},
+							h("span", { style: { fontSize: "14px", fontWeight: 700, color: "var(--dsw-alias-label-primary)" }, title: editor.name }, editor.name),
+							h("span", { style: editorChipStyle }, `${kind}·${KIND_LABELS[kind] || kind}`),
+							h("span", { style: editorChipStyle, title: "家族＝卡面图用的那条判定（服务端 entry.family 优先，缺了才按名字猜）" }, `家族 ${editorFamily}`),
+							saveState.status
+								? h(
+										"span",
+										{
+											// 需求 7：即改即存的状态只在这枚 chip 上说，成功「已保存」、失败带原因，不静默
+											style: { ...editorChipStyle, color: saveChipTone, borderColor: "currentColor" },
+											"aria-live": "polite",
+										},
+										saveState.message || (saveState.status === "saving" ? "保存中…" : saveState.status === "saved" ? "已保存" : ""),
+									)
+								: null,
+							h("span", { style: { flex: "1 1 auto" } }),
+							h(
+								"button",
+								{
+									type: "button",
+									onClick: backToList,
+									title: "回到卡片列表（顺手重新拉取条目）",
+									style: { ...buttonStyle, height: "32px", padding: "0 14px", borderRadius: "999px" },
+								},
+								"← 返回列表",
+							),
+						),
+						h(
+							// 需求 3：已绑定变量置顶，× 就是解绑即存；下面的候选列表不过滤
+							"div",
+							{ style: glassBlock },
+							h("span", { style: { ...labelStyle, fontWeight: 600 } }, `已绑定变量（${boundChips.length}）`),
+							boundChips.length
+								? h(
+										"div",
+										{ style: { display: "flex", flexWrap: "wrap", gap: "6px" } },
+										...boundChips.map((chip) =>
+											h(
+												"span",
+												{ key: chip.key, style: { ...editorChipStyle, display: "inline-flex", alignItems: "center", gap: "6px", padding: "2px 4px 2px 10px" } },
+												h("b", { style: { color: "var(--dsw-alias-brand-primary)", fontWeight: 600 } }, `{{${chip.ph}}}`),
+												h("span", { style: { color: "var(--dsw-alias-label-secondary)", fontSize: "11px" } }, `#${chip.node} . ${chip.input}`),
+												h(
+													"button",
+													{
+														type: "button",
+														title: "解绑并保存",
+														onClick: () => unbindVariable(chip.key),
+														style: { border: "none", backgroundColor: "transparent", color: "var(--dsw-alias-label-secondary)", cursor: "pointer", fontSize: "13px", lineHeight: "1", padding: "0 4px" },
+													},
+													"×",
+												),
+											),
+										),
+									)
+								: h("span", { style: { ...labelStyle, opacity: 0.8 } }, "还没绑定：在下面「参数绑定」里挑一个 {{占位符}}，挑完自动存。"),
+						),
+						hasUpscale
+							? h(
+									// 需求 5：二采放大倍率紧跟已绑定区，改值写 defaults 即存
+									"div",
+									{ style: glassBlock },
+									h("span", { style: { ...labelStyle, fontWeight: 600 } }, "二采放大倍率 upscale"),
+									h(
+										"span",
+										{ style: { display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap" } },
+										/* F-17 的 DOM 层补漏（t16）：type=number 的 value getter 在「2.」这种非法中间态
+										会回报空串 ⇒ setUpscaleText("") ⇒ 受控 value 一渲染就把用户刚敲的「2.」吞进框外，
+										接着敲 5 得到 "5" → 提交夹成 4。判定函数写得再对也救不了：字在进判定之前就被 DOM 吃了。
+										所以框本身换成文本框（inputMode=decimal 出小数键盘，pattern 只是提示），中间态是合法文本、
+										本地文本不被清空；区间与步进仍旧交给 resolveUpscaleText + clampUpscaleValue 判定。
+										min/max/step 在 type=text 下不生效，留着是服务端下发取值域的机器可读副本（断言也钉着它们）。 */
+										h("input", {
+											type: "text",
+											inputMode: "decimal",
+											pattern: "[0-9]*[.,]?[0-9]*",
+											// 这个框旁边只有个 span 文案、没有 <label for>，换 type 后读屏更容易报不出这是哪个字段，
+											// 所以把可见文案直接当无障碍名（t16 契约也要求保留这一层）。
+											"aria-label": "二采放大倍率 upscale",
+											min: String(upscaleMin),
+											max: String(upscaleMax),
+											step: String(upscaleStep),
+											value: upscaleText,
+											placeholder: "1.5",
+											onChange: (event) => setUpscaleText(event.target.value), // F-17：打字期间只更新本地文本
+											onBlur: (event) => commitUpscale(event.target.value, upscaleBadInput(event.target)), // t16：type=text 下 badInput 不会触发，这条留着是防御（哪天换回 number 仍在）
+											onKeyDown: (event) => {
+												if (event.key === "Enter") {
+													event.preventDefault();
+													commitUpscale(event.target.value, upscaleBadInput(event.target));
+												} else if (event.key === "Escape") {
+													event.preventDefault();
+													setUpscaleText(upscaleTextOf(upscaleStored)); // Esc＝丢掉正在打的字，回到已存值
+													event.target.blur();
+												}
+											},
+											style: { ...inputStyle, width: "90px" },
+										}),
+										...upscalePresets.map((preset) => h("button", { key: preset, type: "button", title: `定值 ${preset}：原样存，不被倍率框步进吸附`, onClick: () => patchDefault("upscale", preset, { noSnap: true }), style: { ...buttonStyle, padding: "2px 8px" } }, String(preset))),
+										h("button", {
+											key: "upscale-clear",
+											type: "button",
+											title: "清掉倍率＝回到工作流图内原值（删掉 defaults.upscale）",
+											disabled: upscaleStored === undefined,
+											onClick: () => {
+												setUpscaleText("");
+												patchDefault("upscale", undefined);
+											},
+											style: { ...buttonStyle, padding: "2px 8px", opacity: upscaleStored === undefined ? 0.5 : 1 },
+										}, "清除"),
+										h("span", { style: { ...labelStyle, opacity: 0.75 } }, `${upscaleMin}–${upscaleMax}，倍率框按 ${upscaleStep} 步进、失焦或回车才存（打字途中不写入）；旁边按钮是定值，点它按原值存；「清除」＝回到图内原值`),
+									),
+								)
+							: null,
+						bypassNoticeLines.length
+							? h(
+									"div",
+									/* 0.6.2 C6：服务端派生的两份小字提示（改写链已旁路 / 图里有未安装节点）。
+									两条都没有时整块不渲染，旧条目（0.6.1 那份数据）的 DOM 与改之前一致。 */
+									{ key: "bypass-notice", style: { display: "flex", flexDirection: "column", gap: "2px", marginTop: "8px" } },
+									...bypassNoticeLines.map((line) => h("span", { style: { ...labelStyle, fontSize: "12px", opacity: 0.85 } }, line)),
+								)
+							: null,
+						entrySettingsBlock,
+						candidateCount
+							? h(
+									"div",
+									{ style: { display: "flex", flexDirection: "column" } },
+									h("span", { style: { ...labelStyle, fontWeight: 600 } }, `参数绑定（${candidateCount} 个候选 · 按 ${nodeGroups.length} 个节点分组；改一处就自动存，已绑定的也照样列在这里）`),
+									h(
+										"div",
+										/* 0.6.1 C5（需求⑤再改版）：节点卡不再各占一整行，这里排成 auto-fill 网格——
+										单卡最小 180px（契约要求 ≤200px），面板约 480px 宽时就起两列，宽度富余自动加列。 */
+										{ style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(180px, 1fr))", gap: "8px", alignItems: "start", marginTop: "8px" } },
+										...nodeGroups.map(renderNodeCard),
+									),
+								)
+							: h("span", { style: labelStyle }, "这张图里没有可绑定的输入（要么已经是 {{占位符}}，要么输入被连线了）。"),
+					),
+					h(
+						// 需求 4：右侧 sticky 玻璃胶囊；实测容器 < 640px 时改成右下角浮动，不压内容
+						// F-06（t10）：窄档那枚不再用 position:fixed —— fixed 锚的是浏览器视口，宿主把面板折成
+						// 窄栏时它会浮到下面输入框那一带，而且编辑区卸载了它可能还挂着。现在两档都 sticky，
+						// 参照系是 editorShell（下面那条 position:"relative"）：窄档换到主列下方、贴面板右下，
+						// 永远不出面板，也随编辑区一起卸载。
+						"div",
+						{
+							style: railNarrow
+								? { ...railCapsule, position: "sticky", bottom: "12px", alignSelf: "flex-end", marginLeft: "auto", zIndex: 3 }
+								: { ...railCapsule, position: "sticky", top: "40vh", alignSelf: "flex-start", zIndex: 3 },
+						},
+						h("button", { type: "button", "aria-label": "回到顶部", title: "回到顶部", onClick: scrollToEditorTop, style: railButtonStyle }, "↑"),
+						h("button", { type: "button", "aria-label": "返回列表", title: "返回列表", onClick: backToList, style: railButtonStyle }, "▦"),
+					),
+				);
+			};
+			/* 悬浮栏要按编辑区自己的宽度决定贴边还是浮动：面板宿主可能被折叠成窄栏，
+			所以量 editorShell 的 clientWidth，不量 window.innerWidth。 */
+			useEffect(() => {
+				const node = editorShellRef.current;
+				if (editor === null || !node || typeof ResizeObserver !== "function") return undefined;
+				const measure = () => setRailNarrow(node.clientWidth < RAIL_NARROW_PX);
+				measure();
+				const observer = new ResizeObserver(measure);
+				observer.observe(node);
+				return () => observer.disconnect();
+			}, [editor]);
+			if (editor) return renderEditor();
+			/* ---- 卡片本体 / 抽屉 / 首格虚线卡（需求 1/2/3/5/6/7/8） ----
+			卡面上的小件（chip 边框底色、名字墨色）是压在固定卡面图上的：cards/*.webp 是不随主题
+			变的白色玻璃，所以这些颜色跟图走、不用主题 token——token 在暗色模式会变浅，浅字压浅图
+			等于隐形。网格外的一切（上面的行、抽屉、帮助文案）照旧只用 token；错误文案也照旧用
+			var(--dsw-alias-state-error-primary)。 */
+			const CARD_INK = "#22262e";
+			const CARD_INK_SOFT = "rgba(34,38,46,0.7)";
+			const CARD_HALO = "0 1px 0 rgba(255,255,255,0.6)";
+			const cardChip = (color) => ({
+				fontSize: "10px",
+				lineHeight: "16px",
+				padding: "0 6px",
+				borderRadius: "8px",
+				border: "1px solid rgba(34,38,46,0.16)",
+				background: "rgba(255,255,255,0.6)",
+				color: color || CARD_INK_SOFT,
+				whiteSpace: "nowrap",
+				flex: "0 0 auto",
+			});
+			const linkStyle = { border: "none", background: "transparent", padding: "0", cursor: "pointer", color: "var(--dsw-alias-brand-primary)", fontSize: "12px" };
+			const badgeTitle = (text) =>
+				text === "二采"
+					? "两段式工作流：默认只跑一采，二采按需推进"
+					: text === "latent保存"
+						? "一采会保存潜空间，二采从潜空间起跑"
+						: text;
+			const lift = (name) => hoverName === name && !(drag && drag.name === name);
+			/* F-05（t10）：卡片是键盘可达的（同文件资产卡那套：role=button + tabIndex + Enter/Space），
+			抽屉打开/收起集中在这里，关闭时焦点回到来源卡片——否则焦点会掉回 body，键盘用户按 Tab 得
+			从页头重新走一遍。F-31（t23）把这段说明改成现状：t18 按需求 2「不许有排序按钮」删掉了抽屉里
+			那两枚文字按钮，所以改顺序只剩卡面拖拽这一条路（commitOrder 仍是唯一落库入口）；键盘改顺序
+			这轮没有提供，别照这段旧注释去抽屉里找按钮。 */
+			const focusCard = (name) => {
+				const node = cardRefs.current.get(name);
+				if (node && typeof node.focus === "function") node.focus();
+			};
+			const toggleDrawer = (entry) => {
+				const openedNow = openName === entry.name;
+				setOpenName(openedNow ? null : entry.name);
+				setTagEdit(null);
+				setSkillEdit(null);
+				if (openedNow) focusCard(entry.name); // 收起＝焦点回卡片（展开时靠抽屉里那枚 autoFocus）
+			};
+			const closeDrawer = (entry) => {
+				setOpenName(null);
+				setTagEdit(null);
+				setSkillEdit(null);
+				if (entry) focusCard(entry.name);
+			};
+			const renderCard = (entry, index) => {
+				const family = familyOf(entry);
+				const opened = openName === entry.name;
+				const dragging = !!drag && drag.name === entry.name;
+				const insertBefore = !!drag && drag.over === entry.name && drag.side === "before" && !dragging;
+				const insertAfter = !!drag && drag.over === entry.name && drag.side === "after" && !dragging;
+				/* 0.4.x t6：静息态不再画任何 ring —— 卡面图自带一圈玻璃边缘，容器再补 1px 内描边
+				就是内外两道边（border-box + 图片 inset:0 ⇒ 那道线正好压在圆角内侧），静息阴影同理：
+				0 1px 3px 那层在深色背景上只糊出一圈灰。于是静息态什么都不加，只有展开／新卡高亮才画
+				2px 品牌环（inset）。拖放落点那 ±2px 品牌条是拖拽期间的临时状态，不是静息描边，保留。
+				0.5.0 t3（需求③真机反馈「鼠标悬停到工作流卡片上多出一圈外框」）：t6 当时漏掉的最后一处
+				就在 hover 这一支 —— lift 时那枚 6px/18px 的大落影在深色托盘底上渲染成一圈外扩的灰边，
+				看过去就是"悬停多加了一圈框"（外轮廓本该只有卡面图那一圈；那串旧 token 由
+				tests/verify-card-hover-ring.mjs 钉着，绝不许再回到 shadows 里）。
+				现在悬停什么都不画：反馈换成正下方位移（translateY -2px）＋卡面与底色提亮，
+				静息与悬停的外轮廓完全一致。回归钉：本文件 §t6 那组（tests/panel_zh_order_fixture_test.cjs）
+				＋ tests/verify-card-hover-ring.mjs。 */
+				const shadows = [];
+				if (opened || highlight === entry.name) shadows.push("inset 0 0 0 2px var(--dsw-alias-brand-primary)");
+				if (insertBefore) shadows.push("inset 2px 0 0 0 var(--dsw-alias-brand-primary)");
+				if (insertAfter) shadows.push("inset -2px 0 0 0 var(--dsw-alias-brand-primary)");
+				const nudged = insertBefore ? 3 : insertAfter ? -3 : 0;
+				const tags = entry.tags || [];
+				const badges = Array.isArray(entry.badges) && entry.badges.length ? entry.badges : [entry.twoPass ? "二采" : null, entry.latentReserve ? "latent保存" : null].filter(Boolean);
+				const chips = [];
+				if (entry.fileMissing) chips.push(h("span", { key: "missing", style: { ...cardChip("var(--dsw-alias-state-error-primary)"), textShadow: CARD_HALO } }, "文件缺失"));
+				if (entry.source !== "store") chips.push(h("span", { key: "config", style: cardChip() }, "配置文件"));
+				if (entry.skill) chips.push(h("span", { key: "skill", style: cardChip(), title: entry.skill }, "技能"));
+				for (const tag of tags.slice(0, 3)) chips.push(h("span", { key: `t:${tag}`, style: cardChip(), title: `#${tag}` }, `#${tag}`));
+				if (tags.length > 3) chips.push(h("span", { key: "more", style: cardChip(), title: tags.slice(3).map((tag) => `#${tag}`).join(" ") }, `+${tags.length - 3}`));
+				/* 0.6.1 C4（需求④再改版）：卡片外面包一层 position:relative 的 wrapper，它就是网格里的那一格。
+				抽屉挂在【这层里面】（absolute 锚在 top:100%，见 renderDrawer），所以抽屉不再进网格：打开任意卡片，
+				gridChildren 永远只有 addCard ＋ 每张卡各一个，序列与数量一模一样 ⇒ 别的卡片不会被推动、
+				更不会从最左列跳到最右列（这正是 0.6.0 那版占格子留下的毛病）。上浮量也放这层：卡片让出来的那条
+				DRAWER_ROW_H 正好被抽屉盖住。顶部被网格容器裁掉一点是用户明确允许的；卡片自己仍是 overflow:hidden，
+				而抽屉是它的兄弟节点、不在卡片这层里，所以不会被这张卡裁掉。 */
+				return h(
+					"div",
+					{
+						key: `${entry.source}:${entry.name}`,
+						style: {
+							position: "relative",
+							minWidth: 0,
+							zIndex: opened ? 6 : 1,
+							// 悬停抬起那条（tests/verify-card-hover-ring.mjs 钉着的原文）保持在前；
+							// 打开抽屉时再多浮 DRAWER_ROW_H，于是抽屉正好落进卡片让出来的位置。
+							transform: `translateY(${lift(entry.name) ? -2 : 0}px) translateY(${opened ? -DRAWER_ROW_H : 0}px) translateX(${nudged}px)`,
+							transition: "transform 120ms ease",
+						},
+					},
+					h(
+						"div",
+						{
+							draggable: "true",
+						title: `${entry.name} · ${entry.kind}${opened ? "（已展开）" : "（点击展开操作）"}`,
+						// F-05（t10）：键盘可达 ＋ 展开态可读（读屏软件报得出「已展开／已折叠」）；ref 登记进
+						// cardRefs，收起抽屉时把焦点送回这张卡。重排只有拖拽一条路（需求 2 不许任何排序按钮）。
+						role: "button",
+						tabIndex: 0,
+						"aria-expanded": opened ? "true" : "false",
+						"aria-label": `${entry.name}：${KIND_LABELS[entry.kind] || entry.kind}${opened ? "，已展开操作" : "，展开操作"}`,
+						ref: (node) => {
+							if (node) cardRefs.current.set(entry.name, node);
+							else cardRefs.current.delete(entry.name);
+						},
+						onKeyDown: (event) => {
+							// Enter／Space 展开或收起：卡片是 div，这两个键得自己接
+							if (event.key === "Enter" || event.key === " " || event.key === "Spacebar") {
+								event.preventDefault();
+								toggleDrawer(entry);
+							}
+						},
+						onDragStart: (event) => onCardDragStart(event, entry),
+						onDragOver: (event) => onCardDragOver(event, entry),
+						onDragLeave: () => onCardDragLeave(entry),
+						onDrop: (event) => onCardDrop(event, entry),
+						onDragEnd: onCardDragEnd,
+						onMouseEnter: () => setHoverName(entry.name),
+						onMouseLeave: () => setHoverName((current) => (current === entry.name ? "" : current)),
+						onClick: (event) => {
+							event.stopPropagation(); // 别撞上根节点的「点空白收起」
+							setOpenName(opened ? null : entry.name);
+							setTagEdit(null);
+							setSkillEdit(null);
+						},
+						style: {
+							position: "relative",
+							aspectRatio: "2 / 1",
+							borderRadius: "16px",
+							overflow: "hidden",
+							boxSizing: "border-box",
+							minWidth: 0,
+							// t18：卡面图自带一圈边缘，容器再画 border 就是内外两道 ⇒ 描边一律走内侧 box-shadow
+							// t3：悬停的反馈改成提亮（底色一层，卡面图那层见下面 img 的 filter），一圈都不加
+							background: lift(entry.name) ? "var(--dsw-alias-bg-layer-2)" : "var(--dsw-alias-bg-layer-1)",
+							cursor: "pointer",
+							opacity: dragging ? 0.45 : 1,
+							// 0.6.1 C4：抬起／让位的位移搬到外层 wrapper（抽屉要跟卡片一起浮），卡片这层只留
+							// 内侧描边环在变；t18 钉着的那条 transition 原文不动（tests/verify-card-hover-ring.mjs
+							// 与 panel_zh_order 都按字面认它），transform 那一档留在里面只是无副作用的声明。
+							transition: "transform 120ms ease, box-shadow 120ms ease",
+							boxShadow: shadows.join(", "),
+						},
+					},
+					// 卡面图：铺满、裁切由 overflow:hidden 兜住；路由没到位（404）就把图藏掉，别露碎图标
+					h("img", {
+						src: cardArtSrc(family),
+						alt: "",
+						"aria-hidden": "true",
+						draggable: "false",
+						onError: (event) => {
+							if (event.currentTarget) event.currentTarget.style.display = "none";
+						},
+						style: { position: "absolute", inset: 0, borderRadius: "inherit", width: "100%", height: "100%", objectFit: "cover", display: "block", pointerEvents: "none", filter: lift(entry.name) ? "brightness(1.06)" : "none", transition: "filter 120ms ease" },
+					}),
+					h(
+						"div",
+						{ style: { position: "relative", display: "flex", flexDirection: "column", justifyContent: "space-between", height: "100%", boxSizing: "border-box", minWidth: 0, padding: "12px 38% 12px 12px" } },
+						h(
+							"div",
+							{ style: { display: "flex", alignItems: "center", gap: "4px", minWidth: 0, overflow: "hidden" } },
+							h("span", { key: "name", style: { color: CARD_INK, fontWeight: 600, fontSize: "13px", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", textShadow: CARD_HALO }, title: entry.name }, entry.name),
+							...badges.map((text) => h("span", { key: `b:${text}`, style: cardChip(CARD_INK), title: badgeTitle(text) }, text)),
+							h("span", { key: "kind", style: cardChip() }, KIND_LABELS[entry.kind] || entry.kind),
+						),
+						h(
+							"div",
+							{ style: { display: "flex", alignItems: "center", gap: "4px", minWidth: 0, overflow: "hidden", whiteSpace: "nowrap" } },
+							...chips,
+						),
+					),
+					),
+					/* 0.6.1 C4：抽屉＝卡片在 wrapper 里的兄弟节点（absolute 锚在 top:100%），不进网格序列；
+					卡片那层的 overflow:hidden 也裁不到它 —— 它不在卡片那层里。 */
+					opened ? renderDrawer(entry) : null,
+				);
+			};
+			/* 需求 1：首格不是按钮而是一张同样 2:1 的虚线卡，点它＝直接弹文件选择，没有任何输入框。 */
+			const addCard = h(
+				"button",
+				{
+					type: "button",
+					title: "选一个 ComfyUI「Save (API Format)」导出的 .json，名字自动取文件名",
+					onMouseEnter: () => setHoverName("__add__"),
+					onMouseLeave: () => setHoverName((current) => (current === "__add__" ? "" : current)),
+					onClick: (event) => {
+						event.stopPropagation();
+						clickUpload();
+					},
+					style: {
+						aspectRatio: "2 / 1",
+						borderRadius: "16px",
+						border: "2px dashed var(--dsw-alias-border-l1)",
+						color: "var(--dsw-alias-label-secondary)",
+						cursor: "pointer",
+						display: "flex",
+						flexDirection: "column",
+						alignItems: "center",
+						justifyContent: "center",
+						gap: "4px",
+						fontSize: "12px",
+						// t10（OBS-A）：这枚虚线瓦片跟 renderCard 那些卡是同一个视觉家族、同一套 hover 语言 ——
+						// 0.5.0 t3 删掉卡面那枚 lift 落影时漏了这里，悬停还是多出一圈外扩落影
+						// （旧 client/index.js:2057：boxShadow: lift("__add__") ? "0 6px 18px rgba(0,0,0,0.28)" : "none"）。
+						// 现在悬停的反馈只有位移 + 底色提亮，外轮廓跟静息完全一致（虚线边框不变、不加 outline）。
+						transition: "transform 120ms ease, background-color 120ms ease",
+						transform: lift("__add__") ? "translateY(-2px)" : "none",
+						backgroundColor: lift("__add__") ? "var(--dsw-alias-bg-layer-2)" : "transparent",
+					},
+				},
+				h("span", { style: { fontSize: "22px", lineHeight: "22px" } }, "＋"),
+				h("span", {}, uploading ? "上传中…" : "添加工作流"),
+			);
+			/* 抽屉只装这几样：编辑 / 标签 / 删除 ＋ 保留的中文透传勾选；标签和技能是内联展开的，
+			不开弹窗。0.6.1 C4（需求④再改版）：抽屉不再「对齐到某一列」—— 0.6.0 那两条算格子
+			的纯函数已删，抽屉由被点卡片的 wrapper 定位（宽度天然等于卡片宽）。拖拽换序、按 kind
+			过滤后 visible 怎么变都不影响它，因为它不再算格子。 */
+			const renderDrawer = (entry) => {
+				const draft = tagDraft(entry);
+				const skill = skillEdit && skillEdit.name === entry.name ? skillEdit : null;
+				const reduced = reduceMotion();
+				const shown = reduced || drawerIn;
+				const tagsOpen = tagEdit && tagEdit.name === entry.name;
+				return h(
+					"div",
+					{
+						key: `drawer:${entry.name}`,
+						// F-05（t10）：抽屉是一段可命名区域，Escape 关掉并把焦点送回来源卡片。
+						role: "group",
+						"aria-label": `${entry.name} 的操作`,
+						"aria-expanded": "true",
+						onKeyDown: (event) => {
+							if (event.key === "Escape" || event.key === "Esc") {
+								event.stopPropagation();
+								closeDrawer(entry);
+							}
+						},
+						onClick: (event) => event.stopPropagation(),
+						style: {
+							/* 0.6.1 C4（需求④再改版）：抽屉不再进网格。卡片包了一层 position:relative 的
+							wrapper，抽屉就锚在那层正下方：top:100% ＋ left:0/right:0 ⇒ 宽度天然等于卡片宽、
+							左边缘天然与卡片对齐，既不需要列号（0.6.0 那两条算列号的纯函数已删），也不再有任何
+							通栏声明。这一层不加水平 padding／margin，所以不会把宽度改窄；卡片打开时整体上浮
+							DRAWER_ROW_H，抽屉正好盖进卡片让出来的那条位置 ⇒ 其它卡片一格都不被推动。 */
+							position: "absolute",
+							top: "100%",
+							left: 0,
+							right: 0,
+							zIndex: 4,
+							boxSizing: "border-box",
+							minWidth: 0,
+							opacity: shown ? 1 : 0,
+							transform: reduced || shown ? "none" : "translateY(-6px)",
+							transition: reduced ? "none" : "opacity 140ms ease, transform 140ms ease",
+						},
+					},
+					/* 0.6.1 C4（需求④再改版）：整条操作区压成【一行图标】。API 名字与绑定／占位符计数那两行
+					都不再渲染（名字卡面上就有；占位符清单留在编辑页与调用散文里），行内 nowrap 不换行、
+					高度固定 DRAWER_ROW_H ＝ 卡片上浮量，这正是「其它卡片一格都不被推动」的前提。
+					图标不写文字：动作名走 aria-label（读屏）＋ title（鼠标），删除仍用错误色。 */
+					h(
+						"div",
+						{
+							style: {
+								display: "flex",
+								alignItems: "center",
+								gap: "6px",
+								flexWrap: "nowrap",
+								height: DRAWER_ROW_H,
+								boxSizing: "border-box",
+								padding: "0 8px",
+								borderRadius: "10px",
+								border: "1px solid var(--dsw-alias-border-l1)",
+								background: "var(--dsw-alias-bg-layer-1)",
+								boxShadow: "0 8px 20px rgba(0, 0, 0, 0.35)",
+								minWidth: 0,
+								overflow: "hidden",
+							},
+						},
+						// t18 遗留约束：这里绝不允许出现「前移／后移」这类排序按钮 —— 需求 2 规定重排只有拖拽一条路。
+						h("button", { type: "button", "aria-label": `编辑 ${entry.name}`, title: "编辑（打开参数绑定与默认值）", onClick: () => void editEntry(entry), style: drawerIconButtonStyle, ref: (node) => { drawerActionRef.current = node; } }, drawerIcon(DRAWER_ICON_PATHS.pencil)),
+						entry.source === "store" ? h("button", { type: "button", "aria-label": `标签 ${entry.name}`, title: "标签：回车加一枚、× 删一枚，改一次存一次", onClick: () => (tagsOpen ? closeTags() : openTags(entry)), style: drawerIconButtonStyle }, drawerIcon(DRAWER_ICON_PATHS.tags)) : null,
+						entry.source === "store" ? h("button", { type: "button", "aria-label": `删除 ${entry.name}`, title: "删除该工作流条目", onClick: () => void removeEntry(entry), style: { ...drawerIconButtonStyle, color: "var(--dsw-alias-state-error-primary)" } }, drawerIcon(DRAWER_ICON_PATHS.trash)) : null,
+						/* 中文透传收成一枚紧凑 chip（勾选框＋两字），整句解释留在 title —— 语义一条没改，
+						只是不再占一整截宽度（原来「中文透传」四个字＋间距在 240px 列里会挤换行）。 */
+						h(
+							"label",
+							{
+								style: drawerZhChipStyle,
+								title: `中文透传：「${entry.name}」勾选后用户明示的中文提示词将原样传入该条目（逐条目设置；不勾选＝不要求，模型可自行翻译）`,
+							},
+							h("input", { type: "checkbox", checked: (zhMap || {})[entry.name] === true, onChange: (event) => saveZh && saveZh(entry.name, event.target.checked) }),
+							"中文",
+						),
+						h("span", { style: { flex: "1 1 auto", minWidth: 0 } }),
+						// 提示词技能也从文字链收成图标 chip：点开还是原来那块内联面板（只是它现在浮着展开）
+						entry.source === "store" ? h("button", { type: "button", "aria-label": skill ? `收起 ${entry.name} 的提示词技能` : `${entry.name} 的提示词技能`, title: skill ? "收起提示词技能" : "查看／启用／删除该工作流的提示词技能", onClick: () => void openSkillArea(entry), style: drawerIconButtonStyle, ref: (node) => { skillAnchorRef.current = node; } }, drawerIcon(DRAWER_ICON_PATHS.skill)) : null,
+					),
+						tagsOpen
+							? h(
+									"div",
+									/* 0.6.1 C4：标签编辑行＝浮层（absolute 在那条行正下方），它展开时不再把
+									卡片下方撑高，也就永远不会推动别的卡片；自己带底色＋边框＋投影，读起来是
+									「盖在上面的一层」而不是行内展开。宽度仍＝卡片宽（left/right 0 同一条锚）。 */
+									{ style: { position: "absolute", top: DRAWER_ROW_H, left: 0, right: 0, zIndex: 5, display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap", padding: "8px", borderRadius: "10px", border: "1px solid var(--dsw-alias-border-l1)", background: "var(--dsw-alias-bg-layer-1)", boxShadow: "0 10px 24px rgba(0, 0, 0, 0.38)", minWidth: 0, boxSizing: "border-box" } },
+									...draft.tags.map((tag) =>
+										h(
+											"span",
+											{ key: `chip:${tag}`, style: { ...buttonStyle, display: "inline-flex", alignItems: "center", gap: "4px" } },
+											`#${tag}`,
+											h("button", { type: "button", title: `删除标签 ${tag}`, onClick: () => void removeTag(entry, tag), style: { ...linkStyle, color: "var(--dsw-alias-state-error-primary)" } }, "×"),
+										),
+									),
+									draft.tags.length === 0 ? h("span", { style: labelStyle }, "（还没有标签）") : null,
+									h("input", {
+										type: "text",
+										value: draft.value,
+										placeholder: "新标签，回车添加（逗号也可分隔）",
+										onChange: (event) => setTagEdit({ ...draft, value: event.target.value }),
+										onKeyDown: (event) => {
+											if (event.key !== "Enter") return;
+											event.preventDefault();
+											addTag(entry, undefined);
+										},
+										style: { ...inputStyle, width: "200px" },
+									}),
+									draft.busy ? h("span", { style: labelStyle }, "保存中…") : null,
+								)
+							: null,
+						/* 0.6.5 T15（用户 0.6.5 需求②）：这里原来的 absolute 技能面板（textarea 140px ＋「保存技能」／「删除技能」按钮 ＋ 说明句）
+						整块从抽屉里搬走：它在网格内部，被那层 overflow:hidden 裁掉下半截（用户截图里保存按钮点不到，textarea 也只剩半截）。
+						新形态是一条 38px 高的 fixed 单行浮层，渲染在网格【之外】（hidden .json upload input 之后），落位算术走模块级
+						skillPanelRectOf／skillPanelStyleOf。抽屉的动作行本身一字未动：无技能条目在这里本来就渲染 null，
+						少掉这个 child 后卡片 DOM 与 0.6.4 逐字节一致。 */
+				);
+			};
+			const pickedIndex = openName === null ? -1 : visible.findIndex((entry) => entry.name === openName);
+			const drawerEntry = pickedIndex >= 0 ? visible[pickedIndex] : null;
+			/* 0.6.1 C4（需求④再改版，用户 0.6.1 反馈②）：抽屉【不再进网格】—— 它由被点卡片自己的 wrapper 承载
+			（见 renderCard 末尾的 opened ? renderDrawer(entry) : null）。所以这里的序列永远是 addCard ＋ 每张可见卡
+			各一个：打开／关闭任意卡片，卡片的数量与顺序都不变，也就再不会出现「第二行整排被推开、某张卡从最左列
+			跳到最右列」。抽屉落位全靠 CSS（absolute ＋ top:100% ＋ left/right:0），不写死任何像素；
+			窗口宽窄导致的换列由 CSS 的 auto-fill 自己算，JS 不参与，拖拽换序也照常。 */
+			const gridChildren = [addCard];
+			visible.forEach((entry, index) => {
+				gridChildren.push(renderCard(entry, index));
+			});
+			/* 0.6.5 T15（契约①②③，用户 0.6.5 需求②）：提示词技能面板＝【一条 fixed 单行】，挂在网格之外
+			（挂载点在下面那颗 hidden .json upload input 之后）。为什么必须在网格外：卡片 wrapper 带 transform，
+			 transform 会接管 fixed 后代、把它退回「相对卡片」，于是照样被网格那层 overflow:hidden 裁掉 ——
+			旧面板被切掉半截正是这个原因（用户截图）。挂在网格外＋视口坐标（skillPanelRectOf 由触发按钮的
+			getBoundingClientRect 换算）才真正脱离裁切链。一行只有两种形态：
+			有技能＝文件名 ＋ ×（×＝POST /comfyui/workflows/skill/delete）；
+			没技能＝灰字「未启用技能」＋「选择技能文件」（选中即读文本 POST，没有中间编辑态、没有二次确认）。 */
+			const renderSkillPanel = () => {
+				if (!skillEdit) return null;
+				const target = visible.find((item) => item && String(item.name) === String(skillEdit.name));
+				if (!target) return null;
+				const fileName = skillBaseNameOf(target.skill);
+				return h(
+					"div",
+					{
+						key: `skill-panel-${String(target.name)}`,
+						ref: skillPanelRef,
+						"aria-label": `${target.name} 的提示词技能`,
+						style: skillPanelStyleOf(skillEdit.rect),
+						onClick: (event) => event.stopPropagation(),
+					},
+					h("span", { title: fileName || "未启用技能", style: { ...labelStyle, flex: "1 1 auto", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, skillEdit.busy ? "处理中…" : fileName || "未启用技能"),
+					fileName
+						? h("button", { type: "button", disabled: skillEdit.busy, "aria-label": `删除 ${target.name} 的提示词技能`, title: `删除技能文件 ${fileName}`, onClick: () => void deleteSkillFile(target), style: { ...drawerIconButtonStyle, width: "24px", height: "24px", color: "var(--dsw-alias-state-error-primary)", fontSize: "15px", lineHeight: "1" } }, "×")
+						: h("button", { type: "button", disabled: skillEdit.busy, "aria-label": `为 ${target.name} 选择提示词技能文件`, title: "选一个 .md／.txt 作为该工作流的提示词技能（选中即保存，不需要手抄内容）", onClick: () => { if (skillFileInput.current && typeof skillFileInput.current.click === "function") skillFileInput.current.click(); }, style: { ...buttonStyle, flex: "0 0 auto", fontSize: "12px", padding: "2px 8px" } }, skillEdit.busy ? "处理中…" : "选择技能文件"),
+					// 隐藏的 .md／.txt 选择器只挂在无技能那一支：选完读文本直接 POST，全程没有可编辑文本框
+					fileName ? null : h("input", { ref: skillFileInput, type: "file", accept: ".md,.txt,text/markdown,text/plain", style: { display: "none" }, onChange: (event) => { const picked = event.target.files && event.target.files[0]; event.target.value = ""; if (!picked) return; void readTextAs(picked).then((text) => saveSkillFile(target, text, picked.name)); } }),
+				);
+			};
+			return h(
+				"div",
+				{
+					style: { display: "flex", flexDirection: "column", gap: "10px", padding: "8px 0" },
+					// 点空白（卡片和抽屉以外）＝收起抽屉；再点同一张卡也收起
+					onClick: () => {
+						if (openName !== null) setOpenName(null);
+					},
+				},
+				h(
+					"div",
+					{ style: { display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" } },
+					h("button", { type: "button", onClick: reload, style: buttonStyle }, "刷新"),
+					uploading ? h("span", { style: labelStyle }, "上传中…") : null,
+				),
+				h("span", { style: labelStyle }, "列表顺序＝模型自动选型的优先级：模型不点名 workflow 时按此顺序取第一个可用条目，第 1 位就是默认条目（拖动卡片调整，落点指示在目标卡的左半边或右半边）。"),
+				zhStatus === "saving" || zhStatus === "saved" || zhStatus === "error"
+					? h(
+							"span",
+							{ style: { ...labelStyle, color: zhStatus === "error" ? "var(--dsw-alias-state-error-primary)" : labelStyle.color } },
+							zhStatus === "saving" ? "中文透传保存中…" : zhStatus === "saved" ? "中文透传已保存 ✓" : "中文透传保存失败，稍后重试",
+						)
+					: null,
+				status
+					? h("span", { style: { ...labelStyle, color: statusKind === "error" ? "var(--dsw-alias-state-error-primary)" : labelStyle.color } }, status)
+					: null,
+				h(
+					"div",
+					// 0.6.1 C4（需求④再改版）：抽屉不再进网格 ⇒ 同排卡片不会被抽屉撑高（alignItems:"start" 留着，
+					// 作用只是让同一行的卡片顶端对齐，卡片仍是 2:1）。overflow:hidden 是新浮层模型的边界：
+					// 卡片打开时整卡上浮 DRAWER_ROW_H，最上一行的顶部会被这层裁掉一点 —— 用户明确允许
+					// 「上浮后顶部可以被裁切」，换来的是网格内部永不被推动。抽屉本身落在卡片让出的那条位置里，
+					// 不会被这层裁掉。（0.6.2 L1：这层以前还要 JS 现量一次用来算格子，浮层模型下不需要了。）
+					{ style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))", gap: "12px", alignItems: "start", overflow: "hidden" } },
+					...gridChildren,
+				),
+				// 无输入框上传：这颗 file input 永远藏着，点虚线卡才弹它；选完先清 value，同一个文件也能再选
+				h("input", {
+					ref: uploadInput,
+					type: "file",
+					accept: ".json,application/json",
+					style: { display: "none" },
+					onChange: (event) => {
+						const file = event.target.files && event.target.files[0];
+						event.target.value = "";
+						void onUploadFile(file);
+					},
+				}),
+				// 0.6.5 T15（契约③）：技能浮层挂在网格与那颗隐藏上传 input 之后 —— 网格外＋fixed 才不被 overflow 裁切。
+				renderSkillPanel(),
+				scoped.length === 0 ? h("span", { style: labelStyle }, "（此 kind 暂无条目；点第一格「＋ 添加工作流」，选一个 ComfyUI「Save (API Format)」导出的 .json 就成。cordis.patch.yml 的 workflows 列表已废弃，启动时旧条目会自动迁移进存储）") : null,
+			);
+		}
+
+		/* Settings panel embedded in the plugin card (same slot pattern as
+		dsh-cost-meter's "plugins.bundle.config" key registration). Talks to
+		GET/POST /comfyui/settings (host settings store) and /comfyui/workflows*.
+		Position switches apply live via the module bridge; baseUrl applies to the
+		next job. Tabs: general + one workflow manager per kind. */
+		const TABS = [
+			["general", "通用"],
+			["image", "生图"],
+			["edit", "图片编辑"],
+			["video", "生视频"],
+			["tts", "TTS"],
+			["outpaint", "扩图"],
+		];
+
+		function GeneralPanel({ state, save, changePosition, changeGalleryPosition }) {
+			const { baseUrl, effectiveBaseUrl, position, galleryPosition, status, source } = state;
+			const statusText =
+				status === "loading"
+					? "读取设置…"
+					: status === "saving"
+						? "保存中…"
+						: status === "saved"
+							? "已保存 ✓"
+							: status === "missing"
+								? "设置保存接口尚未安装（当前版本只读位置）"
+								: status === "error"
+									? "读取或保存失败，稍后重试"
+									: source === "storage"
+										? "当前：界面保存的设置"
+										: "当前：配置文件值";
+			return h(
+				"div",
+				{ style: { display: "flex", flexDirection: "column", gap: "10px" } },
+				h(
+					"label",
+					{ style: { display: "flex", flexDirection: "column", gap: "4px" } },
+					h("span", { style: labelStyle }, "ComfyUI 服务器地址（留空 = 用配置文件里的地址）"),
+					h("input", {
+						type: "text",
+						value: baseUrl,
+						placeholder: effectiveBaseUrl || "http://127.0.0.1:8188",
+						onChange: (event) => state.setBaseUrl(event.target.value),
+						onBlur: () => save({ baseUrl: baseUrl.trim() }),
+						style: inputStyle,
+					}),
+					h("span", { style: labelStyle }, `生效地址：${effectiveBaseUrl || "（未读取到）"}`),
+				),
+				h(
+					"fieldset",
+					{ style: { border: "1px solid var(--dsw-alias-border-l1)", borderRadius: "8px", padding: "8px 12px", display: "flex", flexDirection: "column", gap: "6px" } },
+					h("legend", { style: { ...labelStyle, paddingInline: "4px" } }, "进度条位置"),
+					...[
+						["below", "对话框下方"],
+						["above", "对话框上方"],
+						["sidebar", "侧边栏"],
+					].map(([value, text]) =>
+						h(
+							"label",
+							{ key: value, style: { display: "flex", alignItems: "center", gap: "6px", color: "var(--dsw-alias-label-primary)", fontSize: "13px" } },
+							h("input", { type: "radio", name: "comfyui-position", value, checked: position === value, onChange: () => changePosition(value) }),
+							text,
+						),
+					),
+				),
+				/* 0.3.0 t4 (需求 11)：画廊位置 = 实时产物窗格放哪。值走
+				POST /comfyui/settings {galleryPosition}，落在 settings.json，刷新后保持。
+				0.5.0 t4（需求②）文案跟着改：dialog 不再是「回合末尾」——那一格由插件自带的会话
+				Definition 画在【回合开头】的会话流里（ComfyInlineGallery），composer dock 在 dialog
+				下只留进度行。0.5.0 t16：缺省值从 strip 翻成 dialog，dialog 排第一并带「（默认）」，
+				strip 留作旧布局的开关（文案去掉「默认」）。设置项本身没动，还是这两枚 radio +
+				同一个 POST；用户显式存过的值永远压过缺省（读法见上面 GET 那段）。 */
+				h(
+					"fieldset",
+					{ style: { border: "1px solid var(--dsw-alias-border-l1)", borderRadius: "8px", padding: "8px 12px", display: "flex", flexDirection: "column", gap: "6px" } },
+					h("legend", { style: { ...labelStyle, paddingInline: "4px" } }, "画廊位置"),
+					...[
+						["dialog", "放进会话流（回合开头画廊）（默认）"],
+						["strip", "放进输入框上方（进度条窗格）"],
+					].map(([value, text]) =>
+						h(
+							"label",
+							{ key: `gallery-${value}`, style: { display: "flex", alignItems: "center", gap: "6px", color: "var(--dsw-alias-label-primary)", fontSize: "13px" } },
+							h("input", { type: "radio", name: "comfyui-gallery-position", value, checked: galleryPosition === value, onChange: () => changeGalleryPosition(value) }),
+							text,
+						),
+					),
+				),
+				h("span", { style: { ...labelStyle, color: status === "error" ? "var(--dsw-alias-state-error-primary)" : labelStyle.color } }, statusText),
+				h("span", { style: labelStyle }, "工作流 JSON 上传与参数绑定见各 kind 分页；占位符 {{ph}} 机制对所有存储条目通用。"),
+			);
+		}
+
+		/* Megapixel-default controls for the image/edit tabs (SPEC-megapixel-defaults):
+		slider 0.5–4 step 0.1 = default total megapixels when the model omits
+		size; multiple = snap width/height to multiples of N (1 = off). Persisted
+		through the same POST /comfyui/settings store (keys imageMp/imageMultiple/
+		editMp/editMultiple, host-validated). The slider is the GLOBAL ruler (MP_MAX = 4):
+		「为该工作流单独设置」那一栏走的是另一把尺，上限到节点硬上限 16（见上面 ENTRY_MP_MAX），
+		两边都服务端权威，滑杆这里只是不让自己存的值被 400 挡掉。 */
+		function PixelDefaults({ kind, mp, multiple, save, status }) {
+			const { useState } = React;
+			const [mpLocal, setMpLocal] = useState(mp);
+			const [multLocal, setMultLocal] = useState(String(multiple));
+			const mpKey = kind === "image" ? "imageMp" : kind === "edit" ? "editMp" : "videoMp";
+			const multKey = kind === "image" ? "imageMultiple" : kind === "edit" ? "editMultiple" : "videoMultiple";
+			const commitMp = () => {
+				if (mpLocal !== mp) save({ [mpKey]: mpLocal });
+			};
+			const commitMult = () => {
+				const parsed = Number.parseInt(multLocal, 10);
+				if (!Number.isFinite(parsed) || parsed < 1 || parsed > 256 || String(parsed) !== multLocal.trim()) {
+					setMultLocal(String(multiple));
+					return;
+				}
+				setMultLocal(String(parsed));
+				if (parsed !== multiple) save({ [multKey]: parsed });
+			};
+			const side = Math.round(Math.sqrt(mpLocal * 1e6));
+			return h(
+				"fieldset",
+				{ style: { border: "1px solid var(--dsw-alias-border-l1)", borderRadius: "8px", padding: "8px 12px", display: "flex", flexDirection: "column", gap: "6px" } },
+				h("legend", { style: { ...labelStyle, paddingInline: "4px" } }, "默认分辨率（模型未指定 size 时）"),
+				h(
+					"div",
+					{ style: { display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" } },
+					h("input", {
+						type: "range",
+						min: "0.5",
+						max: "4",
+						step: "0.1",
+						value: mpLocal,
+						onChange: (event) => setMpLocal(Number(event.target.value)),
+						onPointerUp: commitMp,
+						onKeyUp: commitMp,
+						style: { flex: "1 1 220px", maxWidth: "360px" },
+					}),
+					h("span", { style: { color: "var(--dsw-alias-label-primary)", fontSize: "13px", whiteSpace: "nowrap" } }, `${Number(mpLocal).toFixed(1)} MP（≈${side}×${side}）`),
+					h("span", { style: labelStyle }, "百万像素"),
+				),
+				h(
+					"label",
+					{ style: { display: "flex", gap: "8px", alignItems: "center" } },
+					h("span", { style: labelStyle }, "multiple（宽高对齐乘数，1=不修正）"),
+					h("input", {
+						type: "number",
+						min: "1",
+						max: "256",
+						step: "1",
+						value: multLocal,
+						onChange: (event) => setMultLocal(event.target.value),
+						onBlur: commitMult,
+						style: { ...inputStyle, width: "90px" },
+					}),
+				),
+				h("span", { style: labelStyle }, "换算规则：生图按 1:1；图片编辑按基底图宽高比；随后按 multiple 对齐。显式指定 size 不受影响。"),
+				status === "saving"
+					? h("span", { style: labelStyle }, "保存中…")
+					: status === "saved"
+						? h("span", { style: labelStyle }, "已保存 ✓")
+						: status === "error"
+							? h("span", { style: { color: "var(--dsw-alias-state-error-primary)" } }, "保存失败，请检查数值")
+							: null,
+			);
+		}
+
+		/* Per-kind 抽卡数 (SPEC-assets §2/§7): how many images one tool call makes
+		when the model omits `count`. 1..8, host-validated, stored next to the
+		other settings keys (imageCount/editCount/outpaintCount/ttsCount). */
+		function CountRow({ kind, value, save, status }) {
+			const { useState, useEffect } = React;
+			const [local, setLocal] = useState(String(value));
+			const key = `${kind}Count`;
+			useEffect(() => setLocal(String(value)), [value]);
+			const commit = () => {
+				const parsed = Number.parseInt(local, 10);
+				if (!Number.isFinite(parsed) || parsed < 1 || parsed > 8 || String(parsed) !== local.trim()) {
+					setLocal(String(value));
+					return;
+				}
+				setLocal(String(parsed));
+				if (parsed !== value) save({ [key]: parsed });
+			};
+			return h(
+				"div",
+				{ style: { display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" } },
+				h("span", { style: labelStyle }, "抽卡数（模型未指定 count 时，每次生成张数）"),
+				h("input", {
+					type: "number",
+					min: "1",
+					max: "8",
+					step: "1",
+					value: local,
+					onChange: (event) => setLocal(event.target.value),
+					onBlur: commit,
+					style: { ...inputStyle, width: "80px" },
+				}),
+				status === "saving"
+					? h("span", { style: labelStyle }, "保存中…")
+					: status === "saved"
+						? h("span", { style: labelStyle }, "已保存 ✓")
+						: status === "error"
+							? h("span", { style: { ...labelStyle, color: "var(--dsw-alias-state-error-primary)" } }, "保存失败")
+							: null,
+			);
+		}
+
+		/* 生视频 duration control (SPEC-video-twopass §1/§6): the video tool has
+		no CountRow; instead each generation carries a slider value in seconds
+		(5–15, step 0.5) persisted as videoDuration. */
+		function DurationRow({ value, save, status }) {
+			const { useState, useEffect } = React;
+			const [local, setLocal] = useState(Number(value));
+			useEffect(() => setLocal(Number(value)), [value]);
+			const commit = () => {
+				const parsed = Math.round(Number(local) * 2) / 2;
+				if (!Number.isFinite(parsed) || parsed < 5 || parsed > 15) {
+					setLocal(Number(value));
+					return;
+				}
+				setLocal(parsed);
+				if (parsed !== value) save({ videoDuration: parsed });
+			};
+			return h(
+				"div",
+				{ style: { display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" } },
+				h("span", { style: labelStyle }, "默认视频时长（模型未指定 duration 时）"),
+				h("input", {
+					type: "range",
+					min: "5",
+					max: "15",
+					step: "0.5",
+					value: local,
+					onChange: (event) => setLocal(Number(event.target.value)),
+					onPointerUp: commit,
+					onKeyUp: commit,
+					style: { flex: "1 1 200px", maxWidth: "320px" },
+				}),
+				h("span", { style: { color: "var(--dsw-alias-label-primary)", fontSize: "13px", whiteSpace: "nowrap" } }, `${Number(local).toFixed(1)} 秒`),
+				status === "saving"
+					? h("span", { style: labelStyle }, "保存中…")
+					: status === "saved"
+						? h("span", { style: labelStyle }, "已保存 ✓")
+						: status === "error"
+							? h("span", { style: { ...labelStyle, color: "var(--dsw-alias-state-error-primary)" } }, "保存失败")
+							: null,
+			);
+		}
+
+		/* ------------------------------------------------------------------
+		generated asset under the plugin tmp/sessions folders. Data comes from
+		GET /comfyui/assets; delete/save/raw are the sibling routes. The tab
+		type is registered in apply(); this body renders into
+		sidebar.right.pane.tab under the same id.
+		------------------------------------------------------------------ */
+		const ASSET_RATIOS = ["16:9", "5:4", "1:1", "4:5", "9:16"];
+		/* (6) 面板参数记忆：scope / 卡片尺寸 / 比例档 / 类型筛选写进 localStorage，
+		下次打开面板沿用。存储不可用（SSR、隐私模式、配额满）或 JSON 坏了都不影响
+		挂载——任何非法值都回落到下面的默认值。 */
+		const ASSET_PREFS_KEY = "dsh-comfyui.assets.prefs.v1";
+		const ASSET_PREFS_DEFAULT = { scope: "session", cardSize: 200, ratioIdx: 2, kindFilter: "all" };
+		const ASSET_SCOPES = ["session", "all"];
+		const ASSET_KIND_FILTERS = ["all", "image", "audio", "video"];
+		const readAssetPrefs = () => {
+			const prefs = { ...ASSET_PREFS_DEFAULT };
+			try {
+				if (typeof window === "undefined") return prefs;
+				const storage = window.localStorage;
+				if (!storage) return prefs;
+				const raw = storage.getItem(ASSET_PREFS_KEY);
+				if (typeof raw !== "string" || raw === "") return prefs;
+				const parsed = JSON.parse(raw);
+				if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return prefs;
+				if (ASSET_SCOPES.indexOf(parsed.scope) !== -1) prefs.scope = parsed.scope;
+				if (Number.isFinite(parsed.cardSize) && parsed.cardSize >= 120 && parsed.cardSize <= 360) prefs.cardSize = parsed.cardSize;
+				if (Number.isInteger(parsed.ratioIdx) && parsed.ratioIdx >= 0 && parsed.ratioIdx < ASSET_RATIOS.length) prefs.ratioIdx = parsed.ratioIdx;
+				if (ASSET_KIND_FILTERS.indexOf(parsed.kindFilter) !== -1) prefs.kindFilter = parsed.kindFilter;
+				return prefs;
+			} catch {
+				return { ...ASSET_PREFS_DEFAULT };
+			}
+		};
+		const ratioCss = (ratio) => {
+			const [w, hgt] = ratio.split(":").map(Number);
+			return `${w} / ${hgt}`;
+		};
+		const formatDuration = (seconds) => {
+			if (!Number.isFinite(seconds)) return "--";
+			const total = Math.round(seconds);
+			const m = Math.floor(total / 60);
+			const s = total % 60;
+			return `${m}:${String(s).padStart(2, "0")}`;
+		};
+		const formatBytes = (bytes) => {
+			if (!Number.isFinite(bytes)) return "";
+			if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+			if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+			return `${bytes} B`;
+		};
+
+		/* ---- 0.4.0 asset-tray helpers (pure, DOM-free; sliced by tests/assets_fixture_test.cjs) ---- */
+		// 需求 8/9/10：自动刷新的判定、卡片宽度、工具条换行阈值、删除按钮的显隐样式，
+		// 全部抽成能在 Node 里直接求值的小件——不碰 DOM、不读 React。
+		const ASSET_TICK_MS = 1000; // 每秒走一次决策，真正的刷新节奏由 ASSET_POLL_MS 决定
+		const ASSET_POLL_MS = 4000; // 兜底轮询：4s 一次（需求 8 指定，SSE 断了就靠它）
+		const ASSET_RECONCILE_MS = 16000; // 只给「当前会话」页签用：产物事件是主路，这里防漏。全部资产页签恒按 ASSET_POLL_MS 轮，见 assetPollIntervalMs
+		const ASSET_HIGHLIGHT_MS = 1000; // 新冒出来的卡片高亮 1s
+		const ASSET_ROOMY_PX = 480; // 需求 10：620 太高（面板常态 520~560），降到 480
+		const ASSET_CARD_MIN = 120;
+		const ASSET_CARD_MAX = 360;
+		const ASSET_CARD_DEFAULT = 200;
+		const ASSET_DELETE_STYLE_ID = "dsh-comfyui-asset-del-css";
+		// 需求 9：× 默认不显示，悬停／键盘聚焦到卡片才出现。内联 style 写不出 :hover /
+		// :focus-within / @media，所以整段挂到 class 上；触屏（hover:none）必须常显，
+		// 否则移动端删不掉文件。顺序有讲究：:disabled 放最后才盖得住显隐规则。
+		const ASSET_DELETE_CSS = `
+.dsh-comfyui-asset-del { opacity: 0; pointer-events: none; background: #d92d20; color: #ffffff; transition: opacity 120ms ease; }
+.dsh-comfyui-asset-card:hover .dsh-comfyui-asset-del,
+.dsh-comfyui-asset-card:focus-within .dsh-comfyui-asset-del { opacity: 1; pointer-events: auto; }
+@media (hover: none) {
+	.dsh-comfyui-asset-del { opacity: 1; pointer-events: auto; }
+}
+.dsh-comfyui-asset-del:hover { background: #b42318; }
+.dsh-comfyui-asset-del:disabled { cursor: default; }
+.dsh-comfyui-asset-card:hover .dsh-comfyui-asset-del:disabled,
+.dsh-comfyui-asset-card:focus-within .dsh-comfyui-asset-del:disabled { opacity: 0.45; }
+`;
+		const isDocumentHidden = () => {
+			try {
+				return typeof document !== "undefined" && document.hidden === true;
+			} catch {
+				return false;
+			}
+		};
+		const clampAssetCard = (size) => {
+			const value = Number(size);
+			if (!Number.isFinite(value)) return ASSET_CARD_DEFAULT;
+			return Math.min(ASSET_CARD_MAX, Math.max(ASSET_CARD_MIN, Math.round(value)));
+		};
+		const assetRoomy = (clientWidth) => Number(clientWidth) >= ASSET_ROOMY_PX;
+		// 需求 10：轨道定宽 cardSize，不再 minmax(cardSize, 1fr)——1fr 会把整段滑杆行程
+		// 吞成「同一布局」，看上去拉了没反应。定宽之后 120…360 每档都肉眼可见，末行左对齐。
+		const assetGridTemplate = (size) => `repeat(auto-fill, ${clampAssetCard(size)}px)`;
+		// 「灯箱大小」控件本体：inline 时收紧成一小段（150~200px，flex 0 1 auto），别去
+		// 挤别人的位置；换行时才占满整行。
+		const assetInlineBoxStyle = (inline) => inline
+			? { minWidth: "150px", maxWidth: "200px", flex: "0 1 auto" }
+			: { minWidth: "150px", flex: "1 1 100%" };
+		const assetQuery = (scope, sessionId) => `/comfyui/assets?scope=${encodeURIComponent(scope)}&sessionId=${encodeURIComponent(sessionId || "")}`;
+		// 高亮用：只挑 next 里新增的 path，顺序照 next（服务端就是新→旧）。
+		const newAssetPaths = (previous, next) => {
+			const before = new Set((previous || []).map((item) => item && item.path).filter(Boolean));
+			const seen = new Set();
+			const added = [];
+			for (const item of next || []) {
+				const path = item && item.path;
+				if (!path || before.has(path) || seen.has(path)) continue;
+				seen.add(path);
+				added.push(path);
+			}
+			return added;
+		};
+		const liveArtifactCount = (artifacts) => (artifacts || []).reduce((total, artifact) => total + ((artifact && Array.isArray(artifact.files)) ? artifact.files.length : 0), 0);
+		// 轮询状态机（纯函数，不改入参）：hidden 期间一律不刷但记一笔欠账，可见后立刻
+		// 补一次；正在飞的不叠第二发；其余按 pollMs 计时。
+		const assetPollDecision = (state, now, hidden, pollMs) => {
+			const current = { lastTickAt: 0, owed: false, inFlight: false, ...(state || {}) };
+			const interval = Number.isFinite(pollMs) ? pollMs : ASSET_POLL_MS;
+			if (hidden) return { action: "skip", next: { ...current, owed: true } };
+			if (current.inFlight) return { action: "skip", next: current };
+			if (!current.owed && now - current.lastTickAt < interval) return { action: "skip", next: current };
+			return { action: "refresh", next: { ...current, owed: false, lastTickAt: now } };
+		};
+		// (0.4.0 需求 8 / 收口 t6 的 R8) 兜底轮询的间隔按页签定，不能只看 SSE 通不通：
+		// 「全部资产」态下别的会话/标签写盘不会让本会话产物计数上涨，事件永远不来，
+		// 所以即使 SSE 通着也要按 ASSET_POLL_MS(4s) 轮；「当前会话」态有事件即时带回来，
+		// 慢对账只防漏，可以放长到 ASSET_RECONCILE_MS。scope 只有 session/all 两个取值
+		// （页签按钮写死），缺值就按会话态那档处理。
+		const assetPollIntervalMs = (scope, feedAlive, pollMs, reconcileMs) => {
+			const poll = Number.isFinite(pollMs) ? pollMs : ASSET_POLL_MS;
+			if (scope === "all") return poll;
+			if (!feedAlive) return poll;
+			return Number.isFinite(reconcileMs) ? reconcileMs : ASSET_RECONCILE_MS;
+		};
+		const ensureAssetCardCss = () => {
+			try {
+				if (typeof document === "undefined" || !document.head) return;
+				if (document.getElementById(ASSET_DELETE_STYLE_ID)) return;
+				const style = document.createElement("style");
+				style.id = ASSET_DELETE_STYLE_ID;
+				style.textContent = ASSET_DELETE_CSS;
+				document.head.appendChild(style);
+			} catch {
+				// 样式注不进去也无妨：× 一直可见，只是没有淡入淡出。
+			}
+		};
+		// 刷新时保住滚动位置：从面板往上找第一个真能滚的祖先（插件宿主是自定义滚动容器，
+		// window.scrollY 未必是那个滚动条）。找不到就退回 window。
+		const findScrollParent = (node) => {
+			let current = node && node.parentElement ? node.parentElement : null;
+			while (current) {
+				if (current.scrollHeight > current.clientHeight + 4) return current;
+				current = current.parentElement;
+			}
+			return null;
+		};
+		/* ---- 0.7.0 需求⑦⑧：托盘滚动层与删除链路的纯小件（能被测试直接求值）---- */
+		/* 需求⑦ A1：0.7.0 起面板自带内层滚动层，panelRef 就挂在那一层上，所以先问「这个节点
+		自己能不能滚」，不能滚再往上找祖先（0.4.x 没有自己的滚动层，只能靠祖先）。 */
+		const findScrollSelfOrParent = (node) => {
+			if (node && node.scrollHeight > node.clientHeight + 4) return node;
+			return findScrollParent(node);
+		};
+		// 需求⑧ A2：删除失败后自动重试一次的间隔，给 Windows 上刚释放的文件锁留一点时间。
+		const ASSET_DELETE_RETRY_MS = 150;
+		/* 需求⑧ A2：raw 地址里代表这个文件的那一段。首帧缩略图会在后面追加 #t=0.1，灯箱与卡片
+		用裸地址，宿主也可能把 src 解析成绝对地址，所以比对只看这一小段，不看整个 URL。 */
+		const assetRawNeedleOf = (path) => `raw?path=${encodeURIComponent(path)}`;
+		const assetElementSrc = (element) => {
+			if (!element) return "";
+			const attr = typeof element.getAttribute === "function" ? element.getAttribute("src") : null;
+			if (typeof attr === "string" && attr !== "") return attr;
+			return typeof element.src === "string" ? element.src : "";
+		};
+		const assetElementHoldsPath = (element, path) => {
+			const src = assetElementSrc(element);
+			const needle = assetRawNeedleOf(path);
+			return typeof src === "string" && src !== "" && needle !== "" && src.includes(needle);
+		};
+		/* 需求⑧ A2 的关键一步：确认删除之后、发请求之前，把**整个文档**里指向这个文件的
+		<video>/<audio> 全停掉并清空 src。只清面板内会漏 —— 0.7.0 的视频首帧缩略图长在聊天画廊里，
+		同一个文件照样被 media 句柄锁着，服务端 rmSync 就抛 EPERM（用户 m00347 的现场正是：确认框
+		点了、灯箱还开着、文件没删掉）。返回还原清单：最终没删成时把 src 填回去，别让卡片变空白格。 */
+		const releaseAssetMediaHandles = (path) => {
+			const released = [];
+			try {
+				if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return released;
+				for (const element of Array.from(document.querySelectorAll("video,audio"))) {
+					if (!assetElementHoldsPath(element, path)) continue;
+					const src = assetElementSrc(element);
+					try {
+						if (typeof element.pause === "function") element.pause();
+					} catch {
+						/* 节点已被摘除：没什么可停的 */
+					}
+					try {
+						if (typeof element.removeAttribute === "function") element.removeAttribute("src");
+					} catch {
+						/* 同上 */
+					}
+					try {
+						if (typeof element.load === "function") element.load();
+					} catch {
+						/* 同上 */
+					}
+					released.push({ element, src });
+				}
+			} catch {
+				/* 没有 document 的环境：当作没有句柄 */
+			}
+			return released;
+		};
+		const restoreAssetMediaHandles = (released) => {
+			for (const entry of released || []) {
+				try {
+					if (entry && entry.element && typeof entry.element.setAttribute === "function" && entry.src) entry.element.setAttribute("src", entry.src);
+				} catch {
+					/* 节点已经不在了：重渲染会重新建 */
+				}
+			}
+		};
+		/* load() 只是同步清掉引用，真正把文件句柄交出去要过一轮渲染帧，所以删除请求必须等一帧再发。
+		没有 rAF 的环境退回定时器：等待本身可以是 0，顺序不能变。 */
+		const assetWaitOneFrame = () =>
+			new Promise((resolve) => {
+				try {
+					if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+						window.requestAnimationFrame(() => resolve());
+						return;
+					}
+				} catch {
+					/* 退回定时器 */
+				}
+				window.setTimeout(() => resolve(), 0);
+			});
+		const assetWaitMs = (ms) =>
+			new Promise((resolve) => {
+				window.setTimeout(() => resolve(), ms);
+			});
+		/* 需求⑧ A2/A3：失败行的文案。t12 之后被占用的文件服务端会回 503 {ok:false,reason:"file-in-use"}，
+		这句要告诉用户该关预览；其余情况把状态码写进文案，别再只有一句没头没尾的「删除失败」。 */
+		const assetDeleteFailureNote = (status, reason) => {
+			const code = Number(status) || 0;
+			if (code === 503 && reason === "file-in-use") return "文件被占用，请关闭预览后重试";
+			return `删除失败（HTTP ${code}）`;
+		};
+		// 错误体里有 reason 就读 reason（t12 的 file-in-use）；读不到就算了，状态码已经在文案里。
+		const assetReadReason = async (response) => {
+			try {
+				const payload = await response.json();
+				return payload && typeof payload.reason === "string" ? payload.reason : "";
+			} catch {
+				return "";
+			}
+		};
+		/* ---- /0.7.0 托盘纯小件 ---- */
+		/* ---- 0.7.1 需求⑦ drag-shrink helpers (pure, DOM-free; tests/verify-asset-drag-resize.mjs evals this block) ---- */
+		/* 需求⑦ 用户裁决 D3＝「拖动时自动缩图」，托盘上不加 resize 按钮；队长 Q5 裁决＝目标长边先 2048，
+		编码后仍超限就依次 1536/1024/768（最多四档，不做「按字节反推尺寸」那种复杂玩法），附件名加
+		-preview 后缀（免得跟资产本身混名）。上限一律来自宿主：GET /comfyui/client-config 的 imageLimits
+		（服务端读 ctx.get("attachments").imageLimits，与 lib/runtime.js 的 imagePreviewCap 同源）。
+		这段里不许出现 20971520 之类的字面量 —— 宿主改口径，我们跟着走，不自己定数。 */
+		const DRAG_SHRINK_SIDES = [2048, 1536, 1024, 768];
+		const DRAG_SHRINK_QUALITY = 0.85;
+		const DRAG_PREVIEW_SUFFIX = "-preview";
+		/* blobCache 的两个键：原件键就是 item.path（灯箱、删除链路都按它清），预缩副本键加这个后缀。
+		分成两个键而不是覆盖，是为了 ① 预缩失败时原件还在、拖动退回原图；② 删资产时一次清干净。 */
+		const DRAG_SHRUNK_SUFFIX = ":shrunk";
+		const dragShrunkKey = (path) => `${String(path ?? "")}${DRAG_SHRUNK_SUFFIX}`;
+		/* 宿主没下发 imageLimits（或字段非正数）就返回 null：调用方据此完全不走预缩，
+		而不是拿一个自己猜的上限去裁用户的图。两条都给了就取更严的那条（与服务端 cap 同判据）。 */
+		const dragImageLimitBytes = (limits) => {
+			if (!limits || typeof limits !== "object") return null;
+			const positive = (key) => {
+				const value = Number(limits[key]);
+				return Number.isFinite(value) && value > 0 ? value : null;
+			};
+			const found = [positive("maxImageBytes"), positive("maxMessageImageBytes")].filter((value) => value !== null);
+			return found.length === 0 ? null : Math.min(...found);
+		};
+		const dragNeedsShrink = (size, limits) => {
+			const limit = dragImageLimitBytes(limits);
+			const bytes = Number(size);
+			return limit !== null && Number.isFinite(bytes) && bytes > limit;
+		};
+		/* 0.7.2（需求⑦ 真机复测）：宿主 composer 的收图闸门有三把，不是只有字节：
+		   ① file.size > maxImageBytes            → 「单张图片不能超过 20 MB」
+		   ② 解码后 w*h > maxImagePixels          → 「图片分辨率过大，请压缩后重试」
+		   ③ 任一边 > maxImageDimension           → 「图片宽高不能超过 8192px」
+		   0.7.1 只看了 ①，所以一张 15 MB 但 12000×9000 的 PNG 一路按原图送出，松手后被 ② 拒；
+		   而 asset 列表行本来就带 size/width/height（lib/assets.js assetRow），判定不需要额外请求。 */
+		const dragImagePixelLimit = (limits) => {
+			const value = Number(limits && limits.maxImagePixels);
+			return Number.isFinite(value) && value > 0 ? value : null;
+		};
+		const dragImageDimensionLimit = (limits) => {
+			const value = Number(limits && limits.maxImageDimension);
+			return Number.isFinite(value) && value > 0 ? value : null;
+		};
+		/* 返回 "bytes" / "pixels" / "dimension" / ""（空串＝不用预缩）。
+		   顺序即宿主闸门的报错顺序：先字节后像素再边长，命中哪一把就按哪一把的文案缩。 */
+		const dragItemTooLarge = (item, limits) => {
+			const byteLimit = dragImageLimitBytes(limits);
+			const bytes = Number(item && item.size);
+			if (byteLimit !== null && Number.isFinite(bytes) && bytes > byteLimit) return "bytes";
+			const width = Number(item && item.width);
+			const height = Number(item && item.height);
+			const known = Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0;
+			const pixelLimit = dragImagePixelLimit(limits);
+			if (pixelLimit !== null && known && width * height > pixelLimit) return "pixels";
+			const dimensionLimit = dragImageDimensionLimit(limits);
+			if (dimensionLimit !== null && known && (width > dimensionLimit || height > dimensionLimit)) return "dimension";
+			return "";
+		};
+		/* 0.7.4/0.7.5（需求⑦ 第三次真机复测）：宿主按 `imageLimits.mediaTypes.includes(file.type)`
+		   给落下来的文件分流——不在表里的**一律当普通文件**，输入框里只剩一枚文件名芯片。
+		   0.7.3 之前副本一律编 webp，碰上表里没有 image/webp 的会话就正好落进文件桶。
+		   0.7.5：`/comfyui/client-config` 读到的表（全局附件存储）与 composer 真正用的那张表
+		   （会话 prompt 端点下发、可能按模型收窄）**不一定相同**——全局表里有 webp 时 0.7.4 仍会编
+		   webp，而会话表只要没 webp，副本照样变芯片。所以顺序改成 **jpeg 优先**：JPEG 是所有部署都收的
+		   那一种（宿主 IMAGE_MEDIA_TYPES 的四个里它最不会缺席，且体积小），webp（保 alpha）与 png 只作
+		   回退——回退仍按宿主给的表过滤，表里没有的那族一次都不编。 */
+		const DRAG_ENCODE_PREFERENCE = ["image/jpeg", "image/webp", "image/png"];
+		const dragPreviewMimes = (limits) => {
+			const listed = limits && Array.isArray(limits.mediaTypes) ? limits.mediaTypes : null;
+			if (listed === null) return ["image/jpeg", "image/webp"];
+			return DRAG_ENCODE_PREFERENCE.filter((mime) => listed.includes(mime));
+		};
+		/* 预缩档位也要跟着边长闸门走：宿主说单边 1024，就没必要先编一张 2048 的大图再被拒。 */
+		const dragTargetSides = (limits) => {
+			const dimensionLimit = dragImageDimensionLimit(limits);
+			const seen = [];
+			for (const side of DRAG_SHRINK_SIDES) {
+				const capped = dimensionLimit === null ? side : Math.min(side, dimensionLimit);
+				if (capped > 0 && !seen.includes(capped)) seen.push(capped);
+			}
+			return seen;
+		};
+		/* 等比缩放：长边压到 side。原图本来就不比 side 长 ⇒ 像素不动，只换编码
+		（一张 2000×2000 的 24 MB PNG 靠重编码就能进闸门，没必要再糊一遍）。 */
+		const dragTargetSize = (width, height, side) => {
+			const w = Number(width) || 0;
+			const h = Number(height) || 0;
+			const maxSide = Number(side) || 0;
+			if (w <= 0 || h <= 0 || maxSide <= 0) return null;
+			const longest = Math.max(w, h);
+			if (longest <= maxSide) return { width: w, height: h, scaled: false };
+			const ratio = maxSide / longest;
+			return {
+				width: Math.max(1, Math.round(w * ratio)),
+				height: Math.max(1, Math.round(h * ratio)),
+				scaled: true,
+			};
+		};
+		/* 附件名：<原名去扩展名>-preview.<按 mime 定的扩展名>（Q5 裁决）。 */
+		const dragPreviewName = (name, mime) => {
+			const text = typeof name === "string" ? name : "";
+			const dot = text.lastIndexOf(".");
+			const stem = dot > 0 ? text.slice(0, dot) : text;
+			const ext = mime === "image/jpeg" ? "jpg" : mime === "image/webp" ? "webp" : mime === "image/png" ? "png" : "";
+			return ext === "" ? `${stem}${DRAG_PREVIEW_SUFFIX}` : `${stem}${DRAG_PREVIEW_SUFFIX}.${ext}`;
+		};
+		/* 0.7.6：DataTransfer 里那份 File 的 type 必须自己算，**不能信 blob.type**。
+		   真机真相：从托盘拖进来的文件在 composer 里成了「待发送文件」芯片，连 <20 MB 的
+		   krea2-t2i_00070_.png 也一样；而同一张图从资源管理器拖进去是缩略图 ⇒ 会话收图类型表
+		   没问题，问题在这个 File 的 type 上。fetch 回来的 blob 在 dsh-app:// 协议下可以带空
+		   type（宿主按 isImageMediaType(file.type) 分桶 ⇒ 空 type 直接进「普通文件」桶 = 芯片）。
+		   所以按最终文件名（.png/.jpg/…）反推 MIME，blob.type 只当兜底。 */
+		const DRAG_MIME_BY_EXT = {
+			png: "image/png",
+			jpg: "image/jpeg",
+			jpeg: "image/jpeg",
+			webp: "image/webp",
+			gif: "image/gif",
+			bmp: "image/bmp",
+			mp4: "video/mp4",
+			webm: "video/webm",
+			mov: "video/quicktime",
+			mkv: "video/x-matroska",
+			mp3: "audio/mpeg",
+			wav: "audio/wav",
+			flac: "audio/flac",
+			ogg: "audio/ogg",
+			m4a: "audio/mp4",
+		};
+		const dragMimeOfName = (name) => {
+			const text = typeof name === "string" ? name : "";
+			const dot = text.lastIndexOf(".");
+			if (dot < 0 || dot === text.length - 1) return "";
+			const ext = text.slice(dot + 1).toLowerCase();
+			return typeof DRAG_MIME_BY_EXT[ext] === "string" ? DRAG_MIME_BY_EXT[ext] : "";
+		};
+		const dragFileType = (name, blob) => {
+			const byName = dragMimeOfName(name);
+			if (byName !== "") return byName;
+			const declared = blob && typeof blob.type === "string" ? blob.type : "";
+			return declared !== "" ? declared : "application/octet-stream";
+		};
+		const dragMegabytes = (bytes) => {
+			const value = Number(bytes);
+			return Number.isFinite(value) ? (value / 1048576).toFixed(1) : "?";
+		};
+		/* 位图释放只此一处（t20 F2）：close 本身可能抛（有些实现会在已释放时抛），
+		释放失败绝不能把结果带崩，所以吞掉；但出口必须走到这里。 */
+		const dragCloseBitmap = (bitmap) => {
+			try {
+				if (bitmap && typeof bitmap.close === "function") bitmap.close();
+			} catch {
+				/* 释放失败不影响结果 */
+			}
+		};
+		/* 失败可见（用户裁决：不许静默）。文案里必须带实际字节与宿主上限的数字，
+		否则用户只知道「拖不动」，查不出是超限还是解码坏。 */
+		const dragShrinkFailureNote = (size, limit, reason, attempts) => {
+			const cap = dragMegabytes(limit);
+			if (reason === "decode") return `这张 ${dragMegabytes(size)} MB 的图解不开（可能已损坏），无法预缩；拖过去按原图送出，宿主附件上限 ${cap} MB`;
+			if (reason === "no-canvas") return `这个环境没有 canvas，无法预缩这张 ${dragMegabytes(size)} MB 的图；宿主附件上限 ${cap} MB`;
+			const last = attempts && attempts.length > 0 ? attempts[attempts.length - 1] : null;
+			const tried = last ? `已缩到 ${dragMegabytes(last.bytes)} MB（最长边 ${last.side}）` : "一档都编不出来";
+			return `预缩失败：这张 ${dragMegabytes(size)} MB 超过宿主附件上限 ${cap} MB，${tried}；拖过去按原图送出，宿主会拒`;
+		};
+		/* 0.7.1 t20 F3：解不开不等于坏了。Chromium 的 createImageBitmap 对 GIF 动图这条路不保证解得出
+		第一帧（合法文件也会失败），所以动图单独一句中性措辞：只陈述「不做预缩 + 按原图送出 + 上限多少」，
+		不推断文件状态。分流只看 blob.type 里的 image/gif（hover 预取来的 blob 的 type 就是服务端给的
+		content-type，与扩展名同源）；认不出来的一律走上面那句原话，不放宽其它情形。 */
+		const dragLooksGif = (blob) => {
+			const type = blob && typeof blob.type === "string" ? blob.type.toLowerCase() : "";
+			return type.includes("image/gif");
+		};
+		const dragGifSkipNote = (size, limit) => `这张 ${dragMegabytes(size)} MB 的 GIF 动图不做预缩（浏览器解不动它，不是文件坏了），拖过去按原图送出，宿主附件上限 ${dragMegabytes(limit)} MB`;
+		/* 0.7.1 t20 F2：canvas.toBlob 有「永远不回调」的真实形态（大图 + 内存紧张时 Chromium 会挂在这儿）。
+		不回调这条 await 就永挂，外层那次 hover 连位图都释放不了 ⇒ 每 hover 一次漏一块位图。
+		所以给一次编码一个上限：超时按「这一档编不出来」resolve(null)，ladder 照常退档 / 换编码族 /
+		最终 failed（有提示、原图仍可拖）。timeoutMs 允许调用方注入（测试用它把这一路跑快），
+		没注入就是 4s：webp 四档 + jpeg 四档最多八档 ⇒ 真挂死时这条链最坏约 32s 后自己收，
+		而面板侧是 void + catch，UI 不会被它卡住。timer 在编码回调时清掉，不留悬钟。 */
+		const DRAG_ENCODE_TIMEOUT_MS = 4000;
+		/* canvas.toBlob 是回调式的，包成 Promise。type 拿回来是为了识破「这个 Chromium 不支持
+		webp 编码」：要来的类型不对就直接退白底 jpeg，不再往下几档浪费 canvas。 */
+		const dragEncodeBlob = (canvas, mime, quality, timeoutMs) => {
+			const limit = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : DRAG_ENCODE_TIMEOUT_MS;
+			let timer = null;
+			const encode = new Promise((resolve) => {
+				try {
+					if (!canvas || typeof canvas.toBlob !== "function") {
+						resolve(null);
+						return;
+					}
+					canvas.toBlob((blob) => resolve(blob && blob.size > 0 ? blob : null), mime, quality);
+				} catch {
+					resolve(null);
+				}
+			});
+			const alarm = new Promise((resolve) => {
+				try {
+					timer = setTimeout(() => resolve(null), limit);
+				} catch {
+					resolve(null);
+				}
+			});
+			/* 谁先定谁算：编码先回就正常退/停；钟先到就按「这一档编不出来」交回 null，ladder 照常降级。
+			哪一路先定都把那条钟清掉 —— 不留悬钟（浏览器里是白占一个 task，node 求值时还会拖住进程退出）。
+			超时后 toBlob 万一又回调了，那条 promise 已经输了，结果不会被偷偷换掉。 */
+			return Promise.race([encode, alarm]).then((value) => {
+				try {
+					if (timer !== null) clearTimeout(timer);
+				} catch {
+					/* 清不掉也不改变结果 */
+				}
+				return value;
+			});
+		};
+		const dragEncodeOnce = async (bitmap, host, target, mime, quality, opaque) => {
+			let canvas = null;
+			try {
+				canvas = host.makeCanvas(target.width, target.height);
+				if (!canvas) return null;
+				const context = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
+				if (!context) return null;
+				if (opaque) {
+					/* jpeg 没有 alpha：先铺白再画，透明区不会变黑块（0.6.x 灯箱那条同款处理）。 */
+					context.fillStyle = "#ffffff";
+					context.fillRect(0, 0, target.width, target.height);
+				}
+				context.drawImage(bitmap, 0, 0, target.width, target.height);
+				/* 上限跟着宿主走：host 没注入就用 DRAG_ENCODE_TIMEOUT_MS 那个默认值。 */
+				const blob = await dragEncodeBlob(canvas, mime, quality, host && host.encodeTimeoutMs);
+				if (!blob) return null;
+				return { blob, size: Number(blob.size) || 0, type: typeof blob.type === "string" ? blob.type : mime };
+			} catch {
+				return null;
+			}
+		};
+		/* 预缩主流程。reason 由 dragItemTooLarge 给出（"bytes"/"pixels"/"dimension"），
+		   0.7.1 的调用形态（不传）保持只看字节：未超限 ⇒ action:"none"，调用方什么都不做。
+		   像素/边长超限时字节可能完全达标，但宿主照样拒收 ⇒ 这条路也要解码缩图。 */
+		const shrinkBlobForDrag = async (blob, limits, host, reason) => {
+			const limit = dragImageLimitBytes(limits);
+			const size = Number(blob && blob.size) || 0;
+			const forced = reason === "pixels" || reason === "dimension";
+			if (!forced && (limit === null || size <= limit)) return { action: "none", limit, size };
+			if (!host || typeof host.createImageBitmap !== "function" || typeof host.makeCanvas !== "function") {
+				const note = forced ? `这个环境没有 canvas，无法预缩这张图；宿主的像素/边长闸门会拒收原图` : dragShrinkFailureNote(size, limit, "no-canvas", []);
+				return { action: "failed", reason: "no-canvas", limit, size, note };
+			}
+			let bitmap = null;
+			try {
+				bitmap = await host.createImageBitmap(blob);
+			} catch {
+				bitmap = null;
+			}
+			if (!bitmap || !Number.isFinite(Number(bitmap.width)) || !Number.isFinite(Number(bitmap.height))) {
+				/* 解不开或解出坏尺寸：位图要是有就顺手释放（t20 F2：漏一块是一块）。
+				0.7.1 t20 F3：动图的措辞单独一句，不推断文件坏了（dragLooksGif 只认 blob.type）。 */
+				dragCloseBitmap(bitmap);
+				const note = dragLooksGif(blob) ? dragGifSkipNote(size, limit ?? size) : dragShrinkFailureNote(size, limit ?? size, "decode", []);
+				return { action: "failed", reason: "decode", limit, size, note };
+			}
+			const attempts = [];
+			/* 0.7.1 t20 F2：解码之后的一切出口（达标 / 换族 / 全部超限 / 中途抛异常 / toBlob 不回调后
+			超时退档）都必须释放位图。原先 close 写在两条 ladder 之后，中途抛出或挂住就永远走不到那两行
+			⇒ 每 hover 一次漏一块位图。挪进 finally：出口顺序与结果都不变（先定返回值再释放）。 */
+			try {
+				const pixelLimit = dragImagePixelLimit(limits);
+				const dimensionLimit = dragImageDimensionLimit(limits);
+				/* 达标判定：字节（若宿主给了）与像素/边长（若宿主给了）必须同时满足。
+				   像素类触发时档位已按 dimensionLimit 封顶，所以三档之后基本必过。 */
+				const fits = (target, encoded) => {
+					if (limit !== null && encoded.size > limit) return false;
+					if (pixelLimit !== null && target.width * target.height > pixelLimit) return false;
+					if (dimensionLimit !== null && (target.width > dimensionLimit || target.height > dimensionLimit)) return false;
+					return true;
+				};
+				const ladder = async (mime, opaque) => {
+					for (const side of dragTargetSides(limits)) {
+						const target = dragTargetSize(bitmap.width, bitmap.height, side);
+						if (!target) break;
+						const encoded = await dragEncodeOnce(bitmap, host, target, mime, DRAG_SHRINK_QUALITY, opaque);
+						if (!encoded) return { outcome: null, supported: mime !== "image/webp" };
+						if (encoded.type !== mime) {
+							/* 要来的不是这个 mime ⇒ 这个环境（或宿主）压根不收这族，四档全跑没意义，换下一族 */
+							return { outcome: null, supported: false };
+						}
+						attempts.push({ side, mime, bytes: encoded.size, width: target.width, height: target.height });
+						if (fits(target, encoded)) {
+							return { outcome: { action: "shrunk", blob: encoded.blob, mime, side, limit, size, attempts, reason: reason || "bytes" }, supported: true };
+						}
+					}
+					return { outcome: null, supported: true };
+				};
+				/* 0.7.4/0.7.5：只编宿主 mediaTypes 里有的那几种；表里一个都没有时退回 jpeg→webp 老顺序
+				（至少试这两族，编出来再被当文件也是宿主的选择，客户端不猜）。 */
+				const mimes = dragPreviewMimes(limits);
+				const order = mimes.length > 0 ? mimes : ["image/jpeg", "image/webp"];
+				for (const mime of order) {
+					const step = await ladder(mime, mime === "image/jpeg");
+					if (step.outcome) return step.outcome;
+				}
+				const last = attempts.length > 0 ? attempts[attempts.length - 1] : null;
+				const note = forced
+					? `预缩失败：${last ? `已缩到 ${dragMegabytes(last.bytes)} MB（最长边 ${last.side}）` : "一档都编不出来"}，仍不合宿主的像素/边长闸门；拖过去按原图送出，宿主会拒`
+					: dragShrinkFailureNote(size, limit, "oversize", attempts);
+				return { action: "failed", reason: "oversize", limit, size, attempts, note };
+			} finally {
+				dragCloseBitmap(bitmap);
+			}
+		};
+		/* ---- /0.7.1 需求⑦ drag-shrink helpers ---- */
+		/* ---- /asset-tray helpers ---- */
+
+		function AssetsPanel({ sessionId, sendUser }) {
+			const { useEffect, useState, useCallback } = React;
+			// (6) 只在首次挂载解析一次，后续 state 就是当前参数。
+			const [bootPrefs] = useState(readAssetPrefs);
+			const [scope, setScope] = useState(bootPrefs.scope);
+			const [cardSize, setCardSize] = useState(bootPrefs.cardSize);
+			const [ratioIdx, setRatioIdx] = useState(bootPrefs.ratioIdx);
+			const [items, setItems] = useState([]);
+			const [status, setStatus] = useState("loading");
+			const [error, setError] = useState("");
+			/* 0.7.0 需求⑧ A3：删除/保存这类操作失败要有一条显眼的行，跟「列表读不出来」那行分开
+			（两条挤在同一行里就会互相盖掉）。它渲染在滚动层之外，看得见不依赖用户滚到某处。 */
+			const [actionError, setActionError] = useState("");
+			const [open, setOpen] = useState(null);
+			const [busy, setBusy] = useState("");
+			const [durations, setDurations] = useState({});
+			const [dims, setDims] = useState({}); // (7) path → {w,h}，视频从 metadata 回填
+			/* 0.7.0 需求⑧ A4：哪些文件的媒体读不进来（raw 404 / 文件已被删）→ 卡片与灯箱一律换成
+			assetMediaFallback 的图标占位块，不再露碎图标和黑块。 */
+			const [brokenMedia, setBrokenMedia] = useState({});
+			const markMediaBroken = (path) => () => setBrokenMedia((current) => (current[path] === true ? current : { ...current, [path]: true }));
+			const [kindFilter, setKindFilter] = useState(bootPrefs.kindFilter);
+			// (0.4.0 需求 8) 自动刷新要记三本账：轮询状态机（lastTickAt/owed/inFlight）、
+			// 列表镜像（判断哪些卡片是新增的，避免每次刷新都闪高亮）、新卡片高亮表。
+			/* 0.7.0 需求⑦ A1：panelRef 现在挂在内层滚动层上（0.4.x 挂在面板根、只能去祖先里找滚动器），
+			刷新前后就在这层读写 scrollTop。 */
+			const pollRef = React.useRef({ lastTickAt: 0, owed: false, inFlight: false });
+			const itemsRef = React.useRef([]);
+			const timersRef = React.useRef([]);
+			const panelRef = React.useRef(null);
+			const [highlight, setHighlight] = useState(() => /* @__PURE__ */ new Set());
+			// (0.4.0 需求 9) × 的显隐只能写在 CSS 里（:hover / :focus-within / @media），
+			// 所以面板挂载时注一次样式，按 id 幂等；注不进去就退化成 × 常显。
+			useEffect(() => {
+				ensureAssetCardCss();
+			}, []);
+			// (6) 参数一变就写回；storage 不可用时忽略，记忆失效不等于面板坏掉。
+			useEffect(() => {
+				try {
+					window.localStorage.setItem(ASSET_PREFS_KEY, JSON.stringify({ scope, cardSize, ratioIdx, kindFilter }));
+				} catch {
+					/* SSR / 隐私模式 / 配额满：静默跳过 */
+				}
+			}, [scope, cardSize, ratioIdx, kindFilter]);
+			const blobCache = React.useRef(new Map());
+			/* 0.7.1 需求⑦（用户裁决 D3＝拖动时自动缩图，托盘不加按钮）在这里挂三样东西：
+			- dragLimitsRef：宿主附件上限，来自 GET /comfyui/client-config 的 imageLimits（服务端
+			  readImageLimits 从 ctx.get("attachments").imageLimits 取，与 lib/runtime.js 的 imagePreviewCap
+			  同源）。读不到就留 null ⇒ 完全不预缩：客户端不自己猜 20 MiB，也不自己定任何一个数。
+			- shrinkNotes：path → 一行失败提示，卡片 meta 与灯箱头部各读它一次（不新增按钮）。
+			- 预缩副本与原件在 blobCache 里是两个键（原件键=item.path，副本键=dragShrunkKey，
+			  见上面 drag-shrink helpers 段里的 DRAG_SHRUNK_SUFFIX 注释）。 */
+			const dragLimitsRef = React.useRef({ loaded: false, value: null, promise: null });
+			const [shrinkNotes, setShrinkNotes] = useState({});
+			/* 0.8.0 §4.11（t1 §5 R4）：懒生成的在途记录。只有「已超限但没有副本」那一行才需要按一次
+			   POST /comfyui/assets/thumb-build —— GET thumb-src 里服务端【绝不】生成（一次 mini-run ≈3.75 s，
+			   会把托盘渲染卡死）。tried 记住试过的原图 path（失败也算试过）⇒ 一次会话里绝不反复触发 mini-run；
+			   busy 保证客户端这边也串行，服务端另有自己的 inflight 队列，两边都不会并发写同一个 thumb/ 目录。
+			   0.7.8 那条剪贴板按钮通路（按钮 + 它那份 path→中性提示的状态与三句文案）整条撤掉：显示与
+			   拖拽现在都走服务端那份副本，剪贴板绕行不再需要（验收⑤）。 */
+			const thumbTryRef = React.useRef({ tried: new Set(), busy: false });
+			const requestThumbBuild = (row) => {
+				const origin = assetOriginPathOf(row);
+				if (!row || row.kind !== "image" || origin === "" || row.scaled === true) return Promise.resolve(null);
+				if (thumbTryRef.current.tried.has(origin) || thumbTryRef.current.busy) return Promise.resolve(null);
+				thumbTryRef.current.tried.add(origin);
+				thumbTryRef.current.busy = true;
+				return window
+					.fetch(ASSET_THUMB_BUILD_ROUTE, {
+						method: "POST",
+						headers: { "content-type": "application/json" },
+						body: JSON.stringify(thumbBuildBodyOf(origin)),
+					})
+					.then((response) => (response.ok ? response.json() : null))
+					.then((payload) => {
+						/* 只有真拿到副本（新建或 reused）才重读列表，让那一行换到副本显示；
+						   失败（502 / 400 within-limits / 503 没 builder）静默：卡片继续走原图 +
+						   0.7.1 那条拖动预缩兜底，不给用户多弹一行红字。 */
+						if (payload && payload.ok === true) load();
+						return payload;
+					})
+					.catch(() => null)
+					.then((payload) => {
+						thumbTryRef.current.busy = false;
+						return payload;
+					});
+			};
+			const setShrinkNote = (path, note) => {
+				setShrinkNotes((current) => {
+					const key = String(path ?? "");
+					if (note === "") {
+						if (!(key in current)) return current;
+						const next = { ...current };
+						delete next[key];
+						return next;
+					}
+					if (current[key] === note) return current;
+					return { ...current, [key]: note };
+				});
+			};
+			const readDragImageLimits = () => {
+				const box = dragLimitsRef.current;
+				if (box.loaded) return Promise.resolve(box.value);
+				if (box.promise) return box.promise;
+				box.promise = window
+					.fetch("/comfyui/client-config", { cache: "no-store" })
+					.then((response) => (response.ok ? response.json() : null))
+					.then((payload) => {
+						box.value = payload && payload.imageLimits ? payload.imageLimits : null;
+						box.loaded = true;
+						box.promise = null;
+						return box.value;
+					})
+					.catch(() => {
+						/* 读失败不记账：下次 hover 再试一次，别让「宿主刚重启」变成整个面板永不预缩。
+						这次返回 null ⇒ 本轮不缩，原件照旧进 DataTransfer。 */
+						box.promise = null;
+						return null;
+					});
+				return box.promise;
+			};
+			const prepareDragShrink = (item, blob) => {
+				/* hover 预取到货的当场就把副本备好：dragstart 里只能同步 items.add，
+				在那儿等 canvas 是一次无效操作。未超限件在 shrinkBlobForDrag 第一行就返回 none，
+				既不 decode 也不建画布 ⇒ 对正常卡片这条链是零成本。
+				0.7.1 t20 F1：这条链只对图片成立，所以 kind 判断放在取配置之前。宿主那个上限来自
+				attachments.imageLimits，它约束的是「单张图」；托盘里的 video/audio 常态就比它大，
+				拿 createImageBitmap 去解 mp4/mp3 必然失败，然后在卡片上弹一行「图解不开（可能已损坏）」
+				——那是假告警，用户的文件没坏，也没有任何预缩可做。非 image 一律直接返回：
+				不取配置、不 decode、不建画布、不写提示（startDrag 里那条 pending 提示同样只对图片写）。
+				0.8.0：scaled===true 的行也不再预缩 —— 服务端已经出了显示副本，卡片与灯箱显示的是它、
+				从 <img> 拖出去携带的也是它，这条本地 canvas 链对那张图既用不上、也不该再解一次 20 MB 的图。
+				兜底只留给【没有副本又超限】的行（生成失败 / 宿主不收 image/png ⇒ J4 回退原图）。 */
+				if (!item || item.kind !== "image" || item.scaled === true) return Promise.resolve(null);
+				return readDragImageLimits()
+					.then((limits) =>
+						shrinkBlobForDrag(
+							blob,
+							limits,
+							{
+								createImageBitmap: typeof window.createImageBitmap === "function" ? (source) => window.createImageBitmap(source) : null,
+								makeCanvas: (width, height) => {
+									const canvas = document.createElement("canvas");
+									canvas.width = width;
+									canvas.height = height;
+									return canvas;
+								},
+							},
+							/* 0.7.2：宿主的三把闸门（字节/像素/边长）哪一把被踩，交给 shrinkBlobForDrag 决定怎么缩 */
+							dragItemTooLarge(item, limits),
+						),
+					)
+					.then((outcome) => {
+						if (outcome.action === "shrunk") {
+							blobCache.current.set(dragShrunkKey(item.path), outcome.blob);
+							setShrinkNote(item.path, "");
+							return;
+						}
+						if (outcome.action === "failed") {
+							/* 失败不静默：提示里带实际 MB 与宿主上限的数字；副本键删掉，
+							原件仍在缓存 ⇒ 拖动能送出原图，由宿主给它的拒收文案。 */
+							blobCache.current.delete(dragShrunkKey(item.path));
+							setShrinkNote(item.path, String(outcome.note || ""));
+						}
+					})
+					.catch(() => {
+						/* 这条链的异常绝不能顺链回溢到 prefetchBlob 末尾那个 .catch ——
+						那会把原件从缓存里删掉，等于「预缩失败就根本拖不动」。这里就地吞掉。 */
+					});
+			};
+			/* 0.8.0 验收⑤：0.7.8 那条「把预缩副本放进剪贴板、让用户在输入框 Ctrl+V」的按钮通路
+			   （按钮本体 + 它那份 path→中性提示的状态 + 三句文案）整条删除。那条路是给「超限大图拖不进
+			   宿主」这个症状兜的底；现在服务端在交付时就出了显示副本，卡片与灯箱显示的是副本、从 <img>
+			   原生拖出去的也是副本，剪贴板绕行没有存在理由。没副本又超限的行仍留着 0.7.1 的拖动预缩兜底
+			   （prepareDragShrink / shrinkNotes），那条不在本次删除范围。 */
+			// 顶栏自适应：富余宽度够就把灯箱大小滑块并到筛选组右侧同一行
+			const wrapRef = React.useRef(null);
+			const [roomy, setRoomy] = useState(true);
+			useEffect(() => {
+				const node = wrapRef.current;
+				if (!node) return undefined;
+				const measure = () => setRoomy(assetRoomy(node.clientWidth)); // (0.4.0 需求 10b) 阈值 480，见 ASSET_ROOMY_PX
+				measure();
+				const observer = new ResizeObserver(measure);
+				observer.observe(node);
+				return () => observer.disconnect();
+			}, []);
+
+			// Dragging an asset into the composer must look like a normal file
+			// drop (equivalent to @-attaching it). DataTransfer only accepts
+			// values synchronously inside dragstart, so the bytes are fetched
+			// ahead of time on pointer hover and replayed as a File there.
+			/* 0.7.2：返回值改成 Promise —— 后台预缩队列（pumpEagerShrink）要串行等「原件到货」再缩，
+			   而 hover 那条路依旧 fire-and-forget。已经到货/在途时按老口径立刻返回 null。 */
+			const prefetchBlob = (item) => {
+				/* 0.8.0：有服务端显示副本的图片不再取原图字节 —— 显示走 <img src=thumb-src>，拖动是浏览器
+				   从那张 <img> 发起的原生拖拽（带的就是被服务的副本字节），DataTransfer 这条路对图片已经
+				   不存在 ⇒ 取一份 20 MB 原图进 blobCache 是纯浪费。没副本又超限的图照旧取原图，
+				   留给 0.7.1 那条拖动预缩兜底（J4 的回退面）。 */
+				if (item && item.kind === "image" && item.scaled === true) return Promise.resolve(null);
+				const cached = blobCache.current.get(item.path);
+				if (cached) return Promise.resolve(cached);
+				if (blobCache.current.has(item.path)) return Promise.resolve(null); // 在途，别再打一次
+				blobCache.current.set(item.path, null);
+				return window
+					/* 0.7.0 需求⑧ A4：地址也走 assetRawSrcOf —— 跟删除时比对句柄的那条同源。 */
+					.fetch(assetRawSrcOf(item.path), { cache: "force-cache" })
+					.then((response) => (response.ok ? response.blob() : Promise.reject(new Error(String(response.status)))))
+					.then((blob) => {
+						blobCache.current.set(item.path, blob);
+						/* 0.7.1 需求⑦：原件一到手就顺手判阈值 —— 未超限的在 shrinkBlobForDrag 第一行
+						就返回 none，既不 decode 也不建画布，所以对正常卡片这条链是零成本。
+						void 是刻意的：prepareDragShrink 自己 catch，异常绝不能顺这条链落到下面那个
+						.catch —— 那会把原件从缓存里删掉，等于「预缩失败 ⇒ 根本拖不动」。 */
+						void prepareDragShrink(item, blob);
+						return blob;
+					})
+					.catch(() => {
+						blobCache.current.delete(item.path);
+						return null;
+					});
+			};
+
+			/* 0.7.2（需求⑦ 真机复测：松手后仍报「单张图片不能超过 20 MB」）：预缩不能再只靠 hover。
+			   hover 到 dragstart 之间往往不够一次 createImageBitmap + canvas 编码，于是原图进了
+			   DataTransfer、被宿主拒收。现在列表一到手，就把「已知超限」（字节/像素/边长任一）的图片
+			   排进后台队列串行预缩：一次只解一张，拖的时候副本通常已经在 blobCache 里。
+			   队列只放还没被拖走/未缩好的项，缩过就不再重排（成功会写 dragShrunkKey）。 */
+			const eagerShrinkRef = React.useRef({ running: false, queue: [], queued: new Set() });
+			const pumpEagerShrink = () => {
+				const box = eagerShrinkRef.current;
+				if (box.running) return;
+				const item = box.queue.shift();
+				if (item === undefined) return;
+				box.queued.delete(item.path);
+				box.running = true;
+				const finish = () => {
+					box.running = false;
+					if (box.queue.length > 0) setTimeout(pumpEagerShrink, 0);
+				};
+				const ready = blobCache.current.get(item.path) ? Promise.resolve(blobCache.current.get(item.path)) : prefetchBlob(item);
+				ready
+					.then((blob) => (blob ? prepareDragShrink(item, blob) : null))
+					.catch(() => undefined)
+					.then(finish, finish);
+			};
+
+			const startDrag = (event, item) => {
+				/* 0.7.8 回退（用户裁决：「先回退不要破坏资产托盘拖拽的行为」）。
+				   0.7.3 起我们关掉 <img> 原生可拖、改成自己合成一个 File 塞进 DataTransfer；结果托盘里的
+				   图片——不分大小——落进输入框都只剩一枚文件名芯片。0.7.7 的取证把这条路钉死：我们构造的
+				   File 的 name/type/size 完全正确（/comfyui/client-report 里 `image/png`、1,115,095 B），
+				   宿主仍按普通文件收 ⇒ 差异在「合成 File」与「真实文件」的落点处理上，而那一层在插件侧
+				   不可观测、也改不动。所以图片一律交还浏览器原生拖拽（真实文件带 path/type），合成文件
+				   这条路只留给视频/音频（它们本来就该落成普通文件）。
+				   0.8.0 验收⑥：图片的拖动源只剩卡片内部那张 <img>（卡片外层对图片不再声明 draggable），
+				   而那张 <img> 的 src 就是服务端显示副本 ⇒ 原生拖动带的天然是副本字节，这里对图片仍直接
+				   return，什么都不塞。留白处拖不出东西是刻意的：以前外层 draggable 会让从卡片空白处按下
+				   也发起一次拖动，拿到的是一份没有字节的空拖动。 */
+				if (item.kind === "image") return;
+				const blob = blobCache.current.get(item.path);
+				if (!blob) {
+					prefetchBlob(item);
+					event.preventDefault();
+					return;
+				}
+				/* 0.7.1 需求⑦：预缩副本在 hover 阶段就备好了（prepareDragShrink），这里只查缓存、
+				不 await。0.7.8 起图片不再走这条合成路线（见上），所以下面只对视频/音频成立 ——
+				它们没有「预缩」这回事，shrunk 永远是空，原样落成普通文件即可。 */
+				const shrunk = blobCache.current.get(dragShrunkKey(item.path));
+				const payload = shrunk || blob;
+				const fileName = shrunk ? dragPreviewName(item.name, shrunk.type) : item.name;
+				/* 0.7.1 t20 F1：上面那条拦截提示只对图片写。宿主那几把闸门是「单张图」的，
+				视频/音频超过它是常态而且没有预缩可做 ⇒ 给它们弹「这张 X MB 的图还没预缩好」是假告警。 */
+				try {
+					const file = new File([payload], fileName, { type: dragFileType(fileName, payload) });
+					event.dataTransfer.items.add(file);
+					event.dataTransfer.effectAllowed = "copy";
+					/* 0.7.7 真机诊断：把这次真正塞进 DataTransfer 的那份 File 记到服务端环形表里
+					   （GET /comfyui/client-report 读回）。宿主按 File.type 分桶，synthetic File 的
+					   type 在浏览器侧与宿主侧未必一致，读 bundle 猜不出来。 */
+					reportClient({
+						kind: "drag",
+						version: CLIENT_DIAG_VERSION,
+						name: file.name,
+						type: file.type,
+						size: file.size,
+						note: `item=${item.kind} shrunk=${shrunk ? "yes" : "no"} path=${item.name}`,
+					});
+				} catch {
+					event.preventDefault();
+				}
+			};
+
+			const load = useCallback(() => {
+				setStatus("loading");
+				setError("");
+				// 0.7.0 需求⑧ A3：重读列表就是把托盘的状态重新对一遍，操作失败那行随之清掉（下次失败再写）。
+				setActionError("");
+				window
+					.fetch(assetQuery(scope, sessionId), { cache: "no-store" })
+					.then((response) => (response.ok ? response.json() : Promise.reject(new Error(String(response.status)))))
+					.then((payload) => {
+						setItems(Array.isArray(payload && payload.items) ? payload.items : []);
+						setStatus("ready");
+					})
+					.catch((err) => {
+						setStatus("error");
+						setError(String((err && err.message) || err));
+					});
+			}, [scope, sessionId]);
+
+			useEffect(() => {
+				load();
+			}, [load]);
+
+			// (0.4.0 需求 8) items 的镜像：silentRefresh 要拿旧列表跟新列表比，才能只给
+			// 真正新增的卡片描高亮，而不是每次刷新都闪一遍。
+			useEffect(() => {
+				itemsRef.current = items;
+			}, [items]);
+
+			/* 0.7.2（需求⑦ 真机复测）：把「已知超限的图片」排进后台预缩队列。
+			   判据用列表行自带的 size/width/height（lib/assets.js assetRow），不需要额外请求；
+			   宿主上限还没读回来就等它回来再排。已经缩好的（dragShrunkKey 在缓存里）跳过，
+			   队列里已有的也不重复入队。
+			   0.8.0：scaled===true 的行不入队 —— 服务端副本已经在位，显示与拖拽都走它，
+			   本地再画一份是白干（这条链现在只兜「超限且没能生成副本」那一小撮，见下面的懒生成）。 */
+			useEffect(() => {
+				if (status !== "ready") return undefined;
+				let cancelled = false;
+				readDragImageLimits()
+					.then((limits) => {
+						if (cancelled || !limits) return;
+						const box = eagerShrinkRef.current;
+						for (const row of items) {
+							if (!row || row.kind !== "image") continue;
+							if (row.scaled === true) continue;
+							if (!dragItemTooLarge(row, limits)) continue;
+							if (blobCache.current.get(dragShrunkKey(row.path))) continue;
+							if (box.queued.has(row.path)) continue;
+							box.queued.add(row.path);
+							box.queue.push(row);
+						}
+						pumpEagerShrink();
+					})
+					.catch(() => undefined);
+				return () => {
+					cancelled = true;
+				};
+			}, [items, status]);
+
+			/* 0.8.0 §4.11（t1 §5 R4）：列表里「超限但没有副本」的图片行 → 按一次懒生成。
+			   上限判据同上用行自带的 size/width/height，绝不在客户端自己写死 20 MiB。
+			   串行由 requestThumbBuild 里的 busy 保证（服务端另有 inflight 队列）；每轮 items 只发一条，
+			   生成成功会 load() ⇒ 这个 effect 再跑一轮，下一张接着补。失败的行已记 tried，不再重试，
+			   它退回原图显示 + 0.7.1 的拖动预缩兜底（J4）。 */
+			useEffect(() => {
+				if (status !== "ready") return undefined;
+				let cancelled = false;
+				readDragImageLimits()
+					.then((limits) => {
+						if (cancelled || !limits) return;
+						for (const row of items) {
+							if (!row || row.kind !== "image" || row.scaled === true) continue;
+							if (!dragItemTooLarge(row, limits)) continue;
+							void requestThumbBuild(row);
+							return;
+						}
+					})
+					.catch(() => undefined);
+				return () => {
+					cancelled = true;
+				};
+			}, [items, status]);
+
+			/* 0.7.0 需求⑧ A5：列表刷新后 open 指着的那条资产已经不在了（这一边删的、或别的标签删的），
+			灯箱就自动关掉 —— 停在一条 404 的死物上只会让用户再撞一次错误。open 本来是 null 时这个函数
+			什么都不做，所以 setOpen(null) 这条路不会报错。 */
+			const closeLightboxIfMissing = () => {
+				if (open && !items.some((row) => row && row.path === open.path)) setOpen(null);
+			};
+			useEffect(closeLightboxIfMissing, [items, open]);
+
+			// (0.4.0 需求 8) 新出现的卡片高亮 ASSET_HIGHLIGHT_MS 后自动摘掉；
+			// 定时器全记在 timersRef 里，卸载时一律清掉。
+			const markHighlight = useCallback((paths) => {
+				if (!paths || paths.length === 0) return;
+				setHighlight((current) => {
+					const next = new Set(current);
+					for (const path of paths) next.add(path);
+					return next;
+				});
+				const timer = window.setTimeout(() => {
+					setHighlight((current) => {
+						const next = new Set(current);
+						for (const path of paths) next.delete(path);
+						return next;
+					});
+					timersRef.current = timersRef.current.filter((id) => id !== timer);
+				}, ASSET_HIGHLIGHT_MS);
+				timersRef.current.push(timer);
+			}, []);
+
+			// (0.4.0 需求 8) 后台刷新：不闪「读取中…」、失败不清列表（留着旧的，欠一轮
+			// 下次补），刷新前后把可滚动祖先的 scrollTop 原样写回，免得用户看着列表跳顶。
+			const silentRefresh = useCallback(() => {
+				const poll = pollRef.current;
+				if (poll.inFlight) {
+					poll.owed = true;
+					return;
+				}
+				poll.inFlight = true;
+				window
+					.fetch(assetQuery(scope, sessionId), { cache: "no-store" })
+					.then((response) => (response.ok ? response.json() : Promise.reject(new Error(String(response.status)))))
+					.then((payload) => {
+						const list = Array.isArray(payload && payload.items) ? payload.items : [];
+						const added = newAssetPaths(itemsRef.current, list);
+						// 0.7.0 需求⑦ A1：滚动层就是 panelRef 自己（老写法只往上找祖先，会写错对象）。
+						const scroller = findScrollSelfOrParent(panelRef.current);
+						const scrollTop = scroller ? scroller.scrollTop : window.scrollY;
+						itemsRef.current = list;
+						setItems(list);
+						if (scroller) scroller.scrollTop = scrollTop;
+						else window.scrollTo(0, scrollTop);
+						markHighlight(added);
+					})
+					.catch(() => {
+						pollRef.current.owed = true;
+					})
+					.finally(() => {
+						pollRef.current.inFlight = false;
+					});
+			}, [scope, sessionId, markHighlight]);
+
+			// (0.4.0 需求 8) 托盘开着就自己刷：「当前会话」页签的主路是订阅 t4 的 live store
+			// （/comfyui/progress 的产物计数一涨就刷，绝不再开一条 SSE），慢对账只当兜底；
+			// 「全部资产」页签收不到别的会话的事件，恒按 ASSET_POLL_MS(4s) 轮 —— 两种节奏
+			// 由 assetPollIntervalMs 按 scope 决定。document.hidden 期间一律不发，回前台补一次。
+			useEffect(() => {
+				let unsubscribeLive = null;
+				let lastLiveCount = -1; // 首帧快照只记基线，不刷
+				try {
+					unsubscribeLive = subscribeLive((snapshot) => {
+						const count = liveArtifactCount(snapshot && snapshot.artifacts);
+						if (lastLiveCount >= 0 && count > lastLiveCount) silentRefresh();
+						lastLiveCount = count;
+					}, sessionId);
+				} catch {
+					unsubscribeLive = null;
+				}
+				const ticker = window.setInterval(() => {
+					// (0.4.0 需求 8 / 收口 t6 的 R8) 兜底节奏按页签定，不能只看 SSE 通不通：
+					// 全部资产态恒 4s（本会话的产物事件带不来别的会话/标签写盘的文件，
+					// 慢对账会让新文件最坏等 16s）；当前会话态 SSE 通着按 ASSET_RECONCILE_MS
+					// 慢慢对账，链一断立刻改回 4s。
+					const interval = assetPollIntervalMs(scope, liveFeedAlive(), ASSET_POLL_MS, ASSET_RECONCILE_MS);
+					const decision = assetPollDecision(pollRef.current, Date.now(), isDocumentHidden(), interval);
+					pollRef.current = decision.next;
+					if (decision.action === "refresh") silentRefresh();
+				}, ASSET_TICK_MS);
+				const onVisibility = () => {
+					if (!isDocumentHidden()) pollRef.current.owed = true;
+				};
+				try {
+					document.addEventListener("visibilitychange", onVisibility);
+				} catch {
+					/* 没有 document 的环境：只靠定时器兜底 */
+				}
+				return () => {
+					if (typeof unsubscribeLive === "function") unsubscribeLive();
+					window.clearInterval(ticker);
+					try {
+						document.removeEventListener("visibilitychange", onVisibility);
+					} catch {
+						/* 同上 */
+					}
+					for (const timer of timersRef.current) window.clearTimeout(timer);
+					timersRef.current = [];
+					pollRef.current = { lastTickAt: 0, owed: false, inFlight: false };
+				};
+			}, [silentRefresh, scope, sessionId]);
+
+			const noteDuration = (path, media) => {
+				const seconds = media && media.duration;
+				if (!Number.isFinite(seconds)) return;
+				setDurations((current) => (current[path] === seconds ? current : { ...current, [path]: seconds }));
+			};
+
+			// (7) 后端对视频没有头部探测，分辨率就从已加载的 metadata 里补。
+			const noteVideoDims = (path, media) => {
+				const w = media && media.videoWidth;
+				const height = media && media.videoHeight;
+				if (!Number.isFinite(w) || !Number.isFinite(height) || w <= 0 || height <= 0) return;
+				setDims((current) => {
+					const prev = current[path];
+					if (prev && prev.w === w && prev.h === height) return current;
+					return { ...current, [path]: { w, h: height } };
+				});
+			};
+
+			/* 0.7.0 需求⑧（A2/A3）：用户 m00347 的现场是「确认框弹出来了、我也点了确认，但灯箱还开着、
+			文件还在」。真因不是 confirm 被吞（它在这个宿主里工作正常），而是灯箱/卡片/聊天画廊里那些
+			<video preload=\"metadata\"> 还持有文件句柄，服务端 rmSync 抛 EPERM → 500，而客户端只把失败写成
+			一行不起眼的小字。所以确认后按这个顺序走，**顺序不能换**：
+			① 先释放句柄：关灯箱 + 停掉整个文档里指向这个文件的 video/audio，然后等一帧；
+			② 再发删除请求；
+			③ 成功：立刻把这一行从列表里摘掉（乐观移除，不空等一次往返），再 load() 复核；
+			④ 失败：面板顶部显眼错误行（带 HTTP 状态码），约 150ms 后自动重试一次，仍失败才定错，
+			   并把刚才清掉的媒体 src 填回去（文件还在，预览得能继续看）。
+			window.confirm 保留：宿主里它是能用的原生模态，重写一套确认 UI 不在本任务范围。 */
+			const remove = async (item) => {
+				if (!window.confirm(`永久删除 ${item.name}？此操作不可撤销。`)) return;
+				if (busy === item.path) return; // 这一行已经在删了：别并发
+				setBusy(item.path);
+				setActionError("");
+				// ① 释放句柄（先关灯箱，免得 <video> 还挂在 DOM 上抓着文件）
+				setOpen(null);
+				const released = releaseAssetMediaHandles(item.path);
+				await assetWaitOneFrame();
+				const postDelete = () =>
+					window.fetch("/comfyui/assets/delete", {
+						method: "POST",
+						headers: { "content-type": "application/json" },
+						body: JSON.stringify({ path: item.path }),
+					});
+				try {
+					// ② 删除（t12 之前服务端只会 500，所以这一侧先自己重试一次兜住文件锁）
+					let response = await postDelete();
+					if (!response.ok) {
+						setActionError(assetDeleteFailureNote(response.status, await assetReadReason(response)));
+						await assetWaitMs(ASSET_DELETE_RETRY_MS);
+						response = await postDelete();
+					}
+					if (!response.ok) {
+						// ④ 两次都没删掉：错误行留在面板顶部，预览恢复原样
+						setActionError(assetDeleteFailureNote(response.status, await assetReadReason(response)));
+						restoreAssetMediaHandles(released);
+						setBusy("");
+						return;
+					}
+					// ③ 成功：乐观移除 + 清掉这条路径的缓存与坏图标记，再拉一次列表确认
+					setItems((current) => current.filter((row) => row.path !== item.path));
+					itemsRef.current = itemsRef.current.filter((row) => row.path !== item.path);
+					blobCache.current.delete(item.path);
+					/* 0.7.1 需求⑦：预缩副本与失败提示都按 path 记账，删资产时一并清掉，
+					否则同名文件重新出现在列表里会带出上一份的提示文字/副本。 */
+					blobCache.current.delete(dragShrunkKey(item.path));
+					setShrinkNote(item.path, "");
+					setBrokenMedia((current) => {
+						if (!(item.path in current)) return current;
+						const next = { ...current };
+						delete next[item.path];
+						return next;
+					});
+					setOpen(null);
+					setBusy("");
+					load();
+				} catch (err) {
+					setActionError(`删除失败（请求发不出去：${String((err && err.message) || err)}）`);
+					restoreAssetMediaHandles(released);
+					setBusy("");
+				}
+			};
+
+			const saveToSession = (item) => {
+				setBusy(item.path);
+				window
+					.fetch("/comfyui/assets/save", {
+						method: "POST",
+						headers: { "content-type": "application/json" },
+						body: JSON.stringify({ path: item.path, sessionId: sessionId || "" }),
+					})
+					.then((response) => (response.ok ? response.json() : Promise.reject(new Error(String(response.status)))))
+					.then(() => {
+						setBusy("");
+						setOpen(null);
+						load();
+					})
+					.catch(() => {
+						setBusy("");
+						setError("保存失败");
+					});
+			};
+
+			const saveAs = async (item) => {
+				setBusy(item.path);
+				setError("");
+				try {
+					/* 0.8.0 验收③：「另存为…」导出的必须是原图，不是显示副本 ⇒ 取 assetOriginPathOf(item)
+					   那条 raw 地址（服务端 attachThumbFacts 给的 originPath 配对；没有副本时它就是 item.path
+					   自己，于是这一条与 0.7.8 逐字等价）。这里绝不能用 assetDisplaySrcOf：那等于让用户存下一张
+					   2048px 的 PNG 冒充原图。也绝不从副本文件名剥后缀去「还原」原图名（撞名回退叫 a.jpg.png）。
+					   文件名沿用资产行的 name：行只会是原图行（walkAssetFiles 把副本目录剪掉了，副本不成行）。 */
+					const response = await window.fetch(assetRawSrcOf(assetOriginPathOf(item) || item.path), { cache: "no-store" });
+					if (!response.ok) throw new Error(String(response.status));
+					const blob = await response.blob();
+					const picker = window.showSaveFilePicker;
+					if (typeof picker === "function") {
+						try {
+							const handle = await picker.call(window, { suggestedName: item.name });
+							const writable = await handle.createWritable();
+							await writable.write(blob);
+							await writable.close();
+							setBusy("");
+							return;
+						} catch (pickerError) {
+							if (pickerError && pickerError.name === "AbortError") {
+								setBusy("");
+								return;
+							}
+						}
+					}
+					const link = document.createElement("a");
+					link.href = URL.createObjectURL(blob);
+					link.download = item.name;
+					link.rel = "noopener";
+					document.body.appendChild(link);
+					link.click();
+					link.remove();
+					setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+					setBusy("");
+				} catch {
+					setBusy("");
+					setError("另存为失败");
+				}
+			};
+
+			const ratio = ASSET_RATIOS[ratioIdx] || "1:1";
+			const visible = kindFilter === "all" ? items : items.filter((item) => item.kind === kindFilter);
+			const gridStyle = {
+				display: "grid",
+				gridTemplateColumns: assetGridTemplate(cardSize), // (0.4.0 需求 10a) 定宽轨道：每一档都换个排布
+				gap: "10px",
+				alignItems: "start",
+			};
+			const cardStyle = {
+				border: "1px solid var(--dsw-alias-border-l1)",
+				borderRadius: "8px",
+				overflow: "hidden",
+				background: "var(--dsw-alias-bg-layer-1)",
+				cursor: "pointer",
+				display: "flex",
+				flexDirection: "column",
+			};
+			const previewStyle = {
+				width: "100%",
+				aspectRatio: ratioCss(ratio),
+				objectFit: "contain",
+				background: "var(--dsw-alias-bg-layer-2)",
+				display: "block",
+			};
+			const cardMetaStyle = { display: "flex", flexDirection: "column", gap: "2px", padding: "6px 8px", fontSize: "11px", color: "var(--dsw-alias-label-secondary)", minWidth: 0 };
+			const cardNameStyle = { color: "var(--dsw-alias-label-primary)", fontSize: "12px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" };
+			const chipStyle = { alignSelf: "flex-start", padding: "0 6px", borderRadius: "999px", fontSize: "10px", border: "1px solid var(--dsw-alias-border-l1)" };
+			/* (8) 操作从灯箱搬到卡片上：预览区右上角红 × 删除，meta 区下一行小按钮
+			保存/另存。红 × 压在深浅不一的图片/视频帧上，所以用固定的危险色
+			（主题变量里的错误色是文案色，压在画面上不够醒目）。
+			(0.4.0 需求 9) 这里只留几何：底色、文字色、透明度一律交给注入的 CSS 类
+			dsh-comfyui-asset-del —— 内联样式优先级压过 :hover / :focus-within /
+			@media，写在这儿就淡不回去了，所以 hover 加深的状态也一并撤掉。 */
+			const previewWrapStyle = { position: "relative", width: "100%" };
+			const cardDeleteStyle = (disabled) => ({
+				position: "absolute",
+				top: "6px",
+				right: "6px",
+				zIndex: 2,
+				width: "22px",
+				height: "22px",
+				padding: "0",
+				border: "none",
+				borderRadius: "999px",
+				fontSize: "14px",
+				lineHeight: "1",
+				cursor: disabled ? "default" : "pointer",
+				display: "flex",
+				alignItems: "center",
+				justifyContent: "center",
+				boxShadow: "0 1px 4px rgba(0,0,0,0.35)",
+			});
+			const cardActionRowStyle = { display: "flex", gap: "6px", flexWrap: "wrap", marginTop: "4px" };
+			const cardTinyButtonStyle = { ...buttonStyle, fontSize: "11px", padding: "1px 6px" };
+
+			/* 0.7.0 需求⑧ A4：媒体读不进来（文件已被删 → raw 404）就换成 assetMediaFallback 的图标占位块，
+			不再露碎图和黑块。「坏没坏」记在这里的 brokenMedia，占位块本身跟两个画廊用的是同一份实现
+			（需求④ 交接：别再写第二份 onError 降级）。地址一律走 assetDisplaySrcOf / assetRawSrcOf，别处不许自己拼。 */
+			const preview = (item) => {
+				if (assetMediaBrokenOf(brokenMedia, item.path)) return assetMediaFallback(item, ASSET_MEDIA_BROKEN_NOTE);
+				/* 0.7.8 回退：卡里的媒体元素恢复浏览器原生可拖。0.7.3 曾把它们设成 draggable={false}、
+				改由卡片合成 File，为的是让 DataTransfer 里只留一份 -preview 副本；但 0.7.7 的取证证明
+				合成 File 落进输入框只会变成文件名芯片（连没超限的小图也一样），所以这条合成路线整体
+				交给原生：真实文件带 path/type，宿主按图片收。拖动仍从卡片发起，但 DataTransfer 由浏览器
+				填，我们不再干预（见 startDrag 里 item.kind === "image" 的提前返回）。 */
+				/* 0.8.0 J1/验收①：卡片里的图就是显示副本（src 走 assetDisplaySrcOf ⇒ 有副本 thumb-src、
+				   没副本原图 raw），而且保持 draggable:true —— 从卡片拖进输入框的那张 <img>，浏览器带的
+				   就是被服务的那份字节（副本 PNG）。副本若在别处被清掉，thumb-src 会 404 → 走下面同一份
+				   onError 占位块；下一次列表读取时服务端 attachThumbFacts 会把 scaled 改成 false，卡片自动
+				   退回原图，所以这里不需要额外的重试状态。 */
+				if (item.kind === "image") return h("img", { src: assetDisplaySrcOf(item), alt: item.name, draggable: true, style: previewStyle, loading: "lazy", onError: markMediaBroken(item.path) });
+				if (item.kind === "video")
+					return h("video", {
+						src: assetRawSrcOf(item.path),
+						draggable: true,
+						style: previewStyle,
+						preload: "metadata",
+						onError: markMediaBroken(item.path),
+						onLoadedMetadata: (event) => {
+							noteDuration(item.path, event.target);
+							noteVideoDims(item.path, event.target);
+						},
+					});
+				if (item.kind === "audio")
+					return h(
+						"div",
+						{ style: { ...previewStyle, display: "flex", alignItems: "center", justifyContent: "center", flexDirection: "column", gap: "6px" } },
+						h("span", { style: { fontSize: "28px", lineHeight: 1 } }, "♪"),
+						h("span", { style: { fontSize: "11px", color: "var(--dsw-alias-label-secondary)" } }, durations[item.path] !== undefined ? formatDuration(durations[item.path]) : "音频"),
+						h("audio", { src: assetRawSrcOf(item.path), draggable: true, preload: "metadata", onError: markMediaBroken(item.path), onLoadedMetadata: (event) => noteDuration(item.path, event.target), style: { display: "none" } }),
+					);
+				return h("div", { style: previewStyle });
+			};
+
+			const metaOf = (item) => {
+				if (item.kind === "image" && item.width && item.height) return `${item.width}×${item.height} · ${formatBytes(item.size)}`;
+				const seconds = item.duration !== undefined ? item.duration : durations[item.path];
+				if (item.kind === "video") {
+					// (7) 优先后端的 width/height（sidecar 补的），否则用卡片 metadata 回填的 dims
+					const noted = dims[item.path];
+					const w = item.width || (noted && noted.w);
+					const height = item.height || (noted && noted.h);
+					const shape = w && height ? `${w}×${height} · ` : "";
+					return `${shape}${formatDuration(seconds)} · ${formatBytes(item.size)}`;
+				}
+				return `${formatDuration(seconds)} · ${formatBytes(item.size)}`;
+			};
+
+			const lightbox = open
+				? h(
+						"div",
+						{
+							role: "dialog",
+							"aria-modal": "true",
+							style: { position: "fixed", inset: 0, background: "rgba(0,0,0,0.55)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 9999, padding: "24px" },
+							onClick: (event) => {
+								if (event.target === event.currentTarget) setOpen(null);
+							},
+						},
+						h(
+							"div",
+							{ style: { background: "var(--dsw-alias-bg-layer-1)", color: "var(--dsw-alias-label-primary)", borderRadius: "10px", padding: "12px", maxWidth: "min(860px, 92vw)", maxHeight: "90vh", display: "flex", flexDirection: "column", gap: "10px" } },
+							h(
+								"div",
+								{ style: { display: "flex", justifyContent: "space-between", gap: "12px", alignItems: "baseline" } },
+								h("strong", { style: { fontSize: "13px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, open.name),
+								h("span", { style: { fontSize: "12px", color: "var(--dsw-alias-label-secondary)" } }, metaOf(open)),
+							),
+							/* 0.7.1 需求⑦：预缩失败/未就绪的那一行提示（不加按钮，原图仍可拖）。
+							色值跟面板顶部错误行同源，走主题变量，别自造色号。
+							0.8.0：服务端副本在位时这条链根本不跑（prepareDragShrink 对 scaled 行直接返回），
+							所以这里只在「没副本又超限」的行上出现，不会跟下面那行副本说明打架。 */
+							shrinkNotes[open.path]
+								? h(
+										"span",
+										{ style: { fontSize: "12px", color: "var(--dsw-alias-state-error-primary)" } },
+										String(shrinkNotes[open.path]),
+								  )
+								: null,
+							/* 0.8.0 验收②：托盘灯箱同样说明「现在显示的就是拖动会带走的这张」，并把原图的
+							   两个出口点名。只有 scaled=true 才出这一行（thumbDisplayNoteOf 对无副本返回空串）。 */
+							thumbDisplayNoteOf(open) !== ""
+								? h("span", { style: { fontSize: "12px", color: "var(--dsw-alias-label-secondary)" }, title: thumbBadgeTitleOf(open) }, thumbDisplayNoteOf(open))
+								: null,
+							h(
+								"div",
+								{ style: { position: "relative", overflow: "auto", background: "var(--dsw-alias-bg-layer-2)", borderRadius: "8px" } },
+								!open.saved
+									? h(
+											"span",
+											{
+												style: {
+													position: "absolute",
+													top: "8px",
+													left: "8px",
+													zIndex: 2,
+													padding: "1px 8px",
+													borderRadius: "999px",
+													fontSize: "10.5px",
+													letterSpacing: "0.02em",
+													color: "var(--dsw-alias-label-on-brand, #fff)",
+													background: "linear-gradient(180deg, rgba(255,255,255,0.28), rgba(255,255,255,0.06)), var(--dsw-alias-brand-primary)",
+													border: "1px solid rgba(255,255,255,0.45)",
+													boxShadow: "inset 0 1px 0 rgba(255,255,255,0.5), 0 1px 6px rgba(0,0,0,0.25)",
+													backdropFilter: "blur(8px)",
+													WebkitBackdropFilter: "blur(8px)",
+												},
+												title: "临时文件：保存到会话后才会长期保留",
+											},
+											"临时",
+										)
+									: null,
+								/* 0.7.0 需求⑧ A4：坏掉的媒体（raw 404）用跟卡片同一份占位块；图片地址走
+								assetDisplaySrcOf（有副本=thumb-src，无副本=原图 raw），视频/音频仍走 assetRawSrcOf
+								—— 删除时就是按 raw 地址去全文档比对 video/audio 的句柄的，两处都不许自己拼。 */
+								assetMediaBrokenOf(brokenMedia, open.path)
+									? assetMediaFallback(open, ASSET_MEDIA_BROKEN_NOTE)
+									: open.kind === "image"
+										? h("img", { src: assetDisplaySrcOf(open), alt: open.name, draggable: true, onError: markMediaBroken(open.path), style: { display: "block", maxWidth: "100%", maxHeight: "64vh", margin: "0 auto" } })
+										: open.kind === "video"
+											? h("video", { src: assetRawSrcOf(open.path), draggable: true, controls: true, autoPlay: true, onError: markMediaBroken(open.path), onLoadedMetadata: (event) => noteVideoDims(open.path, event.target), style: { display: "block", maxWidth: "100%", maxHeight: "64vh", margin: "0 auto" } })
+											: h("audio", { src: assetRawSrcOf(open.path), draggable: true, controls: true, autoPlay: true, onError: markMediaBroken(open.path), style: { width: "100%", padding: "16px" } }),
+							),
+							/* (8) 删除/保存/另存已经搬到卡片上，灯箱只留 📂（0.7.0 需求③：在资源管理器中显示）与关闭。 */
+							h(
+								"div",
+								{ style: { display: "flex", gap: "8px", justifyContent: "flex-end", alignItems: "center", flexWrap: "wrap" } },
+								h(AssetRevealButton, { item: open }),
+								h("button", { type: "button", onClick: () => setOpen(null), style: buttonStyle }, "关闭"),
+							),
+						),
+					)
+				: null;
+
+			/* 顶栏：玻璃质感控件。筛选组 + （富余时同行）灯箱大小滑块 + 比例分段滑块。 */
+			const glassBarStyle = {
+				display: "flex",
+				alignItems: "center",
+				gap: "4px",
+				padding: "3px",
+				borderRadius: "12px",
+				background: "linear-gradient(180deg, rgba(255,255,255,0.20), rgba(255,255,255,0.06))",
+				border: "1px solid rgba(255,255,255,0.30)",
+				boxShadow: "inset 0 1px 0 rgba(255,255,255,0.45), 0 2px 10px rgba(0,0,0,0.10)",
+				backdropFilter: "blur(10px) saturate(1.2)",
+				WebkitBackdropFilter: "blur(10px) saturate(1.2)",
+			};
+			const segmentStyle = (active) => ({
+				display: "flex",
+				alignItems: "center",
+				gap: "5px",
+				padding: "3px 7px",
+				borderRadius: "9px",
+				fontSize: "10.5px",
+				cursor: "pointer",
+				whiteSpace: "nowrap",
+				color: "var(--dsw-alias-label-primary)",
+				fontWeight: active ? 600 : 400,
+				border: `1px solid ${active ? "rgba(255,255,255,0.55)" : "transparent"}`,
+				background: active ? "linear-gradient(180deg, rgba(255,255,255,0.55), rgba(255,255,255,0.22))" : "transparent",
+				boxShadow: active ? "inset 0 1px 0 rgba(255,255,255,0.75), 0 1px 4px rgba(0,0,0,0.16)" : "none",
+			});
+			const sizeControl = (inline) =>
+				h(
+					"label",
+					{ style: { ...glassBarStyle, ...assetInlineBoxStyle(inline), padding: "3px 9px", gap: "6px" } }, // (0.4.0 需求 10b) inline 时收紧到 150~200px，别挤别人
+					h("span", { style: { ...labelStyle, whiteSpace: "nowrap", fontSize: "11px" } }, "灯箱大小"),
+					h("input", {
+						type: "range",
+						min: "120",
+						max: "360",
+						step: "20",
+						value: cardSize,
+						onChange: (event) => setCardSize(Number(event.target.value)),
+						style: { flex: "1 1 80px", height: "16px", accentColor: "var(--dsw-alias-brand-primary)", background: "transparent" },
+					}),
+				);
+			const ratioControl = h(
+				"div",
+				{ style: { ...glassBarStyle, flex: "1 1 auto", justifyContent: "flex-start", flexWrap: "wrap" }, title: "预览比例（决定灯箱卡片的长宽比）" },
+				h("span", { style: { ...labelStyle, whiteSpace: "nowrap", fontSize: "11px", padding: "0 4px" } }, "比例"),
+				...ASSET_RATIOS.map((label, index) => {
+					const [rw, rh] = label.split(":").map(Number);
+					const glyphW = 13;
+					const glyphH = Math.max(8, Math.min(Math.round((glyphW * rh) / rw), 20));
+					const active = index === ratioIdx;
+					return h(
+						"button",
+						{ key: label, type: "button", onClick: () => setRatioIdx(index), title: label, style: segmentStyle(active) },
+						h("span", { style: { display: "inline-block", width: `${glyphW}px`, height: `${glyphH}px`, borderRadius: "2px", border: "1px solid currentColor", opacity: active ? 0.95 : 0.45 } }),
+						h("span", null, label),
+					);
+				}),
+			);
+			const filterGroup = h(
+				"div",
+				{ style: { ...glassBarStyle, flex: "0 0 auto" } },
+				h("span", { style: { ...labelStyle, whiteSpace: "nowrap", fontSize: "11px", padding: "0 4px" } }, "筛选"),
+				...[
+					["all", "全部"],
+					["image", "图片"],
+					["audio", "音频"],
+					["video", "视频"],
+				].map(([value, label]) => h("button", { key: value, type: "button", onClick: () => setKindFilter(value), style: segmentStyle(kindFilter === value) }, label)),
+			);
+			const controls = h(
+				"div",
+				{ ref: wrapRef, style: { display: "flex", flexDirection: "column", gap: "6px" } },
+				h("div", { style: { display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" } }, filterGroup, roomy ? sizeControl(true) : null),
+				roomy ? null : sizeControl(false),
+				ratioControl,
+			);
+
+			return h(
+				"div",
+				{ style: { display: "flex", flexDirection: "column", gap: "10px", padding: "10px", minHeight: 0, flex: "1 1 auto" } }, // 0.7.0 需求⑦ A1：根只负责高度分配（flex 1 1 auto + minHeight:0 必须在 style 里，掉出来就只是 DOM prop、不进 CSS），滚动交给下面的内层滚动层
+				h(
+					"div",
+					{ style: { display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "center" } },
+					h("button", { type: "button", onClick: () => setScope("session"), style: { ...buttonStyle, fontWeight: scope === "session" ? 600 : 400, borderBottom: scope === "session" ? "2px solid var(--dsw-alias-brand-primary)" : "2px solid transparent", borderRadius: 0 } }, "当前会话"),
+					h("button", { type: "button", onClick: () => setScope("all"), style: { ...buttonStyle, fontWeight: scope === "all" ? 600 : 400, borderBottom: scope === "all" ? "2px solid var(--dsw-alias-brand-primary)" : "2px solid transparent", borderRadius: 0 } }, "全部资产"),
+					h("span", { style: { flex: "1 1 auto" } }),
+					h("button", { type: "button", onClick: load, style: buttonStyle, title: "刷新" }, "刷新"),
+				),
+				controls,
+				error ? h("span", { style: { fontSize: "12px", color: "var(--dsw-alias-state-error-primary)" } }, `${error}（${status === "error" ? "重试" : ""}）`) : null,
+				/* 0.7.0 需求⑧ A3：删除/保存失败的显眼错误行，渲染在滚动层【之外】的面板顶部 —— 放进
+				滚动层就得滚到那儿才看得见，而失败那一刻用户往往停在列表中间。失败前已经自动重试过一次
+				（见 remove），所以这一行是「重试之后仍然失败」的定错，文案里带 HTTP 状态码。 */
+				actionError
+					? h(
+							"div",
+							{
+								role: "alert",
+								style: {
+									display: "flex",
+									gap: "8px",
+									alignItems: "center",
+									padding: "8px 10px",
+									borderRadius: "10px",
+									border: "1px solid var(--dsw-alias-state-error-primary)",
+									background: "var(--dsw-alias-bg-layer-2)",
+									color: "var(--dsw-alias-state-error-primary)",
+									fontSize: "12px",
+									fontWeight: 600,
+									lineHeight: 1.4,
+								},
+							},
+							h("span", { style: { flex: "1 1 auto" } }, actionError),
+							h("button", { type: "button", onClick: load, style: buttonStyle, title: "重新读取资产列表" }, "刷新列表"),
+						)
+					: null,
+				/* 0.7.0 需求⑦ A1：0.4.x 把 panelRef 挂在根节点上、只能去祖先里找滚动容器，可这个宿主发的
+				页签容器并不会滚（根只有 minHeight:0）—— 卡片一多就被裁掉，也没有滚动条。现在根负责高度分配，
+				下面「读取中 / 两种空列表 / 网格」四行装进这一层内层滚动层，panelRef 也挂在这层，
+				silentRefresh 的 scrollTop 就在这层读写。层的结束标记写在下面那句注释里。 */
+				h(
+					"div",
+					{ ref: panelRef, style: { overflowY: "auto", overflowX: "hidden", minHeight: 0, flex: "1 1 auto", display: "flex", flexDirection: "column", gap: "10px" } },
+				status === "loading" ? h("span", { style: labelStyle }, "读取资产列表…") : null,
+				status === "ready" && items.length === 0 ? h("span", { style: labelStyle }, "还没有生成资产。让模型跑一次 comfy_generate / comfy_edit 后再回来。") : null,
+				status === "ready" && items.length > 0 && visible.length === 0 ? h("span", { style: labelStyle }, "当前筛选下没有资产。") : null,
+				visible.length > 0
+					? h(
+							"div",
+							{ style: gridStyle },
+							...visible.map((item) =>
+								h(
+									"div",
+									{
+										key: item.path,
+										className: "dsh-comfyui-asset-card", // (0.4.0 需求 9) CSS 靠它判断 × 的显隐
+										role: "button",
+										tabIndex: 0,
+										/* 0.8.0 验收⑥：图片卡片外层不再声明 draggable —— 图片唯一的拖动源是
+										   内部那张 <img>（它带的是被服务的显示副本字节）。外层那条 draggable 留着
+										   就会让「从卡片留白处按下拖一下」也发起一次拖动，而那次 dragstart 在
+										   startDrag 里对图片直接 return，于是 DataTransfer 是空的：用户得到一个
+										   没有字节的空拖动。video/audio 仍由外层发起（它们走合成 File 落普通文件）。 */
+										draggable: item.kind === "image" ? undefined : "true",
+										onClick: () => setOpen(item),
+										onPointerEnter: () => prefetchBlob(item),
+										onFocus: () => prefetchBlob(item),
+										onDragStart: (event) => startDrag(event, item),
+										onKeyDown: (event) => {
+											if (event.target !== event.currentTarget) return; // 卡内按钮自己处理按键，别顺手开灯箱
+											if (event.key === "Enter" || event.key === " ") setOpen(item);
+										},
+										// (0.4.0 需求 8) 后台刷新带出来的新卡片描一圈品牌色，1s 后自己褪掉
+										style: highlight.has(item.path) ? { ...cardStyle, boxShadow: "0 0 0 2px var(--dsw-alias-brand-primary)" } : cardStyle,
+									},
+									h(
+										"div",
+										{ style: previewWrapStyle },
+										preview(item),
+										h(
+											"button",
+											{
+												type: "button",
+												className: "dsh-comfyui-asset-del", // (0.4.0 需求 9) 显隐／加深全在这条 class 的规则里
+												"aria-label": "删除",
+												title: "删除",
+												disabled: busy === item.path,
+												onClick: (event) => {
+													event.stopPropagation(); // 删除不能同时打开灯箱
+													if (busy === item.path) return;
+													void remove(item); // remove 内部有 confirm（0.7.0 需求⑧：确认后先释放句柄，再发 DELETE）
+												},
+												style: cardDeleteStyle(busy === item.path),
+											},
+											"×",
+										),
+									),
+									h(
+										"div",
+										{ style: cardMetaStyle },
+										h("span", { style: cardNameStyle, title: item.name }, item.name),
+										h("span", null, `${item.kind} · ${metaOf(item)}`),
+										h("span", { style: chipStyle }, item.saved ? "已保存" : "临时"),
+										/* 0.8.0 验收④：徽标「缩图」只在 scaled=true（服务端确实出了显示副本）时出现，
+										   title 一行给完原图的字节/像素与副本的字节/长边。scaled=false —— 包括本来就没
+										   超闸门的图和生成失败的图 —— 既不出徽标也不出提示：那张图显示的就是原图，
+										   没有任何东西要解释（0.8.0 §4.7 / J4）。 */
+										thumbBadgeVisible(item)
+											? h("span", { style: chipStyle, title: thumbBadgeTitleOf(item) }, "缩图")
+											: null,
+										/* 0.7.1 需求⑦：预缩失败/未就绪就在这个 meta 块里加一行（不加按钮）。
+										原图照样能拖出去，宿主会给它的拒收文案；这里只负责让用户知道为什么。
+										0.8.0：这一行只在「超限又没有副本」的行上出现（副本行的预缩链根本不跑）。 */
+										shrinkNotes[item.path]
+											? h(
+													"span",
+													{ style: { fontSize: "11px", lineHeight: "14px", color: "var(--dsw-alias-state-error-primary)" } },
+													String(shrinkNotes[item.path]),
+											  )
+											: null,
+										/* (8) 操作行：保存/另存从灯箱搬到卡片上（删除是预览区右上角的红 ×） */
+										h(
+											"div",
+											{ style: cardActionRowStyle },
+											!item.saved
+												? h(
+														"button",
+														{
+															type: "button",
+															disabled: busy === item.path,
+															onClick: (event) => {
+																event.stopPropagation();
+																saveToSession(item);
+															},
+															style: cardTinyButtonStyle,
+														},
+														"保存到会话",
+													)
+												: null,
+											/* 0.8.0 验收⑤：这里原来那枚「把超限大图的缩小副本放进剪贴板」的按钮
+											   （判据 dragItemTooLarge，只在超限时出现）已删除 —— 超限图现在从交付起
+											   就有服务端副本，卡片与灯箱显示的是它、原生拖出去携带的也是它，
+											   剪贴板那条绕行不再需要。操作行只剩「保存到会话」与「另存为…」。 */
+											h(
+												"button",
+												{
+													type: "button",
+													disabled: busy === item.path,
+													onClick: (event) => {
+														event.stopPropagation();
+														void saveAs(item);
+													},
+													style: cardTinyButtonStyle,
+												},
+												"另存为…",
+											),
+										),
+										/* 0.7.0 需求⑤ / 0.8.1 需求1c：这一枚走共用的 AssetStage2Button —— 判定（kind=video
+										且 stage 未知/1）与文案从此只有一份，灯箱和两个画廊跟着同步；点击是直跑
+										POST /comfyui/video/stage2，sendUser 那条对话通道就此断开（不再有任何新消息）。 */
+										h(AssetStage2Button, { item, stage: item.stage, sessionId }),
+									),
+								),
+							),
+						)
+					: null,
+				), // ← 内层滚动层到此结束（0.7.0 需求⑦ A1）：上面「读取中 / 两种空列表 / 网格」都在这一层里纵向滚动
+				lightbox,
+			);
+		}
+
+		/* (9) 顶部资产入口的官方 ComfyUI 标志。底色 #111925 与标志黄 #F0FF41 是品牌色，
+		不跟主题变量走；svg 用内联 path，零依赖。 */
+		const COMFY_LOGO_PATH = "M5.485 23.76c-.568 0-1.026-.207-1.325-.598-.307-.402-.387-.964-.22-1.54l.672-2.315a.605.605 0 00-.1-.536.622.622 0 00-.494-.243H2.085c-.568 0-1.026-.207-1.325-.598-.307-.403-.387-.964-.22-1.54l2.31-7.917.255-.87c.343-1.18 1.592-2.14 2.786-2.14h2.313c.276 0 .519-.18.595-.442l.764-2.633C9.906 1.208 11.155.249 12.35.249l4.945-.008h3.62c.568 0 1.027.206 1.325.597.307.402.387.964.22 1.54l-1.035 3.566c-.343 1.178-1.593 2.137-2.787 2.137l-4.956.01H11.37a.618.618 0 00-.594.441l-1.928 6.604a.605.605 0 00.1.537c.118.153.3.243.495.243l3.275-.006h3.61c.568 0 1.026.206 1.325.598.307.402.387.964.22 1.54l-1.036 3.565c-.342 1.179-1.592 2.138-2.786 2.138l-4.957.01h-3.61z";
+
+		function AssetsButton({ open }) {
+			return h(
+				"button",
+				{
+					type: "button",
+					onClick: open,
+					title: "ComfyUI 资产",
+					style: { ...buttonStyle, fontSize: "12px", padding: "4px 8px", display: "inline-flex", alignItems: "center", gap: "6px" },
+				},
+				h(
+					"div",
+					{
+						style: { width: "20px", height: "20px", background: "#111925", borderRadius: "4px", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 },
+					},
+					h("svg", { width: 15, height: 15, viewBox: "0 0 24 24", "aria-hidden": "true", style: { display: "block" } }, h("path", { d: COMFY_LOGO_PATH, fill: "#F0FF41" })),
+				),
+				"资产",
+			);
+		}
+
+		/* ------------------------------------------------------------------
+		重抽按钮 (turn tail): when the turn this tail belongs to ran a comfy_*
+		tool — the batch generation / edit queue — the tail shows "再次重抽" and
+		"改变提示词重抽". Both send exactly what the user would have typed:
+		the retry text is submitted through the session's conversation
+		service, so the model re-runs the same workflow with new seeds.
+
+		真机回修 (0.2.1 之后): 「改变提示词重抽」点击即直发预设消息 RETRY_PRESET_OPTIMIZE，
+		不再出现输入框。旧模式（按契约保留说明，代码分支已移除）：点击 → setEditing(true)
+		→ 组件内出现一个 <input> 让用户自己敲新提示词，Enter 或「发送」提交
+		`再抽一次：提示词改为「${draft.trim()}」，工作流、尺寸与抽卡数沿用上一轮，不要询问我。`
+		真机反馈说这不是用户要的事：他要的是「让模型去优化提示词并重抽」，而不是自己现场
+		写提示词。所以直发成为唯一分支（默认且缺省），editing/draft 两个 state 与输入框
+		一并删除；若要恢复输入框，上面那条模板串就是旧 payload。
+		发送通道（0.4.x 之前的两个按钮）：两个按钮都走同一个 sendUser → sendUserMessage → 宿主
+		sessions.scope(sessionId).get("conversation").send(text)。该 API 只接受 text，
+		没有队列/附件参数——旧模式同样只传 text，所以上下文附件范围（参考图）由宿主按
+		会话上下文决定，前后完全一致，不会因为这次改动丢参考图。
+		「再次重抽」的 payload 一字未改（只是提为常量 RETRY_PRESET_SAME 供 fixture 断言）。
+		fixture: tests/retry_fixture_test.cjs 钉住两个按钮的 payload 与「无输入框」；
+		tests/gallery_fixture_test.cjs 是 gallery 的纯函数回归网（gallery 零改动）。
+		------------------------------------------------------------------
+		0.4.x t21（用户准许「再次重抽」直跑，不过模型）：上面那段「两个按钮都走 sendUser」现在
+		只对「改变提示词重抽」成立 —— 提示词变了必须过一次生成，所以它照旧直发 RETRY_PRESET_OPTIMIZE。
+		「再次重抽」改成 POST /comfyui/retry { sessionId, turnId, mode:"same" } 直跑上一次那次
+		comfy_* 调用：202＝已受理（产物仍走 tmp/<sessionId> + 那条既有 SSE），409＝已有任务在跑，
+		404＝这一回合没有可重放的调用。直跑不产生 tool/result 事件，所以对话里不会出现工具卡片，
+		产物靠回合尾画廊的时间窗兜底与实时窗格出现。代价与好处一并写在这：少了模型那一跳，
+		不再有机会改写参数、也不会反问；代价是这一回合没有回执卡片，回合尾画廊只能按时间窗认。
+		RETRY_PRESET_SAME 因此不再是「再次重抽」的发送内容，留作旧（走模型）payload 的逐字记录：
+		fixture 钉住它的文案，将来要恢复走模型那条路，原文就在这里。
+		------------------------------------------------------------------ */
+		/* ---- t21「已提交待落定」记账（模块级）-------------------------------------
+		为什么放模块级：回合尾的 turnTail 由宿主渲染，宿主重渲染时这个组件会被重建，
+		组件内 state 活不过一次重建（按下按钮到出图之间必然经历多次宿主重渲染）。
+		不跨刷新持久化：刷新之后以 SSE 的实时作业为准 —— 该会话还有 running/queued 的
+		comfy 作业时，两枚按钮同样禁用（见 comfyBusy）。 */
+		const RETRY_MODE_SAME = "same";
+		// 按下到落定的最短压制。202 只代表受理：runAttempt 先跑 RUN_ATTEMPT_STEPS 才 bus.start
+		// （lib/runtime.js:1676 → :1697），这段窗口里 live store 还是空的，总线照面之前不能把按钮放回去。
+		const RETRY_ARM_MIN_MS = 4_000;
+		const retryPending = new Map(); // key = 会话 + 回合 → 按下那一刻(ms)
+		const retryPendingSubs = new Set();
+		const retryKey = (sessionId, turnId) => `${sessionId || ""}|${turnId === null || turnId === undefined ? "" : turnId}`;
+		const publishRetryPending = () => {
+			for (const listener of retryPendingSubs) {
+				try {
+					listener();
+				} catch {
+					// 一个订阅者炸了不拖累其它订阅者
+				}
+			}
+		};
+		const subscribeRetryPending = (listener) => {
+			retryPendingSubs.add(listener);
+			return () => retryPendingSubs.delete(listener);
+		};
+		const armRetry = (key) => {
+			if (key === "") return false;
+			if (retryPending.has(key)) return false; // 已经按下了：同一 tick 里的连点也拦住，不能只靠渲染期的 busy
+			retryPending.set(key, Date.now());
+			publishRetryPending();
+			return true;
+		};
+		const releaseRetry = (key) => {
+			if (retryPending.delete(key)) publishRetryPending();
+		};
+		const retryArmAt = (key) => {
+			const armedAt = retryPending.get(key);
+			return Number.isFinite(armedAt) ? armedAt : null;
+		};
+		/* 作业记录里没有会话字段（lib/runtime.js:1680-1696 的 busJob 只有 id/promptId/workflow/kind/
+		label/state/value/max/stage/startedAt/endedAt/files/error），所以能按会话区分就区分，区分不了
+		就按「本机 ComfyUI 正在跑」处理：宁可多禁一下，也不放第二次提交进去。服务端哪天在作业上带
+		session，这里自动收敛成精确判定，客户端不用改。 */
+		const jobSessionId = (job) => (typeof job?.session === "string" ? job.session : typeof job?.sessionId === "string" ? job.sessionId : "");
+		const comfyBusy = (jobs, sessionId) =>
+			(Array.isArray(jobs) ? jobs : []).some(
+				(job) => (job?.state === "running" || job?.state === "queued") && (!sessionId || !jobSessionId(job) || jobSessionId(job) === sessionId),
+			);
+		/* 宿主没给 turn 标识时的兜底：取 chat store 里 turnOrder 的最后一项。回执按 turnId 归位，
+		漏了它画廊就挂不上卡，所以这里宁可兜一层。 */
+		const readLatestTurnId = (subscribeChat) => {
+			if (typeof subscribeChat !== "function") return null;
+			try {
+				const order = subscribeChat((snapshot) => (snapshot?.timeline && Array.isArray(snapshot.timeline.turnOrder) ? snapshot.timeline.turnOrder : null));
+				return Array.isArray(order) && order.length > 0 ? order[order.length - 1] : null;
+			} catch {
+				return null;
+			}
+		};
+
+		const RETRY_PRESET_SAME = "再抽一次：沿用上一轮的工作流、提示词、尺寸与抽卡数，重新随机种子生成，不要询问我。";
+		/* 0.7.1 需求③（用户实测）：旧串末尾那种把「重抽」和数量词连起来写的说法会被模型读成【再抽一张】，
+		于是它自作主张加 count=1，把用户设的抽卡数覆盖掉。新串只用「再次生成」表达重跑：不提张数、
+		不带「你」、不留尾标点，逐字由 tests/retry_fixture_test.cjs 钉住（直发文案全仓仅此一份，
+		按钮 title 走常量插值，不会各改各的）。 */
+		const RETRY_PRESET_OPTIMIZE = "帮我优化一下提示词后再次生成";
+
+		function ComfyRetryActions({ sessionId, sendUser, turn, useChat }) {
+			const { useEffect, useState } = React;
+			const [notice, setNotice] = useState("");
+			// bumpRetry：模块级 pending Map 一变就重渲染（按下／落定都不是组件内的事件）
+			const [, bumpRetry] = useState(0);
+			// 复用既有那条 SSE 的快照，绝不新开 EventSource。t2-A：申报本组件的 sessionId —— 快照里
+			// 只留这个会话的作业，重试按钮的 busy 判定不会被别的会话的抽卡按住（宿主切会话后，
+			// 上一会话还在跑的作业不该把新会话的重试按钮置灰）。
+			const live = useLiveSnapshot(sessionId);
+			const subscribeChat = typeof useChat === "function" ? useChat : (selector) => selector({});
+			// turnId：直跑的回执按 turnId 归位（漏了画廊挂不上卡）；宿主没给就兜 turnOrder 最后一项
+			let turnId = null;
+			try {
+				turnId = readTurnId(turn) ?? readLatestTurnId(subscribeChat);
+			} catch {
+				turnId = null;
+			}
+			const key = turnId === null ? "" : retryKey(sessionId, turnId);
+			const armedAt = retryArmAt(key);
+			// liveBusy＝实时作业里这一会话还有 running/queued；armed＝刚按下、总线还没照面
+			const liveBusy = comfyBusy(live.jobs, sessionId);
+			const busy = liveBusy || (armedAt !== null && Date.now() - armedAt < RETRY_ARM_MIN_MS);
+			useEffect(() => subscribeRetryPending(() => bumpRetry((value) => value + 1)), []);
+			// 落定窗口到点就释放：那时若还有作业在跑，liveBusy 会继续压住按钮（见上面的 busy）。
+			// 注意这两个 useEffect 必须在下面那个 return null 之前——hook 数量得稳定。
+			useEffect(() => {
+				if (key === "" || armedAt === null || liveBusy) return;
+				const wait = RETRY_ARM_MIN_MS - (Date.now() - armedAt);
+				if (wait <= 0) {
+					releaseRetry(key);
+					return;
+				}
+				const timer = window.setTimeout(() => releaseRetry(key), wait);
+				return () => window.clearTimeout(timer);
+			}, [key, armedAt, liveBusy]);
+
+			// Turn-scoped read, same helper as the gallery. The first draft walked
+			// snapshot.order backwards from the end of the whole session and stopped
+			// at the first non-command node — which on the real host is always THIS
+			// turn's own turn-tail node (chatNode defaults visibility to "visible" and
+			// the tail carries the +0.1 seq offset, so it is the last node of its turn)
+			// whose data carries no `blocks` array: the probe returned false and the
+			// buttons never rendered at all. That walk was also session-global, so an
+			// older tail could report a newer turn's verdict.
+			let comfyTurn = false;
+			try {
+				comfyTurn = subscribeChat((snapshot) => {
+					const facts = extractComfyTurn(snapshot, turnId);
+					return facts !== null && facts.comfy === true && facts.retryable === true;
+				}) === true;
+			} catch {
+				comfyTurn = false;
+			}
+			// turnId 连兜底都没拿到 → 整块不渲染：重抽按钮必须挂在它自己的回合上，
+			// 不靠时间窗口猜（0.2.x 起就是这么判的，t21 的兜底只是多救一层，不是放弃这个判定）。
+			if (turnId === null || !comfyTurn || typeof sendUser !== "function") return null;
+
+			/* 「再次重抽」＝直跑：POST /comfyui/retry，不过模型。四个分支按契约分开落地，
+			每个失败分支都先 releaseRetry（按钮可以马上再点），除非实时作业里真有别的东西在跑。 */
+			const retrySame = () => {
+				if (busy) return;
+				if (!sessionId || key === "") {
+					setNotice("重抽直跑没拿到会话／回合标识，走不通；可以用「改变提示词重抽」。");
+					return;
+				}
+				if (!armRetry(key)) return; // 已经按过一次：同一 tick 里的连点在这儿拦住（此时还没重渲染，busy 是旧的）
+				setNotice("");
+				void (async () => {
+					let outcome = null;
+					try {
+						// turnId 送字符串：lib/routes/retry.js 只把 body.turnId 的字符串形态留下（typeof
+						// === "string"），宿主给的是数字，直接送会被落成 null —— 回执挂不回回合，画廊白找。
+						outcome = await jsonPostStatus("/comfyui/retry", { sessionId, turnId: String(turnId), mode: RETRY_MODE_SAME });
+					} catch {
+						releaseRetry(key);
+						setNotice("重抽请求没送出去（网络错了），可以再点一次。");
+						return;
+					}
+					if (outcome && outcome.status === 202) {
+						setNotice("已提交，生成中…");
+						return;
+					}
+					releaseRetry(key);
+					if (outcome && outcome.status === 409) {
+						setNotice("已有任务在跑：等这一轮出完再抽。");
+						return;
+					}
+					if (outcome && outcome.status === 404) {
+						setNotice("本回合没有可重放的调用，请用「改变提示词重抽」。");
+						return;
+					}
+					const why = outcome && outcome.data && outcome.data.error ? String(outcome.data.error) : outcome ? `HTTP ${outcome.status}` : "没有回执";
+					setNotice(`重抽失败：${why}`);
+				})();
+			};
+
+			const dispatch = (text) => {
+				if (busy) return;
+				if (key !== "" && retryArmAt(key) !== null) return;
+				try {
+					const sent = sendUser(text);
+					if (sent === false) {
+						if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+							void navigator.clipboard.writeText(text);
+						}
+						setNotice("发送通道不可用，重抽指令已复制到剪贴板，请粘贴发送。");
+						return;
+					}
+					armRetry(key);
+					setNotice("");
+				} catch {
+					setNotice("发送失败");
+				}
+			};
+
+			return h(
+				"div",
+				{ style: { display: "flex", flexDirection: "column", gap: "6px", padding: "4px 0" } },
+				h(
+					"div",
+					{ style: { display: "flex", gap: "6px", flexWrap: "wrap" } },
+					h(
+						"button",
+						{
+							type: "button",
+							style: { ...buttonStyle, fontSize: "12px", opacity: busy ? 0.55 : 1 },
+							disabled: busy,
+							"aria-disabled": busy ? "true" : "false",
+							title: busy ? "已提交，生成中…" : "直跑这一回合上一次的 comfy 调用：不再经过模型，也不再有机会改参数或反问；生成期间不能再点",
+							onClick: () => void retrySame(),
+						},
+						"再次重抽",
+					),
+					h("button", {
+						type: "button",
+						style: { ...buttonStyle, fontSize: "12px", opacity: busy ? 0.55 : 1 }, disabled: busy, "aria-disabled": busy ? "true" : "false",
+						title: busy ? "已提交，生成中…" : `直接发送「${RETRY_PRESET_OPTIMIZE}」，让模型优化提示词后再次生成`,
+						onClick: () => dispatch(RETRY_PRESET_OPTIMIZE),
+					}, "改变提示词重抽"),
+				),
+				notice || busy ? h("span", { "aria-live": "polite", style: { ...labelStyle, color: "var(--dsw-alias-label-secondary)" } }, notice || "已提交，生成中…") : null,
+			);
+		}
+
+		/* ------------------------------------------------------------------
+		In-turn gallery (问题②): a turn-tail strip that shows every artifact
+		the comfy_* calls of THIS turn produced, side by side, right above the
+		retry buttons. No host change, no new server route:
+		- Scoping: the host hands a turnTail entry the TurnLocation of the turn it
+		  renders under, and every read below goes through that turn's own node
+		  keys (snapshot.locations.getTurn). A strip therefore never shows another
+		  turn's files, and an older tail never mirrors the newest turn.
+		- Primary source: parse the tool-result text the chat store carries on the
+		  tool-call node's data.root (kind "tool-result"). The server's
+		  drawSummary (index.js) writes `... finished. Saved: <path, path, ...>`
+		  whose absolute paths are exactly the `path` field of a GET /comfyui/assets
+		  row, so the parsed list is matched against the session asset list to
+		  recover kind / width / height / duration metadata.
+		- Fallback source (the turn ran a comfy_* tool but its result text is not
+		  in the store yet — streaming, or an older host that moved it): fetch the
+		  session asset list once and keep rows whose mtime falls inside
+		  [nodeTime − 2s, nodeTime + 10s], where nodeTime is the tool call's own
+		  timestamp; with no timestamp at all, use the conservative band that starts
+		  one minute in the past (see GALLERY_FALLBACK_*) instead of anchoring at
+		  "now". The band runs ONLY for the session's newest turn and ONLY while the
+		  receipt is still missing: a receipt that named no file, or paths whose
+		  rows are gone, renders nothing rather than sweeping an earlier turn's
+		  artifacts into this turn.
+		Both channels run through the pure helpers below so they can be fed
+		fixtures outside the browser.
+		------------------------------------------------------------------ */
+
+		const GALLERY_WINDOW_BEFORE_MS = 2000; // mtime clock vs store timestamps is never exact
+		const GALLERY_WINDOW_AFTER_MS = 10000;
+		const GALLERY_MAX_ITEMS = 16;
+
+		/* "Saved: a.png, b.mp4" → the path list. The server's gallery contract
+		 * (index.js drawSummary → the note sits on the FOLLOWING line) guarantees a
+		 * clean comma list today. Read it so that guarantee does not become load-
+		 * bearing: anchor on the receipt's own "finished. Saved:" marker — an agent
+		 * or Comfy error quoting the word "Saved:" must not hijack the list — then
+		 * scan entries left to right and STOP at the first token that is not a
+		 * plausible asset path (an absolute path with a media extension from
+		 * lib/assets.js ASSET_KIND_BY_EXT). If prose ever slides back onto the same
+		 * line, that cut truncates the list instead of inventing a phantom
+		 * thumbnail, and a ".latent"/".json" sidecar in the middle is skipped
+		 * rather than treated as the end of the run. */
+		const ASSET_EXT_SET = new Set([
+			".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp",
+			".mp3", ".wav", ".flac", ".ogg", ".m4a",
+			".mp4", ".webm", ".mov", ".mkv",
+		]); // mirror of lib/assets.js ASSET_KIND_BY_EXT (read-only cross-check, 0.2.1)
+		const GALLERY_SKIP_EXT_SET = new Set([".latent", ".json"]); // receipt lists them, panel never shows them
+
+		const assetPathExt = (entry) => {
+			const base = entry.split(/[\\/]/).pop().toLowerCase();
+			const dot = base.lastIndexOf(".");
+			return dot > 0 ? base.slice(dot) : "";
+		};
+
+		const parseSavedPaths = (text) => {
+			if (typeof text !== "string" || text === "") return [];
+			let matches = [...text.matchAll(/finished\.\s*Saved:\s*([^\r\n]*)/g)];
+			if (matches.length === 0) matches = [...text.matchAll(/Saved:\s*([^\r\n]*)/g)];
+			if (matches.length === 0) return [];
+			const paths = [];
+			for (const raw of matches[matches.length - 1][1].split(",")) {
+				const entry = raw.trim();
+				if (entry === "" || !/[\\/]/.test(entry)) break; // prose, not a path → end of list
+				const ext = assetPathExt(entry);
+				if (GALLERY_SKIP_EXT_SET.has(ext)) continue; // sidecar the receipt lists but the panel never shows
+				if (ASSET_EXT_SET.has(ext)) {
+					if (!paths.includes(entry)) paths.push(entry);
+					continue;
+				}
+				// Unknown extension: prose fused onto the end of the line (the historical
+				// failure mode) or a non-media entry. Repair by cutting at the first space
+				// / quote / comma / semicolon — if what is left IS a media path keep it,
+				// because such a note is always appended at the END of the line, so the
+				// list ends right there. A whole path may legitimately contain a space
+				// (C:\Users\Some Name\.dsh\…), which is why the entry is validated intact
+				// before any cut is attempted. Either way the tail never becomes a phantom
+				// thumbnail, and no entry is invented past it.
+				const repaired = entry.split(/\s+/)[0].replace(/[";,].*$/, "");
+				if (ASSET_EXT_SET.has(assetPathExt(repaired)) && !paths.includes(repaired)) paths.push(repaired);
+				break;
+			}
+			return paths;
+		};
+
+		const blockText = (block) => {
+			if (typeof block === "string") return block;
+			if (block === null || typeof block !== "object") return "";
+			let text = "";
+			for (const key of ["output", "result", "content", "text"]) {
+				const value = block[key];
+				if (typeof value === "string" && value !== "") text += (text ? "\n" : "") + value;
+				else if (Array.isArray(value)) {
+					for (const part of value) {
+						if (typeof part === "string") text += (text ? "\n" : "") + part;
+						else if (part && typeof part.text === "string") text += (text ? "\n" : "") + part.text;
+					}
+				}
+			}
+			return text;
+		};
+
+		const nodeTimestamp = (node) => {
+			for (const source of [node?.data, node]) {
+				if (!source || typeof source !== "object") continue;
+				for (const key of ["createdAt", "created_at", "startedAt", "startTime", "timestamp", "time"]) {
+					const value = source[key];
+					if (typeof value === "number" && Number.isFinite(value)) return value;
+					if (typeof value === "string") {
+						const parsed = Date.parse(value);
+						if (Number.isFinite(parsed)) return parsed;
+					}
+				}
+			}
+			return null;
+		};
+
+		/** Which turn a turnTail occurrence was rendered for. The contract hands the
+		 * entry a TurnLocation whose `.turn` is the numeric id the store indexes
+		 * (TurnTailOwnerProps); a bare number is accepted too, since that is what
+		 * the tail node's own `data.turn` carries and a runner forwarding it must
+		 * keep working. null = the entry cannot scope itself to one turn, so it
+		 * stays hidden instead of reading the whole session (the pre-fix bug: one
+		 * turn's files lighting up under every other turn's tail). */
+		const readTurnId = (turn) => {
+			if (typeof turn === "number") return Number.isFinite(turn) ? turn : null;
+			if (turn && typeof turn.turn === "number") return Number.isFinite(turn.turn) ? turn.turn : null;
+			return null;
+		};
+
+		/** Facts about the comfy_* work of exactly ONE turn: the turn whose tail this
+		 * slot occurrence renders under. The host hands a turnTail entry its
+		 * TurnLocation (contract TurnTailOwnerProps: turn/seq/openFile) and the chat
+		 * store answers `snapshot.locations.getTurn(numericTurnId)` with that turn's
+		 * node keys — the same scoping the host's own lastContent() uses — so nothing
+		 * in here ever reads another turn's nodes and an older turn's strip can never
+		 * light up with a newer turn's files. Two host-shape facts the first draft
+		 * got wrong and that the fixtures now pin: the nodes store is a
+		 * MutableChatNodeStore, NOT a Map (duck-type the .get), and a tool result's
+		 * text lives on the tool-call node's data.root (kind "tool-result", with
+		 * content/callId/name/time), not on an assistant step's tool-call blocks
+		 * (those carry no result text at all).
+		 * Returns null when the store or the turn id is unusable — "no facts" —
+		 * which is deliberately distinct from { comfy:false } = "this turn ran no
+		 * comfy_* tool". hasResult says whether a comfy result text was visible:
+		 * visible-but-pathless means the run saved nothing (show no strip, do NOT
+		 * fall back to a time window); not-yet-visible is the streaming case the
+		 * time window exists for. lastTurn mirrors the host's own
+		 * timeline.turnOrder.at(-1) test: the wide no-anchor band is only defensible
+		 * for the session's newest turn. prevTime (0.4.0 t23, F-34) is the same probe
+		 * run on the PREVIOUS turn of timeline.turnOrder — the newest timestamp found
+		 * there, or null when this is the first turn or that turn carries nothing
+		 * timeable. The live group uses it as its lower bound instead of a fixed slack. */
+		const extractComfyTurn = (snapshot, turnId) => {
+			if (!snapshot || typeof snapshot.nodes?.get !== "function") return null;
+			if (!Number.isFinite(turnId) || typeof snapshot.locations?.getTurn !== "function") return null;
+			const keys = snapshot.locations.getTurn(turnId);
+			if (!Array.isArray(keys)) return null;
+			const paths = [];
+			let comfy = false;
+			// 重抽按钮只对「可回放的 comfy_* 工具」有意义：TTS 已改由 comfy_tts_form + 直跑矩阵完成，
+			// 它的回合没有可回放的调用（真机 m02190①：表格后面还挂着两颗无效的重抽按钮）。
+			let retryable = false;
+			let hasResult = false;
+			let time = null;
+			const noteTime = (value) => {
+				const ms = typeof value === "number" ? value : typeof value === "string" ? Date.parse(value) : NaN;
+				if (Number.isFinite(ms) && (time === null || ms > time)) time = ms;
+			};
+			for (const key of keys) {
+				const node = snapshot.nodes.get(key);
+				const data = node && node.data;
+				if (!data) continue;
+				let nodeComfy = false;
+				let nodeRetryable = false;
+				const consider = (candidate) => {
+					if (!candidate || typeof candidate !== "object") return;
+					const name = typeof candidate.name === "string" ? candidate.name
+						: typeof candidate.call?.name === "string" ? candidate.call.name : "";
+					if (!name.startsWith("comfy_")) return;
+					nodeComfy = true;
+					// 0.7.0 需求①：只有那四个【真能重抽】的生成类工具才算可重抽。原来写的是
+					// 「不是 comfy_tts_form 就 true」，于是 comfy_inspect（只读表单，没有可回放的调用）
+					// 也会让整回合挂上「再次重抽 / 改变提示词重抽」两个按钮 —— 点了重放的是 inspect。
+					// 白名单就是画廊那一套 GALLERY_TOOL_NAMES（同一批工具、同一批标签）。
+					if (GALLERY_TOOL_NAMES.has(name)) nodeRetryable = true;
+					// Result-shaped candidate = the tool already answered. Even when its
+					// text names no file (a failed run) this turn produced nothing to show,
+					// and the time-window band must NOT run on top of that.
+					if (candidate.kind === "tool-result" || candidate.content !== undefined || candidate.isError !== undefined) hasResult = true;
+					paths.push(...parseSavedPaths(blockText(candidate)));
+					noteTime(candidate.time);
+					noteTime(candidate.callTime);
+				};
+				if (node.kind === "tool-call") consider(data.root);
+				if (Array.isArray(data.blocks)) {
+					for (const block of data.blocks) consider(block);
+				}
+				if (nodeRetryable) retryable = true;
+				if (nodeComfy) {
+					comfy = true;
+					noteTime(nodeTimestamp(node)); // host nodes carry no top-level time; keep the probe as a fallback
+				}
+			}
+			const turnOrder = snapshot.timeline && Array.isArray(snapshot.timeline.turnOrder) ? snapshot.timeline.turnOrder : null;
+			/* F-34（t23）：顺手量一下【前一回合】的收尾时间，给实时组的下界用。一轮里最晚的那条
+			时间就是它的收尾时刻（tool-result 的 time/callTime 也在探测范围内）。没有前一轮、
+			或那一轮压根没时间 → null，调用方退回固定余量。 */
+			const maxTurnTime = (nodeKeys) => {
+				let best = 0;
+				for (const key of Array.isArray(nodeKeys) ? nodeKeys : []) {
+					const node = snapshot.nodes.get(key);
+					const stamps = [nodeTimestamp(node)];
+					const data = node && node.data;
+					if (data && data.root && typeof data.root === "object") stamps.push(Number(data.root.time) || 0, Number(data.root.callTime) || 0);
+					if (data && Array.isArray(data.blocks)) {
+						for (const block of data.blocks) stamps.push(Number(block && block.time) || 0, Number(block && block.callTime) || 0);
+					}
+					for (const ms of stamps) if (Number.isFinite(ms) && ms > best) best = ms;
+				}
+				return best;
+			};
+			let prevTime = null;
+			if (turnOrder !== null) {
+				const at = turnOrder.indexOf(turnId);
+				const prevTurnId = at > 0 ? turnOrder[at - 1] : NaN;
+				if (Number.isFinite(prevTurnId)) {
+					const best = maxTurnTime(snapshot.locations.getTurn(prevTurnId));
+					if (best > 0) prevTime = best;
+				}
+			}
+			return { comfy, retryable, paths: [...new Set(paths)], hasResult, time, prevTime, lastTurn: turnOrder === null ? false : turnOrder[turnOrder.length - 1] === turnId };
+		};
+
+		/** useChat is a store subscription (useSyncExternalStore underneath): the
+		 * host's own selectors return primitives, so the per-turn facts are encoded
+		 * into a short string here and decoded in the component. A fresh object per
+		 * call would re-render and re-fetch on every tick. */
+		const GALLERY_SIG_UNAVAILABLE = "u"; // store or turn id unusable → render nothing
+		const GALLERY_SIG_NO_COMFY = "n"; // this turn ran no comfy_* tool → render nothing
+		const GALLERY_SIG_EMPTY = "e"; // result visible, nothing saved → render nothing, no time band
+		const gallerySignature = (facts) => {
+			if (facts === null) return GALLERY_SIG_UNAVAILABLE;
+			if (facts.comfy !== true) return GALLERY_SIG_NO_COMFY;
+			if (facts.paths.length === 0 && facts.hasResult) return GALLERY_SIG_EMPTY;
+			return `y|${Number.isFinite(facts.time) ? facts.time : -1}|${facts.lastTurn ? 1 : 0}|${facts.hasResult ? 1 : 0}|${Number.isFinite(facts.prevTime) ? facts.prevTime : -1}|${facts.paths.join(",")}`;
+		};
+		const readGallerySignature = (signature) => {
+			const empty = { comfy: false, paths: [], hasResult: false, time: null, prevTime: null, lastTurn: false };
+			if (typeof signature !== "string" || !signature.startsWith("y|")) return empty;
+			const parts = signature.split("|");
+			if (parts.length !== 6) return empty; // a path containing the delimiter: degrade to no strip
+			const time = Number(parts[1]);
+			const prevTime = Number(parts[4]);
+			return {
+				comfy: true,
+				hasResult: parts[3] === "1",
+				time: Number.isFinite(time) && time >= 0 ? time : null,
+				prevTime: Number.isFinite(prevTime) && prevTime >= 0 ? prevTime : null,
+				lastTurn: parts[2] === "1",
+				paths: parts[5] === "" ? [] : parts[5].split(","),
+			};
+		};
+
+		/** Match saved-absolute paths to asset rows by trailing path suffix. */
+		const matchAssetRows = (paths, items) => {
+			const rows = [];
+			const seen = new Set();
+			for (const item of items) {
+				if (!item || typeof item.path !== "string") continue;
+				if (paths.includes(item.path) && !seen.has(item.path)) {
+					seen.add(item.path);
+					rows.push(item);
+				}
+			}
+			for (const savedPath of paths) {
+				if (seen.has(savedPath)) continue;
+				const normalized = savedPath.replace(/\\/g, "/");
+				const hit = items.find((item) => item && typeof item.path === "string" && item.path.replace(/\\/g, "/").endsWith(normalized));
+				if (hit) {
+					seen.add(savedPath);
+					rows.push(hit);
+				}
+			}
+			return rows;
+		};
+
+		/** Fallback: rows whose mtime falls in [anchorTime − before, anchorTime + after]. */
+		const windowAssetRows = (items, anchorTime, beforeMs, afterMs) => {
+			if (!Number.isFinite(anchorTime)) return [];
+			return items.filter((item) => item && Number.isFinite(item.mtime) && item.mtime >= anchorTime - beforeMs && item.mtime <= anchorTime + afterMs);
+		};
+
+		const KIND_MEDIA_ICON = { video: "🎬", audio: "♪" };
+
+		/* 0.3.0 t4 (需求 11)：galleryPosition=dialog 时，回合尾画廊额外挂一组「实时」窗格 —— 本次运行
+		刚产出、还没被资产扫描收录的文件（来自模块级实时 store）。纯函数、可单测：artifacts 是 merge
+		维护的产物带，knownPaths 是已归档条目的 path 集合。只按【精确 path】去重，不按 basename ——
+		同名不同路径是两张合法文件，按名字去重会把真图藏掉。非媒体文件不出卡（它们在 strip 模式下本来
+		就是文字 chip）；这里没有分辨率可查（SSE 不带宽高），所以宽度交给 tileBoxOf 的 1:1 兜底。 */
+		/* 0.4.0 t10 (F-01)：实时组要不要出，是个纯判断，单独拎出来才测得到。live store 是
+		【会话全域 + 10 分钟窗口】，不是回合级的；宿主对每一回合都挂一个 turnTail occurrence
+		（见 ComfyTurnGallery :3058-3064 记的那次同类 bug），所以只有「本会话最新那一回合」才
+		有资格挂未归档产物，否则上一回合尾巴下会挂出这一轮的图，而那块容器 title 写的是「本回合
+		生成的 ComfyUI 产物」。宽时间带兜底早就按 facts.lastTurn 收口（:3270），这里同一道门。 */
+		/* 0.4.0 t24 (F-40)：只认「最新那一回合」漏掉了【正在生成的那一回合】—— 真机症状是首轮生图时
+		整个画廊不出现。宿主是在 turn/end 才把回合登记进 timeline.turnOrder（真机日志 session-f3f07704
+		里回合的 turn/end 记录在 seq 32-34，回合内的事件全在它之前），所以在飞回合的 turnOrder 末项不是
+		它自己 ⇒ lastTurn 恒假；同一时刻它也还没有 tool-result ⇒ facts.hasResult === false。于是门放宽成
+		「dialog 且（最新回合 或 本轮还没有 tool-result）」，后者就是在飞；已交付的旧回合两条都不满足
+		（hasResult 为真、又不是末项），不会误挂。这条判据不猜任何时间窗。注意：turnOrder 的登记时机我是
+		从日志与现象推出来的，这个沙箱里读不到宿主 app.asar 下的源码，别当成宿主源码级结论。 */
+		/* 0.5.0 t4：第四个实参 inlineTurn —— 这一回合自己那一格内联画廊已经在会话流里画出来了
+		（ComfyInlineGallery 挂载时认领）。真就把这一回合的实时行收起：同一批图不该在一屏里出现两次，
+		而内联那一格比这里快、比这里准（它就是按 callId / 本轮 attempt 作用域配的）。假值（内联画廊没
+		挂上、或这一回合没有生成工具）时，整条判据跟 0.4.x 一字不差。 */
+		const liveGroupVisible = (galleryPos, lastTurn, hasResult, inlineTurn) =>
+			galleryPos === "dialog" && inlineTurn !== true && (lastTurn === true || hasResult === false);
+
+		/* 0.4.0 t24 (F-39)：实时组不再是「摊平成一组塞进本回合那一行」。真机症状是重抽的新一批图
+		挤到上一回合图片行的尾巴（直跑重抽不开新回合，宿主就不给这批图单独挂一块），而整组只有一个
+		「未归档 N」，N 还跟实际格数对不上。现在按【作业组】各成一行：小标题 + 该组的格子。去重要问
+		两边——本回合已交付 items 的 path，以及本会话回执的 receiptImagePaths(receipts)（那几张已经
+		被回执锚定渲染过一次，实时行再挂一遍就是同一 path 出现两次）。limit 是【所有实时行的总格数】，
+		按组顺序分配；某组全被去重掉就不出这一行（不留只有标题的空行）。标题里的数字由调用方按
+		row.items.length 现拼，所以它永远等于这一行真正渲染的格数。 */
+		const liveRowsForGroups = (groups, deliveredPaths, receiptPaths, limit, options = {}) => {
+			const known = new Set();
+			for (const path of Array.isArray(deliveredPaths) ? deliveredPaths : []) {
+				if (typeof path === "string" && path !== "") known.add(path);
+			}
+			for (const path of Array.isArray(receiptPaths) ? receiptPaths : []) {
+				if (typeof path === "string" && path !== "") known.add(path);
+			}
+			const cap = Number(limit);
+			const rows = [];
+			let used = 0;
+			for (const group of Array.isArray(groups) ? groups : []) {
+				if (!group || typeof group !== "object") continue;
+				if (Number.isFinite(cap) && cap > 0 && used >= cap) break;
+				const items = liveAssetItems([group], known, Number.isFinite(cap) && cap > 0 ? cap - used : 0);
+				if (items.length === 0) {
+					/* 重抽块要「点完立刻出现」：作业刚建、第一张还没落盘时也给一行（带 pending 标记），
+					   这样用户能分清「没反应」和「正在出图」。工具组不开这个口子（避免空窗格）。 */
+					if (options.keepEmptyRunning === true && group.running === true) rows.push({ workflow: typeof group.workflow === "string" ? group.workflow : "", running: true, items: [], pending: true, total: Number(group.total) || 0 });
+					continue;
+				}
+				for (const item of items) known.add(item.path);
+				used += items.length;
+				rows.push({ workflow: typeof group.workflow === "string" ? group.workflow : "", running: group.running === true, items, total: Number(group.total) || 0 });
+			}
+			return rows;
+		};
+
+		/* 标题措辞钉在两处之外的一处：在飞的作业说「正在生成」，跑完但还没被资产扫描收录的说
+		「本次运行 · 未归档」。这里【不写「重抽」】—— 一组刚落盘的未归档产物也可能是普通回合刚跑完的
+		那一批，只有插件回执卡才有资格说「重抽」。workflow 缺值就不拼后缀，别写出「 · 」。 */
+		const liveRowHeading = (row) => {
+			const name = row && typeof row.workflow === "string" && row.workflow !== "" ? ` · ${row.workflow}` : "";
+			return row && row.running === true ? `正在生成${name}` : `本次运行 · 未归档${name}`;
+		};
+
+		const liveAssetItems = (artifacts, knownPaths, limit) => {
+			const rows = [];
+			const seen = new Set();
+			for (const artifact of Array.isArray(artifacts) ? artifacts : []) {
+				if (!artifact || !Array.isArray(artifact.files)) continue;
+				for (const file of artifact.files) {
+					if (typeof file !== "string" || seen.has(file) || knownPaths.has(file)) continue;
+					const kind = IMAGE_EXT_RE.test(file) ? "image" : VIDEO_EXT_RE.test(file) ? "video" : AUDIO_EXT_RE.test(file) ? "audio" : "";
+					if (kind === "") continue;
+					seen.add(file);
+					rows.push({ path: file, name: fileBaseOf(file), kind, live: true, workflow: artifact.workflow || "" });
+					if (rows.length >= limit) return rows;
+				}
+			}
+			return rows;
+		};
+
+		/* t18（需求 11 现场补充 · 用户反馈「生成过程中看不到，回合结束才出现在对话里」）：dialog 的实时组
+		此前只读 merge 维护的产物带，而产物带只在一次抽【完抽】（state==="done"）时才建
+		（artifactFilesOf 也这么判），所以生成过程中这一组基本是空的。这里把【job 自带的 files】
+		并进同一条来源链：liveAssetItems 一直按【精确 path】去重，两个来源叠起来不会重复出卡，
+		在飞（非终态）那一组还带 running 标记，给下面的时间过滤开口子。
+		服务端现状（0.4.x 第四轮起）：job 建出来时 files: []，但每张文件落地时 lib/runtime.js 的
+		publishLandedFiles 会 bus.update 追加 files，作业记录上还带着 sessionId / turnId / origin
+		（busJobAttribution）。所以「逐张出图」是真的逐张：一张落地一帧推进带，不用等整条抽完。
+		客户端这一半（dock 在 dialog 下出图）见 ComfyProgress 的 tileSources。 */
+		const groupAttr = (value) => (typeof value === "string" ? value : Number.isFinite(value) ? String(value) : "");
+		const liveFileSources = (jobs, artifacts) => {
+			const groups = [];
+			for (const artifact of Array.isArray(artifacts) ? artifacts : []) {
+				if (!artifact || !Array.isArray(artifact.files) || artifact.files.length === 0) continue;
+				groups.push({
+					workflow: artifact.workflow || "",
+					when: Number(artifact.endedAt) || 0,
+					running: false,
+					// t2：merge 已经把 sessionId / turnId 归一成字符串挂在产物条目上（旧服务端是空串）。
+					// 0.5.0 t4：origin 也从作业上原样带过来（产物带从今天起收进终态重抽那条，见 merge
+					// 那段）——下面 liveGroupsOwned 的规则 1 正是靠它把重抽批次挡在回合尾实时行之外。
+					sessionId: groupAttr(artifact.sessionId),
+					turnId: groupAttr(artifact.turnId),
+					origin: groupAttr(artifact.origin),
+					// 0.5.0 真机 m03038③：重抽实时块要跟首轮内联画廊一样「先铺格、落一张顶一格」，
+					// 所以这一组必须带着这一轮的抽张总数。0.7.1 需求①（docs/0.7.1-design.md §1.2 P6 /
+					// §1.5-4）：merge 往产物带上写的是【平铺】的 total / index（见 merge 那段），不是作业上
+					// 那个 attempt 对象 —— 只读 artifact.attempt.total 会让产物带来源的组永远 total=0，
+					// 重抽实时行的占位格就永远不预扩（回合尾那个块的 slotCount 拿的是 max(total, 已落盘, 1)）。
+					// 两种形状都认：在飞作业带的 attempt 优先，没有就吃平铺字段。
+					total: Number(artifact.attempt?.total ?? artifact.total) || 0,
+					retryBatch: groupAttr(artifact.retryBatch),
+					files: artifact.files,
+				});
+			}
+			for (const job of Array.isArray(jobs) ? jobs : []) {
+				if (!job || !Array.isArray(job.files)) continue;
+				const files = job.files.filter((file) => typeof file === "string" && file.trim() !== "");
+				// 终态判定跟 isTerminal（文件上面那组 helper）用同一组字面值：没完的 job 一定是
+				// 【正在跑的这一轮】，时间锚不该把它藏掉。
+				const terminal = job.state === "done" || job.state === "error" || job.state === "canceled";
+				/* 真机 m02190③（第三轮）：在飞但还没落盘的作业以前直接跳过 ⇒ 组都不存在，
+				   回合尾连一行「重抽 · 正在生成（0）」都出不来，用户点完「再次重抽」看起来毫无反应，
+				   直到最后一批图落盘才突然出现。保留空组给 liveRowsForGroups 的 keepEmptyRunning 用；
+				   其它消费者（dock 窗格、内联画廊）按 files 取条目，空组不会多出任何格子。 */
+				if (files.length === 0 && !terminal) {
+					/* 只有重抽作业需要这条空行：工具路径的「本次运行」由内联画廊的占位格负责，
+					   这里给所有在飞作业都造空组只会让辅助函数对脏输入的返回值变脏。 */
+					if (groupAttr(job.origin) !== "retry") continue;
+					groups.push({
+						workflow: job.workflow || job.label || "",
+						when: Number(job.endedAt) || Number(job.startedAt) || 0,
+						running: true,
+						sessionId: groupAttr(job.sessionId),
+						turnId: groupAttr(job.turnId),
+						origin: groupAttr(job.origin),
+						total: Number(job.attempt && job.attempt.total) || 0,
+						retryBatch: groupAttr(job.retryBatch),
+						files: [],
+					});
+					continue;
+				}
+				if (files.length === 0) continue;
+				groups.push({
+					workflow: job.workflow || job.label || "",
+					when: Number(job.endedAt) || Number(job.startedAt) || 0,
+					running: !terminal,
+					sessionId: groupAttr(job.sessionId),
+					turnId: groupAttr(job.turnId),
+					origin: groupAttr(job.origin),
+					total: Number(job.attempt && job.attempt.total) || 0,
+					retryBatch: groupAttr(job.retryBatch),
+					files,
+				});
+			}
+			return groups.sort((first, second) => second.when - first.when);
+		};
+
+		/* t2-D：归属判定（跟下面的时间过滤是两道门，谁也替代不了谁）。
+		服务端（t1）给每条 bus job 标 sessionId / turnId / origin，merge 归一成字符串，产物条目也带上
+		同名字段，所以两条来源到这儿都带着它们（旧服务端一律是空串）。自上而下的规则：
+		1) origin === "retry" → 丢。重抽的产物只由回执卡（receipt.paths）展示，实时组再挂一遍就是
+		   「上一轮重抽的图又冒出来」（F-39 的延伸）。回执卡那侧不受这里影响。
+		2) 组带的 sessionId 与本会话都已知且不等 → 丢。这就是「切到别的会话，带临时标的画廊出现在
+		   旧会话」那条：别的会话的作业哪怕时间上落在本回合附近，也不许挂到本回合尾巴下面。
+		3) 组带了 turnId → 只有跟本回合 id 相等才留。客户端直跑重抽把宿主回合号作为 turnId 字符串
+		   POST 给服务端（ComfyRetryActions 那条 jsonPostStatus），所以这一支是精确匹配；工具路径的
+		   turnId 恒为空串（宿主不给），落到 4)。
+		4) 组没有 turnId → 只认【还在跑】的组：跑着的作业必然属于当前这屏正在进行的回合。已结束又
+		   没有回合标记的（工具路径跑完的那些）不在这里放行 —— 它们的文件此时已经在交付产物里
+		   （liveAssetItems 按精确 path 去重），再挂一份就是多余的「临时」卡。
+		5) sessionId / turnId / origin 三个全缺（旧服务端）→ 整组原样放行，退化回 t23 的时间带过滤。
+		注意：能进 live.jobs 的作业已经按当前会话过滤过一层（store 的 liveScopedFor），但产物条目来自
+		10 分钟窗、可能比在飞列表老；而且 dock 那条链能不能申报到 sessionId 取决于宿主给不给这个槽
+		的 inject（不给就只是继承模块 scope）—— 所以这一层判定不能省。 */
+		const liveGroupsOwned = (groups, sessionId, turnId) => {
+			const rows = Array.isArray(groups) ? groups : [];
+			const wantSession = groupAttr(sessionId);
+			const wantTurn = groupAttr(turnId);
+			const kept = [];
+			for (const row of rows) {
+				if (!row || typeof row !== "object") continue;
+				const ownSession = groupAttr(row.sessionId);
+				const ownTurn = groupAttr(row.turnId);
+				const ownOrigin = groupAttr(row.origin);
+				if (ownSession !== "" && wantSession !== "" && ownSession !== wantSession) continue;
+				if (ownTurn !== "") {
+					// 重抽作业只要带 turnId，就归它自己那一回合（回合尾的「本次运行」行）。
+					// 不按 origin 一刀切：0.4.x 把它整个剔掉，于是直跑重抽要等回执落定才见图
+					// （真机 m02190③：点完重抽，画廊要全部跑完才出现）。
+					if (ownTurn === wantTurn) kept.push(row);
+					continue;
+				}
+				if (ownOrigin === "retry") continue; // 没有 turnId 的重抽作业无法归属，留给回执块
+				if (ownSession === "" && ownOrigin === "") {
+					kept.push(row);
+					continue;
+				}
+				if (row.running === true) kept.push(row);
+			}
+			return kept;
+		};
+
+		/* t18：串轮过滤。实时带是【会话全域 + 10 分钟窗口】，同一会话里上一回合的产物也在里面，
+		而容器 title 写的是「本回合生成的 ComfyUI 产物」—— 上一轮的图挂到这一轮尾巴下面就是假证据。
+		（t10 F-01 修的是【哪一回合有资格挂】，这条修的是【挂进来的条目得属于这一轮】，两道门叠用。）
+		锚优先取 facts.time（store 里这一回合 comfy 节点的时间）；留 LIVE_ANCHOR_BEFORE_MS 的余量是
+		因为节点时间与文件落盘时间有偏差，而且 facts.time 完全可能记的是节点【完成】时刻 —— 比它早
+		开跑、先落盘的那几抽不能被藏掉。没有真锚时退一步：只认「最近一批」，即最新一枚往前
+		LIVE_NO_ANCHOR_SPAN_MS 以内的，再早一律藏掉（宁可少挂，不串轮）。 */
+		const LIVE_ANCHOR_BEFORE_MS = 120_000;
+		const LIVE_NO_ANCHOR_SPAN_MS = 90_000;
+		const liveGroupsForTurn = (groups, anchorTime, previousTurnTime) => {
+			const rows = Array.isArray(groups) ? groups : [];
+			const stamp = Number(anchorTime);
+			/* F-34（t23）：下界优先取【前一回合的收尾时间】，不再用固定 120s 余量。回合是串行的，
+			上一轮的文件必然早于它自己那条 tool-result 的时间戳，所以这里【不留余量】—— 留了就会把
+			「间隔 30s 连跑两轮」的上一轮产物挂进本轮（这正是 t19 那条 finding 的场景）。拿不到前
+			回合时间才退回 LIVE_ANCHOR_BEFORE_MS（节点时间与落盘时间可能有偏差，见上面那段）。
+			running 的作业仍然无条件保留：在飞的这一条属于本轮。 */
+			const prev = Number(previousTurnTime);
+			const floor = Number.isFinite(prev) && prev > 0 ? prev : stamp - LIVE_ANCHOR_BEFORE_MS;
+			if (Number.isFinite(stamp) && stamp > 0) return rows.filter((group) => group.running === true || (Number(group && group.when) || 0) >= floor);
+			let newest = 0;
+			for (const group of rows) newest = Math.max(newest, Number(group && group.when) || 0);
+			if (newest <= 0) return rows;
+			return rows.filter((group) => group.running === true || (Number(group && group.when) || 0) >= newest - LIVE_NO_ANCHOR_SPAN_MS);
+		};
+
+		/* 0.4.0 t23（用户裁决：直跑重抽用「插件回执」代替伪造的工具卡片）。t21 把「再次重抽」
+		改成 POST /comfyui/retry，t22 在服务端落了回执存储 + GET /comfyui/receipts?sessionId=…
+		（{ receipts: [...] }，新的在前，最近 50 条）。直跑不产生对话事件，所以画廊自己去读回执：
+		回执卡挂在这一回合画廊的最前面，并把回执里的 paths 当作【最高优先级】的图片锚点。
+		下面这组是纯函数（不碰 DOM、不发请求），fixture 直接喂它们。 */
+		const RECEIPT_MAX_CARDS = 4; // 一个回合最多挂 4 张回执卡：连点多次也不该把那一行撑爆
+
+		/* 服务端当前把 turnId 存成字符串（lib/routes/retry.js 只认 string 的 body.turnId），
+		宿主给的 turnId 却是数字 ⇒ 两边都 String() 之后再比，路由哪天放宽成数字也不用回来改这里。 */
+		const receiptTurnMatch = (receipt, turnId) => {
+			if (!receipt || typeof receipt !== "object") return false;
+			if (receipt.turnId === null || receipt.turnId === undefined || receipt.turnId === "") return false;
+			if (turnId === null || turnId === undefined || turnId === "") return false;
+			return String(receipt.turnId) === String(turnId);
+		};
+
+		/* startedAt/endedAt 是 ISO 字符串（lib/retry-store.js 用 new Date().toISOString()）；
+		脏数据一律当 0（排序时沉底），不抛异常。 */
+		const receiptStamp = (receipt) => {
+			const parsed = Date.parse(String(receipt && receipt.startedAt));
+			if (Number.isFinite(parsed)) return parsed;
+			const raw = Number(receipt && receipt.startedAt);
+			return Number.isFinite(raw) ? raw : 0;
+		};
+
+		/* 挑出属于这一回合的回执，按 startedAt【正序】排（契约：多个按 startedAt 正序，最老的在上）。
+		超出条数上限时留最近的那几条，但顺序仍是正序。 */
+		const pickReceipts = (receipts, turnId, limit) => {
+			const rows = (Array.isArray(receipts) ? receipts : []).filter((receipt) => receiptTurnMatch(receipt, turnId));
+			rows.sort((a, b) => receiptStamp(a) - receiptStamp(b));
+			const cap = Number(limit);
+			return Number.isFinite(cap) && cap > 0 && rows.length > cap ? rows.slice(rows.length - cap) : rows;
+		};
+
+		/* 回执里的 paths 就是锚点（直跑没有 Saved: 文本可解析）。ok:false 的回执一条路径都不给，
+		所以失败的重抽只出文案、绝不出图；同一精确 path 只留一次。 */
+		const receiptImagePaths = (receipts) => {
+			const paths = [];
+			for (const receipt of Array.isArray(receipts) ? receipts : []) {
+				if (!receipt || receipt.ok !== true || !Array.isArray(receipt.paths)) continue;
+				for (const file of receipt.paths) {
+					if (typeof file !== "string" || file.trim() === "" || paths.includes(file)) continue;
+					paths.push(file);
+				}
+			}
+			return paths;
+		};
+
+		/* 锚点合并：回执 paths 在前，工具回执解析出的 Saved: 在后。去重按精确字符串 ——
+		matchAssetRows 自己那层 seen 管的是【行】，不是锚点，两者不重叠。 */
+		const mergeAnchorPaths = (primary, secondary) => {
+			const out = [];
+			for (const path of [...(Array.isArray(primary) ? primary : []), ...(Array.isArray(secondary) ? secondary : [])]) {
+				if (typeof path !== "string" || path.trim() === "" || out.includes(path)) continue;
+				out.push(path);
+			}
+			return out;
+		};
+
+		/* 0.4.x t6-B：空窗格的根因 —— 交付 items 与回执 receipt.paths 都可能在【本回合那次资产
+		查询】里查不到对应的行：文件被删、路径改了根、状态与磁盘错位（t19/t20 那几轮正是这类）。
+		以前这些 path 照样进渲染，画出来就是一格取不到图的「空窗格」（真机反馈：「展示形式有点
+		怪异，有一个空窗格」）。现在渲染前统一过一遍【本回合已经拿到】的资产行 —— 就是那次
+		GET /comfyui/assets 的同一份结果，不新增任何请求：查不到行的 path 一格都不出，
+		过滤后为空的组连标题都不渲染。 */
+		const assetRowIndexOf = (rows) => {
+			const index = new Map();
+			for (const row of Array.isArray(rows) ? rows : []) {
+				if (!row || typeof row !== "object" || typeof row.path !== "string" || row.path.trim() === "") continue;
+				if (!index.has(row.path)) index.set(row.path, row);
+			}
+			return index;
+		};
+		const onlyAssetItems = (items, index) => (Array.isArray(items) ? items : []).filter((item) => item && typeof item.path === "string" && index.has(item.path));
+
+		// 重抽产物按 path 换成资产行（这样它才能走 galleryCard 那套尺寸/灯箱）；查不到就没有那一格。
+		const retryAssetRows = (receipts, index) => {
+			const rows = [];
+			for (const path of receiptImagePaths(receipts)) {
+				const row = index.get(path);
+				if (row !== undefined) rows.push(row);
+			}
+			return rows;
+		};
+
+		// t6-A：同一张图不能既在交付行又在重抽行 —— 重抽产物从交付 items 里按 path 剔掉。
+		const excludePaths = (items, paths) => {
+			const list = Array.isArray(items) ? items : [];
+			const drop = new Set(Array.isArray(paths) ? paths : []);
+			if (drop.size === 0) return list;
+			return list.filter((item) => !(item && drop.has(item.path)));
+		};
+
+		const receiptClock = (value) => {
+			const ms = Date.parse(String(value));
+			if (!Number.isFinite(ms)) return "";
+			const stamp = new Date(ms);
+			const two = (n) => String(n).padStart(2, "0");
+			return `${two(stamp.getHours())}:${two(stamp.getMinutes())}`;
+		};
+
+		/* 契约文案：成功 `重抽 · <workflow> · <count> 张 · <HH:MM> · seed <seedUsed>`；
+		失败 `<workflow> · 重抽失败`（失败回执的 workflow 可能是 null，退成「重抽」两个字），
+		错误文案由 receiptCard 单独画成红字第二行。时间拿不到就写 --:--，不猜。 */
+		const receiptLine = (receipt) => {
+			if (!receipt || typeof receipt !== "object") return "重抽 · 重抽失败";
+			const name = typeof receipt.workflow === "string" && receipt.workflow !== "" ? receipt.workflow : "重抽";
+			if (receipt.ok !== true) return `${name} · 重抽失败`;
+			const count = Number(receipt.count);
+			const clock = receiptClock(receipt.startedAt);
+			const seed = receipt.seedUsed === null || receipt.seedUsed === undefined || receipt.seedUsed === "" ? "?" : String(receipt.seedUsed);
+			/* 成功回执的 workflow 服务端一定会填；真缺了就写「未知工作流」，别让「重抽 · 重抽 · 3 张」
+			这种复读机文案出现在卡上（失败行才用「重抽」两个字兜底）。 */
+			const who = typeof receipt.workflow === "string" && receipt.workflow !== "" ? receipt.workflow : "未知工作流";
+			return `重抽 · ${who} · ${Number.isFinite(count) ? count : 0} 张 · ${clock === "" ? "--:--" : clock} · seed ${seed}`;
+		};
+
+		/* Last-resort time anchor for turns whose store node exposes no timestamp
+		 * field. The band deliberately starts a minute in the past (upper bound
+		 * now−60s+10s): anchoring at "now" would sweep artifacts from EARLIER
+		 * turns of this session into a strip that claims to show only this turn,
+		 * and rows written seconds ago are normally already reachable through the
+		 * Saved: paths channel. The band is wide (≈6min) so it still catches a
+		 * long video turn whose files landed minutes before the strip mounted. */
+		const GALLERY_FALLBACK_ANCHOR_MS = 60_000; // anchor = now − 1min
+		const GALLERY_FALLBACK_BEFORE_MS = 5 * 60_000; // fallback window ≈ [now−6min, now−50s]
+
+		/* 0.5.0 t4（需求②）：内联画廊渲染器 —— 这一格长在【会话流】里，不在 composer dock。它是
+		comfyGalleryDefinition（上面 live-draw helper 块里那条 A2 Definition）的 keyed 渲染器：
+		Definition 在 turn/start 那一瞬就把节点挂出来（anchorSeq = turn/start.seq + 0.025 ⇒ 落在用户输入行
+		之后、助手行之前），所以「回合一开始就有画廊」是真的，不是跑完才补。
+		为什么非得另开一条 Definition：0.4.x 的 comfyui.gallery 挂在 conversation.chat.turnTail 上，而宿主
+		那条 Definition 的 tailData 没有 turn/end 就返回 null（CHAT:11094-11116），结构上只可能出现在
+		【已关闭】的回合尾巴上 —— 用户截图 1 的「生成过程中会话里没有画廊」就是这么来的。
+		一轮（一次工具调用 / 一次直跑重抽）一行；占位格与实时产物走同一份 attempt 作用域（tileSlotsOf），
+		落一张顶一格；点图走跟 dock、回合尾画廊同一份 assetLightbox。 */
+		function ComfyInlineGallery(props) {
+			const { useState, useEffect } = React;
+			const nodeData = props && props.node && props.node.data ? props.node.data : null;
+			const sessionId = props && typeof props.sessionId === "string" ? props.sessionId : "";
+			const live = useLiveSnapshot(sessionId);
+			// SSE 只给路径不给尺寸 → 尺寸从 img onLoad 的 naturalWidth/Height 补（跟 dock 同一套路子）。
+			const [dims, setDims] = useState({});
+			const [open, setOpen] = useState(null);
+			const [galleryPos, setGalleryPos] = useState(getGalleryPosition);
+			useEffect(() => subscribeGalleryPosition(setGalleryPos), []);
+			/* 0.7.0 需求⑤：这一格里的「二采」按钮要往会话里发一句话，靠宿主 inject 进来的 sendUser
+			（见 comfyui-inline-gallery 渲染器那条 inject）；宿主没给就没有这一枚按钮。 */
+			const sendUser = props && typeof props.sendUser === "function" ? props.sendUser : null;
+			/* 0.7.0 需求⑤：按钮还要知道这支视频是不是【已经】是二采结果（stage 2 就别再给一次）。
+			整会话资产列表一次 GET（与回合尾画廊同款请求）→ assetStageMapOf 建 path→stage。
+			请求失败留空表 ⇒ 全部按「未知」处理 ⇒ 按钮照旧出现：宁可多点一次（服务端会明说「该视频已是
+			二采结果」），也不让按钮凭空消失。 */
+			const [assetStages, setAssetStages] = useState(null);
+			/* 0.8.0 验收①/③：还是那一次 GET，不新增请求 —— 顺手把 path→副本事实（服务端 attachThumbFacts
+			   的七个键）也存下来。这一格的 item 是从 SSE 的路径拼出来的，没有资产行，全靠这张表才知道
+			   「这一张有显示副本、原图在哪」。请求失败 ⇒ 空表 ⇒ 显示回退原图 raw、另存为/reveal 指向 path
+			   自己，等于 0.7.8 的行为，绝不会因为表没到货就画不出图。 */
+			const [assetThumbs, setAssetThumbs] = useState(null);
+			useEffect(() => {
+				if (sessionId === "") return undefined;
+				let cancelled = false;
+				void window
+					.fetch(`/comfyui/assets?scope=session&sessionId=${encodeURIComponent(sessionId)}`)
+					.then((response) => (response && response.ok ? response.json() : null))
+					.then((payload) => {
+						if (cancelled) return;
+						setAssetStages(assetStageMapOf(payload && payload.items));
+						setAssetThumbs(assetThumbFactsMapOf(payload && payload.items));
+					})
+					.catch(() => {
+						if (cancelled) return;
+						setAssetStages(new Map());
+						setAssetThumbs(new Map());
+					});
+				return () => {
+					cancelled = true;
+				};
+			}, [sessionId]);
+			const stageOf = (file) => (assetStages instanceof Map ? assetStages.get(file) : undefined);
+			const thumbFactsOf = (file) => assetThumbFactsOf(assetThumbs, file);
+			/* 视频首帧取不到（文件被删 → raw 404）就把这一格降回图标 + 文件名，不留一个黑洞。 */
+			const [thumbBroken, setThumbBroken] = useState({});
+			/* m03038①：失败且一张都没落盘的轮次不画（只剩一行「这一轮失败」的小标题，真机上看起来
+			   就是多出来的一层空画廊）。失败但落过图的轮次照旧保留。 */
+			const rounds = inlineRoundsFor(live, nodeData).filter((round) => !(round.failed === true && round.files.length === 0));
+			const claimedTurn = nodeData && Number.isSafeInteger(nodeData.turn) ? nodeData.turn : null;
+			/* 这一格真的在会话里画出来了 ⇒ 同一回合尾巴上那条「本次运行 · 未归档」实时行就收起，
+			否则同一批图在一屏里出现两次（回合尾那块的 title 还写着「本回合生成的 ComfyUI 产物」）。
+			认领按 (会话, 回合) 记：历史窗口把这一格挤掉、或用户把画廊位置切回 strip 时 release 掉，
+			回合尾的行为自动退回原形态。
+			注意这条 effect 必须在那道 `return null` 之前——钩子数量每次渲染都得一致。 */
+			useEffect(() => {
+				if (galleryPos !== "dialog" || claimedTurn === null || rounds.length === 0) return undefined;
+				claimInlineGalleryTurn(sessionId, claimedTurn);
+				// 0.5.0 t14：同一刻把「这一屏画了哪些文件」交给回合尾 —— 交付行按这份清单去重，
+				// 免得同一批图在回合开头（这一格）与回合尾（本回合生成的 ComfyUI 产物）各出现一次。
+				publishInlineGalleryShown(sessionId, claimedTurn, inlineGalleryRoundFiles(rounds));
+				return () => releaseInlineGalleryTurn(sessionId, claimedTurn);
+			}, [sessionId, claimedTurn, rounds.length, galleryPos, inlineGalleryRoundFiles(rounds).join("|")]);
+			// strip 模式（0.5.0 t16 起是【非】默认，用户显式选才走这条）：产物窗格归 composer dock，
+			// 会话流里这格不画 —— 否则同一批图会在输入框
+			// 上方和会话流里各出现一次。Definition 照样登记（切回 dialog 时不用等下一回合就有节点）。
+			if (galleryPos !== "dialog" || nodeData === null || rounds.length === 0) return null;
+			const noteDims = (file, element) => {
+				const width = Number(element && element.naturalWidth) || 0;
+				const height = Number(element && element.naturalHeight) || 0;
+				if (width <= 0 || height <= 0) return;
+				const known = dims[file];
+				if (known && known.width === width && known.height === height) return;
+				setDims((current) => ({ ...current, [file]: { width, height } }));
+			};
+			const boxOf = (file) => {
+				const known = dims[file];
+				return tileBoxOf(known ? known.width : 0, known ? known.height : 0, GALLERY_TILE_H, GALLERY_W_MIN, GALLERY_W_MAX);
+			};
+			const tileCard = (round, file, index) => {
+				const kind = IMAGE_EXT_RE.test(file) ? "image" : VIDEO_EXT_RE.test(file) ? "video" : AUDIO_EXT_RE.test(file) ? "audio" : "";
+				const name = fileBaseOf(file);
+				/* 0.8.0：item 一出生就带上副本事实 ⇒ 灯箱里的 <img> 走副本、reveal 与「另存为」走原图，
+				   三处读的是同一份服务端配对（originPath），不靠文件名猜。表没到货时 facts 是 undefined，
+				   只补一个 originPath=path ⇒ 显示与动作都跟 0.7.8 一致。 */
+				const item = assetItemWithThumbFacts({ path: file, name, kind: kind === "" ? "file" : kind, live: true }, thumbFactsOf(file));
+				const box = boxOf(file);
+				if (kind === "image") {
+					return h(
+						"button",
+						{
+							key: `${round.key}-${index}-${file}`,
+							type: "button",
+							style: { ...box, padding: 0, border: "1px solid var(--dsw-alias-border-l1)", borderRadius: "8px", overflow: "hidden", background: "var(--dsw-alias-bg-layer-2)", cursor: "zoom-in" },
+							title: `${name} · ${round.label}（本次运行产物，点击放大）`,
+							onClick: () => setOpen(item),
+						},
+						/* 0.8.0 验收①：这一格的 src 走 assetDisplaySrcOf —— 有副本就是 thumb-src（拖出去带的是
+						   副本字节），没副本回退原图 raw，地址仍由统一函数出、不许自己拼。视频/音频那一支不动。 */
+						h("img", { src: assetDisplaySrcOf(item), alt: name, loading: "lazy", onLoad: (event) => noteDims(file, event.currentTarget), style: { width: "100%", height: "100%", objectFit: "cover", display: "block" } }),
+					);
+				}
+				const broken = thumbBroken[file] === true;
+				const showVideoThumb = kind === "video" && !broken;
+				/* 视频格换成首帧缩略图（0.7.0 需求⑤）。二采按钮是格子的【兄弟】节点而不是按钮的子节点
+				（button 里套 button 是非法 HTML，点击也会先触发开窗），所以外层再包一层 relative 容器。
+				首帧取不到（文件已删 → raw 404）→ onError 记账，这一格降回「图标 + 文件名」。 */
+				return h(
+					"div",
+					{
+						key: `${round.key}-${index}-${file}`,
+						style: { ...box, position: "relative", display: "flex" },
+					},
+					h(
+						"button",
+						{
+							type: "button",
+							style: { width: "100%", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: "4px", padding: showVideoThumb ? "0" : "6px", border: "1px solid var(--dsw-alias-border-l1)", borderRadius: "8px", overflow: "hidden", background: "var(--dsw-alias-bg-layer-2)", color: "var(--dsw-alias-label-primary)", cursor: showVideoThumb ? "zoom-in" : "pointer" },
+							title: `${name} · ${round.label}（本次运行产物，点击放大）`,
+							onClick: () => setOpen(item),
+						},
+						showVideoThumb
+							? h("video", { src: videoThumbSrcOf(file), muted: true, playsInline: true, preload: "metadata", onError: () => setThumbBroken((current) => ({ ...current, [file]: true })), style: VIDEO_THUMB_STYLE })
+							: h(
+									"span",
+									{ style: { display: "flex", flexDirection: "column", alignItems: "center", gap: "4px" } },
+									h("span", { style: { fontSize: "20px", lineHeight: 1 } }, KIND_MEDIA_ICON[kind] || "📄"),
+									h("span", { style: { fontSize: "12px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: "100%" } }, name),
+								),
+					),
+					h(AssetStage2Button, { item, stage: stageOf(file), sessionId, styleOverride: { position: "absolute", right: "4px", bottom: "4px" } }),
+				);
+			};
+			const roundBlock = (round) => {
+				// 占位格数 = 这一轮的 attempt.total（tileSlotsOf 里再夹到 PLACEHOLDER_MAX），file===null 的
+				// 那几格就是「还没抽出来」的那几张；落一张顶掉一格，已出的不会换位跳动。
+				const rawSlots = tileSlotsOf({ total: round.total, files: round.files }, true);
+				// tool/call 刚到、attempt.total 还没随 SSE 来的那一轮：先给一格「准备中」。
+				// 不这么兜一下，那一轮会画成只有标题的空行 —— 而那一格正是需求② 要的
+				// 「回合一开始就出现的占位格」。（终态/失败轮不补，免得留一张永远填不上的格子。）
+				const slots = rawSlots.length === 0 && (round.pending === true || round.running === true) ? [{ file: null, index: 1 }] : rawSlots;
+				const status = round.running ? "生成中" : round.failed ? "这一轮失败" : "已完成";
+				return h(
+					"div",
+					{ key: round.key, style: { display: "flex", flexDirection: "column", gap: "6px" } },
+					h(
+						"span",
+						{ style: { fontSize: "12px", color: "var(--dsw-alias-label-secondary)" } },
+						`${round.label} · ${status}${round.total > 0 ? ` · ${round.files.length}/${round.total} 张` : round.files.length > 0 ? ` · ${round.files.length} 张` : ""}`,
+					),
+					h(
+						"div",
+						{ style: { display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "stretch" } },
+						...slots.map((slot, index) =>
+							slot.file === null
+								? h(
+										"div",
+										{
+											key: `${round.key}-ph-${index}`,
+											style: { ...tileBoxOf(0, 0, GALLERY_TILE_H, GALLERY_W_MIN, GALLERY_W_MAX), display: "flex", alignItems: "center", justifyContent: "center", border: "1px dashed var(--dsw-alias-border-l1)", borderRadius: "8px", background: "var(--dsw-alias-bg-layer-2)", fontSize: "12px", color: "var(--dsw-alias-label-secondary)" },
+											title: `${round.label} · 第 ${index + 1} 张还在生成`,
+										},
+										round.pending ? "准备中" : "生成中",
+									)
+								: tileCard(round, slot.file, index),
+						),
+					),
+				);
+			};
+			return h(
+				"div",
+				{
+					"data-comfyui-inline-gallery": `turn-${nodeData.turn}`,
+					style: { display: "flex", flexDirection: "column", gap: "10px", margin: "6px 0", padding: "8px 10px", border: "1px solid var(--dsw-alias-border-l1)", borderRadius: "10px", background: "var(--dsw-alias-bg-layer-1)" },
+					title: "本回合的 ComfyUI 生成画廊（回合一开始就出现，产物逐张填入）",
+				},
+				...rounds.map(roundBlock),
+				// 0.8.1 需求1c：把 sessionId 与这一支视频的 stage 交给共用灯箱 ⇒ 灯箱里也有 📂 与「二采」（二采直跑路由，不再发话）。
+				open === null ? null : assetLightbox(open, () => setOpen(null), { sessionId, stage: stageOf(open.path), broken: thumbBroken[open.path] === true, onMediaError: () => setThumbBroken((current) => ({ ...current, [open.path]: true })) }),
+			);
+		}
+
+		/* 0.7.0 需求⑤：多一个 sendUser（宿主 inject 给这一格，见 comfyui.gallery 那条注册）——回合尾画廊
+		的视频格要出「二采」按钮，点它得往会话里发一句话。宿主没给就没有这一枚按钮，别的照旧。 */
+		function ComfyTurnGallery({ sessionId, turn, useChat, sendUser }) {
+			const { useEffect, useRef, useState } = React;
+			// The host scopes a turnTail occurrence to its own turn through ownerProps
+			// (TurnTailOwnerProps.turn is a TurnLocation; its numeric id is .turn).
+			// Without that id there is no safe way to tell which turn this strip
+			// belongs to, so the gallery stays hidden instead of repeating one turn's
+			// artifacts under every other turn's tail — the bug the first draft had.
+			const turnId = readTurnId(turn);
+			const subscribeChat = typeof useChat === "function" ? useChat : (selector) => selector({});
+			let signature = GALLERY_SIG_UNAVAILABLE;
+			try {
+				// The selector returns a primitive string (store subscriptions must not
+				// see a fresh object per call) and a probe throw degrades to "no
+				// gallery" — never to a broken chat render.
+				signature = subscribeChat((snapshot) => gallerySignature(extractComfyTurn(snapshot, turnId)));
+			} catch {
+				signature = GALLERY_SIG_UNAVAILABLE;
+			}
+			const facts = readGallerySignature(signature);
+			const [items, setItems] = useState([]);
+			/* 0.4.x t6-B：同一份 GET /comfyui/assets 的【整份】行（会话级），不额外发请求。渲染前
+			拿它当账本，把 items 与回执 paths 里查不到行的 path 挡掉 —— 空窗格就是这么来的。 */
+			const [assetRows, setAssetRows] = useState([]);
+			const [open, setOpen] = useState(null);
+			/* 0.5.0 t4：这一回合的产物现在优先由会话流里那一格内联画廊（ComfyInlineGallery）呈现。它画
+			出来之后，这里再挂一条「本次运行 · 未归档」实时行就是同一批图在同一屏里出现两次（而且那块
+			容器的 title 还写着「本回合生成的 ComfyUI 产物」）。认领/释放由渲染器管（卸载或被历史窗口
+			挤掉就 release），这里只订阅那个集合的变化，把门交给 liveGroupVisible 的第四个实参。
+			内联画廊没挂上的宿主（拿不到 uiConversation 服务）里 hasInlineGalleryTurn 恒假 ⇒ 行为跟
+			0.4.x 一字不差，这是那条回退路径的关键。 */
+			const [inlineTurn, setInlineTurn] = useState(() => hasInlineGalleryTurn(sessionId, turnId));
+			/* 0.5.0 t14：光知道「这一回合有内联画廊」还不够 —— 那一格这帧实际画了哪几个文件也要跟着，
+			交付行按这份清单去重（同一批图不在回合开头和回合尾各出现一次）。清单从模块级 store 现读，
+			这里只把它当 state 用：清单没变时 store 回同一个引用，React 自己就不重渲染。 */
+			const [inlineShown, setInlineShown] = useState(() => inlineGalleryShownFiles(sessionId, turnId));
+			useEffect(() => {
+				const refresh = () => {
+					setInlineTurn(hasInlineGalleryTurn(sessionId, turnId));
+					setInlineShown(inlineGalleryShownFiles(sessionId, turnId));
+				};
+				const dispose = subscribeInlineGalleryTurns(refresh);
+				refresh();
+				return () => {
+					if (typeof dispose === "function") dispose();
+				};
+			}, [sessionId, turnId]);
+			const [durations, setDurations] = useState({});
+			/* 0.7.0 需求⑤：视频首帧取不到（文件已删 → raw 404）就把这一格降回「图标 + 文件名」，
+			不留一个黑洞（key 是资产 path；与 t10 的缺失资产容错同一套路）。 */
+			const [thumbBroken, setThumbBroken] = useState({});
+			/* 0.7.0 需求⑤：二采按钮要知道这支视频是不是【已经】是二采结果。stage 直接吃这份【已有的】
+			资产账本（assetRows，就是那次 GET /comfyui/assets 的结果）——绝不多发一次请求；行里没有 stage
+			（实时「临时」条目、取数失败）就是「未知」→ 出按钮，宁可多点一次也不让功能凭空消失。 */
+			const videoStages = assetStageMapOf(assetRows);
+			const stageOf = (item) => assetStageOf(videoStages, item.path);
+			/* 0.8.0 验收①：还是这份【已有的】账本，零额外请求 —— 顺手建 path→副本事实表，galleryCard 与
+			   它的灯箱都吃这张表（有副本 ⇒ 显示走 thumb-src、动作走 originPath）。 */
+			const thumbFacts = assetThumbFactsMapOf(assetRows);
+			const factsOf = (item) => assetThumbFactsOf(thumbFacts, item && item.path);
+			/* t23：这一回合的插件回执（直跑重抽留下的），以及「直跑刚落定」的计数器。
+			busyRef 记着上一拍实时作业表是不是忙：忙→空闲那一刻补一次 GET /comfyui/receipts，
+			因为直跑不开新回合（没有新的 tool 事件、签名也不变），没有别的信号会触发重拉。 */
+			const [receipts, setReceipts] = useState([]);
+			const [receiptTick, setReceiptTick] = useState(0);
+			const busyRef = useRef(false);
+			/* 0.3.0 t4 (需求 11)：订阅模块级实时 store（与进度装饰条共用唯一那条 SSE，这里禁止
+			再开一条）＋画廊位置。两个 hook 都在无条件路径上，hook 顺序稳定。t2-A：这里申报本画廊的
+			sessionId —— turnTail 上的组件一定拿得到 sessionId（slots.register 的 inject 给的就是它），
+			所以「当前会话」由它代表；快照里别的会话的作业与产物条目从此进不了本画廊。 */
+			const live = useLiveSnapshot(sessionId);
+			const [liveDims, setLiveDims] = useState({}); // t18：实时条目（在飞／刚落地）没有资产行的 width/height，只能从 img onLoad 补
+			/* t18：跟装饰条的 noteDims 同一套路 —— SSE 只给路径，比例从 naturalWidth/Height 补；
+			拿不到（0×0、还没落地的 404）就留着 tileBoxOf 的 1:1 兜底，且未知/没变不 setState，不回环。 */
+			const noteLiveDims = (file, element) => {
+				const width = Number(element && element.naturalWidth) || 0;
+				const height = Number(element && element.naturalHeight) || 0;
+				if (width <= 0 || height <= 0) return;
+				setLiveDims((current) => (current[file] && current[file].width === width && current[file].height === height ? current : { ...current, [file]: { width, height } }));
+			};
+			const [galleryPos, setGalleryPos] = useState(getGalleryPosition);
+			useEffect(() => subscribeGalleryPosition(setGalleryPos), []);
+
+			useEffect(() => {
+				// facts is a pure function of signature, so signature is the dep that
+				// matters (every useState below is unconditional, hook order is stable).
+				if (!sessionId || facts.comfy !== true) {
+					setItems((current) => (current.length === 0 ? current : []));
+					setAssetRows((current) => (current.length === 0 ? current : []));
+					setReceipts((current) => (current.length === 0 ? current : []));
+					return undefined;
+				}
+				let alive = true;
+				/* t23（需求「重抽回执卡」）：同一个 effect 里再拉一次插件回执（GET /comfyui/receipts），
+				跟 /comfyui/assets 同生命周期、同依赖，失败静默 —— 没有回执就退回「解析工具回执里的
+				Saved:」与时间窗兜底，绝不能因为回执路由不在就藏掉产物。两个请求并发发出去、一起结算，
+				这样【回执里的 paths】能参与锚点优先级，而不是慢一拍。 */
+				const assetsWork = window
+					.fetch(`/comfyui/assets?scope=session&sessionId=${encodeURIComponent(sessionId)}`, { cache: "no-store" })
+					.then((response) => (response.ok ? response.json() : Promise.reject(new Error(String(response.status)))))
+					.then((payload) => ({ ok: true, payload }))
+					.catch(() => ({ ok: false, payload: null })); // 语义照旧：资产读不到 → 本回合清空（下面判 ok）
+				const receiptsWork = window
+					.fetch(`/comfyui/receipts?sessionId=${encodeURIComponent(sessionId)}`, { cache: "no-store" })
+					.then((response) => (response.ok ? response.json() : null))
+					.catch(() => null);
+				void Promise.all([assetsWork, receiptsWork]).then(([assetsResult, receiptPayload]) => {
+					if (!alive) return;
+					const receiptRows = pickReceipts(receiptPayload && receiptPayload.receipts, turnId, RECEIPT_MAX_CARDS);
+					setReceipts(receiptRows);
+					if (!assetsResult.ok) {
+						setItems([]);
+						setAssetRows([]); // t6-B：账本跟着清，否则上一回合的行会让本回合的空窗格蒙混过关
+						return;
+					}
+					const rows = Array.isArray(assetsResult.payload && assetsResult.payload.items) ? assetsResult.payload.items : [];
+					setAssetRows(rows); // t6-B：同一次请求的结果顺手留一份当账本（不新增请求）
+					// 锚点优先级（t23）：回执 paths（直跑没有工具卡片，也就没有 Saved: 文本可解析）优先，
+					// 其次工具回执里解析出的 Saved: 列表，最后才是下面那条时间窗兜底。
+					const anchors = mergeAnchorPaths(receiptImagePaths(receiptRows), facts.paths);
+					let matched = anchors.length > 0 ? matchAssetRows(anchors, rows) : [];
+					if (matched.length === 0 && anchors.length === 0 && facts.hasResult === false && facts.lastTurn) {
+						// Time-window net, and ONLY for the case it exists for: this turn
+						// ran a comfy_* tool whose result text is not in the store yet
+						// (streaming) and it is the session's newest turn. A receipt that
+						// parsed to no file, or paths whose rows are gone (deleted or
+						// re-rooted), renders an empty strip instead: widening the net in
+						// those states would sweep an earlier turn's artifacts into this
+						// turn. A real store timestamp keeps the net narrow
+						// ([nodeTime − 2s, nodeTime + 10s]); the wide now−1min band is
+						// only defensible for the newest turn (see GALLERY_FALLBACK_*).
+						const hasRealAnchor = facts.time !== null;
+						matched = windowAssetRows(
+							rows,
+							hasRealAnchor ? facts.time : Date.now() - GALLERY_FALLBACK_ANCHOR_MS,
+							hasRealAnchor ? GALLERY_WINDOW_BEFORE_MS : GALLERY_FALLBACK_BEFORE_MS,
+							GALLERY_WINDOW_AFTER_MS,
+						);
+					}
+					setItems(matched.slice(0, GALLERY_MAX_ITEMS));
+				});
+				return () => {
+					alive = false;
+				};
+			}, [signature, sessionId, turnId, receiptTick]);
+
+			/* t23：直跑落定后补一次 GET。直跑不开新回合（没有新的 tool 事件，签名也不变），
+			所以这里盯实时作业表：busy → 空闲 的那一刻把 receiptTick 拨一格，让上面那个 effect
+			重跑一遍。数据只读 useLiveSnapshot 已经拿到的快照 —— 全文件只有一条长连接（在
+			connectLiveFeed 里），这里绝不能再开第二条。 */
+			useEffect(() => {
+				if (comfyBusy(live.jobs, sessionId)) {
+					busyRef.current = true;
+					return undefined;
+				}
+				if (!busyRef.current) return undefined;
+				busyRef.current = false;
+				setReceiptTick((value) => value + 1);
+				return undefined;
+			}, [live.jobs, sessionId]);
+
+			const noteDuration = (path, media) => {
+				const seconds = media && media.duration;
+				if (!Number.isFinite(seconds)) return;
+				setDurations((current) => (current[path] === seconds ? current : { ...current, [path]: seconds }));
+			};
+
+			/* 需求 11：dialog 位置下这里要额外挂实时组，所以「本回合有产物」不再是唯一条件。
+			0.4.0 t10 (F-01)：实时组还要过 liveGroupVisible —— 只有本会话最新那一回合才挂实时产物。
+			0.4.0 t23 (F-34)：实时组的下界优先取【前一回合的收尾时间】facts.prevTime，取不到才退固定余量。
+			t23 还有一条：只有插件回执（直跑重抽）时 items 可能是空的 —— 直跑不进对话、没有工具卡片，
+			那张回执卡就是这一回合唯一的可见证据，不能被这道门挡掉。 */
+			const liveAnchor = facts.time === null ? 0 : facts.time; // t18：store 没给这一回合的时间 → 传 0，走「只认最近一批」的退路
+			// t2-D：两道门叠用 —— liveGroupsOwned 管【归属】（本会话 / 本回合 / 剔除重抽），
+			// liveGroupsForTurn 管【时间带】（锚 ± 前回合下界）。归属门在前：先藏掉别的会话和别的
+			// 回合（乃至上一轮重抽）的产物，剩下的再交给时间判。旧服务端没有任何归属字段时
+			// liveGroupsOwned 原样放行，于是整条链退化回 t23 的行为。
+			const liveGroups = liveGroupsForTurn(
+				liveGroupsOwned(liveFileSources(live.jobs, live.artifacts), sessionId, turnId),
+				liveAnchor,
+				facts.prevTime,
+			); // t18：在飞 files ∪ 产物带；t23：下界优先用前回合时间
+			/* 0.5.0 真机 m02190③（第二轮）：直跑重抽（origin:"retry"、带本回合 turnId）的实时组不能
+			   跟工具组的「本次运行」行挤在同一条门后面 —— dialog 下有内联画廊时那条门整组收起，于是
+			   重抽的图要等回执落定才出现。这里把重抽组拆出来单独成块：点完「再次重抽」立刻出现
+			   「重抽 · 正在生成」，files 每落一张就长一格（bus 的 publishLandedFiles 增量推），
+			   跑完回执接棒（下面 retryItems 会剔掉这里已经画过的 path）。 */
+			/* m03265②：一次重抽（count=N）在 runtime 里是 N 个独立的 attempt job —— 不按 batch 合并
+			   的话，「刚生成（1）」和「正在生成（0/2）」就是两块叠着的画廊。同一张回执（retryBatch）
+			   的组先并成一行（文件相加、total 取最大、when 取最早），再按时间升序：最新一次重抽永远
+			   在回合尾最下方。没有 batch 的组（旧服务端 / 单抽）原样各成一行。 */
+			const retryLiveGroups = (() => {
+				const merged = [];
+				const byBatch = new Map();
+				for (const group of liveGroups.filter((row) => row.origin === "retry")) {
+					const batch = typeof group.retryBatch === "string" ? group.retryBatch : "";
+					if (batch === "") {
+						merged.push(group);
+						continue;
+					}
+					const existing = byBatch.get(batch);
+					if (existing === undefined) {
+						const row = { ...group, files: [...group.files] };
+						byBatch.set(batch, row);
+						merged.push(row);
+						continue;
+					}
+					existing.files = [...existing.files, ...group.files];
+					existing.running = existing.running || group.running;
+					existing.total = Math.max(Number(existing.total) || 0, Number(group.total) || 0);
+					const firstWhen = Number(existing.when) || 0;
+					const nextWhen = Number(group.when) || 0;
+					if (nextWhen > 0 && (firstWhen === 0 || nextWhen < firstWhen)) existing.when = nextWhen;
+				}
+				return merged.sort((first, second) => (Number(first.when) || 0) - (Number(second.when) || 0));
+			})();
+			const toolLiveGroups = liveGroups.filter((group) => group.origin !== "retry");
+			/* t24 (F-40)：这里多传 facts.hasResult —— 本轮还没有 tool-result 就是在飞的回合，这时
+			lastTurn 也是假（宿主 turn/end 才登记回合），旧的两参数版本会让首轮生图整个画廊不出现。
+			t24 (F-39)：实时条目从「摊平成一组」改成按作业组各成一行，去重问两边：本回合已交付 items
+			的 path，以及本会话回执的 receiptImagePaths(receipts)。liveCount 只为下面那道门服务，
+			标题里的数字另有来源（row.items.length），所以两者不会互相伪装。 */
+			/* 0.4.x t6-B：渲染前先过一次账本（本回合那次资产查询的整份结果）——
+			knownItems＝items 里真能查到行的那些（查不到的 path 就是空窗格，一格都不出）；
+			retryItems＝回执 paths 里真能查到行的那些，换成资产行好走 galleryCard 那套尺寸/灯箱。
+			t6-A：deliveredItems＝knownItems 减掉重抽那几张（两条来源同排会重复显示同一张图）。
+			三个名字都只在这条渲染路径上算，不影响上面那条取数 effect 的语义。 */
+			const assetIndex = assetRowIndexOf(assetRows);
+			const knownItems = onlyAssetItems(items, assetIndex);
+			/* 0.5.0 t14（含 OBS-G 收口）：一条规则 —— 同一磁盘路径在这一回合只出现一次，回合开头的内联
+			画廊优先。它已经画过的那些文件（渲染器 publish 的那份清单）从回合尾的【两处图块】里剔掉：
+			・ retryItems：回执派生的「重抽结果」图块。内联画廊里那一轮「重抽第 N 轮」画过的就不在这重画；
+			  组本身的结构与「重抽结果 · N 张」这个标签一字未动，只是不重复出格（全被画过 → 整块为空，
+			  按 t6-B 那条「为空就不渲染」连标题都不留）。
+			・ deliveredItems：交付行（重复的主源）。
+			receipts 那一块本身没有图块，只有信息卡（tests/gallery_fixture_test.cjs 一直钉着
+			imgCountUnder(receipts) === 0），所以回执的文字行全部照旧，不受这条门影响。
+			清单为空（内联画廊没注册 / strip 位置 / 那一格被历史窗口挤掉）⇒ 两处都原样，回合尾跟
+			0.4.x 一字不差 —— 去重永远不会把图变没。 */
+			const inlineShownSet = new Set(inlineShown);
+			/* m03712：重抽产物在这一屏只许出现一次 —— 跑着的时候是下面那条「重抽 · 正在生成」
+			   实时行，跑完是它自己那条回执块（retry-items-<receiptId>）。以前这里把「所有还
+			   在时间窗口里的重抽组」（含已经跑完、回执已落盘的那批）都当实时路径，回执块被
+			   剔空、图掉进再下面 delivered 那条「本回合生成的产物」大块 —— 用户看到的现象
+			   就是「实时行压在上轮结果上方」「两轮重抽结束后并成一块」。现在分两套路径：
+			   retryLivePaths＝当前实时行真正画着的（跑着的组，或跑完但回执还没到的组）；
+			   retryAllPaths＝这一回合所有重抽产物（实时组 + 回执），delivered 一律不收。 */
+			const receiptPathSet = new Set(receiptImagePaths(receipts));
+			const fileListOf = (group) => (Array.isArray(group.files) ? group.files.filter((file) => typeof file === "string" && file !== "") : []);
+			const retryGroupsLive = retryLiveGroups.filter((group) => {
+				if (group.running === true) return true;
+				const files = fileListOf(group);
+				return files.length > 0 && files.some((file) => !receiptPathSet.has(file));
+			});
+			const retryLivePaths = new Set();
+			for (const group of retryGroupsLive) {
+				for (const file of fileListOf(group)) retryLivePaths.add(file);
+			}
+			const retryAllPaths = new Set(receiptPathSet);
+			for (const group of retryLiveGroups) {
+				for (const file of fileListOf(group)) retryAllPaths.add(file);
+			}
+			const retryItems = retryAssetRows(receipts, assetIndex).filter((row) => !inlineShownSet.has(row.path) && !retryLivePaths.has(row.path));
+			/* m03038③：跑完的重抽不再并成一块「重抽结果 · N 张」。每条回执各成一块、按时间升序 ——
+			   第一次重抽在上、第二次在下，位置与「实时块在下方」一致；全部结束时也不会刷新成一个大块。 */
+			const retryStampOf = (receipt) => Date.parse(String((receipt && (receipt.endedAt || receipt.startedAt)) || "")) || 0;
+			const retryReceiptBlocks = [];
+			for (const receipt of receipts) {
+				const blockItems = retryAssetRows([receipt], assetIndex).filter((row) => !inlineShownSet.has(row.path) && !retryLivePaths.has(row.path));
+				if (blockItems.length > 0) retryReceiptBlocks.push({ receipt, items: blockItems });
+			}
+			retryReceiptBlocks.sort((first, second) => retryStampOf(first.receipt) - retryStampOf(second.receipt));
+			const deliveredItems = excludePaths(knownItems, [...retryItems.map((row) => row.path), ...retryAllPaths, ...inlineShown]);
+			const liveRows = liveGroupVisible(galleryPos, facts.lastTurn, facts.hasResult, inlineTurn) ? liveRowsForGroups(toolLiveGroups, knownItems.map((item) => item.path), receiptImagePaths(receipts), GALLERY_MAX_ITEMS) : [];
+			/* 重抽块不跟上面那条门：它就是「用户点了按钮之后要立刻看见东西」的那一块。
+			   strip 位置不在这里画（dock 的实时窗格本来就显示同一批），只在 dialog 下补这一块。 */
+			const retryLiveRows = galleryPos === "dialog" && retryGroupsLive.length > 0
+				? liveRowsForGroups(retryGroupsLive, knownItems.map((item) => item.path), receiptImagePaths(receipts), GALLERY_MAX_ITEMS, { keepEmptyRunning: true })
+				: [];
+			const liveCount = liveRows.reduce((total, row) => total + row.items.length, 0)
+				+ retryLiveRows.reduce((total, row) => total + row.items.length, 0);
+			// t6-B：这道门的 items 口径同步换成 knownItems（账本查不到的行不算数）；只有回执时
+			// receipts.length 仍能让画廊出现（t23 那条语义不变）。
+			if (facts.comfy !== true || (knownItems.length === 0 && liveCount === 0 && receipts.length === 0 && retryLiveRows.length === 0)) return null;
+
+			/* 0.3.0 t4 (需求 11)：窗格不再是固定 132×132 方格，而是固定高 132、宽按来图分辨率
+			（资产行自带 width/height），clamp 80–320；容器 flex-wrap 所以一行放得下就一行，
+			放不下自然换行，多行不裁剪。 */
+			const rowStyle = { display: "flex", flexWrap: "wrap", gap: "8px", padding: "6px 0 2px", alignItems: "stretch" };
+			/* t24 (F-39)：外壳不再是「一条 flex 行装下所有东西」，而是「一列若干行」：交付行 + 每个
+			实时组一行。行内仍是 wrap 的 flex，所以一格一行放不下自己换行，这部分行为没变。 */
+			const shellStyle = { display: "flex", flexDirection: "column", gap: "2px" };
+			const groupLabelStyle = { width: "100%", fontSize: "11px", color: "var(--dsw-alias-label-secondary)" };
+			const imageCardStyle = {
+				position: "relative",
+				border: "1px solid var(--dsw-alias-border-l1)",
+				borderRadius: "8px",
+				overflow: "hidden",
+				background: "var(--dsw-alias-bg-layer-2)",
+				cursor: "zoom-in",
+				padding: "0",
+			};
+			const mediaCardStyle = {
+				minHeight: "64px",
+				border: "1px solid var(--dsw-alias-border-l1)",
+				borderRadius: "8px",
+				background: "var(--dsw-alias-bg-layer-1)",
+				color: "var(--dsw-alias-label-primary)",
+				cursor: "pointer",
+				display: "flex",
+				flexDirection: "column",
+				alignItems: "center",
+				justifyContent: "center",
+				gap: "4px",
+				padding: "8px 6px",
+			};
+			const nameStyle = { fontSize: "10.5px", color: "var(--dsw-alias-label-secondary)", maxWidth: `${GALLERY_W_MAX - 16}px`, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" };
+			const liveTagStyle = { fontSize: "10px", color: "var(--dsw-alias-label-secondary)", border: "1px solid var(--dsw-alias-border-l1)", borderRadius: "999px", padding: "1px 6px" };
+			const liveBadgeStyle = { ...liveTagStyle, position: "absolute", top: "6px", left: "6px", zIndex: 1, background: "var(--dsw-alias-bg-layer-1)" };
+			/* t23：回执卡的宽度跟窗格同一把尺（GALLERY_W_MIN–GALLERY_W_MAX），文字可换行不裁切；
+			它是信息卡不是缩略图，所以没有 zoom-in、也不绑 lightbox。 */
+			const receiptCardStyle = {
+				minWidth: `${GALLERY_W_MIN}px`,
+				maxWidth: `${GALLERY_W_MAX}px`,
+				border: "1px solid var(--dsw-alias-border-l1)",
+				borderRadius: "8px",
+				background: "var(--dsw-alias-bg-layer-2)",
+				padding: "8px",
+				display: "flex",
+				flexDirection: "column",
+				gap: "4px",
+			};
+			const receiptNameStyle = { fontSize: "11px", color: "var(--dsw-alias-label-primary)", lineHeight: 1.35 };
+			const receiptErrorStyle = { fontSize: "10.5px", color: "var(--dsw-alias-state-error-primary)", lineHeight: 1.35 };
+			const cardBox = (item) => {
+				// t18：已归档条目用资产行的 width/height；实时条目没有这两个字段（SSE 只给路径），
+				// 于是吃 liveDims —— img onLoad 补到的真实像素比例，窗格就跟来图比例走，不再一律 1:1。
+				const known = liveDims[item.path];
+				const width = known && known.width ? known.width : item.width;
+				const height = known && known.height ? known.height : item.height;
+				return tileBoxOf(width, height, GALLERY_TILE_H, GALLERY_W_MIN, GALLERY_W_MAX);
+			};
+
+			/* 0.3.0 t4 (需求 11)：灯箱抽到模块级 assetLightbox，与 strip 模式共用同一份点击预览
+			行为（两种位置下点同一个文件的观感必须一致），这里只负责开关。
+			0.8.1 需求1c：这一处把 sessionId 与这支视频的 stage 交给灯箱 ⇒ 灯箱里也有 📂 与「二采」（直跑路由，不发话）。 */
+			const lightbox = open === null ? null : assetLightbox(open, () => setOpen(null), { sessionId, stage: stageOf(open), broken: thumbBroken[open.path] === true, onMediaError: () => setThumbBroken((current) => ({ ...current, [open.path]: true })) });
+
+			/* 单张卡片的构造（实时组与已归档组共用）：图片窗格固定高 GALLERY_TILE_H、宽按来图
+			分辨率 tileBoxOf 派生（clamp GALLERY_W_MIN–GALLERY_W_MAX），媒体卡片同样按宽度给位。
+			实时条目额外带「临时」标记 —— 它还没被资产扫描收录，可能被清掉，点进去行为一致。 */
+			const galleryCard = (rawItem, options = {}) => {
+				/* 0.8.0 验收①/②/③：卡片一出生就先跟那份【已有的】资产账本对一次表 —— 有副本就带上
+				   scaled / displayPath / originPath 等事实。于是 setOpen 传进灯箱的也是带事实的对象：
+				   灯箱显示的是副本、能说出「当前显示的是副本」，而「另存为」与「在资源管理器中显示」
+				   读的是 originPath。账本里查不到这一条（实时在飞件、取数失败）⇒ 只补 originPath=path，
+				   显示与动作跟 0.7.8 一模一样。 */
+				const item = assetItemWithThumbFacts(rawItem, factsOf(rawItem));
+				// m03038②：重抽实时块用同一套卡片、但不要「临时」徽标 —— 它跟首轮画廊是同一形态，
+				// 只差这枚角标，用户看着就像两种东西。徽标只留给「本次运行 · 未归档」那条工具行。
+				const showBadge = item.live ? options.badge !== false : false;
+				const box = cardBox(item);
+				if (item.kind === "image") {
+					return h(
+						"button",
+						{
+							key: item.path,
+							type: "button",
+							style: { ...imageCardStyle, ...box },
+							title: `${item.name}${item.width && item.height ? ` · ${item.width}×${item.height}` : ""}${item.live ? " · 本次运行产物（未归档）" : ""}`,
+							onClick: () => setOpen(item),
+						},
+						/* 0.8.0 验收①：这一格的 src 也走 assetDisplaySrcOf（有副本=thumb-src，拖出携带副本字节；
+						   无副本=原图 raw）。地址仍只有这一个出处，别处不许自己拼 raw。 */
+						h("img", { src: assetDisplaySrcOf(item), alt: item.name, loading: "lazy", onLoad: item.live ? (event) => noteLiveDims(item.path, event.currentTarget) : undefined, style: { width: "100%", height: "100%", objectFit: "cover", display: "block" } }),
+						item.live && showBadge ? h("span", { style: liveBadgeStyle }, "临时") : null,
+					);
+				}
+				const seconds = item.duration !== undefined ? item.duration : durations[item.path];
+				const brokenThumb = thumbBroken[item.path] === true;
+				const showVideoThumb = item.kind === "video" && !brokenThumb;
+				const card = h(
+					"button",
+					{ key: item.path, type: "button", style: { ...mediaCardStyle, width: box.width, padding: showVideoThumb ? "0" : "8px 6px", overflow: "hidden" }, title: `${item.name}${Number.isFinite(seconds) ? ` · ${formatDuration(seconds)}` : ""}${item.live ? " · 本次运行产物（未归档）" : ""}`, onClick: () => setOpen(item) },
+					// 0.7.0 需求⑤：视频格不再是一枚 🎬 图标，而是首帧缩略图（取不到 → onError 降回图标 +
+					// 文件名，与内联画廊、托盘预览三处同一套路）。首帧在位时文件名不再重复一遍（title 里有）。
+					showVideoThumb
+						? h("video", { src: videoThumbSrcOf(item.path), muted: true, playsInline: true, preload: "metadata", onError: () => setThumbBroken((current) => ({ ...current, [item.path]: true })), style: VIDEO_THUMB_STYLE })
+						: h("span", { style: { fontSize: "20px", lineHeight: 1 } }, KIND_MEDIA_ICON[item.kind] || "📄"),
+					showVideoThumb ? null : h("span", { style: nameStyle }, item.name),
+					item.live && showBadge ? h("span", { style: liveTagStyle }, "临时") : null,
+					Number.isFinite(seconds) ? h("span", { style: nameStyle }, formatDuration(seconds)) : null,
+					item.kind === "audio" ? h("audio", { src: `/comfyui/assets/raw?path=${encodeURIComponent(item.path)}`, preload: "metadata", onLoadedMetadata: (event) => noteDuration(item.path, event.target), style: { display: "none" } }) : null,
+				);
+				/* 「二采」是格子的【兄弟】节点而不是按钮的子节点（button 里套 button 是非法 HTML，点进去
+				也会先触发开窗）。只有真出按钮时才多包一层 relative 容器：图片 / 音频 / 已二采的视频卡片
+				DOM 形状跟原来一模一样。 */
+				const stage2 = h(AssetStage2Button, { item, stage: stageOf(item), sessionId, styleOverride: { position: "absolute", right: "4px", bottom: "4px" } });
+				return stage2 === null ? card : h("div", { key: item.path, style: { position: "relative", display: "inline-flex" } }, card, stage2);
+			};
+
+			/* t23：插件回执卡（直跑重抽留下的那张）。成功行 `重抽 · 工作流 · N 张 · HH:MM · seed …`；
+			失败行 `工作流 · 重抽失败` + 红字错误。服务端已把 error 折成一行并截到 300 字，这里再兜
+			一层（哪天折叠规则漏了换行也不会把这一行撑成一段）。失败回执天生没有 paths，锚点那层
+			（receiptImagePaths）也跳过它，所以失败的重抽只有文案、不会出图。 */
+			const receiptCard = (receipt, index) => h(
+				"div",
+				{
+					key: `receipt-${receipt.id || index}`,
+					style: receiptCardStyle,
+					title: receipt.ok === true
+						? `插件回执：${receipt.workflow || "未知工作流"} · ${Array.isArray(receipt.paths) && receipt.paths.length > 0 ? `锚点 ${receipt.paths.length} 个文件` : "没有可显示的文件"}`
+						: `插件回执：重抽失败（${receipt.tool || "comfy"}）`,
+				},
+				h("span", { style: receiptNameStyle }, receiptLine(receipt)),
+				receipt.ok === true ? null : h("span", { style: receiptErrorStyle }, String(receipt.error || "未知错误").replace(/\s*\n\s*/g, " ")),
+			);
+
+			/* t24 (F-39)：一个实时组 = 一行。小标题由纯函数 liveRowHeading 决定（措辞只有一处），括号里的
+			数字是 row.items.length —— 就是这一行真正渲染出来的格数，不是整组的计数，所以「N 跟实际格数
+			对不上」这条不可能再犯。 */
+			const liveRowBlock = (row, index) => h(
+				"div",
+				{ key: `live-row-${index}`, style: rowStyle, title: "本次运行产出、尚未归档（点击放大）" },
+				h("span", { style: groupLabelStyle }, `${liveRowHeading(row)}（${row.items.length}）`),
+				...row.items.map(galleryCard),
+			);
+
+			/* 重抽实时块：一个作业组一行，标题说清是重抽、还在跑还是刚跑完。 */
+			const retryLiveHeading = (row) => {
+				const name = row && typeof row.workflow === "string" && row.workflow !== "" ? ` · ${row.workflow}` : "";
+				return row && row.running === true ? `重抽 · 正在生成${name}` : `重抽 · 刚生成${name}`;
+			};
+			const retryLiveRowBlock = (row, index) => {
+				/* m03038②：跟首轮内联画廊同形 —— 先按 attempt.total 铺满占位格，落一张顶掉一格，
+				   且不带「临时」徽标（那张角标是工具行「本次运行 · 未归档」的语义，不是重抽的）。 */
+				const total = Number(row.total) > 0 ? Number(row.total) : 0;
+				const slotCount = Math.max(total, row.items.length, 1);
+				const slots = [];
+				for (let slot = 0; slot < slotCount; slot += 1) slots.push(row.items[slot] ?? null);
+				const count = total > 0 ? `${row.items.length}/${total}` : `${row.items.length}`;
+				return h(
+					"div",
+					{ key: `retry-live-${index}`, style: rowStyle, title: "重抽正在产出（点完按钮立刻出现，逐张落盘；归档后进「重抽结果」）" },
+					h("span", { style: groupLabelStyle }, `${retryLiveHeading(row)}（${count}）`),
+					h(
+						"div",
+						{ style: { display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "stretch" } },
+						...slots.map((item, slotIndex) =>
+							item === null
+								? h(
+										"div",
+										{
+											key: `retry-live-${index}-ph-${slotIndex}`,
+											style: { ...tileBoxOf(0, 0, GALLERY_TILE_H, GALLERY_W_MIN, GALLERY_W_MAX), display: "flex", alignItems: "center", justifyContent: "center", border: "1px dashed var(--dsw-alias-border-l1)", borderRadius: "8px", background: "var(--dsw-alias-bg-layer-2)", fontSize: "12px", color: "var(--dsw-alias-label-secondary)" },
+											title: `重抽第 ${index + 1} 轮 · 第 ${slotIndex + 1} 张还在生成`,
+										},
+										row.pending === true && row.items.length === 0 ? "准备中" : "生成中",
+									)
+								: galleryCard(item, { badge: false }),
+						),
+					),
+				);
+			};
+
+			/* 0.4.x t6-A：三块各自独立，都是 shell（一列）的直接子级。以前回执文字卡混在交付那一行
+			里：它的宽度按窗格那把尺（GALLERY_W_MIN/MAX）画一张只有文字的信息卡，用户看到的就是
+			「一排缩略图中间夹着一枚空窗格」，重抽的图也像是被塞回上一轮的画廊（真机反馈②）。
+			现在回执单独一块（自己的小标题行）、重抽产物单独一组（「重抽结果 · N 张」）、交付行只剩
+			真正交付的那几张。为空的块连标题都不出 —— 空标题配空行也是一种空窗格。 */
+			return h(
+				"div",
+				{ style: shellStyle },
+				receipts.length === 0
+					? null
+					: h(
+							"div",
+							{ key: "receipts", style: rowStyle, title: "插件回执：这一回合直跑重抽留下的记录（与产物分开看）" },
+							h("span", { style: groupLabelStyle }, `插件回执（直跑重抽 ${receipts.length}）`),
+							...receipts.map(receiptCard),
+						),
+				...retryReceiptBlocks.map((block, index) =>
+					h(
+						"div",
+						{
+							key: `retry-items-${block.receipt && block.receipt.id ? block.receipt.id : index}`,
+							style: rowStyle,
+							title: "这一轮重抽产出的文件（点击放大）",
+						},
+						h("span", { style: groupLabelStyle }, `重抽结果 · ${block.items.length} 张${block.receipt && typeof block.receipt.workflow === "string" && block.receipt.workflow !== "" ? ` · ${block.receipt.workflow}` : ""}`),
+						...block.items.map((item) => galleryCard(item)),
+					),
+				),
+				...retryLiveRows.map(retryLiveRowBlock),
+				deliveredItems.length === 0
+					? null
+					: h(
+							"div",
+							{ key: "delivered", style: rowStyle, title: "本回合生成的 ComfyUI 产物（点击放大）" },
+							...deliveredItems.map(galleryCard),
+						),
+				...liveRows.map(liveRowBlock),
+				lightbox,
+			);
+		}
+
+		/* =====================================================================
+		   0.5.0 t3（需求①）：comfy_tts_form 的聊天内联勾选卡
+		   ---------------------------------------------------------------------
+		   宿主在每条 tool-call 行里开一个 keyed 子槽 tool.call.toolview（宿主 TOOL bundle
+		   client.js:1967-1972：renderSlot("tool.call.toolview", owner, {entryKey: toolName,
+		   fallback: GenericToolCard})），key 命中就替掉那行的默认外观，别的工具行不受影响。
+		   宿主先例就是 ask_user_question 那张"表单＋按钮"卡（TOOL:2417-2432），说明这个槽
+		   足以承载交互控件并回调宿主服务；inject:(sessionId)=>… 是这个槽的既有形态。
+		   owner 摊平给组件的 props：{ callId, toolName, phase, block, cwd, home, loadImage,
+		   useDisclosure, inspect }（TOOL:1935-1975）。
+
+		   为什么卡片要自己去 GET /comfyui/tts/voices：comfy_tts_form 的 output 只声明了
+		   schema:{type:"json"} + render，没有 presentationMeta ⇒ 宿主塞进 block.meta 里没有结构化
+		   JSON，工具结果到卡片手里只剩 render 出来的那段文本（还会截到前 40 行）。路由那边
+		   （lib/routes/tts.js）和工具 execute 用的是同一个 payload builder ttsFormPayloadOf，
+		   所以按工具参数（text/language/gender）再拉一次 = 拿到的就是模型刚看到的那份清单，
+		   不会漂移；顺带还给了"刷新清单"的能力（音色文件变了 / 刚上传 kind=tts 工作流）。
+		   路由不可达时退一步去解析工具结果文本（ttsFormRosterFromResult），至少表还在。
+
+		   纪律：这张卡只经 tool.call.toolview 长在聊天内容里 —— 不写 composer dock，
+		   不碰 turnTail／ComfyTurnGallery（那是 T4 画廊那一轮的字段）。提交只走
+		   POST /comfyui/tts/run（服务端 lib/routes/tts.js），模型不参与后续，产物落
+		   tmp/<sessionId>/tts 并进 bus job，跟 comfy_tts 工具的产物同源。 */
+		const TTS_FORM_TOOL_KEY = "comfy_tts_form";
+		const TTS_FORM_VOICES_ROUTE = "/comfyui/tts/voices";
+		const TTS_FORM_RUN_ROUTE = "/comfyui/tts/run";
+		const TTS_FORM_SAMPLE_ROUTE = "/comfyui/tts/sample";
+		const TTS_COUNT_LS_KEY = "comfyui.tts.count"; // 卡上的临时值，只影响这张卡，不改设置页 ttsCount
+		const TTS_SUBMIT_LS_PREFIX = "comfyui.tts.submit."; // 「已提交」要活过刷新（docs/0.5.0-host-contract.md §4）
+		const TTS_RESULT_LS_PREFIX = "comfyui.tts.result."; // 矩阵结果（音色×第N抽→文件）也要活过刷新/折叠
+		const TTS_FORM_COUNT_MIN = 1;
+		const TTS_FORM_COUNT_MAX = 4; // 跟服务端 lib/voices.js TTS_FORM_COUNT_MIN/MAX 同一条带
+		const TTS_FORM_COUNT_FALLBACK = 2; // 临时值和工具 defaults 都没有时的兜底
+		const TTS_RUN_MAX_ROWS = 16; // 服务端 lib/voices.js TTS_RUN_MAX_ROWS：音色 × 次数的上限
+		const TTS_FORM_TEXT_PREVIEW = 160; // text 在卡上只做只读摘要，超了就截
+		const TTS_FORM_TABLE_ROWS = 60; // 再长的清单也不许把聊天撑爆
+
+		const clampTtsCount = (value) => {
+			const parsed = Number.parseInt(value, 10);
+			if (!Number.isInteger(parsed)) return null;
+			return Math.min(TTS_FORM_COUNT_MAX, Math.max(TTS_FORM_COUNT_MIN, parsed));
+		};
+		// localStorage 在宿主 webview 里可用，但隐私模式／被禁的存储会抛：读失败＝没有临时值。
+		const readTtsCountOverride = () => {
+			try {
+				const store = window.localStorage;
+				if (!store) return null;
+				return clampTtsCount(store.getItem(TTS_COUNT_LS_KEY));
+			} catch {
+				return null;
+			}
+		};
+		const writeTtsCountOverride = (value) => {
+			try {
+				if (window.localStorage) window.localStorage.setItem(TTS_COUNT_LS_KEY, String(value));
+			} catch {
+				// 存不下就只是下次回到 defaults 优先级链，不该打断拖动
+			}
+		};
+
+		/* 「中-男性-嘎子哥-东北/high.wav」→「中-男性-嘎子哥-东北 · high」：结果区按克隆源分组时
+		   用它当小标题，比裸路径好认。 */
+		const ttsVoiceDisplayName = (voicePath) =>
+			String(voicePath ?? "")
+				.replace(/^voices_examples\//, "")
+				.split("/")
+				.filter((segment) => segment !== "")
+				.map((segment) => segment.replace(/\.[^.]+$/, ""))
+				.join(" · ");
+		const ttsSampleSrc = (voicePath) => `${TTS_FORM_SAMPLE_ROUTE}?voice=${encodeURIComponent(String(voicePath ?? ""))}`;
+		const ttsAssetSrc = (filePath) => `/comfyui/assets/raw?path=${encodeURIComponent(String(filePath ?? ""))}`;
+		/* 结果区从「一批」改成「多批」：同一张表可以点多次开始生成，每次是一批
+		   {at, count, rows}；旧格式 {rows,count,at} 读的时候归一成一批（向后兼容）。 */
+		const readTtsResult = (callId) => {
+			if (callId === "") return null;
+			try {
+				const raw = window.localStorage ? window.localStorage.getItem(TTS_RESULT_LS_PREFIX + callId) : null;
+				if (typeof raw !== "string" || raw === "") return null;
+				const parsed = JSON.parse(raw);
+				if (parsed && Array.isArray(parsed.runs)) return parsed;
+				if (parsed && Array.isArray(parsed.rows) && parsed.rows.length > 0) return { runs: [{ at: parsed.at ?? 0, count: parsed.count ?? null, rows: parsed.rows }] };
+				return null;
+			} catch {
+				return null;
+			}
+		};
+		const writeTtsResult = (callId, value) => {
+			if (callId === "") return;
+			try {
+				if (!window.localStorage) return;
+				window.localStorage.setItem(TTS_RESULT_LS_PREFIX + callId, JSON.stringify(value));
+				// OBS-4：这张表的结果只在当前会话有用，键不淘汰会越攒越多；按 at 留最近 8 张。
+				const keep = [];
+				for (let index = 0; index < window.localStorage.length; index += 1) {
+					const key = window.localStorage.key(index);
+					if (!key || !key.startsWith(TTS_RESULT_LS_PREFIX)) continue;
+					let at = 0;
+					try {
+						const parsed = JSON.parse(window.localStorage.getItem(key) || "null");
+						at = parsed && Array.isArray(parsed.runs) && parsed.runs[0] && Number.isFinite(parsed.runs[0].at) ? parsed.runs[0].at : 0;
+					} catch {
+						at = 0;
+					}
+					keep.push({ key, at });
+				}
+				keep.sort((a, b) => b.at - a.at);
+				for (const stale of keep.slice(8)) window.localStorage.removeItem(stale.key);
+			} catch {
+				// 存不下就只是刷新后丢结果区，回执文字仍在
+			}
+		};
+
+		/* 工具参数怎么从 owner 里拿：结果态在 block.call.argsRaw，进行态在 block.argsRaw
+		   （跟宿主自己的 toolRowModel TOOL:307-320 一个取法）；万一宿主给的是已解析的 args
+		   对象，也接。拿不到就返回 null —— 卡要能空跑不崩。 */
+		const ttsFormToolArgs = (block) => {
+			if (!block || typeof block !== "object") return null;
+			const raws = [];
+			if (block.call && typeof block.call.argsRaw === "string") raws.push(block.call.argsRaw);
+			if (typeof block.argsRaw === "string") raws.push(block.argsRaw);
+			for (const raw of raws) {
+				if (typeof raw !== "string" || raw.trim() === "") continue;
+				try {
+					const parsed = JSON.parse(raw);
+					if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+				} catch {
+					// 流式 args 还没成一份合法 JSON：这轮先不解析，等下一次渲染
+				}
+			}
+			const loose = block.call && block.call.args && typeof block.call.args === "object" ? block.call.args : null;
+			if (loose === null) return null;
+			const out = {};
+			for (const key of ["text", "language", "gender", "voice"]) if (typeof loose[key] === "string") out[key] = loose[key];
+			// 0.6.3 C9 (t41)：params 是对象不是字符串，宽松路径也要带上，否则模型估的那 13 个旋钮到不了运行侧。
+			if (loose.params && typeof loose.params === "object" && !Array.isArray(loose.params)) out.params = loose.params;
+			return Object.keys(out).length > 0 ? out : null;
+		};
+
+		/* 勾选卡的 params 腿（0.6.3 C9 / t41）：comfy_tts_form 入参里那 13 个语音旋钮
+		   （max_chars_per_chunk / max_text_tokens_per_segment / temperature / top_p / top_k
+		   加八枚情绪）得原样送到 POST /comfyui/tts/run，运行侧才认它们——白名单住在
+		   lib/runtime.js 的 TTS_PARAM_SPECS，键名与大小写由服务端点名（越界与未知键它 400 回执）。
+		   这里只判「有没有」：不挑键、不改写、不校验范围——客户端提前过滤会把
+		   「模型估错参数」变成静默丢弃，那条该露出来的 400 就永远不露。
+		   非对象 / 数组 / 空对象 ⇒ null ⇒ 提交体里连 params 这个键都不出现。 */
+		const ttsRunParamsOf = (source) => {
+			const raw = source && typeof source === "object" ? source.params : undefined;
+			if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+			const keys = Object.keys(raw);
+			if (keys.length === 0) return null;
+			const out = {};
+			for (const key of keys) out[key] = raw[key];
+			return out;
+		};
+		const ttsFormResultText = (block) => {
+			const content = block && Array.isArray(block.content) ? block.content : [];
+			const parts = [];
+			for (const item of content) if (item && typeof item.text === "string") parts.push(item.text);
+			return parts.join("\n");
+		};
+		/* 兜底解析：工具 render 出来的行是 `${lang}/${gender}\t${label}\t${path}`（index.js:915）。
+		   路由不可达时用它，至少表格还在；代价是工具文本只列前 40 条（truncated 要写在卡上）。 */
+		const ttsFormRosterFromResult = (block) => {
+			const text = ttsFormResultText(block);
+			const voices = [];
+			const seen = {};
+			for (const line of text.split("\n")) {
+				const parts = line.split("\t");
+				if (parts.length !== 3) continue;
+				const head = parts[0].trim();
+				const label = parts[1].trim();
+				const path = parts[2].trim();
+				const slash = head.indexOf("/");
+				if (slash <= 0 || label === "" || path === "" || seen[path]) continue;
+				seen[path] = true;
+				voices.push({ path, label, lang: head.slice(0, slash).trim(), gender: head.slice(slash + 1).trim() });
+			}
+			const suggested = [];
+			const sug = text.match(/suggested=([^\n]*)/);
+			if (sug) {
+				for (const item of sug[1].split(",")) {
+					const trimmed = item.trim();
+					if (trimmed !== "" && trimmed !== "(none)") suggested.push(trimmed);
+				}
+			}
+			const countMatch = text.match(/defaults:\s*count=(\d+)/);
+			return {
+				voices,
+				suggested,
+				defaults: { count: clampTtsCount(countMatch ? countMatch[1] : null) },
+				truncated: /…\(\+\d+ 个音色/.test(text),
+			};
+		};
+
+		const ttsFormShellStyle = {
+			display: "flex",
+			flexDirection: "column",
+			gap: "8px",
+			maxWidth: "min(760px, 100%)",
+			boxSizing: "border-box",
+			padding: "10px 12px",
+			borderRadius: "10px",
+			border: "1px solid var(--dsw-alias-border-l1)",
+			background: "var(--dsw-alias-bg-layer-1)",
+			color: "var(--dsw-alias-label-primary)",
+			fontSize: "12px",
+			lineHeight: 1.45,
+		};
+		const ttsFormThStyle = { textAlign: "left", fontWeight: 600, padding: "4px 6px", color: "var(--dsw-alias-label-secondary)", borderBottom: "1px solid var(--dsw-alias-border-l1)", whiteSpace: "nowrap" };
+		const ttsFormTdStyle = { padding: "3px 6px", verticalAlign: "top", color: "var(--dsw-alias-label-secondary)" };
+
+		/* 0.5.0 真机诊断：把卡片包进一个自带的 ErrorBoundary。宿主那条 keyed 槽一旦渲染抛错，
+		   SlotErrorBoundary 会把这条 entry 直接退役（abdicate），之后只剩 GenericToolCard 兜底，
+		   Console 里往往只留一行红字，排查等于摸黑。包一层以后：错误显示在聊天行里、顺手存进
+		   window.__dshComfyTtsCardError，卡片也不会被退役（下一轮事件还能重试渲染）。 */
+		/* 测试夹具（tests/*_fixture_test.cjs）里的 React 是极简桩，可能没有 Component；真实宿主里
+		   一定有。基类取 React.Component，缺了就退到一个自带 setState 的最小实现 —— 只影响桩环境，
+		   真机上行为不变（错误仍被边界接住并显示在聊天行里）。 */
+		const ComfyBoundaryBase =
+			React && React.Component
+				? React.Component
+				: class {
+						constructor(props) {
+							this.props = props ?? {};
+							this.state = {};
+						}
+						setState(next) {
+							const patch = typeof next === "function" ? next(this.state, this.props) : next;
+							this.state = { ...this.state, ...(patch ?? {}) };
+						}
+					};
+		class ComfyTtsCardBoundary extends ComfyBoundaryBase {
+			constructor(props) {
+				super(props);
+				this.state = { error: null };
+			}
+			static getDerivedStateFromError(error) {
+				return { error };
+			}
+			componentDidCatch(error, info) {
+				try {
+					window.__dshComfyTtsCardError = {
+						message: String((error && error.message) || error),
+						stack: String((error && error.stack) || "").slice(0, 3000),
+						componentStack: String((info && info.componentStack) || "").slice(0, 3000),
+					};
+				} catch {
+					// 诊断写入失败不影响兜底 UI
+				}
+			}
+			render() {
+				const error = this.state.error;
+				if (!error) return this.props.children;
+				return h(
+					"div",
+					{ style: { ...ttsFormShellStyle, borderColor: "var(--dsw-alias-state-error-primary)" } },
+					h("div", { style: { fontWeight: 600, color: "var(--dsw-alias-state-error-primary)" } }, "TTS 音色表单渲染失败（已隔离，不影响对话）"),
+					h("div", { style: ttsFormTdStyle }, String((error && error.message) || error)),
+					h("div", { style: { ...labelStyle, opacity: 0.7 } }, "完整堆栈见 Console：__dshComfyTtsCardError"),
+				);
+			}
+		}
+		function ComfyTtsFormCardSafe(props) {
+			return h(ComfyTtsCardBoundary, null, h(ComfyTtsFormCard, props));
+		}
+
+		/* A2 渲染器：node.data 就是 Definition 交出来的 { turn, anchorSeq, calls:[{callId,argsRaw}] }。
+		   每个 call 一张表，props 拼成 T3 那张卡认识的形状（block.call.argsRaw 取工具参数），
+		   卡片的「清单拉取 / 勾选 / 次数 / 提交」一概复用，不另写一套。 */
+		function ComfyTtsFormNode(props) {
+			const node = props && props.node ? props.node : null;
+			const value = node && node.data ? node.data : null;
+			const calls = value && Array.isArray(value.calls) ? value.calls : [];
+			const sessionId = props && typeof props.sessionId === "string" ? props.sessionId : "";
+			const cwd = props && typeof props.cwd === "string" ? props.cwd : "";
+			if (calls.length === 0) return null;
+			try {
+				window.__dshComfyLastTtsFormNode = { turn: value.turn, calls: calls.length };
+			} catch {
+				// 诊断写入失败不影响渲染
+			}
+			return h(
+				"div",
+				{
+					"data-comfyui-tts-form": value.turn,
+					style: { display: "flex", flexDirection: "column", gap: "10px", maxWidth: "min(760px, 100%)", boxSizing: "border-box" },
+				},
+				calls.map((call, index) =>
+					h(ComfyTtsFormCardSafe, {
+						key: call.callId || `tts-form-${index}`,
+						phase: "result",
+						callId: call.callId || "",
+						block: { kind: "tool-result", call: { name: TTS_FORM_TOOL_NAME, argsRaw: call.argsRaw }, content: [] },
+						sessionId,
+						cwd,
+					}),
+				),
+			);
+		}
+
+		function ComfyTtsFormCard(props) {
+			const { useEffect, useMemo, useRef, useState } = React;
+			const block = props.block;
+			const phase = typeof props.phase === "string" ? props.phase : "";
+			const sessionId = typeof props.sessionId === "string" ? props.sessionId : "";
+			const callId = typeof props.callId === "string" ? props.callId : "";
+			const cwd = typeof props.cwd === "string" ? props.cwd : "";
+			const args = useMemo(() => ttsFormToolArgs(block), [block]);
+			const text = args && typeof args.text === "string" ? args.text : "";
+			const language = args && typeof args.language === "string" ? args.language : "";
+			const gender = args && typeof args.gender === "string" ? args.gender : "";
+			const namedVoice = args && typeof args.voice === "string" ? args.voice : "";
+			// 0.5.0 真机诊断：卡片一旦被宿主挂上就先记一笔，配合 __dshComfyDiag() 区分
+			// 「注册没命中（entryKey≠toolName）」与「卡片自己渲染崩了」。
+			try {
+				window.__dshComfyLastTtsCard = { phase, callId, hasBlock: !!block, text };
+			} catch {
+				// 诊断写入失败不影响卡片
+			}
+			// catch 里要读结果文本，但 block 不能进依赖表（对象身份不稳定会反复重发请求）
+			const blockRef = useRef(block);
+			blockRef.current = block;
+
+			const [payload, setPayload] = useState(null);
+			const [loadState, setLoadState] = useState("loading"); // loading | ready | error
+			const [loadNote, setLoadNote] = useState("");
+			const [reloadTick, setReloadTick] = useState(0);
+			const [picked, setPicked] = useState(null); // null＝用户没动过，用默认勾选
+			const [count, setCount] = useState(() => readTtsCountOverride()); // null＝还没临时值
+			const [submitState, setSubmitState] = useState("idle");
+			const [receipt, setReceipt] = useState(null);
+			const [priorNote, setPriorNote] = useState("");
+			// 0.5.0 真机第 49 轮：筛选切换 / 音色样本试听 / 矩阵结果（音色×第N抽的音频控件）
+			const [showAll, setShowAll] = useState(false);
+			const [playingVoice, setPlayingVoice] = useState("");
+			const [previewNote, setPreviewNote] = useState("");
+			const previewAudioRef = useRef(null);
+			const [results, setResults] = useState(() => readTtsResult(callId));
+			const [saveNote, setSaveNote] = useState("");
+			/* 0.7.0 需求②：哪个结果文件已经存进会话，按【文件路径】记在组件状态里。原来只有一行
+			saveNote 文案（下一次点任何保存动作都被顶掉），用户回头又点一遍、又落一份副本。
+			记在这里 ⇒ 组件重渲染（勾选卡一直在重绘）也不会忘；存失败的文件不进这个集合，照旧可重试。 */
+			const [savedFiles, setSavedFiles] = useState(() => new Set());
+			const isSaved = (file) => savedFiles.has(file);
+
+			/* 0.5.0 真机第 49 轮修正：试听不再抽一个常驻 <audio controls> 抽屉（用户看到的
+			   0:00 / 无声多半是控件没拿到流），改成点一下就用 Audio() 播一遍，再点或播完即停。 */
+			const stopPreviewAudio = () => {
+				const audio = previewAudioRef.current;
+				previewAudioRef.current = null;
+				if (audio) {
+					try {
+						audio.onended = null;
+						audio.onerror = null;
+						audio.pause();
+					} catch {
+						// 播放器已释放
+					}
+				}
+				setPlayingVoice("");
+			};
+			const playPreview = (path) => {
+				if (playingVoice === path) {
+					stopPreviewAudio();
+					return;
+				}
+				stopPreviewAudio();
+				setPreviewNote("");
+				try {
+					const audio = new window.Audio(ttsSampleSrc(path));
+					previewAudioRef.current = audio;
+					setPlayingVoice(path);
+					audio.onended = () => {
+						if (previewAudioRef.current === audio) stopPreviewAudio();
+					};
+					audio.onerror = () => {
+						if (previewAudioRef.current !== audio) return;
+						stopPreviewAudio();
+						setPreviewNote("试听失败：样本音频没取到，确认插件管理页已「刷新」（新增的 /comfyui/tts/sample 路由要服务端重载）。");
+					};
+					void audio.play().catch((error) => {
+						if (previewAudioRef.current !== audio) return;
+						stopPreviewAudio();
+						const message = error instanceof Error ? error.message : String(error);
+						setPreviewNote(`试听失败：${message}`);
+					});
+				} catch (error) {
+					const message = error instanceof Error ? error.message : String(error);
+					setPreviewNote(`试听失败：${message}`);
+				}
+			};
+			useEffect(() => () => stopPreviewAudio(), []);
+
+			/* 清单来源：工具跑完（phase==="result"）之后按工具参数去路由拉一份结构化清单
+			   （跟 ttsFormPayloadOf 同源）。参数没变就不重发；「刷新清单」只 bump reloadTick。 */
+			useEffect(() => {
+				if (phase !== "result") return undefined;
+				let cancelled = false;
+				setLoadState("loading");
+				setLoadNote("");
+				const params = new URLSearchParams();
+				if (text !== "") params.set("text", text);
+				if (language !== "") params.set("language", language);
+				if (gender !== "") params.set("gender", gender);
+				const qs = params.toString();
+				void window
+					.fetch(`${TTS_FORM_VOICES_ROUTE}${qs === "" ? "" : `?${qs}`}`, { cache: "no-store" })
+					.then(async (response) => {
+						const data = await response.json().catch(() => null);
+						if (cancelled) return;
+						if (data && Array.isArray(data.voices)) {
+							setPayload(data); // data.error / data.workflowError 留在 payload 里，渲染那侧分开显示
+							setLoadState("ready");
+							return;
+						}
+						throw new Error((data && data.error) || `HTTP ${response.status}`);
+					})
+					.catch((error) => {
+						if (cancelled) return;
+						const message = error instanceof Error ? error.message : String(error);
+						const fallback = ttsFormRosterFromResult(blockRef.current);
+						if (fallback.voices.length > 0) {
+							setPayload(fallback);
+							setLoadState("ready");
+							setLoadNote(`音色清单路由不可达（${message}）；下面是从工具结果文本里读出来的${fallback.truncated ? "（工具文本只列了前 40 条）" : ""}。`);
+						} else {
+							setPayload(null);
+							setLoadState("error");
+							setLoadNote(message);
+						}
+					});
+				return () => {
+					cancelled = true;
+				};
+			}, [phase, text, language, gender, reloadTick]);
+
+			// 「已提交」落 localStorage（刷新／折叠后这张卡还在，回执不能只活在组件里）
+			useEffect(() => {
+				if (callId === "") return undefined;
+				try {
+					const raw = window.localStorage ? window.localStorage.getItem(TTS_SUBMIT_LS_PREFIX + callId) : null;
+					if (typeof raw === "string" && raw !== "") {
+						const parsed = JSON.parse(raw);
+						if (parsed && typeof parsed.text === "string") setPriorNote(parsed.text);
+					}
+				} catch {
+					// 读不到就只显示当前组件里的回执
+				}
+				setResults(readTtsResult(callId));
+				return undefined;
+			}, [callId]);
+
+			/* 表格清单：payload.voices 是服务端按模型给的语种/性别筛过的那份；allVoices 只在
+			   真筛掉了东西时才出现，用来做「显示全部音色」。 */
+			const matchedVoices = payload && Array.isArray(payload.voices) ? payload.voices : [];
+			const allVoices = payload && Array.isArray(payload.allVoices) ? payload.allVoices : [];
+			const canShowAll = allVoices.length > matchedVoices.length;
+			const voices = showAll && canShowAll ? allVoices : matchedVoices;
+			const voicePaths = useMemo(() => voices.map((row) => (row && typeof row.path === "string" ? row.path : "")).filter((path) => path !== ""), [payload, showAll]);
+			/* 默认勾选（0.5.0 真机第 49 轮修正）：用户要求「不预勾选任何语音」——列表已经是按
+			   语种/性别筛过的那份，预勾 suggested 反而让人以为已经替自己选好了。唯一例外是
+			   用户点名了某个音色（voice 参数），那时只勾它一个，省得再找。 */
+			const defaultPicked = useMemo(() => {
+				if (!payload) return [];
+				const pathSet = new Set(voicePaths);
+				return namedVoice !== "" && pathSet.has(namedVoice) ? [namedVoice] : [];
+			}, [payload, voicePaths, namedVoice]);
+			const chosen = picked === null ? defaultPicked : picked;
+			const toggleVoice = (path) => {
+				setPicked(chosen.indexOf(path) >= 0 ? chosen.filter((item) => item !== path) : chosen.concat([path]));
+			};
+
+			/* 次数优先级：临时值(localStorage) > 工具 defaults.count（它就是设置页 ttsCount，服务端
+			   resolveTtsCount 已经折好了）> 兜底 2。拖动即时写临时值，所以「表单再次打开优先临时值」。 */
+			const defaultCount = clampTtsCount(payload && payload.defaults ? payload.defaults.count : null);
+			const countValue = count !== null ? count : (defaultCount !== null ? defaultCount : TTS_FORM_COUNT_FALLBACK);
+			const countSource = count !== null ? "临时值（只影响这张卡）" : defaultCount !== null ? "工具默认值（＝设置页 ttsCount）" : "默认值";
+			const onCountChange = (event) => {
+				const next = clampTtsCount(event && event.target ? event.target.value : null);
+				if (next === null) return;
+				setCount(next);
+				writeTtsCountOverride(next);
+			};
+
+			const matrixRows = chosen.length * countValue;
+			const tooMany = matrixRows > TTS_RUN_MAX_ROWS;
+			const busy = submitState === "busy";
+			const canSubmit = chosen.length > 0 && !busy && !tooMany && text !== "" && sessionId !== "";
+
+			const submit = async () => {
+				if (!canSubmit) return;
+				setSubmitState("busy");
+				setReceipt(null);
+				const body = { sessionId, text, voices: chosen, count: countValue };
+				if (cwd !== "") body.cwd = cwd; // 服务端按 cwd 落会话工作目录（lib/routes/tts.js:134）
+				if (payload && payload.workflow && typeof payload.workflow.name === "string" && payload.workflow.name !== "") body.workflow = payload.workflow.name;
+				// params 加在最后一个键之后：不带它时，提交体与 0.6.3 之前逐字节一致（旧流程零变化）。
+				const runParams = ttsRunParamsOf(args) || ttsRunParamsOf(payload);
+				if (runParams !== null) body.params = runParams;
+				let outcome;
+				try {
+					outcome = await jsonPostStatus(TTS_FORM_RUN_ROUTE, body);
+				} catch (error) {
+					outcome = { status: 0, ok: false, data: null, transport: error instanceof Error ? error.message : String(error) };
+				}
+				const data = outcome.data;
+				if (outcome.ok && data && data.ok === true) {
+					const rows = Array.isArray(data.rows) ? data.rows : [];
+					const total = data.matrix && Number.isFinite(data.matrix.rows) ? data.matrix.rows : rows.length || matrixRows;
+					const landed = rows.filter((row) => row && Array.isArray(row.files) && row.files.length > 0).length;
+					const line = `已提交 ${chosen.length} 音色 × ${countValue} 次（共 ${total} 次渲染）· ${landed === total ? "全部落盘" : `${landed}/${total} 条落盘`}`;
+					const bad = rows.find((row) => row && (typeof row.error === "string" && row.error !== "" || (Array.isArray(row.failures) && row.failures.length > 0)));
+					const detail = bad ? String(bad.error || (bad.failures || []).join("；")) : "";
+					setReceipt({ ok: true, text: line, detail });
+					setPriorNote(line);
+					// 结果区：按「克隆源 × 第 N 抽」留一份（音频控件要能对应上哪段来自哪个样本）
+					const keep = rows.filter((row) => row && (Array.isArray(row.files) ? row.files.length > 0 : false));
+					if (keep.length > 0) {
+						// 多批并存：同一张表点第二、第三次开始生成，结果区追加「第 N 批」，
+						// 不再覆盖上一批（真机：第二次的产物只在资产栏可见，表里看不到）。
+						const latest = readTtsResult(callId);
+						const prevRuns = latest && Array.isArray(latest.runs) ? latest.runs : [];
+						const value = { runs: [{ at: Date.now(), count: countValue, rows: keep }, ...prevRuns].slice(0, 12) };
+						setResults(value);
+						writeTtsResult(callId, value);
+					}
+					try {
+						if (callId !== "" && window.localStorage) window.localStorage.setItem(TTS_SUBMIT_LS_PREFIX + callId, JSON.stringify({ text: line, at: Date.now() }));
+					} catch {
+						// 存不下就只影响刷新后的那行提示
+					}
+				} else {
+					const why = (data && data.error) || outcome.transport || `HTTP ${outcome.status}`;
+					setReceipt({ ok: false, text: `提交失败（HTTP ${outcome.status}）：${why}`, detail: "" });
+				}
+				setSubmitState("idle"); // 不锁死：改完勾选还能再提一次
+			};
+
+			/* 结果文件的两个保存动作跟资产边栏同源：/comfyui/assets/save 落会话、
+			   /comfyui/assets/raw 取 blob 走系统「另存为」。
+			   0.7.0 需求②：已经保存过的文件直接返回（重复点不再发请求），成功才记进 savedFiles ——
+			   失败不进账（按钮还能再点），「另存为」不受这条影响。
+			   0.7.1 需求⑥（裁决＝方案 A：保存＝复制到会话，不搬走 tmp 原件）：服务端 200 的响应体里
+			   带的是【会话里的新路径 dest】，按钮态现在以 dest 为准（需求点名的「不再只记旧 tmp 路径」）。
+			   旧键（回执里的 tmp 路径）【同时保留】，两条理由：① 这些按钮递进来的仍然是回执里的 tmp
+			   路径，只记 dest 会让按钮在资产列表刷新之前还能再点一次，多复制出一份 `-<i>` 的重复文件；
+			   ② 已经只记了 tmp 键的旧状态继续有效（savedFiles 是组件内状态，刷新即清，没有迁移负担）。
+			   渲染那一侧【不改写路径】，仍然用回执里的 tmp 路径 —— 保存后原件还在原地，
+			   /comfyui/assets/raw?path=<tmp> 照样出图，这才是需求⑥ 不裂图的根因。 */
+			const saveResultToSession = async (file) => {
+				if (savedFiles.has(file)) return;
+				setSaveNote("");
+				try {
+					const response = await window.fetch("/comfyui/assets/save", {
+						method: "POST",
+						headers: { "content-type": "application/json" },
+						body: JSON.stringify({ path: file, sessionId }),
+					});
+					let dest = "";
+					if (response.ok) {
+						try {
+							const body = await response.json();
+							if (typeof body?.path === "string") dest = body.path;
+						} catch {
+							/* 响应体读不动也不回滚：服务端已经落盘了，dest 只是按钮态的补充键 */
+						}
+					}
+					if (response.ok) {
+						setSavedFiles((current) => {
+							const next = new Set(current);
+							next.add(file);
+							if (dest !== "") next.add(dest);
+							return next.size === current.size ? current : next;
+						});
+					}
+					setSaveNote(response.ok ? `已保存到会话：${file.split(/[\\/]/).pop()}` : `保存失败（HTTP ${response.status}）`);
+				} catch {
+					setSaveNote("保存失败（请求发不出去）");
+				}
+			};
+			const saveResultAs = async (file) => {
+				setSaveNote("");
+				try {
+					const response = await window.fetch(ttsAssetSrc(file), { cache: "no-store" });
+					if (!response.ok) throw new Error(String(response.status));
+					const blob = await response.blob();
+					const name = file.split(/[\\/]/).pop() || "tts.flac";
+					const picker = window.showSaveFilePicker;
+					if (typeof picker === "function") {
+						try {
+							const handle = await picker.call(window, { suggestedName: name });
+							const writable = await handle.createWritable();
+							await writable.write(blob);
+							await writable.close();
+							return;
+						} catch (pickerError) {
+							if (pickerError && pickerError.name === "AbortError") return;
+						}
+					}
+					const link = document.createElement("a");
+					link.href = URL.createObjectURL(blob);
+					link.download = name;
+					link.rel = "noopener";
+					document.body.appendChild(link);
+					link.click();
+					link.remove();
+					setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+				} catch {
+					setSaveNote("另存为失败");
+				}
+			};
+
+			const rows = [];
+			rows.push(
+				h(
+					"div",
+					{ key: "head", style: { display: "flex", gap: "8px", alignItems: "baseline", flexWrap: "wrap" } },
+					h("span", { style: { fontWeight: 600 } }, "TTS 音色表单"),
+					payload && payload.workflow && payload.workflow.name ? h("span", { style: labelStyle }, `工作流 ${payload.workflow.name}`) : null,
+					payload && Array.isArray(payload.supportedLanguages) && payload.supportedLanguages.length > 0
+						? h("span", { style: labelStyle }, `可读语种 ${payload.supportedLanguages.join("/")}`)
+						: null,
+					payload && payload.stale ? h("span", { style: labelStyle }, "（音色清单是缓存的旧值）") : null,
+					phase !== "result" ? h("span", { style: labelStyle }, "工具还在跑…") : null,
+					h("button", { type: "button", style: { ...buttonStyle, padding: "2px 8px" }, title: "重新读 ComfyUI 的音色清单（音色文件变了、或刚上传 kind=tts 工作流之后点它）", onClick: () => setReloadTick((tick) => tick + 1) }, "刷新清单"),
+				),
+			);
+			rows.push(h("div", { key: "text", style: labelStyle, title: text }, `文本：${text === "" ? "（工具调用没带 text）" : text.length > TTS_FORM_TEXT_PREVIEW ? `${text.slice(0, TTS_FORM_TEXT_PREVIEW)}…` : text}`));
+			if (payload && typeof payload.warn === "string" && payload.warn !== "") {
+				// 真机 m02851③：模型没翻译就把中文原文配给 language=英文 —— 不拦，但必须让人看见。
+				rows.push(h("div", { key: "script-warn", style: { ...labelStyle, color: "var(--dsw-alias-state-warning-primary, #b26a00)", padding: "4px 0" } }, `⚠ ${payload.warn}`));
+			}
+
+			if (loadNote !== "") rows.push(h("div", { key: "note", style: { ...labelStyle, color: "var(--dsw-alias-state-error-primary)" } }, loadNote));
+			const languageRefused = payload && payload.errorKind === "language-unsupported";
+			/* 真机 m02644② / m02851②：模型在不知道语种能力时会硬撞 comfy_tts_form。这时再渲染一张
+			   永远提交不了的表，对用户只是噪音（结论工具行里已有、模型也会转述）。整卡不出 —— 返回
+			   null 是安全的：本组件所有 hook 都在上面，后面只剩 JSX 组装。 */
+			if (languageRefused) {
+				try {
+					window.__dshComfyTtsRefused = payload.language ?? "";
+				} catch {
+					// 诊断写入失败不影响渲染
+				}
+				return null;
+			}
+			if (payload && payload.error) rows.push(h("div", { key: "roster-error", style: { ...labelStyle, color: "var(--dsw-alias-state-error-primary)" } }, `读不到音色清单：${payload.error}`));
+			if (payload && payload.workflowError) rows.push(h("div", { key: "workflow-error", style: { ...labelStyle, color: "var(--dsw-alias-state-error-primary)" } }, payload.workflowError));
+
+			if (phase !== "result" || loadState === "loading") {
+				rows.push(h("div", { key: "placeholder", style: { ...labelStyle, padding: "6px 0" } }, "等待音色清单…"));
+			} else if (loadState === "error" || voices.length === 0) {
+				rows.push(h("div", { key: "empty", style: { ...labelStyle, padding: "6px 0" } }, loadState === "error" ? "等待音色清单（没拿到清单，可以点「刷新清单」重试）" : "等待音色清单（这份清单里没有可选音色）"));
+			} else {
+				const shown = voices.slice(0, TTS_FORM_TABLE_ROWS);
+				const filter = payload && payload.filter ? payload.filter : null;
+				rows.push(
+					h(
+						"div",
+						{ key: "toolbar", style: { display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" } },
+						h("span", { style: labelStyle }, `已选 ${chosen.length} / ${voices.length}`),
+						h("button", { type: "button", style: { ...buttonStyle, padding: "2px 8px" }, onClick: () => setPicked(voicePaths.slice(0)) }, "全选"),
+						h("button", { type: "button", style: { ...buttonStyle, padding: "2px 8px" }, onClick: () => setPicked([]) }, "清空"),
+						canShowAll
+							? h("button", { type: "button", style: { ...buttonStyle, padding: "2px 8px" }, onClick: () => setShowAll((current) => !current) }, showAll ? "只看匹配" : `显示全部（${allVoices.length}）`)
+							: null,
+					),
+				);
+				if (filter && canShowAll) {
+					const bits = [];
+					if (filter.language) bits.push(`语种 ${filter.language.label || filter.language.token}`);
+					if (filter.gender) bits.push(`性别 ${filter.gender.label || filter.gender.token}`);
+					rows.push(
+						h(
+							"div",
+							{ key: "filter", style: { ...labelStyle, opacity: 0.85 } },
+							`已按 ${bits.join(" / ")} 筛选：匹配 ${filter.matched} / ${filter.total} 个音色${showAll ? "（当前显示全部）" : ""}`,
+						),
+					);
+				}
+				rows.push(
+					h(
+						"div",
+						{ key: "table", style: { maxHeight: "260px", overflowY: "auto", border: "1px solid var(--dsw-alias-border-l1)", borderRadius: "8px" } },
+						h(
+							"table",
+							{ style: { width: "100%", borderCollapse: "collapse", tableLayout: "auto" } },
+							h(
+								"thead",
+								null,
+								h(
+									"tr",
+									null,
+									h("th", { style: ttsFormThStyle }, "选"),
+									h("th", { style: ttsFormThStyle }, "音色"),
+									h("th", { style: ttsFormThStyle }, "语种"),
+									h("th", { style: ttsFormThStyle }, "性别"),
+									h("th", { style: ttsFormThStyle }, "试听"),
+									h("th", { style: ttsFormThStyle }, "路径"),
+								),
+							),
+							h(
+								"tbody",
+								null,
+								...shown.map((row) =>
+									h(
+										"tr",
+										{ key: row.path, style: { background: chosen.indexOf(row.path) >= 0 ? "rgba(127,127,127,0.10)" : "transparent" } },
+										h("td", { style: ttsFormTdStyle }, h("input", { type: "checkbox", checked: chosen.indexOf(row.path) >= 0, onChange: () => toggleVoice(row.path), "aria-label": `选择音色 ${row.label}` })),
+										h("td", { style: { ...ttsFormTdStyle, color: "var(--dsw-alias-label-primary)" } }, row.label),
+										h("td", { style: ttsFormTdStyle }, row.lang || "?"),
+										h("td", { style: ttsFormTdStyle }, row.gender || "?"),
+										h(
+											"td",
+											{ style: ttsFormTdStyle },
+											h(
+												"button",
+												{
+													type: "button",
+													style: { ...buttonStyle, padding: "1px 7px" },
+													title: `试听这个克隆音色的示例：${row.path}`,
+													onClick: () => playPreview(row.path),
+												},
+												playingVoice === row.path ? "播放中…" : "试听",
+											),
+										),
+										h("td", { style: { ...ttsFormTdStyle, fontFamily: "monospace", wordBreak: "break-all", opacity: 0.8 }, title: row.path }, row.path),
+									),
+								),
+							),
+						),
+					),
+				);
+				if (voices.length > shown.length) rows.push(h("div", { key: "more", style: labelStyle }, `清单还有 ${voices.length - shown.length} 个音色没显示（这张卡最多列 ${TTS_FORM_TABLE_ROWS} 条）`));
+				if (previewNote !== "") rows.push(h("div", { key: "preview-note", style: { ...labelStyle, opacity: 0.9 } }, previewNote));
+				if (chosen.length === 0) rows.push(h("div", { key: "picked-hint", style: labelStyle }, "尚未选择音色 —— 上面列表里勾选需要的克隆音色（默认不预选）后再开始生成。"));
+			}
+
+			rows.push(
+				h(
+					"div",
+					{ key: "count", style: { display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" } },
+					h("span", { style: labelStyle }, "重抽次数"),
+					h("input", {
+						type: "range",
+						min: String(TTS_FORM_COUNT_MIN),
+						max: String(TTS_FORM_COUNT_MAX),
+						step: "1",
+						value: String(countValue),
+						disabled: busy,
+						onChange: onCountChange,
+						title: "每个音色跑几次；每次换一个 seed。拖动即存临时值，不改设置页的 ttsCount。",
+						style: { width: "170px" },
+					}),
+					h("span", { style: { ...labelStyle, minWidth: "22px", textAlign: "right" } }, String(countValue)),
+					h("span", { style: labelStyle }, `（${countSource}）`),
+				),
+			);
+
+			rows.push(
+				h(
+					"div",
+					{ key: "submit", style: { display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" } },
+					h(
+						"button",
+						{
+							type: "button",
+							disabled: !canSubmit,
+							onClick: () => void submit(),
+							title: busy ? "插件正在按矩阵逐条直跑…" : "插件直接按「音色 × 重抽次数」提交 comfy_tts，模型不参与后续",
+							style: { ...buttonStyle, background: "var(--dsw-alias-brand-primary)", color: "#ffffff", opacity: canSubmit ? 1 : 0.55, cursor: canSubmit ? "pointer" : "default" },
+						},
+						busy ? "提交中…" : "开始生成",
+					),
+					h("span", { style: labelStyle }, busy ? `正在跑 ${matrixRows} 次渲染（逐条排队，产物直接进本会话的 TTS 资产）…` : `将提交 ${chosen.length} 音色 × ${countValue} 次 = ${matrixRows} 次渲染`),
+				),
+			);
+			if (tooMany) rows.push(h("div", { key: "too-many", style: { ...labelStyle, color: "var(--dsw-alias-state-error-primary)" } }, `矩阵太大：${chosen.length} 个音色 × ${countValue} 次 = ${matrixRows} 次渲染，最多 ${TTS_RUN_MAX_ROWS} 次（减少音色或重抽次数）`));
+			if (sessionId === "") rows.push(h("div", { key: "no-session", style: { ...labelStyle, color: "var(--dsw-alias-state-error-primary)" } }, "没拿到会话标识，这张卡提交不出去（宿主没给 sessionId）。"));
+			else if (text === "") rows.push(h("div", { key: "no-text", style: { ...labelStyle, color: "var(--dsw-alias-state-error-primary)" } }, "工具调用没带 text：这张卡没有要朗读的句子，先让模型把文本带进表单。"));
+			if (receipt) {
+				rows.push(h(
+					"div",
+					{ key: "receipt", style: { ...labelStyle, color: receipt.ok ? "var(--dsw-alias-state-success-primary)" : "var(--dsw-alias-state-error-primary)" } },
+					receipt.text + (receipt.detail ? ` — ${receipt.detail}` : ""),
+				));
+			} else if (priorNote !== "") {
+				rows.push(h("div", { key: "prior", style: labelStyle }, `上次已提交：${priorNote}（改勾选或次数可以再提一次）`));
+			}
+			/* 结果区：多批并存，一批一个「第 N 批 · 时间」小节；批内一个克隆源一组，
+			   组内按第 N 抽排；每段音频直接可播，旁边就是保存/另存为。
+			   这样「哪段来自哪个音色、哪一抽」不用去资产面板里猜。 */
+			const resultRuns = results && Array.isArray(results.runs) ? results.runs : [];
+			if (resultRuns.length > 0) {
+				const batchCount = resultRuns.length;
+				rows.push(
+					h(
+						"div",
+						{ key: "results", style: { display: "flex", flexDirection: "column", gap: "8px", borderTop: "1px solid var(--dsw-alias-border-l1)", paddingTop: "6px" } },
+						...resultRuns.map((run, runIndex) => {
+							const groups = [];
+							const runRows = run && Array.isArray(run.rows) ? run.rows : [];
+							for (const row of runRows) {
+								if (!row || typeof row.voice !== "string") continue;
+								let group = groups.find((item) => item.voice === row.voice);
+								if (group === undefined) {
+									group = { voice: row.voice, rows: [] };
+									groups.push(group);
+								}
+								group.rows.push(row);
+							}
+							const timeText = run && Number.isFinite(run.at) && run.at > 0 ? new Date(run.at).toLocaleTimeString("zh-CN", { hour12: false }) : "";
+							return h(
+								"div",
+								{ key: `run:${runIndex}:${run && run.at ? run.at : 0}`, style: { display: "flex", flexDirection: "column", gap: "5px" } },
+								h("div", { style: { fontWeight: 600 } }, `第 ${batchCount - runIndex} 批${timeText === "" ? "" : ` · ${timeText}`} · 每个音色 ${run && run.count ? run.count : "?"} 抽`),
+								...groups.map((group) =>
+									h(
+										"div",
+										{ key: `voice:${runIndex}:${group.voice}`, style: { display: "flex", flexDirection: "column", gap: "3px" } },
+										h("div", { style: { ...labelStyle, color: "var(--dsw-alias-label-primary)" } }, ttsVoiceDisplayName(group.voice)),
+										...group.rows.map((row) =>
+											h(
+												"div",
+												{ key: `round:${runIndex}:${group.voice}:${row.round}`, style: { display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap" } },
+												h("span", { style: { ...labelStyle, minWidth: "96px" } }, `第 ${row.round} 抽 · seed ${row.seed}`),
+												...(Array.isArray(row.files) ? row.files : []).map((file) =>
+													h("audio", { key: `a:${file}`, src: ttsAssetSrc(file), controls: true, preload: "metadata", title: file, style: { height: "30px" } }),
+												),
+												...(Array.isArray(row.files) ? row.files : []).map((file) =>
+													// 0.7.0 需求②：保存成功后这一格【结清】——按钮变灰写着「已保存」，
+													// 重复点击不再发请求（disabled 挡掉，handler 里也再挡一层）。
+													// 失败不进 savedFiles ⇒ 还能重试；「另存为」不受这条影响。
+													isSaved(file)
+														? h("button", { key: `s:${file}`, type: "button", disabled: true, "aria-disabled": true, "aria-label": `已保存到会话：${file}`, title: `已保存到会话：${file}`, style: { ...buttonStyle, padding: "1px 7px", opacity: 0.55, cursor: "default" } }, "已保存")
+														: h("button", { key: `s:${file}`, type: "button", style: { ...buttonStyle, padding: "1px 7px" }, title: `保存到会话资产：${file}`, onClick: () => void saveResultToSession(file) }, "保存"),
+												),
+												...(Array.isArray(row.files) ? row.files : []).map((file) =>
+													h("button", { key: `d:${file}`, type: "button", style: { ...buttonStyle, padding: "1px 7px" }, title: `另存为：${file}`, onClick: () => void saveResultAs(file) }, "另存为"),
+												),
+											),
+										),
+									),
+								),
+							);
+						}),
+						saveNote === "" ? null : h("div", { key: "save-note", style: labelStyle }, saveNote),
+					),
+				);
+			}
+			if (phase === "result" && ttsFormResultText(block) !== "") {
+				rows.push(
+					h(
+						"details",
+						{ key: "raw", style: labelStyle },
+						h("summary", { style: { cursor: "pointer" } }, "工具原始输出（模型看到的文本）"),
+						h("pre", { style: { whiteSpace: "pre-wrap", wordBreak: "break-word", fontSize: "11px", margin: "4px 0 0", opacity: 0.85 } }, ttsFormResultText(block)),
+					),
+				);
+			}
+			return h("div", { style: ttsFormShellStyle, "data-comfyui-tts-form": TTS_FORM_TOOL_KEY }, ...rows);
+		}
+
+		function ComfySettings() {
+			const { useEffect, useRef, useState } = React;
+			const [tab, setTab] = useState("general");
+			const [baseUrl, setBaseUrl] = useState("");
+			const [effectiveBaseUrl, setEffectiveBaseUrl] = useState("");
+			const [position, setPosition] = useState("below");
+			// 0.3.0 t4 (需求 11)：画廊位置（strip|dialog）。这里只存 local state（不调模块 store，
+			// 免得 tests/panel_zh_order_fixture_test.cjs 段落 D 切这段求值时踩到外部符号）；
+			// 真正广播给两个面板的是 changeGalleryPosition（在段落 D 切片之外）。
+			// 0.5.0 t16：缺省值翻成 dialog（会话流内联画廊），跟模块 store 的
+			// GALLERY_POSITION_DEFAULT 一致；这里仍写死字面量，不引外部符号（段落 D 切片约束）。
+			const [galleryPosition, setGalleryPositionValue] = useState("dialog");
+			const [imageMp, setImageMp] = useState(1);
+			const [imageMultiple, setImageMultiple] = useState(32);
+			const [editMp, setEditMp] = useState(1);
+			const [editMultiple, setEditMultiple] = useState(32);
+			const [videoMp, setVideoMp] = useState(0.5);
+			const [videoMultiple, setVideoMultiple] = useState(32);
+			const [videoDuration, setVideoDuration] = useState(5);
+			const [counts, setCounts] = useState({ image: 1, edit: 1, outpaint: 1, tts: 1 });
+			// 条目级 zh-passthrough：effective.passthroughZh 整表快照（条目名→布尔；没有这一行＝关）。
+			// 面板不再读取任何 legacy kind 级键（每个 kind 一枚布尔）——回退链在服务端。
+			// zhMapRef 让连续两次勾选都基于「当前整表」：前一次 POST 还没回来也不会丢掉上一次改动。
+			const [zhMap, setZhMap] = useState({});
+			const zhMapRef = useRef({});
+			const [zhStatus, setZhStatus] = useState(""); // ""|saving|saved|error
+			const [status, setStatus] = useState("loading"); // loading|ready|saving|saved|error|missing
+			const [source, setSource] = useState("");
+
+			// GET 与 POST 的信封都走这里：只认 passthroughZh 里的布尔行，整表替换本地快照。
+			const applyZhEnvelope = (effective) => {
+				const raw = effective && effective.passthroughZh;
+				if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+				const next = {};
+				for (const name of Object.keys(raw)) if (typeof raw[name] === "boolean") next[name] = raw[name];
+				zhMapRef.current = next;
+				setZhMap(next);
+			};
+
+			useEffect(() => {
+				void window
+					.fetch("/comfyui/settings", { cache: "no-store" })
+					.then((response) => (response.status === 404 ? Promise.reject(new Error("404")) : response.json()))
+					.then((payload) => {
+						if (payload && payload.effective) {
+							setBaseUrl((payload.stored && payload.stored.baseUrl) || "");
+							setEffectiveBaseUrl(payload.effective.baseUrl || "");
+							setPosition(payload.effective.progressPosition || "below");
+							/* 0.5.0 t16：存值优先 —— payload.stored 是原始存值表（脏值已被服务端剔掉，
+							见 tests/verify-gallery-position.mjs 的 stored 断言），真存过的那个值说了算；
+							没存过就按客户端缺省 dialog。不看 effective：服务端那条的缺省仍是 "strip"
+							（lib/settings.js 在本刀范围外），它把「没存值」压成 strip，照它读就翻不了默认。 */
+							setGalleryPositionValue(payload.stored && (payload.stored.galleryPosition === "dialog" || payload.stored.galleryPosition === "strip") ? payload.stored.galleryPosition : "dialog");
+							if (payload.effective.imageMp !== undefined) setImageMp(payload.effective.imageMp);
+							if (payload.effective.imageMultiple !== undefined) setImageMultiple(payload.effective.imageMultiple);
+							if (payload.effective.editMp !== undefined) setEditMp(payload.effective.editMp);
+							if (payload.effective.editMultiple !== undefined) setEditMultiple(payload.effective.editMultiple);
+							if (payload.effective.videoMp !== undefined) setVideoMp(payload.effective.videoMp);
+							if (payload.effective.videoMultiple !== undefined) setVideoMultiple(payload.effective.videoMultiple);
+							if (payload.effective.videoDuration !== undefined) setVideoDuration(payload.effective.videoDuration);
+							const nextCounts = {};
+							for (const kind of ["image", "edit", "outpaint", "tts"]) {
+								const value = payload.effective[`${kind}Count`];
+								if (value !== undefined) nextCounts[kind] = value;
+							}
+							if (Object.keys(nextCounts).length > 0) setCounts((current) => ({ ...current, ...nextCounts }));
+							applyZhEnvelope(payload.effective);
+							setSource(payload.source || "");
+						}
+						setStatus("ready");
+					})
+					.catch(() => {
+						// Host settings route not installed yet — fall back to read-only client-config.
+						void window
+							.fetch("/comfyui/client-config", { cache: "no-store" })
+							.then((response) => (response.ok ? response.json() : null))
+							.then((clientConfig) => {
+								if (clientConfig && clientConfig.progressPosition) setPosition(clientConfig.progressPosition);
+								if (clientConfig && clientConfig.galleryPosition) setGalleryPositionValue(clientConfig.galleryPosition === "dialog" ? "dialog" : "strip");
+								setStatus(clientConfig ? "missing" : "error");
+							})
+							.catch(() => setStatus("error"));
+					});
+			}, []);
+
+			/* 既有的 settings POST 通道：count / pixels / duration / 位置 / 条目级中文透传都走这里，
+			错误提示样式（status）也一致。返回「永不 reject 的布尔 promise」只是为了让 saveZhEntry
+			能区分保存成功与失败；其余调用方忽略返回值，行为不变。 */
+			const save = (patch) => {
+				setStatus("saving");
+				return window
+					.fetch("/comfyui/settings", {
+						method: "POST",
+						headers: { "content-type": "application/json" },
+						body: JSON.stringify(patch),
+					})
+					.then((response) => (response.ok ? response.json() : Promise.reject(new Error(String(response.status)))))
+					.then((payload) => {
+						if (payload && payload.effective) {
+							setEffectiveBaseUrl(payload.effective.baseUrl || "");
+							if (payload.effective.imageMp !== undefined) setImageMp(payload.effective.imageMp);
+							if (payload.effective.imageMultiple !== undefined) setImageMultiple(payload.effective.imageMultiple);
+							if (payload.effective.editMp !== undefined) setEditMp(payload.effective.editMp);
+							if (payload.effective.editMultiple !== undefined) setEditMultiple(payload.effective.editMultiple);
+							if (payload.effective.videoMp !== undefined) setVideoMp(payload.effective.videoMp);
+							if (payload.effective.videoMultiple !== undefined) setVideoMultiple(payload.effective.videoMultiple);
+							if (payload.effective.videoDuration !== undefined) setVideoDuration(payload.effective.videoDuration);
+							const nextCounts = {};
+							for (const kind of ["image", "edit", "outpaint", "tts"]) {
+								const value = payload.effective[`${kind}Count`];
+								if (value !== undefined) nextCounts[kind] = value;
+							}
+							if (Object.keys(nextCounts).length > 0) setCounts((current) => ({ ...current, ...nextCounts }));
+								applyZhEnvelope(payload.effective);
+								// POST 回显也带 stored（＝刚写进去的那个值），保存后本地立刻对齐服务端真值。
+								// 0.5.0 t16：与 GET 同一条读法（存值优先，没存过按客户端缺省 dialog），
+								// 不读 effective —— 那条的缺省是服务端的 "strip"。
+								setGalleryPositionValue(payload.stored && (payload.stored.galleryPosition === "dialog" || payload.stored.galleryPosition === "strip") ? payload.stored.galleryPosition : "dialog");
+								setSource(payload.source || "");
+							}
+							setStatus("saved");
+						return true;
+					})
+					.catch(() => {
+						setStatus("error");
+						return false;
+					});
+			};
+
+			/* 条目级中文透传：先取当前整表（zhMapRef ＝ 最近一次信封里的 effective.passthroughZh），
+			只改这一条目的一行，再以 { passthroughZh: 完整map } POST —— 整表替换，不是单键 patch。
+			取消勾选必须写显式 false：删掉这一行会退回服务端的 legacy kind 层（可能又是「开」）。 */
+			const saveZhEntry = (name, next) => {
+				const previous = zhMapRef.current;
+				const map = { ...previous };
+				map[name] = next === true;
+				zhMapRef.current = map; // 乐观：勾选框立刻反映新值，连续改动也基于这张最新整表
+				setZhMap(map);
+				setZhStatus("saving");
+				void save({ passthroughZh: map }).then((ok) => {
+					if (ok === false) {
+						zhMapRef.current = previous; // 保存失败：回滚这一条目，别留假状态
+						setZhMap(previous);
+					}
+					setZhStatus(ok === false ? "error" : "saved");
+				});
+			};
+
+			const changePosition = (value) => {
+				setPosition(value);
+				requestLiveLayout(value); // live preview without waiting for save
+				save({ progressPosition: value });
+			};
+
+			/* 0.3.0 t4 (需求 11)：画廊位置即选即生效 —— 先广播给模块 store（进度装饰条与回合尾
+			画廊都订阅它，不用刷新），再 POST {galleryPosition} 落到 settings.json。失败不回滚：
+			跟上面的 changePosition 一致（服务端路由会 400 拒非法值，两个值都在白名单里）。 */
+			const changeGalleryPosition = (value) => {
+				const next = value === "dialog" ? "dialog" : "strip";
+				setGalleryPositionValue(next);
+				setGalleryPosition(next);
+				save({ galleryPosition: next });
+			};
+
+			return h(
+				"div",
+				{ style: { display: "flex", flexDirection: "column", gap: "10px", padding: "12px 0" } },
+				h("h3", { style: { margin: 0, fontSize: "14px", color: "var(--dsw-alias-label-primary)" } }, "ComfyUI 设置"),
+				h(
+					"div",
+					{ role: "tablist", style: { display: "flex", gap: "2px", borderBottom: "1px solid var(--dsw-alias-border-l1)", flexWrap: "wrap" } },
+					...TABS.map(([key, text]) =>
+						h(
+							"button",
+							{
+								key,
+								type: "button",
+								role: "tab",
+								"aria-selected": tab === key,
+								onClick: () => setTab(key),
+								style: {
+									padding: "6px 12px",
+									fontSize: "12px",
+									border: "none",
+									borderBottom: tab === key ? "2px solid var(--dsw-alias-brand-primary)" : "2px solid transparent",
+									background: "transparent",
+									color: tab === key ? "var(--dsw-alias-label-primary)" : "var(--dsw-alias-label-secondary)",
+									fontWeight: tab === key ? 600 : 400,
+									cursor: "pointer",
+								},
+							},
+							text,
+						),
+					),
+				),
+				tab === "general"
+					? h(GeneralPanel, { state: { baseUrl, setBaseUrl, effectiveBaseUrl, position, galleryPosition, status, source }, save, changePosition, changeGalleryPosition })
+					: h(
+							"div",
+							{ style: { display: "flex", flexDirection: "column", gap: "10px" } },
+							tab === "video"
+								? h(DurationRow, { key: "video-duration", value: videoDuration, save, status })
+								: h(CountRow, { key: `${tab}-count`, kind: tab, value: counts[tab], save, status }),
+							tab === "image" || tab === "edit" || tab === "video"
+								? h(PixelDefaults, {
+										key: `pixels-${tab}`,
+										kind: tab,
+										mp: tab === "image" ? imageMp : tab === "edit" ? editMp : videoMp,
+										multiple: tab === "image" ? imageMultiple : tab === "edit" ? editMultiple : videoMultiple,
+										save,
+										status,
+									})
+								: null,
+							// 条目级「中文透传」勾选框在各条目卡片里：zhMap 取自 settings GET 信封的
+							// effective.passthroughZh，写入复用同一个 settings POST 通道（整表替换）。
+							h(WorkflowPanel, { key: tab, kind: tab, zhMap, zhStatus, saveZh: saveZhEntry }),
+						),
+			);
+		}
+
+		return {
+			// Fiber-level service dependency: apply() runs only once the client
+			// "slots" service exists (same gating pattern as dsh-cost-meter's
+			// inject: ["remote"]). Without it the boot audit fired apply before
+			// the shell provided slots → ctx.get("slots") === undefined.
+			inject: ["slots", "remote", "sidebarRightTabs"],
+			apply(ctx) {
+				const slots = ctx.get("slots");
+				if (slots === undefined || typeof slots.inject !== "function") {
+					console.error("dsh-comfyui client: slots service unavailable; progress bar not registered");
+					return;
+				}
+				/* Dock position comes from the host settings store
+				(GET /comfyui/client-config → effective progressPosition):
+				below → conversation.composer.dock, above → conversation.input.dock,
+				sidebar → sidebar.footer.action. Register the default synchronously,
+				then swap once the config lands. The plugin-card settings panel can
+				swap the position live through liveLayoutListener. */
+				let wiredSlot = null;
+				let wiredDisposer;
+				const wireLayout = (layout) => {
+					const slotKey = SLOT_BY_LAYOUT[layout] || SLOT_BY_LAYOUT.below;
+					if (wiredSlot === slotKey) return;
+					if (typeof wiredDisposer === "function") {
+						try {
+							wiredDisposer();
+						} catch {
+							// ignore
+						}
+					}
+					wiredSlot = slotKey;
+					wiredDisposer = slots.inject(slotKey, () => {
+						// t2-A：宿主对 conversation.* 这一族槽的 inject 会给当前会话 id（资产托盘
+						// sidebar.right.pane.tab 那侧 inject:(sessionId) 已在用）。给了就转给组件去申报，
+						// 没给（旧宿主 / 该槽形态未证实）就原样注册 —— 组件里会降级成继承模块 scope。
+						const unregister = slots.register(
+							{ name: slotKey, id: "comfyui.progress", order: 10, inject: (sessionId) => (typeof sessionId === "string" && sessionId !== "" ? { layout, sessionId } : { layout }) },
+							ComfyProgress,
+						);
+						return unregister;
+					});
+				};
+				ctx.effect(
+					() => {
+						wireLayout("below");
+						/* 0.5.0 t16：位置缺省翻成 dialog（会话流内联画廊）。服务端 lib/settings.js 的
+						缺省还是 "strip"，而它的 effective 把「没存值」和「存了 strip」压成同一个字符串 ⇒
+						客户端按 stored 读：用户真存过的那个值优先，没存过就按客户端缺省。这条 effect 在
+						apply() 阶段就跑，首帧的产物窗格已经在正确位置（不用等设置面板加载）。
+						/comfyui/settings 不可用（老宿主 404）才退回 client-config —— 那条只有已解析值，
+						分不出存值与缺省，只能整个照它。 */
+						void window
+							.fetch("/comfyui/settings", { cache: "no-store" })
+							.then((response) => (response.status === 404 ? Promise.reject(new Error("404")) : response.ok ? response.json() : null))
+							.then((payload) => {
+								if (!payload || !payload.effective) return;
+								if (typeof payload.effective.progressPosition === "string") wireLayout(payload.effective.progressPosition);
+								setGalleryPosition(galleryPositionChoice(payload.stored ? payload.stored.galleryPosition : undefined));
+							})
+							.catch(() => {
+								void window
+									.fetch("/comfyui/client-config", { cache: "no-store" })
+									.then((response) => (response.ok ? response.json() : null))
+									.then((clientConfig) => {
+										if (clientConfig && clientConfig.progressPosition) wireLayout(clientConfig.progressPosition);
+										if (clientConfig && clientConfig.galleryPosition) setGalleryPosition(clientConfig.galleryPosition);
+									})
+									.catch(() => {});
+							});
+						const removeLiveWire = addLiveLayout(wireLayout);
+						return () => {
+							removeLiveWire();
+							if (typeof wiredDisposer === "function") wiredDisposer();
+						};
+					},
+					"comfyui: composer dock progress bar",
+				);
+				/* Plugin-card embedded settings panel (tabs/config area), same
+				key-slot shape as dsh-cost-meter's plugins.bundle.config row. */
+				ctx.effect(
+					() => slots.inject("plugins.bundle.config", () => {
+						const unregister = slots.register({ name: "plugins.bundle.config", key: "dsh-comfyui" }, ComfySettings);
+						return unregister;
+					}),
+					"comfyui: plugin card settings panel",
+				);
+				/* Asset viewport (SPEC-assets §6): a right-sidebar tab plus a
+				session-header button that opens it. Both are optional — shells
+				without the sidebarRightTabs service keep working unchanged. */
+				const rightTabs = ctx.get("sidebarRightTabs");
+				if (rightTabs && typeof rightTabs.register === "function") {
+					const openAssets = () => {
+						try {
+							const sidebarRight = ctx.get("sidebarRight");
+							if (sidebarRight && typeof sidebarRight.openTab === "function") sidebarRight.openTab("comfyui-assets");
+							else console.warn("dsh-comfyui client: sidebarRight.openTab unavailable");
+						} catch (error) {
+							console.warn("dsh-comfyui client: failed to open assets tab", error);
+						}
+					};
+					ctx.effect(
+						() => rightTabs.register({ id: "dsh-comfyui.assets", kind: "comfyui-assets", multiple: false, title: () => "ComfyUI 资产" }),
+						"comfyui: assets tab type",
+					);
+					ctx.effect(
+						() => slots.inject("sidebar.right.pane.tab", () => slots.register({ name: "sidebar.right.pane.tab", key: "dsh-comfyui.assets", inject: (sessionId) => ({ sessionId, sendUser: (text) => sendUserMessage(sessionId, text) }) }, AssetsPanel)),
+						"comfyui: assets tab body",
+					);
+					ctx.effect(
+						() => slots.inject("conversation.session.header.actions", () => slots.register({ name: "conversation.session.header.actions", id: "comfyui.assets", order: 60, inject: () => ({ open: openAssets }) }, AssetsButton)),
+						"comfyui: assets header button",
+					);
+				} else {
+					console.warn("dsh-comfyui client: sidebarRightTabs service unavailable; assets viewport disabled");
+				}
+				/* 重抽按钮 (m01151-3): a turn-tail entry that submits the retry
+				message through the session conversation service — the same
+				path the composer uses, so the model sees a normal user turn. */
+				const sendUserMessage = (sessionId, text) => {
+					try {
+						const sessions = typeof ctx.get === "function" ? ctx.get("sessions") : ctx.sessions;
+						const actx = sessions && typeof sessions.scope === "function" ? sessions.scope(sessionId) : null;
+						const conversation = actx && typeof actx.get === "function" ? actx.get("conversation") : null;
+						if (conversation && typeof conversation.send === "function") {
+							void conversation.send(text);
+							return true;
+						}
+					} catch (error) {
+						console.warn("dsh-comfyui client: retry send failed", error);
+					}
+					return false;
+				};
+				ctx.effect(
+					() => slots.inject("conversation.chat.turnTail", () => {
+						const unregister = slots.register(
+							{ name: "conversation.chat.turnTail", id: "comfyui.retry", order: 80, inject: (sessionId) => ({ sessionId, sendUser: (text) => sendUserMessage(sessionId, text) }) },
+							ComfyRetryActions,
+						);
+						return unregister;
+					}),
+					"comfyui: retry actions",
+				);
+				/* 问题② inline gallery: same slot, lower order so the artifact
+				strip renders above the retry buttons. The host additionally
+				hands turnTail components their store hooks (useChat) and the
+				turn bounds, exactly like it does for comfyui.retry and
+				dsh-cost-meter's cost-meter-turn. */
+				ctx.effect(
+					() => slots.inject("conversation.chat.turnTail", () => {
+						const unregister = slots.register(
+							/* 0.7.0 需求⑤：这一格也要能把「二采」那句话发进会话（与资产托盘 :7480 同一份
+							发送通道）；宿主没给 sessionId 时不给 sendUser，组件那边就没有那枚按钮。 */
+							{ name: "conversation.chat.turnTail", id: "comfyui.gallery", order: 70, inject: (sessionId) => ({ sessionId, sendUser: (text) => sendUserMessage(sessionId, text) }) },
+							ComfyTurnGallery,
+						);
+						return unregister;
+					}),
+					"comfyui: turn gallery",
+				);
+				/* 0.5.0 t3（需求①）→ 真机第 44 轮升 A2：comfy_tts_form 的勾选表原先注册在
+				tool.call.toolview。真机取证（lastTtsCard 有值、lastTtsError 为空、用户看不到表）证明
+				宿主把 tool-call 行按 groupTree=process 折走，回合结束后表就没了 —— A1 结构上做不到
+				「表一直在会话流里、随时能提交」。现在改由下面的 comfyTtsFormDefinition 在 tool/call
+				那一刻 materialize 一个 groupTree:"turn" 的 chat 节点（kind=TTS_FORM_NODE_KIND），
+				渲染器 ComfyTtsFormNode 里逐 call 复用同一张 ComfyTtsFormCard。toolview 那条注册因此
+				撤掉（保留会一屏两张表）；卡片组件、清单拉取、勾选/次数/提交逻辑一行没动。 */
+				/* 0.5.0 t4（需求②）：内联画廊走 A2，两半缺一不可。① 把插件自带的 conversation Definition
+				（kind = GALLERY_NODE_KIND，target "chat"）注册进宿主的 uiConversation —— 回合事件一到在
+				会话流里挂出那一格，anchorSeq = 首条 Match.seq + GALLERY_ANCHOR_OFFSET，落在用户输入行之
+				后、助手行之前，所以「回合一开始就有画廊」；groupTree:"turn" 让它不进过程组，回合结束也不
+				被 foldCompletedTurns 折走（A1 的 tool.call.toolview 做不到这件事，见文件上面那段裁决）。
+				② 给宿主那条 keyed 子槽 conversation.chat.node（CHAT:13207-13221 里它被申报成
+				conversation.chat.flow 的 keyed 子槽）注册同名 key 的渲染器。
+				uiConversation 的取法（0.5.0 真机实测的坑）：ctx.get("uiConversation") 在插件 fiber 里恒为
+				undefined —— 插件只看得见 apply 的 inject 里申报过的服务，服务挂在根上也没用（chat 包自己就是
+				在 inject 里带 "uiConversation" 才拿到 ctx.uiConversation 的）。可把 uiConversation 塞进 apply
+				的 inject 又不行：那是「服务就绪才 apply」的门禁，宿主不给就整个插件（连进度条）都不启动。
+				于是用 cordis 的迟到注入 ctx.inject(["uiConversation"], scope => …)：宿主自己在 chat/tool 里
+				也这么取 sidebarRightTabs / shortcuts / inputTriggers。apply 照常先跑，服务一到再挂画廊；
+				宿主一直不给就 console.warn 并退回旧布局（ComfyProgress 在 dialog 下退在飞窗格、回合尾画廊
+				继续挂实时行）：宁可退回旧布局，也不给出一片空白。 */
+				const installInlineGallery = (scope, via) => {
+					const uiConversation =
+						scope && typeof scope === "object"
+							? scope.uiConversation ??
+								(typeof scope.get === "function" ? scope.get("uiConversation") : undefined)
+							: undefined;
+					if (!uiConversation || !uiConversation.events || typeof uiConversation.events.register !== "function") {
+						console.warn(
+							`dsh-comfyui client: 宿主未提供 uiConversation 服务（${via}），内联画廊退回旧布局（composer dock 在飞窗格 + 回合尾实时行）`,
+						);
+						return;
+					}
+					ctx.effect(
+						() => {
+							const definition = comfyGalleryDefinition();
+							// 宿主要求 match 是一张【事件类型 → matcher】的表，只对表里那几种事件跑
+							// （CONV:3398-3435），别用 exclusive:true。
+							const disposeDefinition = uiConversation.events.register({
+								kind: definition.kind,
+								target: definition.target,
+								match: {
+									"turn/start": definition.match,
+									"turn/end": definition.match,
+									"tool/call": definition.match,
+									"assistant/live-chunk": definition.match,
+								},
+								start: definition.start,
+								update: definition.update,
+								buildLocationData: definition.buildLocationData,
+								buildViewNode: definition.buildViewNode,
+							});
+							const disposeRenderer = slots.inject("conversation.chat.node", () => {
+								const unregister = slots.register(
+									{
+										name: "conversation.chat.node",
+										key: GALLERY_NODE_KIND,
+										/* 0.7.0 需求⑤：内联画廊的视频格也要出「二采」⇒ 同一份发送通道。
+										宿主没给 sessionId 就原样注册（那一格本来也没有可发的会话）。 */
+										inject: (sessionId) => (typeof sessionId === "string" && sessionId !== "" ? { sessionId, sendUser: (text) => sendUserMessage(sessionId, text) } : {}),
+									},
+									ComfyInlineGallery,
+								);
+								return unregister;
+							});
+							/* TTS 勾选表的 A2 两半（见上面那段裁决）：Definition 在 tool/call 时
+							materialize 出 kind=TTS_FORM_NODE_KIND 的 chat 节点，渲染器挂在同 key 上。 */
+							const ttsDefinition = comfyTtsFormDefinition();
+							const disposeTtsDefinition = uiConversation.events.register({
+								kind: ttsDefinition.kind,
+								target: ttsDefinition.target,
+								match: {
+									"turn/start": ttsDefinition.match,
+									"turn/end": ttsDefinition.match,
+									"tool/call": ttsDefinition.match,
+								},
+								start: ttsDefinition.start,
+								update: ttsDefinition.update,
+								buildLocationData: ttsDefinition.buildLocationData,
+								buildViewNode: ttsDefinition.buildViewNode,
+							});
+							const disposeTtsRenderer = slots.inject("conversation.chat.node", () => {
+								const unregister = slots.register(
+									{
+										name: "conversation.chat.node",
+										key: TTS_FORM_NODE_KIND,
+										inject: (sessionId) => (typeof sessionId === "string" && sessionId !== "" ? { sessionId } : {}),
+									},
+									ComfyTtsFormNode,
+								);
+								return unregister;
+							});
+							setInlineGalleryRegistered(true);
+							return () => {
+								setInlineGalleryRegistered(false);
+								if (typeof disposeTtsRenderer === "function") disposeTtsRenderer();
+								if (typeof disposeTtsDefinition === "function") disposeTtsDefinition();
+								if (typeof disposeRenderer === "function") disposeRenderer();
+								if (typeof disposeDefinition === "function") disposeDefinition();
+							};
+						},
+						"comfyui: inline chat gallery",
+					);
+				};
+				if (typeof ctx.inject === "function") {
+					// 迟到注入：服务晚到也能挂上；宿主永远不给时 cordis 不会再调我们，画廊就停在旧布局。
+					ctx.inject(["uiConversation"], (scope) => {
+						installInlineGallery(scope, "ctx.inject");
+					});
+				} else {
+					installInlineGallery(ctx, "ctx.get");
+				}
+				/* 0.5.0 真机诊断入口：DevTools 里敲 __dshComfyDiag() 就能看到「工具卡/画廊渲染器到底
+				   注册上没有、uiConversation 可不可见、最后一张 TTS 卡挂在哪个 callId」——比读源码猜快，
+				   也不往正常控制台刷屏。 */
+				/* 0.7.7 真机诊断：客户端挂载时先报一次「我是哪个版本」，服务端 GET /comfyui/client-report
+				   就能区分「新包没装上 / 宿主还在跑旧 bundle」与「新包装上了但 File.type 仍不对」。 */
+				try {
+					reportClient({
+						kind: "boot",
+						version: CLIENT_DIAG_VERSION,
+						note: typeof navigator === "object" && navigator ? String(navigator.userAgent).slice(0, 240) : "",
+					});
+				} catch {
+					// 诊断失败不影响插件
+				}
+				try {
+					const keysOf = (key) => {
+						try {
+							const rows = typeof slots.entriesOfSlot === "function" ? slots.entriesOfSlot(key) : [];
+							return Array.isArray(rows)
+								? rows.map((entry) => entry?.options?.key ?? entry?.options?.id ?? "?")
+								: [];
+						} catch {
+							return [];
+						}
+					};
+					window.__dshComfyDiag = () => ({
+						version: CLIENT_DIAG_VERSION,
+						toolviewKeys: keysOf("tool.call.toolview"),
+						chatNodeKeys: keysOf("conversation.chat.node"),
+						dockKeys: keysOf("conversation.composer.dock"),
+						uiConversationVisible: !!(
+							typeof ctx.get === "function" ? ctx.get("uiConversation") : ctx.uiConversation
+						),
+						inlineGalleryRegistered: inlineGalleryReady(),
+						lastTtsCard: window.__dshComfyLastTtsCard ?? null,
+						lastTtsError: window.__dshComfyTtsCardError ?? null,
+						ttsFormMatch: window.__dshComfyTtsFormMatch ?? 0,
+						ttsFormBuild: window.__dshComfyTtsFormBuild ?? 0,
+						ttsFormLastMatchType: window.__dshComfyTtsFormLastMatchType ?? null,
+						lastTtsFormNode: window.__dshComfyLastTtsFormNode ?? null,
+					});
+				} catch {
+					// 诊断入口失败不影响插件本身
+				}
+			},
+		};
+	},
+});

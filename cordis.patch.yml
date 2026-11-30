@@ -1,0 +1,28 @@
+# dsh-comfyui bundle patch: one host row (tools + progress bridge) with the
+# client decoration (progress bar; dock side chosen by config.progressPosition).
+# Install: `dsh plugin --profile <name> add <this package>` or the plugin page.
+# Override baseUrl / workflows in the profile layer (Settings → Plugins →
+# ComfyUI 工作流) without touching this file.
+- insert:
+    - id: comfyui
+      name: dsh-comfyui
+      config:
+        # ComfyUI server root (no trailing slash).
+        baseUrl: http://127.0.0.1:8188
+        # Where finished artifacts are copied: relative to the session
+        # workspace, or absolute.
+        outputDir: comfyui-outputs
+        # Per-job timeout in ms (queue wait + generation).
+        timeoutMs: 300000
+        # Progress bar dock: "below" the composer card (default) or "above" it.
+        progressPosition: below
+        # API-format workflow registry. `file` resolves as absolute, or
+        # relative to the session workspace, or relative to this package.
+        # Placeholder keys the model can fill: {{prompt}} {{negative}}
+        # {{seed}} {{width}} {{height}} {{steps}} {{cfg}} {{denoise}}
+        # {{text}} {{voice}} {{image_name}} {{left}} {{right}} {{top}}
+        # {{bottom}}. {{seed}} is auto-filled when omitted.
+        workflows:
+          - name: qwen-t2i
+            kind: image
+            file: workflows/qwen2.1-t2i.json

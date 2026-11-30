@@ -1,0 +1,21 @@
+# 依赖（发布包已内置依赖，源码安装时由 pnpm 生成）
+node_modules/
+
+# 运行时数据（插件包目录下的资产与存储，不入库）
+store/
+sessions/
+tmp/
+preview/
+comfyui-outputs/
+
+# 本地配置与备份
+settings.json
+*.bak
+*.bak-*
+*.orig
+_dbg-*
+
+# 系统垃圾
+.DS_Store
+Thumbs.db
+desktop.ini

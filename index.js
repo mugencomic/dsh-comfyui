@@ -1,0 +1,2177 @@
+/**
+ * dsh-comfyui — ComfyUI workflow bridge for DeepSeek Harness.
+ *
+ * Host plane: registers four model-facing tools (comfy_generate,
+ * comfy_edit, comfy_outpaint, comfy_tts). Each tool resolves an
+ * API-format workflow from the config registry by kind (or by explicit
+ * `workflow` name), injects the model's parameters into {{placeholder}}
+ * slots, POSTs /prompt, tracks progress over the ComfyUI /ws socket
+ * (history polling as fallback), saves outputs into the session
+ * workspace and — when the current model route accepts image input —
+ * attaches images to the tool result.
+ *
+ * Progress is published to the client decoration (client.js) through an
+ * SSE route on the DSH web server: GET /comfyui/progress (event stream
+ * of full job snapshots) and GET /comfyui/jobs (one-shot snapshot).
+ *
+ * @module dsh-comfyui
+ */
+
+import z from "@deepseek-ai/schemastery";
+import { defineTool } from "@deepseek-ai/dsh-tools";
+import { mkdirSync, rmSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { COUNT_MAX, COUNT_MIN, createSettingsStore, DURATION_MAX, DURATION_MIN, kindTakesEntryCount, kindTakesEntryMp } from "./lib/settings.js";
+import { MULT_MAX, MULT_MIN, MP_MAX, MP_MIN } from "./lib/pixels.js";
+import { ASPECT_RATIOS, KIND_TOOL_NAME, MAIN_IMAGE_SIZE_MARK, REWRITE_BYPASS_MARK, UPSCALE_MAX, UPSCALE_MIN, WORKFLOW_KINDS, createWorkflowStore, mainImageSizeOf, normalizeAspectRatio, rewriteBypassEntryFields } from "./lib/workflows.js";
+import { PREVIEW_ROOT, SESSIONS_ROOT, TMP_ROOT, isManaged, isPreviewPath, isThumbPath, sweepOrphanThumbs, sweepPreviewRoot } from "./lib/assets.js";
+import { createThumbBuilder, markReplayExec, parseSize, publishLandedFiles, runComfyUI, sessionCwdOf } from "./lib/runtime.js";
+import { registerWorkflowRoutes } from "./lib/routes/workflows.js";
+import { registerAssetRoutes } from "./lib/routes/assets.js";
+import { sanitizeTtsParams, setSettingsStore } from "./lib/runtime.js";
+import { candidatesFor, setWorkflowStore } from "./lib/pick.js";
+import { migrateYamlWorkflows, seedZhMapFromLegacy } from "./lib/workflow-migrate.js";
+import { registerSettingsRoutes } from "./lib/routes/settings.js";
+import { registerStatusRoutes } from "./lib/routes/status.js";
+import { registerCardArtRoutes } from "./lib/routes/card-art.js";
+import { createRetryStore, RETRY_DIR_NAME } from "./lib/retry-store.js";
+import { registerRetryRoutes } from "./lib/routes/retry.js";
+/* 0.5.0 TTS 表单 (t2): the voice roster (lib/voices.js) is the single source for both the read-only
+   comfy_tts_form tool and GET /comfyui/tts/voices, and ttsFormPayloadOf is the single payload builder
+   for both — a tool result and a panel fetch that disagree about the roster is the failure mode this
+   split is designed to prevent. */
+import { fetchTtsVoices } from "./lib/voices.js";
+import { registerTtsRoutes, resolveTtsEntryForLanguage, ttsFormPayloadOf } from "./lib/routes/tts.js";
+/* 0.8.1 需求1c (t4): 视频「二采」也改成插件直跑（POST /comfyui/video/stage2）。执行入口照 TTS 那条
+   老规矩：路由只校验 + 调度，exec 由这里的 formExec 提供，跑的是同一个 runComfyUI(kind:"video")。 */
+import { registerVideoRoutes } from "./lib/routes/video.js";
+import { deriveSlots, slotsLabel } from "./lib/slots.js";
+import { attachTtsLanguages, inspectWorkflows } from "./lib/inspect.js";
+export { ASSET_KIND_BY_EXT, isManaged, isThumbPath, SESSIONS_ROOT, THUMB_DIR_NAME, THUMB_EXT, TMP_ROOT } from "./lib/assets.js";
+export { loadWorkflow, pickWorkflow } from "./lib/pick.js";
+export { runComfyUI } from "./lib/runtime.js";
+
+/* t2 (0.7.0 crash sweep): clearing tmp at load used to be a single try/catch, and the host log
+   carried `could not clear …: ENOTEMPTY` warnings — on Windows a movie the previous run landed is
+   often still held by a player or an antivirus scan the moment the plugin loads, which is exactly
+   when the lock is likeliest to be released. A bounded few tries with a short backoff recovers
+   those. The retry stays SYNCHRONOUS on purpose: every later step of apply() assumes tmp has been
+   swept, so an async retry could delete files a fresh run has already landed. A sweep that still
+   fails only warns — scratch left behind is cosmetic, a crashed host is not (the 11-25 post-mortem
+   is the same lesson: never let a transient filesystem state take the process down). */
+export const TMP_SWEEP_ATTEMPTS = 3;
+export const TMP_SWEEP_BACKOFF_MS = [120, 240];
+
+/** Synchronous pause between sweep attempts: parks the thread, no busy-spin, never throws. */
+function sleepSync(ms) {
+	if (!(ms > 0)) return;
+	try {
+		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.floor(ms));
+	} catch {
+		/* no SharedArrayBuffer, or this thread refuses to park: retry immediately instead of not at all */
+	}
+}
+
+/**
+ * Clear and re-create `dir`, at most `attempts` times with `backoffMs` between tries.
+ * Returns { cleared, attempts, error } and NEVER throws — the caller only logs the result.
+ * The fs calls are injectable so an in-process test can drive the retry without touching disk.
+ */
+export function sweepScratchDir(dir, options = {}) {
+	const { rm = rmSync, mkdir = mkdirSync, attempts = TMP_SWEEP_ATTEMPTS, backoffMs = TMP_SWEEP_BACKOFF_MS, sleep = sleepSync } = options;
+	let lastError = null;
+	for (let attempt = 1; attempt <= attempts; attempt += 1) {
+		if (attempt > 1) sleep(backoffMs[Math.min(attempt - 2, backoffMs.length - 1)] ?? 0);
+		try {
+			rm(dir, { recursive: true, force: true });
+			mkdir(dir, { recursive: true });
+			return { cleared: true, attempts: attempt, error: null };
+		} catch (error) {
+			lastError = error;
+		}
+	}
+	return { cleared: false, attempts, error: lastError };
+}
+
+/* 0.7.1 需求② (t8): 默认只把 comfy_inspect 挂在模型的工具清单里，四个生成工具（外加
+   comfy_tts_form）先遮掉，等模型真调用过一次 comfy_inspect 再把它们放回清单。用户的原话是
+   「用户指定模型时模型跳过 comfy_inspect 直接调工具」——非抽卡会话也要白背 4 段工具描述
+   （本仓库实测这四段的 description 合计约 21K 字符 ≈ 5–6K token/轮），而指定了模型的会话里
+   模型经常干脆不查就凭记忆猜条目名。
+   可行性证据（docs/0.7.1-design.md §2.1/§2.7，全部读自 node_modules 的真实声明）：
+   • 模型看到的清单不是装载时的快照：宿主 ToolRuntime 的 view(scope) 每次调用都重建 visible
+     map（bundle :3055-3081 无缓存），schema 是回调形态：宿主把 (context) =>
+     this.wireSchemas(context.scope)，挂在 systemPrompt 服务的 tools 钩子上按请求现算（:2802），wireSchemas 里再 view(scope)（:2932）。
+     ⇒ 遮罩/放开的效果在**下一步**出现，同一步内不会变（这就是文案要写清楚的那一点）。
+   • 遮罩走 agent scope 的 restrict：SDK 说「Restrict global tools for the calling agent
+     scope… Restrictions intersect; scoped registrations remain visible」
+     （@deepseek-ai/dsh-tools/lib/types/index.d.ts:637-644），并且「A restriction filters what a
+     scope INHERITS — the global layer and every ancestor layer — and never what its OWN layer
+     registers」（:658-677）⇒ 插件在全局注册的四个工具，恰好是 agent scope 能遮的对象。
+   • 挂点是 agent/created 事件：@deepseek-ai/dsh-agent/lib/index.js:579
+     `await this.ctx.serial(entry.carrier, "agent/created", { agent, source, signal })`，
+     payload 里就是 Agent；`Agent.ctx` 是公开属性（runtime-types.d.ts:148-149「agent-local,
+     unwind on disposal」）⇒ 遮罩随 agent 销毁自动撤销，崩会话/换会话都不会留残留。
+     监听器**必须**整段 try/catch：serial 的 agent/created 监听器抛错会让注册失败
+     （types/index.d.ts:289 与 :332），也就是会搞挂会话创建；agent/disposed 那边宿主自己
+     兜（lib/index.js:550-559 只 warn），我们照样兜一层。
+      cordis 按 carrier 的 filter 过滤 hook（@deepseek-ai/cordis/lib/index.js:262-263
+     `hook.global || !filter || filter.call(thisArg, hook.ctx)`），而 agent/created 是带
+     Scoped<Agent> carrier 发的 ⇒ 插件这种根 scope 的监听器要显式 `{ global: true }`
+     （types/events.d.ts:100-106「Receive the event regardless of context filter checks」），
+     写 `true` 是 prepend 的简写，不是 global，这里不能写错。
+   退路（acceptance 3）：宿主没有 ctx.on、或 agent.ctx.tools.restrict 不可用/抛错时，改用
+   ctx.tools.guard 按 exec.name 拒绝（inspect 成功后放行）。guard 只是拦调用，工具还在清单里，
+   所以省不了 token —— 它是「不让模型瞎调」的下策，不是用户接受的形态；而且它绝不在全局层
+   release（全局遮罩会跨会话解锁）。面板直跑的替身 exec（retryExec/formExec）没有 agent，
+   可见性一律不拦它们：那是用户点按钮，不是模型调工具。 */
+export const COMFY_GENERATION_TOOLS = Object.freeze(["comfy_generate", "comfy_edit", "comfy_outpaint", "comfy_video"]);
+export const COMFY_TTS_FORM_TOOL = "comfy_tts_form";
+/** 可见性遮罩管的工具名全集（guard 兜底只认这几个，别的工具一律不判）。 */
+const COMFY_GATED_TOOLS = new Set([...COMFY_GENERATION_TOOLS, COMFY_TTS_FORM_TOOL]);
+
+/** guard 兜底时回给模型的拒绝理由（SDK：guard 返回字符串即拒绝，且没有任何 guard 能强放行）。 */
+export const TOOL_VISIBILITY_DENY_REASON = "这一步还不能调用这个 comfy 工具：插件默认把生成类工具（comfy_generate / comfy_edit / comfy_outpaint / comfy_video 以及 comfy_tts_form）收在工具清单外面，必须先调用一次只读的 comfy_inspect 读本机到底有哪些条目，它们才会在你的下一步出现。现在请先调 comfy_inspect（不抽卡、不写文件），再在下一步调用本工具；不要因为这条拒绝就告诉用户 ComfyUI 没有该能力，也不要因此放弃任务。";
+
+/**
+ * 兜底模式的对外文案（0.7.1 t22 / t13-f2）。抽成纯函数是为了能在套件里真求值：apply() 里
+ * 「订阅失败」那一路离线测不到（apply 不导出），但它的文案必须与工厂实际切的模式一致 ——
+ * 所以 apply() 在 catch 里先 enableGuardAll()，再打这里出来的文案。
+ * cause: "no-ctx-on"（宿主没有 ctx.on）| "subscribe-threw"（ctx.on 在，但注册监听器这一步抛了）。
+ * 两种形态都没有装上 restrict 遮罩：工具仍在清单里，只是调用会被 guard 拒一次，所以文案里
+ * 既不说清单被改过，也不说什么时候生效（t13-f2 报的就是文案与实际行为不符）。
+ */
+export function visibilityFallbackNotice(cause, errorText = "") {
+	const why = cause === "subscribe-threw" ? `订阅 agent/created 失败（${errorText}）` : "本宿主没有 ctx.on（订不到 agent/created）";
+	return `dsh-comfyui: ${why} → 已切 guardAll 兜底：${COMFY_GENERATION_TOOLS.join(" / ")} 与 ${COMFY_TTS_FORM_TOOL} 仍在模型的工具清单里（每轮 token 省不掉），但任何一次调用，在模型查过一次只读的 comfy_inspect 之前都会被 guard 拒掉并收到拒绝理由；这条路径没有装上 restrict 遮罩，清单不变。`;
+}
+
+/**
+ * 工具可见性账本（0.7.1 需求②）。纯对象工厂：不碰全局注册表，只按 agent 记账，
+ * 所以能在进程内用假 agent 驱动整条路径（tests/verify-tool-visibility.mjs）。
+ * 每个 agent 记两把遮罩（四个生成工具一把、comfy_tts_form 一把）：
+ * 任何一次成功的 comfy_inspect 放第一把；只有查了 kind="tts"（或不带 kind 查全部）才放第二把，
+ * 因为 comfy_tts_form 的语种纪律只有拿到 languages 之后才可能守。
+ * 返回值：{ armAgent, forgetAgent, releaseOnInspect, gateFor, modeOf, enableGuardAll, ledgerSize }。
+ * 三个入口全部不抛异常（宿主契约：serial agent/created 的监听器抛错会让 agent 注册失败）。
+ */
+export function createToolVisibilityGate(options = {}) {
+	const log = typeof options.log === "function" ? options.log : () => {};
+	const warn = typeof options.warn === "function" ? options.warn : log;
+	/* 订不到 agent/created（宿主没有 ctx.on，或注册监听器这一步抛了）时的兜底模式：
+	   gateFor 第一次见到某个 agent 就先记账拦人，等 inspect 放行。restrict 模式不需要它。
+	   0.7.1 t22 (t13-f2)：它不是一次性读出来的常量 —— ctx.on 存在但【注册监听器这一步抛错】时
+	   事件永远不会来，apply() 必须在 catch 里调 enableGuardAll() 切过来；否则这一路既不装遮罩
+	   也不懒拦，等于完全不设防，而当时的文案却写着「只能走 guard 兜底」。 */
+	let guardAll = options.guardAll === true;
+	const ledger = new Map();
+	const errText = (error) => (error instanceof Error ? error.message : String(error));
+	const keyText = (key) => (typeof key === "string" ? key : "<agent object>");
+
+	/* 账本键：优先 session id（插件别处也用它认会话：lib/assets.js:81、lib/runtime.js:572），
+	   取不到就退回 agent 对象本身（Map 允许对象做键），最差返回 null = 无法归属，一律不拦。 */
+	function agentKey(agent) {
+		if (agent === null || typeof agent !== "object") return null;
+		let sid;
+		try {
+			sid = agent.session?.id;
+		} catch (error) {
+			warn(`[dsh-comfyui] agent.session.id 取不到：${errText(error)}`);
+			sid = undefined;
+		}
+		return typeof sid === "string" && sid !== "" ? `session:${sid}` : agent;
+	}
+
+	/* 遮罩只装在这个 agent 的 scope 上：restrict 是从 agent.ctx.tools 上取的，
+	   插件自己不持有任何全局 tools 句柄（全局遮罩会跨会话解锁，是明确禁止的形态）。 */
+	function denyLayer(agent, names, label) {
+		let restrict;
+		let tools;
+		try {
+			tools = agent.ctx?.tools;
+			restrict = tools?.restrict;
+		} catch (error) {
+			warn(`[dsh-comfyui] agent.ctx.tools 取不到（${label}）：${errText(error)} → 这个 agent 走 guard 兜底`);
+			return null;
+		}
+		if (typeof restrict !== "function") return null;
+		try {
+			const disposer = restrict.call(tools, { deny: [...names] });
+			return typeof disposer === "function" ? disposer : null;
+		} catch (error) {
+			warn(`[dsh-comfyui] agent.ctx.tools.restrict({deny:[${names.join(",")}]}) 被宿主拒绝（${label}）：${errText(error)} → 这个 agent 走 guard 兜底`);
+			return null;
+		}
+	}
+
+	function openLayer(entry, which) {
+		if (which === "gen") {
+			entry.genOpen = true;
+			if (typeof entry.genRelease === "function") {
+				try {
+					entry.genRelease();
+				} catch (error) {
+					warn(`[dsh-comfyui] 解除工具遮罩失败（generation）：${errText(error)}`);
+				}
+			}
+			return;
+		}
+		entry.ttsOpen = true;
+		if (typeof entry.ttsRelease === "function") {
+			try {
+				entry.ttsRelease();
+			} catch (error) {
+				warn(`[dsh-comfyui] 解除工具遮罩失败（${COMFY_TTS_FORM_TOOL}）：${errText(error)}`);
+			}
+		}
+	}
+
+	/* 撤掉一个 agent 现有的两把遮罩（重复进门 / 清账 / 覆盖重装时先撤，绝不叠着）。
+	   restrict 会 intersect（SDK :643），所以两把遮罩叠在一次 agent 上时，只放其中一把
+	   等于没放 —— 重装前必须先撤旧账。 */
+	function closeEntry(entry) {
+		if (entry === undefined) return;
+		if (!entry.genOpen) openLayer(entry, "gen");
+		if (!entry.ttsOpen) openLayer(entry, "tts");
+	}
+
+	/** agent/created 的处理核心。返回 "restrict" | "guard" | "skipped"，任何情况都不抛。 */
+	function armAgent(agent) {
+		try {
+			const key = agentKey(agent);
+			if (key === null) {
+				warn("[dsh-comfyui] agent/created 的载荷里没有可用的 agent（没有对象，也认不出 agentId）→ 本次不做工具可见性");
+				return "skipped";
+			}
+			closeEntry(ledger.get(key));
+			const entry = { guard: false, genRelease: null, ttsRelease: null, genOpen: false, ttsOpen: false };
+			entry.genRelease = denyLayer(agent, COMFY_GENERATION_TOOLS, "generation");
+			entry.ttsRelease = denyLayer(agent, [COMFY_TTS_FORM_TOOL], COMFY_TTS_FORM_TOOL);
+			entry.guard = entry.genRelease === null || entry.ttsRelease === null;
+			ledger.set(key, entry);
+			log(`[dsh-comfyui] tool visibility armed for agent ${keyText(key)}: 已从清单遮掉 ${COMFY_GENERATION_TOOLS.join(" / ")} 与 ${COMFY_TTS_FORM_TOOL}（${entry.guard ? "guard 兜底，工具仍在清单里" : "agent-scope restrict"}）`);
+			return entry.guard ? "guard" : "restrict";
+		} catch (error) {
+			warn(`[dsh-comfyui] 装工具可见性遮罩时抛错（已吞掉，不能让它搞挂会话创建）：${errText(error)}`);
+			return "skipped";
+		}
+	}
+
+	/** agent/disposed 清账：agent scope 会自己撤销遮罩，所以这里只删账，不调 disposer。 */
+	function forgetAgent(agent) {
+		try {
+			const key = agentKey(agent);
+			if (key === null) return false;
+			const had = ledger.delete(key);
+			if (had) log(`[dsh-comfyui] tool visibility ledger cleared for agent ${keyText(key)}（agent/disposed：scope 自带撤销，不重复解除）`);
+			return had;
+		} catch (error) {
+			warn(`[dsh-comfyui] 清工具可见性账时抛错（已吞掉）：${errText(error)}`);
+			return false;
+		}
+	}
+
+	/** comfy_inspect 成功返回之后调用。kindAsked 是模型这次查的 kind（归一化后的小写串，没查就是 ""）。
+	   幂等：账已经放过 / 没有账，都返回 released:[] 且不会二次调用 disposer。 */
+	function releaseOnInspect(agent, kindAsked) {
+		try {
+			const key = agentKey(agent);
+			if (key === null) return { key: null, released: [] };
+			const entry = ledger.get(key);
+			if (entry === undefined) return { key, released: [] };
+			const released = [];
+			if (!entry.genOpen) {
+				openLayer(entry, "gen");
+				released.push(...COMFY_GENERATION_TOOLS);
+			}
+			const asksTts = kindAsked === "" || kindAsked === "tts";
+			if (asksTts && !entry.ttsOpen) {
+				openLayer(entry, "tts");
+				released.push(COMFY_TTS_FORM_TOOL);
+			}
+			if (released.length > 0) log(`[dsh-comfyui] tool visibility released for agent ${keyText(key)}: ${released.join(", ")}（下一步生效——宿主每次请求重算工具清单）`);
+			if (entry.genOpen && entry.ttsOpen && !guardAll) {
+				/* t22 / t13-f1：guardAll（懒拦）下【不清账】。账一删，gateFor 下次就会按 key 补建一条
+				   关着的账，已经放开的工具重新挨拒 —— 用户看到的是「inspect 成功之后每次调生成工具
+				   都被拒，只能反复 inspect」。这条分支留着【两把都开】的账直到 agent/disposed
+				   （forgetAgent 清账）：gateFor 走 !entry.guard / 两个 open 标记，照样放行。
+				   restrict 主路照旧清账 —— 那里 gateFor 不会补建账，且既有断言「两把都放完 ⇒ 清账」
+				   钉的就是这个形态。 */
+				ledger.delete(key);
+			}
+			return { key, released };
+		} catch (error) {
+			warn(`[dsh-comfyui] 放工具可见性遮罩时抛错（已吞掉）：${errText(error)}`);
+			return { key: null, released: [] };
+		}
+	}
+
+	/** ctx.tools.guard 的回调（退路）。非 comfy 名字一律不判；面板直跑的替身 exec 一律不拦。 */
+	function gateFor(exec) {
+		const toolName = exec?.name;
+		if (typeof toolName !== "string" || !COMFY_GATED_TOOLS.has(toolName)) return undefined;
+		const key = agentKey(exec?.agent);
+		if (key === null) {
+			/* 没有 agent 的执行入口只有面板直跑：POST /comfyui/retry 的 retryExec（index.js:137）
+			   和 TTS 勾选卡的 formExec（index.js:165）。那是用户点按钮，不是模型调工具，
+			   可见性一律不拦，否则重抽和勾选卡会被自己人打死。 */
+			return undefined;
+		}
+		let entry = ledger.get(key);
+		if (entry === undefined) {
+			/* t22 / t13-f1：账不在只有两种可能 —— 这个 agent 从没被拦过，或者它的两把都已放开并由
+			   restrict 主路清账（见 releaseOnInspect）。guardAll 下终态【不清账】，所以这里不会把
+			   已经放开的 agent 重新拦一遍；补建拦人账只发生在 guardAll 下第一次被看见的 agent。 */
+			if (!guardAll) return undefined;
+			entry = { guard: true, genRelease: null, ttsRelease: null, genOpen: false, ttsOpen: false };
+			ledger.set(key, entry);
+		}
+		/* restrict 已经生效的 agent：这个名字根本不会递到 guard，不重复拦（宿主清单里没有它）。 */
+		if (!entry.guard) return undefined;
+		const isTtsForm = toolName === COMFY_TTS_FORM_TOOL;
+		return (isTtsForm ? entry.ttsOpen : entry.genOpen) ? undefined : TOOL_VISIBILITY_DENY_REASON;
+	}
+
+	/* 一次性切到 guardAll 兜底（0.7.1 t22 / t13-f2）：apply() 在「ctx.on 存在但注册监听器这一步抛错」
+	   的 catch 里调它 —— 那种情况下事件永远不会来，不切就等于既不装遮罩也不懒拦。
+	   幂等：切换只看账本，restrict 已生效（entry.guard === false）或两把都已放开的 agent 不会被重新遮上。
+	   时序前提：这个开关只在 activate() 里调（先于任何一次工具调用与 comfy_inspect），所以不会出现
+	   「restrict 先清账、事后才切开关」把已放开的 agent 重新拦一遍的路径；将来若把切换挪到运行期，
+	   必须同时处理已清账的 agent。不抛。 */
+	function enableGuardAll() {
+		guardAll = true;
+		return guardAll;
+	}
+
+	function modeOf(agent) {
+		const entry = ledger.get(agentKey(agent));
+		if (entry === undefined) return "none";
+		return entry.guard ? "guard" : "restrict";
+	}
+
+	return { armAgent, forgetAgent, releaseOnInspect, gateFor, modeOf, enableGuardAll, ledgerSize: () => ledger.size, agentKey };
+}
+
+/* ==================== 0.8.1 需求 2.1 (t3): 目录 / 技能 / 中文透传三段的 comfy_inspect 门 ====================
+   这三段里有全部条目名、全部技能 .md 绝对路径、以及哪些条目开着中文透传 —— 0.6.x 之前它们每次请求
+   都常驻 prompt。用户 0.8.1 要的是「先查后知」：模型没读过本机能力之前，上下文里连「存在某个技能文件」
+   都不许出现。0.8.1 勘探日志里那条链就是常驻目录喂出来的：模型跳过 comfy_inspect，直接照目录行上的
+   tag 猜条目，猜中一个不吃 aspectRatio 的条目然后报错。 */
+
+/** 受 inspect 门管的三段（注册名）。三段照常注册，但注册时的 text 恒空；真清单由下面的门按 agent 现算。 */
+export const COMFY_CATALOGUE_SECTIONS = Object.freeze(["comfyui-workflow-skills", "comfyui-workflows", "comfyui-zh-passthrough"]);
+
+/**
+ * 目录门账本（0.8.1 需求 2.1）。纯对象工厂，和 createToolVisibilityGate 同一道门、同一套账的口径：
+ * 不碰全局注册表，只按 agent 记账，所以 tests/verify-inspect-gate.mjs 能用假 agent 驱动整条路径。
+ *
+ * 形态：三段在全局注册的 text 是空串（宿主 renderPrompt 跳过空 text 的段，inspect 之前模型看不到它们，
+ * 连里面有什么都看不到）；门在【这个 agent 的 scope】上挂一个 `system-prompt/assemble` 监听器
+ * （宿主自己也用同一个事件改写 assembly：@deepseek-ai/dsh-agent/lib/index.js:166-180 的 installModelSelection），
+ * comfy_inspect 成功返回后把这个 agent 的账翻成 open；此后每次 assemble 现场算三段清单，填进【那一次的】
+ * assembly。填法是 spread 出新的 section 替换数组元素，绝不改全局注册的那一份，也不会把内容留在历史里。
+ *   • 幂等：重复 inspect 只把同一个 open 标记再写一次，文本每次现算，不叠加、不重复；
+ *   • 可撤销：armAgent 重复进门先撤旧监听器（账重置为关）；forgetAgent（agent/disposed）调 disposer 撤监听器并清账；
+ *   • fail-closed：拿不到 agent.ctx.on、或装监听器抛错 ⇒ 这个 agent 三段永远是空文本（宁可不给清单，
+ *     也不在未 inspect 时泄漏条目名）。清单本身仍在 comfy_inspect 的返回里，所以那不是能力损失，只是 prompt 少三段；
+ *   • 只填不清：门只会往 open 的 agent 的 assembly 里【填】清单，从不清空别的层已经填过的内容，
+ *     所以上行传播（子 agent 的 assemble 会路过父 agent 的监听器）不会把已解锁的清单又抹掉。
+ * 账键与 createToolVisibilityGate 一致（优先 `session:<id>`，取不到退回 agent 对象，最差 null = 不记账）；
+ * 两处 agentKey 各写一份、不共享，是为了不动那套已被 tests 钉死的账本。
+ * 三个入口全部不抛异常（宿主契约：serial 的 agent/created 监听器抛错会让 agent 注册失败）。
+ */
+export function createPromptCatalogueGate(options = {}) {
+	const log = typeof options.log === "function" ? options.log : () => {};
+	const warn = typeof options.warn === "function" ? options.warn : log;
+	/* 段名 → 现算清单的函数。注册给宿主的 text 恒空、这里的函数产出真内容，两个职责刻意分开。
+	   少一个段名 = 那一门永远填不出东西（fail-closed），所以 armAgent 时先把缺件点出来。 */
+	const texts = options.texts && typeof options.texts === "object" ? options.texts : {};
+	const ledger = new Map();
+	const errText = (error) => (error instanceof Error ? error.message : String(error));
+	const keyText = (key) => (typeof key === "string" ? key : "<agent object>");
+
+	function agentKey(agent) {
+		if (agent === null || typeof agent !== "object") return null;
+		let sid;
+		try {
+			sid = agent.session?.id;
+		} catch (error) {
+			warn(`[dsh-comfyui] agent.session.id 取不到：${errText(error)}`);
+			sid = undefined;
+		}
+		return typeof sid === "string" && sid !== "" ? `session:${sid}` : agent;
+	}
+
+	function textOf(sectionName) {
+		const fn = texts[sectionName];
+		if (typeof fn !== "function") return "";
+		try {
+			const value = fn();
+			return typeof value === "string" ? value : "";
+		} catch (error) {
+			/* 现算清单抛错（store 读坏、settings 读坏）只让那一段空着，其余两段照常填，
+			   整个 assemble 不能被插件搞挂 —— 这是 registerPromptSections 每段一个 try/catch 的同一口径。 */
+			warn(`[dsh-comfyui] 现算 ${sectionName} 清单失败（这一段本轮留空）：${errText(error)}`);
+			return "";
+		}
+	}
+
+	/** 把三段的 text 换成现算清单。返回新的 assembly（sections 是新数组、section 是新对象），
+	    全局注册的定义一个字都不动。段不在本次 assembly 里就补一条最小 section：老宿主若在 waterfall
+	    之前就剔掉空 text 段，不补就等于清单永远进不去（静默失败）。 */
+	function fillCatalogue(assembly) {
+		const sections = Array.isArray(assembly?.sections) ? [...assembly.sections] : [];
+		const seen = new Set();
+		for (let i = 0; i < sections.length; i += 1) {
+			const sectionName = sections[i]?.name;
+			if (!COMFY_CATALOGUE_SECTIONS.includes(sectionName)) continue;
+			seen.add(sectionName);
+			sections[i] = { ...sections[i], text: textOf(sectionName) };
+		}
+		for (const sectionName of COMFY_CATALOGUE_SECTIONS) {
+			if (seen.has(sectionName)) continue;
+			sections.push({ name: sectionName, text: textOf(sectionName), interpolate: false });
+		}
+		return { ...(assembly ?? {}), sections };
+	}
+
+	function disposeEntry(entry) {
+		if (entry === undefined || typeof entry.off !== "function") return;
+		try {
+			entry.off();
+		} catch (error) {
+			warn(`[dsh-comfyui] 撤 system-prompt/assemble 监听器失败：${errText(error)}`);
+		}
+		entry.off = null;
+	}
+
+	/** agent/created 的处理核心：装监听器，账初始为【关】。返回 "armed" | "listener-less" | "skipped"，任何情况都不抛。 */
+	function armAgent(agent) {
+		try {
+			const key = agentKey(agent);
+			if (key === null) {
+				warn("[dsh-comfyui] agent/created 的载荷里没有可用的 agent（不是对象，也认不出 session.id）→ 本次不做目录 inspect 门");
+				return "skipped";
+			}
+			/* 重复进门：先撤旧监听器再装新的。不撤就是同一个 scope 上叠两个监听器（fillCatalogue 会跑两遍，
+			   且旧账的 open 标记还在），撤销也就永远撤不干净。 */
+			disposeEntry(ledger.get(key));
+			const entry = { open: false, off: null };
+			let on;
+			try {
+				on = agent.ctx?.on;
+			} catch (error) {
+				warn(`[dsh-comfyui] agent.ctx.on 取不到：${errText(error)}`);
+				on = undefined;
+			}
+			if (typeof on !== "function") {
+				ledger.set(key, entry);
+				const missing = COMFY_CATALOGUE_SECTIONS.filter((sectionName) => typeof texts[sectionName] !== "function");
+				if (missing.length > 0) warn(`[dsh-comfyui] 目录门还缺现算函数：${missing.join(" / ")}`);
+				warn(`[dsh-comfyui] 目录门装不上（agent ${keyText(key)} 没有 ctx.on）：${COMFY_CATALOGUE_SECTIONS.join(" / ")} 这一路永远是空文本，清单只能从 comfy_inspect 的返回里读`);
+				return "listener-less";
+			}
+			const off = agent.ctx.on("system-prompt/assemble", async (assembly, _context, next) => {
+				// 先让更深层的监听器跑完（宿主自己的 dedupe/变量注入都在这一层之后），再填我们的三段。
+				const assembled = (await next?.()) ?? assembly;
+				if (entry.open !== true) return assembled;
+				return fillCatalogue(assembled);
+			});
+			entry.off = typeof off === "function" ? off : null;
+			ledger.set(key, entry);
+			const missing = COMFY_CATALOGUE_SECTIONS.filter((sectionName) => typeof texts[sectionName] !== "function");
+			if (missing.length > 0) warn(`[dsh-comfyui] 目录门缺现算函数：${missing.join(" / ")} → 这些段解锁后也填不出内容`);
+			log(`[dsh-comfyui] catalogue gate armed for agent ${keyText(key)}: ${COMFY_CATALOGUE_SECTIONS.join(" / ")} 本轮是空文本，模型查过一次只读的 comfy_inspect 之后才在下一轮出现`);
+			return "armed";
+		} catch (error) {
+			warn(`[dsh-comfyui] 装目录 inspect 门时抛错（已吞掉，不能让它拖垮会话创建）：${errText(error)}`);
+			return "skipped";
+		}
+	}
+
+	/** agent/disposed 清账：撤监听器 + 删账。撤不掉也只留残留监听器（账已删，open 标记随 entry 一起消失）。 */
+	function forgetAgent(agent) {
+		try {
+			const key = agentKey(agent);
+			if (key === null) return false;
+			const entry = ledger.get(key);
+			if (entry === undefined) return false;
+			disposeEntry(entry);
+			ledger.delete(key);
+			log(`[dsh-comfyui] catalogue gate cleared for agent ${keyText(key)}（agent/disposed：监听器已撤，重新进门默认仍是关）`);
+			return true;
+		} catch (error) {
+			warn(`[dsh-comfyui] 清目录门账时抛错（已吞掉）：${errText(error)}`);
+			return false;
+		}
+	}
+
+	/** comfy_inspect 成功返回之后调用（与工具可见性同一个调用点，同一个 agent 维度）。幂等。 */
+	function releaseOnInspect(agent) {
+		try {
+			const key = agentKey(agent);
+			if (key === null) return { key: null, open: false };
+			let entry = ledger.get(key);
+			if (entry === undefined) {
+				/* 没被 armAgent 见过的 agent（宿主没发 agent/created，或插件装载晚于会话创建）：就地补装。
+				   不补的话 inspect 白查一场，三段永远空 —— 那才是用户看得见的损失。 */
+				armAgent(agent);
+				entry = ledger.get(key);
+				if (entry === undefined) return { key, open: false };
+			}
+			if (entry.open === true) return { key, open: true };
+			entry.open = true;
+			log(`[dsh-comfyui] catalogue gate released for agent ${keyText(key)}: comfy_inspect 已查过 → 下一轮起 ${COMFY_CATALOGUE_SECTIONS.join(" / ")} 现算清单进 prompt（工具清单同款：下一轮才生效）`);
+			return { key, open: true };
+		} catch (error) {
+			warn(`[dsh-comfyui] 放目录 inspect 门时抛错（已吞掉）：${errText(error)}`);
+			return { key: null, open: false };
+		}
+	}
+
+	function isOpen(agent) {
+		const entry = ledger.get(agentKey(agent));
+		return entry !== undefined && entry.open === true;
+	}
+
+	function modeOf(agent) {
+		const entry = ledger.get(agentKey(agent));
+		if (entry === undefined) return "none";
+		return entry.off === null ? "listener-less" : "listener";
+	}
+
+	return { armAgent, forgetAgent, releaseOnInspect, isOpen, modeOf, fillCatalogue, ledgerSize: () => ledger.size, agentKey };
+}
+
+export const name = "comfyui";
+/* 0.4.0 t24 (F-38): "agents" was declared here for the t22 retry route, which injected a
+   "[重抽·用户决策] …" UserMessage via ctx.agents.get(sessionId).inject(...). Real-device
+   evidence (host session log, session-f3f07704: an injected line surfaced as an ordinary
+   user/message with source.kind="user") shows the host renders every injection as a chat
+   bubble, and its "不必再调工具" wording also talked the model out of a following 再重抽.
+   The route no longer injects, so the capability is gone from the inject list — the plugin
+   never touches the session channel now. */
+export const inject = ["llm", "attachments", "tools"];
+
+const BUNDLE_DIR = dirname(fileURLToPath(import.meta.url));
+/* settings.json overrides (baseUrl / progressPosition) — read lazily on every
+use so a POST from the client panel takes effect without a plugin reload */
+const settings = createSettingsStore(BUNDLE_DIR);
+/* GUI-uploaded workflow store (store/index.json + store/workflows/<kind>/<name>.json) —
+read lazily on every call so a save from the 工作流 页签 takes effect without a reload */
+const wfStore = createWorkflowStore(join(BUNDLE_DIR, "store"));
+/* 插件回执 (t22): one JSON per session under store/retry/ — the snapshot the 重抽 button
+replays, plus the receipts those replays produced. Needed because a run the model fired by
+calling a tool never appears in the transcript as an actionable card (the user's "重抽这一版"
+is not a tool call the model made), so the client has nothing to re-click: the plugin's own
+snapshot is the only faithful source of those parameters. Deliberately NOT tmp/ (apply and a
+plugin reload rmSync the whole tmp root, and a receipt is meant to survive both) and NOT
+sessions/ (the asset scan walks that root and would show receipts as gallery rows). */
+const retryStore = createRetryStore(join(BUNDLE_DIR, "store", RETRY_DIR_NAME));
+/* The comfy_* tool objects by name, kept so a replay runs through the very same execute
+(argument validation included) instead of a second copy of the run path. Filled by
+registerComfyTool() during activation. */
+const toolExecutors = new Map();
+/**
+ * A replay has no tool-exec context, so it runs with a stand-in that carries exactly what
+ * the runtime reads off `exec`: the session id (which names tmp/<sessionId> and the retry
+ * record), the session cwd, and a real abort signal. `requestHeader` reports nothing on
+ * purpose, so the run keeps its "this route may not accept inline images" fallback — the
+ * artifacts still land in the session's tmp/ folder and the SSE progress stream is
+ * unchanged, which is what makes the 直跑重抽 path behave like the tool path.
+ *
+ * F-34: `turnId` is the turn that pressed 重抽 (lib/routes/retry.js already parses it for the
+ * receipt). It goes onto the stand-in as the runtime's replay marker, so the progress job the
+ * replay produces reports `origin: "retry"` and that turnId instead of looking like an ordinary
+ * tool call — which is what lets the client put a replay's pictures in the turn that asked for
+ * them. A caller that sends no turnId still replays fine; the job then only says "retry".
+ */
+function retryExec(sessionId, cwd, turnId, retryBatch) {
+	const controller = new AbortController();
+	return markReplayExec(
+		{
+			signal: controller.signal,
+			agent: {
+				session: {
+					id: sessionId,
+					header: { cwd: typeof cwd === "string" && cwd !== "" ? cwd : process.cwd() },
+					requestHeader: () => undefined,
+				},
+				options: {},
+			},
+		},
+		turnId,
+		retryBatch,
+	);
+}
+/*
+ * 0.5.0 TTS 表单 (t2): the same stand-in for a run the 勾选卡 started itself (POST /comfyui/tts/run),
+ * i.e. a run with no tool call behind it. Deliberately NOT markReplayExec'd: a form run is not a replay
+ * of the session's last tool call, and the replay marker would stamp the progress job `origin: "retry"`,
+ * which is exactly what the client's live strip filters out for a 重抽 — the audio would go dark in the
+ * conversation that asked for it. The host gives a route no turn handle (see the F-38 note on `inject`),
+ * so there is no turnId to carry even if we wanted one; the route returns its own runId instead and the
+ * artifacts reach the session through tmp/<sessionId>/tts, which is the same source the 资产 panel
+ * already lists.
+ */
+function formExec(sessionId, cwd) {
+	const controller = new AbortController();
+	return {
+		signal: controller.signal,
+		agent: {
+			session: {
+				id: sessionId,
+				header: { cwd: typeof cwd === "string" && cwd !== "" ? cwd : process.cwd() },
+				requestHeader: () => undefined,
+			},
+			options: {},
+		},
+	};
+}
+const TERMINAL_KEEP_MS = 12_000;
+export const Config = z.object({
+	baseUrl: z
+		.string()
+		.default("http://127.0.0.1:8188")
+		.description("ComfyUI server root, e.g. http://127.0.0.1:8188 (no trailing slash)."),
+	outputDir: z
+		.string()
+		.default("comfyui-outputs")
+		.description("DEPRECATED (SPEC-assets.md §1): kept so an old profile still parses. Artifacts now go to the plugin's own tmp/sessions asset store and are served by /comfyui/assets; this key no longer affects where files are written."),
+	timeoutMs: z
+		.number()
+		.default(300000)
+		.description("Per-job timeout in milliseconds (queue wait + generation combined)."),
+	progressPosition: z
+		.union([z.const("below"), z.const("above"), z.const("sidebar")])
+		.default("below")
+		.description("Client progress bar dock position: below the composer card (default), above it, or in the sidebar (侧边栏)."),
+	imageMp: z
+		.number()
+		.min(MP_MIN)
+		.max(MP_MAX)
+		.default(1)
+		.description("Default output area for comfy_generate when the call omits `size`, in megapixels (0.5–4, default 1.0 = one million pixels). Width/height are derived at 1:1 and aligned to `imageMultiple`. An explicit `size` is never rewritten. This global ceiling is intentionally lower than what one workflow may be given on its own: the per-workflow 「为该工作流单独设置」 mp goes up to the ResolutionSelector node's hard limit of 16."),
+	imageMultiple: z
+		.number()
+		.min(MULT_MIN)
+		.max(MULT_MAX)
+		.default(32)
+		.description("Alignment step (integer 1–256, default 32) applied to the automatic width/height of comfy_generate; 1 disables alignment. Non-integers fall back to 32."),
+	editMp: z
+		.number()
+		.min(MP_MIN)
+		.max(MP_MAX)
+		.default(1)
+		.description("Same as `imageMp` but for comfy_edit: the area is split by the base image's aspect ratio instead of 1:1. Default 1.0. comfy_outpaint and comfy_tts ignore these size keys."),
+	editMultiple: z
+		.number()
+		.min(MULT_MIN)
+		.max(MULT_MAX)
+		.default(32)
+		.description("Alignment step (integer 1–256, default 32) for the automatic width/height of comfy_edit; 1 disables alignment. Non-integers fall back to 32."),
+	imageSizeMode: z
+		.union([z.const("auto"), z.const("ask")])
+		.default("auto")
+		.description("Resolution stop gate for comfy_generate. \"auto\" (default) derives a megapixel-class size from `imageMp`/`imageMultiple` when the call omits `size`; \"ask\" refuses such a call outright so the model must ask the user for an aspect ratio first. Unaffected: a call that passes an explicit `size`, a workflow whose defaults pin width/height, or a workflow driven by a ResolutionSelector node (R13). comfy_outpaint and comfy_tts ignore this key."),
+	editSizeMode: z
+		.union([z.const("auto"), z.const("ask")])
+		.default("auto")
+		.description("Same gate as `imageSizeMode`, applied to comfy_edit with `editMp`/`editMultiple`. Default \"auto\"."),
+	/* draw-counts (SPEC-assets.md §2): how many serial attempts one comfy_* call makes.
+	settings.json can override each key; an explicit `count` argument beats both. */
+	imageCount: z
+		.number()
+		.min(COUNT_MIN)
+		.max(COUNT_MAX)
+		.default(1)
+		.description("Draw-count for comfy_generate: number of serial attempts per call (integer 1–8, default 1). Every attempt re-draws its own seed and gets its own progress job, and all artifacts are reported; an explicit `count` argument overrides this key."),
+	editCount: z
+		.number()
+		.min(COUNT_MIN)
+		.max(COUNT_MAX)
+		.default(1)
+		.description("Same draw-count as `imageCount`, applied to comfy_edit. Default 1."),
+	outpaintCount: z
+		.number()
+		.min(COUNT_MIN)
+		.max(COUNT_MAX)
+		.default(1)
+		.description("Same draw-count as `imageCount`, applied to comfy_outpaint. Default 1."),
+	ttsCount: z
+		.number()
+		.min(COUNT_MIN)
+		.max(COUNT_MAX)
+		.default(1)
+		.description("Same draw-count as `imageCount`, applied to comfy_tts (N audio attachments). Default 1."),
+	/* 生视频档位 (SPEC-video-twopass.md §1): videoDuration is comfy_video's fallback clip length;
+	videoMp/videoMultiple are the megapixel-class defaults the host injects into a video workflow's
+	own sizing node (R14). A video call never draws multiple takes, so there is no videoCount key.
+	settings.json can override each key; an explicit tool argument beats both. */
+	videoDuration: z
+		.number()
+		.min(DURATION_MIN)
+		.max(DURATION_MAX)
+		.default(5)
+		.description("Clip length in seconds for comfy_video when the call omits `duration` (5–15, default 5; fractional values are legal, the panel slider steps by 0.5). A per-call `duration` argument overrides this key."),
+	videoMp: z
+		.number()
+		.min(MP_MIN)
+		.max(MP_MAX)
+		.default(0.5)
+		.description("Default output area for comfy_video when the call omits `size`, in megapixels (0.5–4, default 0.5 = half a million pixels — video is priced by area just like images, only much smaller). The workflow's own sizing node (ResolutionSelector-style, R14) receives it; an explicit `size` bypasses that node entirely. A per-workflow override for this kind may go up to that node's hard limit of 16."),
+	videoMultiple: z
+		.number()
+		.min(MULT_MIN)
+		.max(MULT_MAX)
+		.default(32)
+		.description("Alignment step (integer 1–256, default 32) handed to the video workflow's sizing node along with `videoMp`; 1 disables alignment. Non-integers fall back to 32. Video models commonly require 16/32-aligned frames, so keep the default unless the workflow says otherwise."),
+	rewriteSavePath: z
+		.boolean()
+		.default(true)
+		.description("Rewrite save paths when a workflow graph is loaded: every SaveImage/SaveVideo/SaveAudio node and every node exposing a `filename_prefix` gets \"dsh-comfyui/tmp\", so the artifact comes back through ComfyUI's /view route and the plugin files it into its own tmp/session asset store. Set false to keep whatever path the graph declares (then artifacts land in ComfyUI's own output folder and are not downloadable)."),
+	workflows: z
+		.array(
+			z.object({
+				name: z.string().description("Stable workflow id the model selects with `workflow`."),
+				kind: z
+					.string()
+					.default("image")
+					.description("Tool family this workflow serves: image | edit | outpaint | tts."),
+				file: z
+					.string()
+					.description("API-format workflow JSON: absolute path, or relative to the session workspace, or relative to this package (e.g. workflows/qwen2.1-t2i.json)."),
+				json: z
+					.string()
+					.default("")
+					.description("Inline API-format workflow JSON; used instead of `file` when non-empty."),
+				defaults: z
+					.dict(z.any())
+					.default({})
+					.description("Placeholder values always applied (overridable by tool args), e.g. {\"steps\": 28}. NOTE: the comfyMaxSteps/comfyMaxCfg ceilings only police a model-supplied `steps`/`cfg`; an entry default deliberately outranks a model argument, so pin your own ceiling here when a workflow needs one."),
+				bindings: z
+					.array(
+						z.object({
+							node: z.string().description("Node id in the API-format graph."),
+							input: z.string().description("Input name on that node, e.g. width or megapixels."),
+							ph: z.string().description("Tool parameter feeding that input: prompt | seed | megapixel | multiple | width …"),
+						}),
+					)
+					.default([])
+					.description("Bind a graph node input to a tool parameter instead of a {{placeholder}} slot — the same triple a stored entry carries, so a ResolutionSelector-driven graph (SPEC-megapixel-defaults.md §6) can be driven straight from the profile without being stored first."),
+			}),
+		)
+		.default([])
+		.description("DEPRECATED — accepted but no longer used as a registry. Any entry here is imported into the plugin's workflow store ONCE at startup (lib/workflow-migrate.js); after that, manage entries in the plugin panel (工作流页签). Do NOT use this list to import test workflows — keep cordis.patch.yml free of comfyui workflow edits."),
+});
+
+/* ------------------------------------------------------------------ */
+/* job bus: tool executions -> SSE clients                             */
+/* ------------------------------------------------------------------ */
+
+/* The bus is field-agnostic: start() stores the job object the runtime built (runAttempt's busJob in
+   lib/runtime.js — id / workflow / kind / state / value / max / stage / files / error, plus the F-34
+   attribution trio sessionId / turnId / origin and the F-35 draw-round field attempt {index, total}),
+   update()/finish() patch it, and snapshot() hands the whole objects to both /comfyui/jobs and the
+   progress stream. Nothing here whitelists keys, so a new job field reaches every client without a
+   route change — that is deliberate, and it is why the client must treat unknown fields as additive. */
+
+/* Exported for the test suite only (tests/verify-retry-route.mjs §10 asserts what an SSE subscriber
+   actually receives — attribution fields and per-file progress — without standing up a ComfyUI run).
+   The plugin itself keeps one instance (`const bus` below) and hands it to the runtime + routes. */
+export function createJobBus() {
+	/** @type {Map<string, any>} */
+	const jobs = new Map();
+	/** @type {Set<(snapshot: any[]) => void>} */
+	const listeners = new Set();
+	const pruneTimers = new Map();
+
+	const snapshot = () =>
+		[...jobs.values()]
+			.filter((job) => job.state !== "pruned")
+			.sort((a, b) => a.startedAt - b.startedAt);
+
+	const publish = () => {
+		const snap = snapshot();
+		for (const listener of listeners) {
+			try {
+				listener(snap);
+			} catch {
+				/* a broken stream must not break the job */
+			}
+		}
+	};
+
+	return {
+		start(job) {
+			jobs.set(job.id, job);
+			publish();
+		},
+		update(id, patch) {
+			const job = jobs.get(id);
+			if (job === undefined) return;
+			Object.assign(job, patch);
+			publish();
+		},
+		finish(id, patch) {
+			const job = jobs.get(id);
+			if (job === undefined) return;
+			Object.assign(job, patch, { endedAt: Date.now() });
+			publish();
+			const timer = setTimeout(() => {
+				jobs.delete(id);
+				pruneTimers.delete(id);
+				publish();
+			}, TERMINAL_KEEP_MS);
+			if (typeof timer.unref === "function") timer.unref();
+			pruneTimers.set(id, timer);
+		},
+		subscribe(listener) {
+			listeners.add(listener);
+			return () => listeners.delete(listener);
+		},
+		snapshot,
+	};
+}
+
+/* ------------------------------------------------------------------ */
+/* workflow loading + placeholder injection                            */
+/* ------------------------------------------------------------------ */
+
+const WORKFLOW_PARAM = { type: "string", description: "Configured workflow name for this tool's kind. Selection rule (0.8.1 需求 2.3): the plugin does NOT match your prompt text against entry names or tags, and an omitted `workflow` ALWAYS runs the panel's ★ entry (the smallest order the user arranged) — so naming an entry yourself is the ONLY way to leave the ★ default. If the user's request genuinely fits another entry in MEANING — they ask for flat icons / a UI mockup and some entry is tagged UI — pass `workflow` naming that entry, because that semantic judgement is yours to make and naming it keeps the selection visible and reproducible in the transcript; `tags` you read in the catalogue section or in a comfy_inspect result are author metadata for your reading and select nothing by themselves. Two hard limits: never invent a name — use only names that appear in a comfy_inspect result (or in the catalogue section once it has been unlocked for this agent), copied verbatim (a wrong name is refused and lists the available ones); and never name an entry just because it looks stronger, newer or more capable — naming overrides the ★ ordering the user arranged in the panel, so it has to be a deliberate fit. Unsure which entries a kind has, which tags they carry, or which slots an entry binds? Call comfy_inspect (read-only) first instead of guessing. 基于主图尺寸: an entry whose catalogue line carries [基于主图尺寸] takes its output width/height from the input image or a resize chain, so it cannot honour a size you were asked for — when the user states an output size (width/height or a ratio), pick a size-controllable entry instead (one whose slots list width/height, or a ResolutionSelector entry); when size was never mentioned, the marker is not a reason to avoid it. 含改写链，运行时旁路: an entry whose catalogue line carries [含改写链，运行时旁路] had the prompt-rewrite pipeline its author wired in (TextGenerate / StringReplace / ComfySwitchNode and friends) cut by the plugin before submission, with `prompt` wired straight into the conditioning node — there is nothing for you to do about it: do not tweak other parameters, delete nodes, switch entries, or avoid such an entry in order to 「turn the rewrite off」, because the user's prompt is exactly what the model sees. PROMPT SKILL: when the entry you are about to use declares one — comfy_inspect lists `skill`/`skillPath`, and the catalogue marks it `[skill]` — call the read tool on that file BEFORE composing the prompt, and follow its style/composition/negative requirements; a skill you did not read is a requirement you silently ignored." };
+const SIZE_PARAM = { type: "string", description: 'Output size like "1024x768"; fills {{width}}/{{height}} placeholders when the workflow has them. Omit `size` and the plugin panel decides: the target area is imageMp / editMp megapixels (default 1.0 MP), taken 1:1 for comfy_generate and at the base image aspect ratio for comfy_edit, then aligned to imageMultiple / editMultiple. When you do pass `size`, keep its area close to that megapixel setting; an explicit `size` is used as-is and never snapped or rewritten.' };
+const SEED_PARAM = { type: "integer", description: "Random seed; {{seed}} placeholder. Auto-filled when omitted. Only pass when the user explicitly states the exact seed. Never choose, guess, or tune this yourself — when omitted the workflow defaults block and the panel setting apply." };
+const NEGATIVE_PARAM = { type: "string", description: "Negative prompt, for workflows with a {{negative}} placeholder. Global rule: when the effective CFG is ≤ 1 the negative prompt has no mathematical effect, so the plugin drops it — do not pass one." };
+const STEPS_PARAM = { type: "integer", description: "Sampling steps, for workflows with a {{steps}} placeholder. Only pass when the user explicitly states the exact value. Never choose, guess, or tune this yourself — when omitted the workflow defaults block and the panel setting apply." };
+const CFG_PARAM = { type: "number", description: "CFG scale, for workflows with a {{cfg}} placeholder. Only pass when the user explicitly states the exact value. Never choose, guess, or tune this yourself — when omitted the workflow defaults block and the panel setting apply." };
+const IMAGE_PATH_PARAM = {
+	type: "string",
+	description: "Absolute path of a local image file. The plugin uploads it to ComfyUI and fills {{image_name}} (plus {{image_subfolder}}).",
+};
+// §2 (SPEC-assets.md): an explicit per-call draw count; every kind falls back to its own
+// imageCount / editCount / outpaintCount / ttsCount setting when this is omitted.
+const COUNT_PARAM = {
+	type: "integer",
+	description: "How many images to draw in this call (1–8): serial attempts, each re-drawing the seed and reporting its own progress job; every artifact is collected and attached. Omit to use the panel's draw count for this kind. Only pass when the user explicitly states the exact count. Never choose, guess, or tune this yourself — when omitted the workflow defaults block and the panel setting apply. Never add extra draws the user did not ask for.",
+};
+const COUNT_PARAM_TTS = {
+	type: "integer",
+	description: "How many audio takes to synthesize in this call (1–8): serial attempts, each re-drawing the seed; every file is saved and listed. Omit to use the panel's ttsCount setting. Only pass when the user explicitly states the exact count. Never choose, guess, or tune this yourself — when omitted the workflow defaults block and the panel setting apply. Never add extra draws the user did not ask for.",
+};
+/* 生视频参数 (SPEC-video-twopass.md §1): duration is the clip length; video/audio reference files
+travel as local paths and lib/runtime.js uploads them (same /upload/image endpoint ComfyUI uses
+for every input asset), filling {{video_name}}/{{video_name2}}/{{audio_name}}/{{audio_name2}}. */
+const DURATION_PARAM = {
+	type: "number",
+	description: `Clip length in seconds ({{duration}} placeholder; ${DURATION_MIN}–${DURATION_MAX}, fractional steps like 7.5 are legal). Omit to use the panel's videoDuration setting (default 5). Only pass when the user explicitly states the exact duration. Never choose, guess, or tune this yourself — when omitted the workflow defaults block and the panel setting apply.`,
+};
+const VIDEO_PATH_PARAM = {
+	type: "string",
+	description: "Absolute path of a local video file (mp4/webm/mov). The plugin uploads it to ComfyUI and fills {{video_name}} — the reference clip for an image/video-to-video workflow.",
+};
+const AUDIO_PATH_PARAM = {
+	type: "string",
+	description: "Absolute path of a local audio file (wav/mp3/ogg/flac). The plugin uploads it to ComfyUI and fills {{audio_name}} — driving or reference audio for an audio-conditioned video workflow.",
+};
+/* 0.2.1 参数：只有工作流的绑定里出现对应 ph 时才生效（ResolutionSelector 的 aspect_ratio、
+   二采 latent 放大器的 scale、SplitSigmas 的一采步数）。 */
+const ASPECT_RATIO_PARAM = {
+	type: "string",
+	description: `Check the catalogue entry's "slots:" list FIRST: this knob exists only when that list contains aspect_ratio. An entry without that slot has its pixel size pinned (or sized from megapixels), so passing aspectRatio there is refused before the run with an error naming its slots — compute width/height from the ratio and the configured megapixels and pass those instead; the refusal already spells out the exact suggestion (something like \`use size "1152x864" instead\`, computed from your configured megapixels and alignment step), so pass that string as \`size\` verbatim rather than inventing one. Passing \`size\` and \`aspectRatio\` together is accepted when the two agree (within the plugin's alignment tolerance): the explicit size wins, the redundant \`aspectRatio\` is dropped, and the receipt says so on its note line — pick one expression, not both. When they disagree the call is refused with a message naming both ratios and the size your asked ratio actually needs — or, when the configured alignment step cannot express that ratio at all, the refusal names the knob to lower instead of handing you a size it would itself refuse; never pass two conflicting values and hope. For an entry that DOES bind it (a ResolutionSelector node bound to {{aspect_ratio}}): ${ASPECT_RATIOS.join(" / ")}. The bare token ("16:9") is accepted; the plugin writes the node's exact enum string. Unlike the numeric knobs (steps/cfg/count/duration — user-owned), this one IS yours to pick from the listed tokens when the requested content implies a composition: three-view / character-turnaround sheet / banner / widescreen scene → a wider token (3:2, 4:3, 16:9, 21:9); portrait / avatar / phone wallpaper → a taller one (2:3, 3:4, 9:16). A user-stated ratio always wins; when nothing fits, omit to use the entry's pinned default.`,
+};
+const UPSCALE_PARAM = {
+	type: "number",
+	description: `Second-pass (二采) latent-upscaler multiplier, for workflows whose upscaler scale is bound to {{upscale}}. ${UPSCALE_MIN}–${UPSCALE_MAX}, e.g. 1.5. Only pass when the user explicitly states the exact value. Never choose, guess, or tune this yourself — when omitted the entry's pinned default applies.`,
+};
+const STAGE1_STEPS_PARAM = {
+	type: "integer",
+	description: "First-pass (一采) sampling steps, for two-pass workflows that cut their sigmas schedule with a SplitSigmas node (bound to {{stage1_steps}}). The workflow's own scheduler keeps the total steps. Only pass when the user explicitly states the exact value. Never choose, guess, or tune this yourself — when omitted the pinned default or the graph's own value applies.",
+};
+
+/** 0.2.1: normalize an aspectRatio argument, or reject it before a run is queued. */
+function aspectRatioOf(value) {
+	if (value === undefined) return undefined;
+	const normalized = normalizeAspectRatio(value);
+	if (normalized === null) {
+		throw new Error(`aspectRatio must be one of: ${ASPECT_RATIOS.map((ratio) => ratio.replace(/ \(.*\)$/, "")).join(" / ")} (got ${JSON.stringify(value)})`);
+	}
+	return normalized;
+}
+
+/** 0.2.1: validate the numeric second-pass knobs at the tool boundary. */
+function checkUpscale(value) {
+	if (value === undefined) return undefined;
+	if (typeof value !== "number" || !Number.isFinite(value) || value < UPSCALE_MIN || value > UPSCALE_MAX) {
+		throw new Error(`upscale must be a number ${UPSCALE_MIN}–${UPSCALE_MAX} (got ${JSON.stringify(value)})`);
+	}
+	return value;
+}
+function checkStage1Steps(value) {
+	if (value === undefined) return undefined;
+	if (!Number.isInteger(value) || value < 0) throw new Error(`stage1Steps must be a non-negative integer (got ${JSON.stringify(value)})`);
+	return value;
+}
+
+/* Constraint model (settings ceilings): comfyMaxSteps / comfyMaxCfg are opt-in
+   hard caps over the model-supplied steps/cfg — same hard-fail mechanism as
+   checkUpscale above (throw at the tool boundary, before runComfyUI queues a
+   job), and the message carries the cap plus the self-correction path so the
+   model can retry with the argument omitted. An entry's `defaults` block is NOT
+   policed: an author-pinned value outranks a model argument by design (see the
+   Config.workflows.defaults note). The resolvers read settings.json lazily, so
+   a POST from the panel takes effect on the next tool execution without a reload. */
+const CAP_RESOLVERS = {
+	comfyMaxSteps: () => settings.resolveComfyMaxSteps(undefined),
+	comfyMaxCfg: () => settings.resolveComfyMaxCfg(undefined),
+	comfyMaxDuration: () => settings.resolveComfyMaxDuration(undefined),
+};
+
+/** The stored cap for one limit key: positive number, or null when off. */
+function capOf(capKey) {
+	const value = CAP_RESOLVERS[capKey]?.() ?? null;
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+/** Hard-fail when an explicit steps/cfg argument exceeds its settings cap. */
+function checkStepLimit(name, value, capKey) {
+	if (value === undefined || typeof value !== "number" || !Number.isFinite(value)) return value;
+	const cap = capOf(capKey);
+	if (cap === null || value <= cap) return value;
+	throw new Error(
+		`${name}=${value} exceeds the ${capKey} limit (${cap}). ` +
+		`Omit \`${name}\` and the workflow defaults block plus the panel setting apply — do not retry with another value you picked yourself.`,
+	);
+}
+
+/** SPEC-workflow-tags.md §4: absolute path of a stored entry's prompt-skill file, or null. */
+export function skillPathOf(store, name) {
+	if (typeof store?.get !== "function" || typeof name !== "string" || name === "") return null;
+	const meta = store.get(name);
+	return meta?.skill ? join(store.dir, meta.skill) : null;
+}
+
+/**
+ * SPEC-workflow-tags.md §4a: the soft system-prompt reminder. Evaluated on every assemble, so
+ * a skill uploaded through the panel shows up without reloading the plugin; an empty string is
+ * what drops the whole section (renderPrompt skips empty ones).
+ */
+export function workflowSkillsSection(store = wfStore) {
+	const rows = [];
+	for (const meta of store.list()) {
+		if (!meta.skill) continue;
+		const tool = KIND_TOOL_NAME[meta.kind] ?? "comfy_*";
+		rows.push(`- ${tool}（kind=${meta.kind}）工作流 "${meta.name}"：${join(store.dir, meta.skill)}\n  → 在调用该工作流前，先用 read 工具读取该文件，并把其中的风格/构图/负面词要求并入你的 prompt。`);
+	}
+	if (rows.length === 0) return "";
+	return [
+		"ComfyUI 工作流提示词技能：",
+		"（comfy_inspect 条目里带 skill / skillPath 的、以及目录段里带 [skill] 标记的，都是下面这些工作流。）",
+		...rows,
+	].join("\n");
+}
+
+/* 问题④ zh-passthrough — entry-level form (user decision 2026-11-18: one checkbox per workflow
+   entry, no kind-level UI switches). 0.8.1 需求 2.2 把口径改成【条目表权威】：settings.json 里存在
+   passthroughZh 整表时，条目没有布尔行就是【关】——kind 级的 imagePassthroughZh / editPassthroughZh
+   不再把没勾选的条目抬成 on（真机就是这样：整表只有 4 行 true，面板上也只有 4 个勾，后端却宣布 6 条
+   PASSTHROUGH，模型于是把用户中文原样透传给了两个用户从没勾过的条目）。那份 kind 布尔现在只在【整表
+   缺失或表是脏值】时兜底，用来兼容没有 passthroughZh 的老 settings.json；有表但不迁移、不重写用户文件。
+   The wording gates the obligation on the user EXPLICITLY providing Chinese prompt text for this
+   call — with the flag on but no user-supplied text, composing (in any language) stays allowed.
+   tts's payload parameter is `text`, not `prompt`; every other kind feeds `prompt`. */
+const PASSTHROUGH_PARAM_BY_KIND = { image: "prompt", edit: "prompt", outpaint: "prompt", video: "prompt", tts: "text" };
+
+/** Entry flag with a seam fallback: the real store exposes the per-entry resolver, and since
+ *  0.8.1 需求 2.2 that resolver IS the entry table — a present passthroughZh map without a row for
+ *  this entry means OFF (the kind-level booleans no longer promote it). The fallback branch below
+ *  exists only for old seams that never learned the per-entry resolver: there the entry rows are
+ *  invisible, so the kind flag is the only thing left to ask. */
+function resolveEntryFlag(settingsStore, workflowName, kind) {
+	if (typeof settingsStore?.resolvePassthroughEntryFlag === "function") return settingsStore.resolvePassthroughEntryFlag(workflowName, kind) === true;
+	const flags = typeof settingsStore?.resolvePassthroughZh === "function" ? settingsStore.resolvePassthroughZh() : {};
+	return flags[`${kind}PassthroughZh`] === true;
+}
+
+/**
+ * Requirement 12's visible half: the model can only avoid a knob an entry cannot
+ * take if it can SEE what the entry takes. Each entry gets its slot list
+ * appended (`slots: prompt, width, height, …`), so a krea2-style entry — which has
+ * no aspect_ratio anywhere — reads as square-capable at a glance, and the one
+ * general rule per kind header says what to do instead (compute width/height).
+ *
+ * The list is `deriveSlots`: bindings first (in the order the panel authored
+ * them — most store graphs have no {{placeholders}} at all, so bindings ARE the
+ * surface), then templated-but-unbound ph, capped at CATALOG_SLOTS_LIMIT names
+ * with `…` so a pathologically wide entry cannot turn into a paragraph. The cap
+ * is 20: requirement 12 asks the model to enumerate what an entry takes BEFORE
+ * calling it, and the widest entry we ship (minimax-h3-video) authored 14 slots at
+ * pack time — 8 hid its media slots (duration, video_name, audio_name…), which is
+ * exactly the blind spot that made the model pass knobs it could not get. 16 was a
+ * shipped-store number: the store is a live, user-editable copy, and re-binding a
+ * few variables on that same entry already pushed it to 17, so the window sat one
+ * edit away from clipping media slots again. 20 covers the shipped 14 plus the
+ * room a real user takes while wiring an entry, and a wider hand-authored entry
+ * still only ever costs 20 names.
+ * Cached per entry by (name, updatedAt, settings): the graph read costs a JSON.parse of a
+ * 100KB+ graph, and this section is re-evaluated on every prompt assemble, so an
+ * uncached version would re-parse every graph on every model turn. `updatedAt`
+ * moves on every save (lib/workflows.js save() stamps `new Date().toISOString()`),
+ * so an edit lands at once — including the T3 「基于主图尺寸」 flag, which is derived
+ * from the very same graph read: both facts are computed in ONE graphOf() call and
+ * share one cache row, so marking an entry never adds a second parse.
+ * The key ALSO carries the entry's stored settings JSON, because a 百万像素 / 重抽数 change is a
+ * META write (lib/workflows.js updateMeta) that deliberately does NOT stamp updatedAt — without
+ * it, a panel toggle would keep printing last assemble's ` [mp= count=]` fragment until reload.
+ * Only the cheap derived facts are cached; the fragment itself is rendered per row, so a GLOBAL
+ * panel change also lands on the next assemble without touching the graph cache.
+ */
+const CATALOG_FACTS_CACHE = new Map();
+const CATALOG_ASPECT_RULE = "aspectRatio 只在条目 slots 含 aspect_ratio 时可用；否则按该条目支持的 width/height 自算像素。";
+// 20 ≥ the widest entry we ship (14 authored, 17 after live re-binding) so a real entry
+// never truncates; the `…` tail only appears for hand-authored entries wider than that.
+const CATALOG_SLOTS_LIMIT = 20;
+
+/*
+ * T5 (0.6.0 需求⑤ / t1 基线登记里唯一的红): the catalogue is a PROMPT BUDGET, not a report.
+ * 0.5.0 guarded that budget from the outside — tests/verify-slots.mjs hard-pinned `realChars < 2000`
+ * while index.js always rendered the widest tier, so the only way to "fix" a growing store was to
+ * raise the number in the test (the author closed that gap twice by re-pinning numbers, and the pin
+ * still went red when the user added two entries to store/ on 2026-11-23: 1415 → 2098 chars with no
+ * code change at all). Now the budget is a CODE-FORCED invariant: the section is rendered at tier
+ * CATALOG_SLOTS_LIMIT first, and if the whole block costs more than CATALOG_CHARS_BUDGET the SLOTS
+ * LIST shrinks one tier at a time (12 → 8 → 4 → no slots at all) until the block fits. What can
+ * never be compressed is the entry itself — count, ★, name, (tags: …), [stored], [skill], the T3
+ * 「基于主图尺寸」 marker and the T4 ` [mp=… count=…]` fragment all stay, because those are the
+ * facts the selection discipline is built on; a slots list is only the knob inventory, and
+ * comfy_inspect (read-only, off the system prompt) still returns every slot name of every entry.
+ * If even the no-slots tier is over budget (absurdly long hand-authored names/tags), the block is
+ * returned as-is — silently truncating a NAME would make the model pass a workflow parameter that
+ * gets refused, which is worse than paying the prompt cost. catalogBudgetOf() exposes the tier the
+ * block actually landed on, so the test asserts the mechanism instead of a date-dependent number.
+ */
+export const CATALOG_CHARS_BUDGET = 2600;
+// 20 = the shipped-store widest entry (verify-slots keeps this number); the tiers below it only
+// ever trade knob visibility for prompt cost. 0 = drop the ` slots: ` fragment entirely.
+const CATALOG_SLOT_TIERS = [CATALOG_SLOTS_LIMIT, 12, 8, 4, 0];
+// Block-level cache: the assembled text + the tier it was rendered at, keyed by the identity of
+// every row that can change the text. The per-entry facts cache cannot serve this on its own —
+// a tags/order/skill re-order is a META write (lib/workflows.js updateMeta) that deliberately does
+// NOT stamp updatedAt, so keying on name|updatedAt alone (the 0.5.0 shape) would keep printing the
+// previous arrangement until reload. `settings` is in the key for the same reason (T4), and the
+// budget/tier numbers are in it so a panel-side budget change invalidates every cached block.
+const CATALOG_BLOCK_CACHE = new Map();
+
+/** The per-entry catalogue facts (derived slot list + 基于主图尺寸 flag + 改写链 flag + raw settings) from ONE graph read. */
+function catalogFacts(store, meta) {
+	const key = `${meta.name}|${meta.updatedAt ?? ""}|${JSON.stringify(meta.settings ?? null)}`;
+	const cached = CATALOG_FACTS_CACHE.get(key);
+	if (cached !== undefined) return cached;
+	const graph = store.graphOf(meta.name);
+	const slotList = deriveSlots(graph, meta.bindings);
+	const facts = {
+		slotList,
+		mainImageSized: mainImageSizeOf(graph) !== false,
+		// t30 (0.6.2): derived from the graph, the same input the run time decides the cut from — an
+		// entry stored before 0.6.2 still gets its marker instead of waiting for a re-save.
+		rewriteBypass: rewriteBypassEntryFields(graph).rewriteBypass,
+		settingsRaw: meta.settings ?? null,
+	};
+	if (CATALOG_FACTS_CACHE.size > 64) CATALOG_FACTS_CACHE.clear();
+	CATALOG_FACTS_CACHE.set(key, facts);
+	return facts;
+}
+
+/** The slots list of one entry AT A TIER ("" = this entry contributes no slots: fragment). */
+function catalogSlotsLabel(store, meta, tier = CATALOG_SLOTS_LIMIT) {
+	if (tier <= 0) return "";
+	return slotsLabel(catalogFacts(store, meta).slotList, tier);
+}
+
+/** T3: the ` [基于主图尺寸]` fragment, empty for every size-controllable entry. */
+function catalogMainImageMark(store, meta) {
+	return catalogFacts(store, meta).mainImageSized ? MAIN_IMAGE_SIZE_MARK : "";
+}
+
+/**
+ * t30 (0.6.2 需求②): the ` [含改写链，运行时旁路]` fragment, empty for every entry with no
+ * prompt-rewrite chain. It tells the model what NOT to do: the plugin already cuts that chain at run
+ * time, so `prompt` is the text that reaches the model — there is no switch to fight, no other
+ * parameter to tweak and no reason to pick a different entry because of it.
+ */
+function catalogRewriteMark(store, meta) {
+	return catalogFacts(store, meta).rewriteBypass === null ? "" : REWRITE_BYPASS_MARK;
+}
+
+/**
+ * T4 (0.6.0 需求⑦): the ` [mp=2 count=3]` fragment. It appears ONLY for an entry that opted in
+ * (`settings.perWorkflow === true`) and it names ONLY the fields that entry pins — an entry pinning
+ * megapixels only shows ` [mp=2]`; an entry that opted in without pinning anything shows nothing,
+ * because the number it will use is the global panel value, which moves under it and is not this
+ * entry's property. A pinned value IS the effective value for that field (tool arg > entry > global,
+ * and the tool arg only overrides for this one call), so no settings-store read is needed here.
+ * `count` is never printed for video: that kind draws exactly one take no matter what is stored
+ * (lib/runtime.js resolveDrawCount → VIDEO_DRAW_COUNT), so advertising a draw count there would be a
+ * promise the model could act on and the run would break. tts can never carry settings at all
+ * (lib/settings.js refuses one at the door), so it can never produce a fragment either.
+ *
+ * OBS-C (t14): this is now the ONE generator of the fragment — the catalogue line (via
+ * catalogEntrySettingsMark) and comfy_inspect's per-entry render line both call it, so the two
+ * model-facing surfaces cannot drift in wording, spacing or in which kinds print `count`. `meta` is
+ * whatever carries the entry's kind: the store record in the catalogue, the inspect payload row in
+ * comfy_inspect. A source-slice test pins that the fragment string is built in exactly one place.
+ *
+ * R2 C3-B (t16): `mp=` is behind kindTakesEntryMp for the same reason `count=` is behind
+ * kindTakesEntryCount — outpaint has no megapixel figure at all (lib/pixels.js resolveSizeDefaults
+ * answers null for that kind and neither size-consuming step in lib/runtime.js runs for it), so an
+ * outpaint entry that stores an mp advertises nothing: the fragment degrades to ` [count=4]`, or to
+ * nothing at all when the mp was the only thing stored. Advertising it was a promise the run never
+ * kept, and the model would have read a megapixel figure into an outpaint call that ignores it.
+ */
+export function entrySettingsMarkFragment(settingsRaw, meta) {
+	if (settingsRaw === null || settingsRaw === undefined || settingsRaw.perWorkflow !== true) return "";
+	const parts = [];
+	if (typeof settingsRaw.mp === "number" && kindTakesEntryMp(meta.kind)) parts.push(`mp=${settingsRaw.mp}`);
+	if (typeof settingsRaw.count === "number" && kindTakesEntryCount(meta.kind)) parts.push(`count=${settingsRaw.count}`);
+	return parts.length === 0 ? "" : ` [${parts.join(" ")}]`;
+}
+
+/** T4: the catalogue-side call — the settings come off the cached facts, so a cache hit costs no graph read. */
+function catalogEntrySettingsMark(store, meta) {
+	return entrySettingsMarkFragment(catalogFacts(store, meta).settingsRaw, meta);
+}
+
+/**
+ * New (条目级透传 + 排序): the model-facing workflow catalogue, one line per kind, listing every
+ * stored entry in SELECTION priority — exactly the order pickWorkflow sorts on (the entry's own
+ * `order`, which the panel ↑/↓ buttons rewrite). The first entry per kind is the auto default (★),
+ * i.e. what an omitted `workflow` parameter resolves to when the prompt names nothing. Evaluated
+ * per assemble (dynamic section), so panel ↑/↓ lands without a plugin reload. Exported for
+ * static verification. (`configValue` is accepted and ignored — call-site stability only.)
+ *
+ * T5 (0.6.0): the returned block is the one the BUDGET PICKER settled on — see CATALOG_CHARS_BUDGET.
+ * The text is byte-identical to 0.5.0 while the widest tier fits the budget, which is the normal
+ * case for every store we ship; the ladder only engages once the block would cost more than the
+ * budget, and it buys that space back from the slots lists, never from an entry's identity.
+ */
+export function workflowsCatalogSection(store = wfStore, configValue = {}) {
+	void configValue;
+	return catalogBudgetResult(store).text;
+}
+
+/**
+ * Selection-ordered candidates per kind, computed ONCE per assemble. Reading the store index is
+ * the expensive half of that call, so the tier ladder below must not re-run it per tier — the
+ * ladder re-renders TEXT only, while the candidate list and the per-entry graph facts (one graphOf
+ * each) stay shared.
+ */
+function catalogPreparedCandidates(store) {
+	const prepared = [];
+	for (const kind of WORKFLOW_KINDS) {
+		const candidates = candidatesFor(store, kind)
+			.sort((a, b) => a.order - b.order || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+		if (candidates.length === 0) continue;
+		prepared.push([kind, candidates]);
+	}
+	return prepared;
+}
+
+/** The whole block rendered at ONE slot tier ("" when the store has no entries at all). */
+function renderCatalogSection(store, prepared, tier) {
+	const rows = [];
+	for (const [kind, candidates] of prepared) {
+		const listed = candidates.map((candidate, index) => {
+			const slots = candidate.entry ? catalogSlotsLabel(store, candidate.entry, tier) : "";
+			/* Marker order is FIXED and pinned by tests (verify-main-image-size for T3, verify-per-entry-settings
+			   for T4, verify-rewrite-bypass for t30): after [stored] / [skill], then the T3 size marker, then the
+			   t30 rewrite-chain marker, then the T4 per-entry knobs, and only then ` slots: ` — the panel legend,
+			   the prompt discipline text and this line can never drift apart. The two markers answer different
+			   questions and the model has to act on them differently: ` [基于主图尺寸]` is about the SIZE parameters
+			   (skip such an entry when the user states an output size), ` [含改写链，运行时旁路]` is about the PROMPT
+			   (the plugin already cuts the author's rewrite pipeline, so `prompt` goes straight in — do not try
+			   to switch it off or pick another entry over it). The T5 ladder shortens ONLY the slots fragment:
+			   everything before it is the entry's identity. */
+			return `${index === 0 ? "★" : " "}${index + 1}. "${candidate.name}"${candidate.tags.length > 0 ? ` (tags: ${candidate.tags.join(",")})` : ""}${candidate.source === "store" ? " [stored]" : ""}${candidate.entry?.skill ? " [skill]" : ""}${candidate.entry ? catalogMainImageMark(store, candidate.entry) : ""}${candidate.entry ? catalogRewriteMark(store, candidate.entry) : ""}${candidate.entry ? catalogEntrySettingsMark(store, candidate.entry) : ""}${slots === "" ? "" : ` slots: ${slots}`}`;
+		});
+		// one general rule per kind header, never one clause per entry (prompt cost is
+		// paid on every assemble, and the rule is identical for every entry of a kind).
+		// The `- <tool> (kind=<k>): ` prefix is an assertion anchor in
+		// tests/verify-rebuilt-taskc-index.mjs:185 and tests/verify-entry-zh-order.mjs,
+		// so the rule goes AFTER the colon, never between the kind and the colon.
+		rows.push(`- ${KIND_TOOL_NAME[kind] ?? `comfy_* (${kind})`} (kind=${kind}): ${CATALOG_ASPECT_RULE} ${listed.join(" · ")}`);
+	}
+	if (rows.length === 0) return "";
+	return [
+		"ComfyUI workflow catalogue (★ = that kind's auto default; list order is the selection priority the user arranged in the plugin panel):",
+		...rows,
+		"Selection rule (0.8.1 需求 2.3): the plugin does NOT match your prompt text against these names or tags — an omitted `workflow` always runs that kind's ★ entry, i.e. the smallest order in this list. `tags:` is author metadata for your reading; it selects nothing by itself. If the user's request fits another entry in MEANING, that judgement is yours to make visible: pass `workflow` with that exact name copied verbatim from a line above (a wrong name is refused and lists the available ones) — naming it is the ONLY way to leave the ★ default, and it is a deliberate choice the plugin cannot infer for you. Unsure which entry takes which parameter? Call comfy_inspect (read-only) and read its slots / defaults / settingsEffective.",
+	].join("\n");
+}
+
+/**
+ * Cache identity of the whole block: every row-level fact that can change the rendered text.
+ * name + updatedAt + tags + order + skill + settings per candidate, plus the budget and the tier
+ * ladder themselves (a panel-side budget change must not resurrect a cached over-budget block).
+ */
+function catalogBlockKey(prepared) {
+	const rows = [];
+	for (const [kind, candidates] of prepared) {
+		rows.push(`${kind}:${candidates.map((candidate) => `${candidate.name}|${candidate.entry?.updatedAt ?? ""}|${candidate.tags.join(",")}|${candidate.order}|${candidate.entry?.skill ?? ""}|${JSON.stringify(candidate.entry?.settings ?? null)}`).join(",")}`);
+	}
+	return `budget=${CATALOG_CHARS_BUDGET} tiers=${CATALOG_SLOT_TIERS.join("/")} ${rows.join(";;")}`;
+}
+
+/**
+ * The budget ladder: render at the widest tier, and while the block costs more than
+ * CATALOG_CHARS_BUDGET, drop the slots list one tier. Returns {limit, chars, entries, text} — the
+ * text the section actually uses, so callers never re-derive it. The LAST tier is returned even if
+ * it is still over budget: an entry name or tag is never truncated (see CATALOG_CHARS_BUDGET), and
+ * catalogBudgetOf() surfaces the over-budget number so a test can fail on it instead of shipping a
+ * silently shortened name.
+ */
+export function catalogBudgetOf(store = wfStore) {
+	return catalogBudgetResult(store);
+}
+
+function catalogBudgetResult(store) {
+	const prepared = catalogPreparedCandidates(store);
+	if (prepared.length === 0) return { limit: CATALOG_SLOTS_LIMIT, chars: 0, entries: 0, text: "" };
+	const key = catalogBlockKey(prepared);
+	const cached = CATALOG_BLOCK_CACHE.get(key);
+	if (cached !== undefined) return cached;
+	const entries = prepared.reduce((total, [, candidates]) => total + candidates.length, 0);
+	let result = null;
+	for (const tier of CATALOG_SLOT_TIERS) {
+		const text = renderCatalogSection(store, prepared, tier);
+		const chars = [...text].length;
+		result = { limit: tier, chars, entries, text };
+		if (chars <= CATALOG_CHARS_BUDGET) break;
+	}
+	if (CATALOG_BLOCK_CACHE.size > 64) CATALOG_BLOCK_CACHE.clear();
+	CATALOG_BLOCK_CACHE.set(key, result);
+	return result;
+}
+
+/**
+ * 问题④: the dynamic zh-passthrough section — one PASSTHROUGH line per ENTRY whose flag is on
+ * 口径 = 条目表权威（0.8.1 需求 2.2，实现在 lib/settings.js 的 entryPassthroughFlag）：settings 里存在
+ * passthroughZh 整表时，条目没有布尔行就是 off —— kind 级 imagePassthroughZh / editPassthroughZh 只在
+ * 整表缺失或脏值时兜底（兼容没有 passthroughZh 的老文件），所以未勾选的条目不会被宣布成 active，本节
+ * 与面板 view().effective.passthroughZh 同源。`entriesFor` is the merged candidate list per kind
+ * (same as selection). Dynamic like comfyui-workflow-skills: fresh settings/store reads per
+ * assemble, panel toggles land without reload; empty string drops the section.
+ */
+export function passthroughZhSection(settingsStore = settings, entriesFor = () => []) {
+	const lines = [];
+	for (const [kind, param] of Object.entries(PASSTHROUGH_PARAM_BY_KIND)) {
+		for (const candidate of entriesFor(kind)) {
+			if (resolveEntryFlag(settingsStore, candidate.name, kind) !== true) continue;
+			lines.push(`PASSTHROUGH(entry "${candidate.name}" via ${KIND_TOOL_NAME[kind] ?? `comfy_* (${kind})`}): when the user has explicitly provided the prompt text for this call in Chinese, pass that exact user text verbatim as the ${param} parameter — do not translate, transliterate, or embellish it. If the user did not provide prompt text, you may compose one.`);
+		}
+	}
+	if (lines.length === 0) return "";
+	return ["ComfyUI 中文透传 (zh-passthrough) — active for the workflow entries below (entry-level switch; unlisted entries keep their own state):", ...lines].join("\n");
+}
+
+/**
+ * 问题④: the receipt note appended to comfy_* tool-result text — now names the ACTUAL entry the
+ * call ran, so the model can reconcile section vs mid-conversation panel changes. Empty when the
+ * resolved entry flag is off.
+ */
+export function passthroughZhNote(settingsStore = settings, workflowName = "", kind = "") {
+	if (kind === "" || !PASSTHROUGH_PARAM_BY_KIND[kind]) return "";
+	if (resolveEntryFlag(settingsStore, workflowName, kind) !== true) return "";
+	return ` zh-passthrough: entry "${workflowName}"=on — keep user Chinese prompt text verbatim this call`;
+}
+
+/* T9 (t22, 用户 0.6.1 反馈): 图像编辑最常见的失败形态不是报错，而是「跑完了但画面几乎没变」。模型拿到
+   这种结果会把它当失败，于是同一轮里再发一次 comfy_edit —— 白烧一次 GPU 是一回事，更糟的是它替用户决定了
+   「这次不合格」，破坏逐轮交互（看图判断该是用户的权利，模型只负责交付与建议）。所以 comfy_edit 的回执自带
+   一条纪律：结果不符预期是编辑类工作流的正常概率，模型要做的是把结果交给用户并给建议（优化提示词 / 换
+   工作流或模型），不是自己发起第二次调用。
+   措辞是唯一的常量（tests/verify-edit-retry-note.mjs 钉 occurrence 计数，防第二个副本）。它刻意不含
+   "Saved:"、路径分隔符和换行 —— GALLERY CONTRACT（见 drawSummary 文档）规定散文只能待在 Saved: 行之后，
+   且一个路径形状的词会被 client 的 parseSavedPaths 读成伪产物缩略图。
+   kind 门在 editRetryNote 里：只有 "edit" 出这句话，image / outpaint / video / tts 的回执逐字节保持 0.6.0。
+	   T10 (t27, 用户 m01092 反馈: 模型会在 comfy_edit 之后用一条命令把产物复制回会话工作区，默认工作区因此堆了一地图片) 在同一段尾巴上追加了第二条纪律：不许把产物复制、移动、改名或导出进会话工作区或任何其它目录。
+	   它并进同一个常量而不是新开一段 —— 散文区每多一段就多一条 client 解析约束、多一条槽位钉
+	   （tests/verify-preview-output.mjs 里那条「previewNote 与 note 之间只许一个槽位」的源码钉），而这两条纪律同源：
+	   产物已经由插件交付完了，模型不该再动手。
+	   0.7.0 (t3) 在同一段尾再补一条「参考图也别先复制进会话目录」——需求④的另一半：模型提交参考图前
+	   先把用户给的图（含托盘拖进来的）复制进工作区。它同样并进这个常量而不是新开槽位，理由与 T10 一致；
+	   前提是五段系统提示这次真的注册上了（见 registerPromptSections 的 inject 注释），否则模型端只有
+	   这条回执在提醒它。 */
+export const EDIT_RETRY_NOTE = "编辑结果可能不符预期（画面几乎没有变化也算这类工作流的正常结果，不是报错信号）：要不要重做由用户判断。不要在同一轮里再次调用 comfy_edit 重试；只需在回复中说明结果，并向用户建议优化提示词，或改用别的工作流与模型再试。也不要把产物复制、移动、改名或导出到会话目录之类的其它位置（命令行搬运同样禁止）：要看像素就直接 read_image 读工具结果里给出的绝对路径，用户要留文件就请他在「ComfyUI 资产」侧边栏另存。参考图同理：用户给的绝对路径原样传进工具就够了（插件自己上传），别先把参考图复制进会话目录再传。";
+
+/** T9 的 kind 门（纯函数，套件直接调）：这条纪律只对图像编辑成立。 */
+export function editRetryNote(kind = "") {
+	return kind === "edit" ? EDIT_RETRY_NOTE : "";
+}
+
+/** §2: what the tool result text says — N saved files, how many were inlined, and which
+ *  attempts failed (a partial failure still returns everything that succeeded).
+ *
+ * GALLERY CONTRACT (client/index.js `parseSavedPaths`): the client reads the artifact list as
+ * “from `Saved:` up to the first newline”, comma-splits it and keeps every entry that contains
+ * a path separator. So the list MUST end its line — prose appended on the SAME line fuses onto
+ * the last path entry (that entry then matches no asset row, i.e. the newest artifact silently
+ * drops out of the in-turn gallery), and a path inside that prose (the §4b skill note, or a
+ * ComfyUI error message quoting one) is parsed as a bogus extra entry. Every prose tail — the
+ * F-37 tag-pick note, the F-36 aspectRatio-fold note, the draw tally, failures, skill nudge and the
+ * 问题④ zh note —
+ * therefore goes on the FOLLOWING
+ * line, zh note last. Failure messages are flattened to one line so a ComfyUI error can never
+ * open a third line the client’s last-`Saved:`-match rule might latch onto. The F-36 note is
+ * built in lib/runtime.js (foldRedundantAspectRatio) and the F-37 note comes from lib/pick.js's
+ * pickVia/pickTag marker through lib/runtime.js (pickTagNote); both are single lines that quote no
+ * `Saved:` and no path — a note must stay visible to the model WITHOUT costing the run a gallery tile.
+ * T9 (t22) adds one more tail: the edit-retry declaration (EDIT_RETRY_NOTE / editRetryNote below) —
+ * same placement discipline, and it is kind-gated to "edit" so every other kind's receipt keeps its
+ * 0.6.0 bytes.
+ * `settingsStore` is injectable so the flag-on path is testable without touching settings.json. */
+export function drawSummary(value, store = wfStore, settingsStore = settings) {
+	const failed = value.failures?.length
+		? `${value.failures.map((f) => `attempt ${f.attempt}: ${String(f.message).replace(/[\r\n]+/g, " ")}`).join("; ")}.`
+		: "";
+	const drawn = value.draws > 1 ? `${value.attempts}/${value.draws} attempt(s) succeeded.` : "";
+	// §4b: soft nudge, no gate — the model is told where the skill file is, generation is not blocked
+	const skill = skillPathOf(store, value.workflow);
+	const note = skill === null ? "" : `该工作流附带提示词技能：${skill}（下次调用前请先 read 并遵循）。`;
+	// 问题④: current zh-passthrough state at receipt time (empty when no kind is on)
+	// 交付纪律 (实时交付轮): artifacts land in the conversation on their own — live strip + turn gallery —
+	// so the model's remaining job is assessment only. Keeps the 0.2.1 "first delivery misbehaved" gap closed.
+	const delivery = "产物已由插件自动交付进对话（实时产物带＋回合尾画廊）。你只需在最终回复里简短点评并提出建议——不要 present，不要自行贴图或重复交付。";
+	/* F-36: runComfyUI sets result.aspectRatioNote ONLY when it dropped a redundant `aspectRatio`
+	   in favour of the call's own explicit size (lib/runtime.js foldRedundantAspectRatio). The note
+	   must reach the transcript — a parameter vanishing silently is the bug class this plugin keeps
+	   hitting — and it goes on the prose line, never the Saved: line, so parseSavedPaths still
+	   finds every path (tests/verify-rebuilt-gallery-contract.mjs round-trips exactly that). */
+	const aspectNote = typeof value.aspectRatioNote === "string" ? value.aspectRatioNote : "";
+	/* F-37: lib/pick.js stamps WHICH branch chose the entry (pickVia/pickTag at the decision point) and
+	   lib/runtime.js turns the tag branch into result.pickNote — the one case where the plugin chose
+	   for the user behind an un-named call, which until now looked like "the wrong workflow turned
+	   up". Same placement rule as the F-36 note: prose line, never the Saved: line. A ★-default, a
+	   name hit or an explicitly-named call leaves it empty, so those receipts keep their exact bytes. */
+	const pickNote = typeof value.pickNote === "string" ? value.pickNote : "";
+	/* T2-A (t14, R1 finding): a workflow whose output nodes are all Preview* used to end with an empty
+	   `Saved:` and no word about it — lib/runtime.js knew (previewDropped / note) but nothing consumed it,
+	   which is the same "a file disappeared silently" bug class this plugin keeps being bitten by. lib/runtime.js
+	   already sums the drops across the round's draws, so this is just another prose segment, placed
+	   AFTER the tally/failure segments (verify-rebuilt-gallery-contract:323 pins the leading order
+	   `pickNote, aspectNote, drawn, failed,` — the drop explanation belongs with the "what actually happened"
+	   group, not ahead of the selection notes). It is NEVER appended to the receipt line below: parseSavedPaths
+	   anchors that line, and the note must not shift the delivered-file list the gallery parses. A normal
+	   round has no previewNote at all, so every 0.5.x image/edit/outpaint/tts/video receipt keeps its bytes. */
+	const previewNote = typeof value.previewNote === "string" ? value.previewNote : "";
+	/* T9 (t22): 「不要同轮重试」声明（见 EDIT_RETRY_NOTE 的注释）。放在 previewNote 之后、技能/交付/zh
+	   三段之前 —— 它属于「这次到底发生了什么、意味着什么」那一组的最后一句，并且永远不碰 Saved: 行。
+	   kind 门在 editRetryNote 里：非 edit 拿到空串，被 filter 掉，所以 image/outpaint/video/tts 的
+	   回执字节与 0.6.0 完全一致（套件用快照逐字比）。多抽/部分失败时它也只出现一次：extras 每段一行，
+	   整串只 join 一次。 */
+	const editNote = editRetryNote(value.kind);
+	/* T17 (0.6.6): 这里刻意**不**加 TTS 直注段。原因是要保住 tests/verify-preview-output.mjs:435 那条槽位钉
+	   （previewNote 与 note 之间只有 editNote 一份散文）与 GALLERY CONTRACT 的段序不变量。TTS 的直注事实走
+	   结构化字段：runComfyUI 的 result.ttsParamDirect / ttsParamDirectSkipped / ttsParamNote（见 lib/runtime.js
+	   的 tts-param-direct 步与 ttsParamDirectNote），跟 0.6.5 的 result.ttsVoiceNote 属于同一族——那种字段本来
+	   就不进 extras（TTS 运行由勾选卡提交，不经这里渲染），所以散文段数与 0.6.5 逐字节一致。要在面板上显示
+	   这句，请在 client 侧读 result.ttsParamNote（client/index.js 不在本任务范围）。 */
+	const extras = [pickNote, aspectNote, drawn, failed, previewNote, editNote, note, delivery, passthroughZhNote(settingsStore, value.workflow, value.kind).trimStart()].filter((segment) => segment !== "");
+	const receipt = `ComfyUI workflow "${value.workflow}" (${value.kind}) finished. Saved: ${value.files.join(", ")}`;
+	/* seed 留档 (t1): the Seeds: line goes on the line AFTER Saved:, never glued to it — the client
+	 * anchors `finished\. Saved:` to end-of-line (parseSavedPaths) so the Saved: line itself has to
+	 * keep its exact shape and its newline, and everything after it is prose the client tolerates.
+	 * Cell i of Seeds: is the seed the attempt that landed Saved: entry i ran with, so a user can
+	 * re-run a saved result or two-sample it from the transcript alone. */
+	const seeds = seedsReceiptLine(value);
+	const head = seeds === "" ? receipt : `${receipt}\n${seeds}`;
+	return extras.length === 0 ? head : `${head}\n${extras.join(" ")}`;
+}
+
+/**
+ * seed 留档 (t1): build the `Seeds:` receipt line for a run result. Cell i pairs with `Saved:` entry
+ * i — `fileSeeds` is the parallel array runComfyUI now carries, so a multi-file attempt repeats its
+ * one seed and the two lists stay 1:1. An unknown seed prints "?" rather than collapsing the list
+ * (a short list would silently mis-align the columns against the Saved: entries). The line is
+ * omitted only when NO cell can be printed at all; note the legacy `seeds` / `seed` fallbacks can
+ * still emit a cell for a hand-built result with an empty files[] (FINDING-1, captain-accepted:
+ * real runComfyUI results always pair fileSeeds 1:1 with files, so the quirk is fixture-only and
+ * the client counts cells off the Saved: line anyway — doc now matches code, code stays).
+ * Exported for tests/verify-seed-sidecar.mjs. */
+export function seedsReceiptLine(value) {
+	const files = Array.isArray(value?.files) ? value.files : [];
+	const cells = [];
+	const fill = (seeds) => {
+		for (const seed of seeds) cells.push(Number.isFinite(seed) ? String(seed) : "?");
+	};
+	if (Array.isArray(value?.fileSeeds) && value.fileSeeds.length === files.length) {
+		fill(value.fileSeeds);
+	} else if (Array.isArray(value?.seeds) && value.seeds.length > 0) {
+		fill(value.seeds);
+	} else if (Number.isFinite(value?.seed)) {
+		fill(files.length > 0 ? Array(files.length).fill(value.seed) : [value.seed]);
+	} else if (files.length > 0) {
+		fill(files.map(() => null));
+	}
+	return cells.length === 0 ? "" : `Seeds: ${cells.join(", ")}`;
+}
+
+/** One line per prose segment: the Saved: list keeps its own line (GALLERY CONTRACT, see
+ *  drawSummary), so no render may continue that line — every comfy_* kind has exactly one
+ *  zh-passthrough note in its receipt text, and it comes from drawSummary.
+ *  APPROVED 问题④ SEMANTICS (captain, t3): the note is the last segment of ITS OWN line, not
+ *  the last characters of the whole tts/video result text — the attachment / asset-panel
+ *  sentences are later lines of their own. Documented in SPEC-host-settings.md §补记.
+ *  Exported for the gallery-contract verification, like the section helpers above (the
+ *  `settingsStore` seam pairs with drawSummary’s so a flag-on receipt is testable). */
+export function receiptText(value, settingsStore = settings, ...segments) {
+	return [drawSummary(value, wfStore, settingsStore), ...segments.filter((segment) => segment !== "" && segment !== undefined)].join("\n");
+}
+
+function generationResultRender(_args, value) {
+	const blocks = [{
+		type: "text",
+		text: receiptText(
+			value,
+			settings,
+			value.inlineOnly ? "Some images were not inlined into the conversation (this model route does not accept image input); open the saved files." : "",
+			value.attachments.length > 0 ? `${value.attachments.length} image(s) attached below.` : "",
+			/* 0.7.1 需求⑤：超过宿主给模型读图设的字节上限的图像产物，runtime 只在【真的】做过或
+			   真的没做成预览时才给 imagePreviewNote —— 正常尺寸的一次生成，这一段是空串，
+			   receiptText 过滤空段 ⇒ 回执字节与 0.7.0 完全一致。放在最后一行是有意的：
+			   模型看图只需要这一行的路径，它出现在附件计数之后最不容易被忽略。 */
+			typeof value.imagePreviewNote === "string" ? value.imagePreviewNote : "",
+		),
+	}];
+	for (const attachment of value.attachments) blocks.push({ type: "image", attachment });
+	return blocks;
+}
+
+/* ------------------------------------------------------------------ */
+/* apply                                                               */
+/* ------------------------------------------------------------------ */
+
+export function apply(ctx, config) {
+	const bus = createJobBus();
+	setSettingsStore(settings);
+	setWorkflowStore(wfStore);
+
+	/* Deprecated profile `workflows:` list (user ruling 2026-11-18: the plugin must never need
+	   cordis.patch.yml edits; test API imports belong in the store). Import leftover entries ONCE
+	   — idempotent: an existing store entry wins, an unreadable graph only warns and never blocks. */
+	for (const row of migrateYamlWorkflows(wfStore, config.workflows ?? [])) {
+		if (row.status === "migrated") {
+			ctx.logger.warn(`dsh-comfyui: profile 工作流 "${row.name}" (${row.kind}) 已自动迁移进存储 (order=${row.order}, bindings=${row.bindings} 槽)；cordis.patch.yml 的 workflows 段已废弃，可删除`);
+		} else if (row.status === "failed") {
+			ctx.logger.warn(`dsh-comfyui: profile 工作流 "${row.name}" 迁移失败，已忽略: ${row.reason}`);
+		}
+	}
+	/* Legacy kind-level zh flags convert into entry-map rows once: only while the map is still
+	   empty and at least one legacy flag is on. applyPatch replaces the WHOLE map, so this seeds
+	   every store entry whose kind flag was on. */
+	const seeded = seedZhMapFromLegacy(settings, wfStore.list(), ctx.logger);
+	if (seeded !== null) ctx.logger.warn(`dsh-comfyui: 旧的 kind 级中文透传开关已换算为条目级 (${Object.keys(seeded).join(", ")})`);
+
+	/* §1 (SPEC-assets.md): tmp is scratch. Clear it before any tool can write into it,
+	   but keep the directory itself — the asset routes assume the root exists. */
+	const tmpSweep = sweepScratchDir(TMP_ROOT);
+	if (tmpSweep.cleared) console.log("dsh-comfyui: cleared tmp");
+	else console.warn(`dsh-comfyui: could not clear ${TMP_ROOT} after ${tmpSweep.attempts} tries: ${tmpSweep.error instanceof Error ? tmpSweep.error.message : tmpSweep.error}`);
+	/* 0.7.1 需求⑤：预览目录（PREVIEW_ROOT）与 tmp 同族 —— 每次载入都清空。它只是给模型看图
+	   用的一次性副本，跨会话留着只会堆垃圾；它也不在托盘的扫描根（tmp/sessions）里，
+	   所以资产面板既看不到旧预览、也看不到新预览（design §3.4 的「不进托盘」）。 */
+	const previewSweep = sweepPreviewRoot(PREVIEW_ROOT, { sleep: sleepSync });
+	if (previewSweep.cleared) console.log("dsh-comfyui: cleared preview");
+	else console.warn(`dsh-comfyui: could not clear ${PREVIEW_ROOT} after ${previewSweep.attempts} tries: ${previewSweep.error instanceof Error ? previewSweep.error.message : previewSweep.error}`);
+	/* 0.8.0 需求①（契约②/⑧、§5 R3）：thumb/ 住的是【原图的显示副本】，跟 preview 不是一族 ——
+	   tmp 那半边跟着上面那次整根清扫走（产物本来就随 tmp 的生命周期消失），sessions 那半边必须
+	   跨载入活着：保存过的资产下次还要能拖。所以这里【不清根】，只回收邻居原图已经不在的孤儿：
+	   上次载入的 tmp 原件被清了、或用户直接在资源管理器里删了原图，副本留着就是托盘扫不到、
+	   raw 也不服务的死字节（归属只认 sidecar，读不到就算孤儿，刻意不做 hash）。同步、绝不抛。 */
+	const thumbSweep = sweepOrphanThumbs(SESSIONS_ROOT);
+	if (thumbSweep.removed > 0) console.log(`dsh-comfyui: 回收了 ${thumbSweep.removed} 份孤儿可拖副本`);
+	else if (thumbSweep.error) console.warn(`dsh-comfyui: 可拖副本孤儿回收没跑完: ${thumbSweep.error instanceof Error ? thumbSweep.error.message : thumbSweep.error}`);
+	// §1: the key is kept so an old profile still parses; warn only when it was bothered to set
+	if (typeof config.outputDir === "string" && config.outputDir !== "" && config.outputDir !== "comfyui-outputs") {
+		ctx.logger.warn("dsh-comfyui: outputDir 已废弃，资产统一写入插件 tmp/sessions");
+	}
+
+	/* §4: these assets are delivered inline and through the 资产 panel. `present` would
+	   re-home the file and collapse the inline preview in the session, so refuse it for
+	   anything inside the plugin's own store rather than letting the model do it silently. */
+	ctx.tools.guard((exec) => {
+		if (exec.name !== "present") return undefined;
+		const files = Array.isArray(exec.arguments?.files) ? exec.arguments.files : [];
+		for (const f of files) {
+			const p = f && typeof f.path === "string" ? f.path : undefined;
+			if (!p) continue;
+			const abs = isAbsolute(p) ? p : resolve(exec.agent?.session?.header?.cwd ?? process.cwd(), p);
+			if (isManaged(abs)) return "comfy 生成的资产不要用 present 交付：它会折叠会话里的内联预览。产物已由插件自动交付进对话（实时产物带＋回合尾画廊），文件路径也在 comfy_* 工具结果里给出，用户可随时在「ComfyUI 资产」侧边栏查看/保存；最终回复简短点评＋建议即可，提到路径就够了。";
+			/* 0.7.1 需求⑤：只读预览件更不是交付物 —— 它每次载入都会被清空，present 出去等于
+			   交给用户一个明天就消失的文件。isManaged 故意不认它（它不进托盘），所以这一支要单独判。 */
+			if (isPreviewPath(abs)) return "preview/ 下的是超大产物换出来的临时预览件（只给模型看图用），插件载入时就会清空，不能作为交付物 present。要交付请用会话里的正式产物路径（comfy_* 工具结果里的 files），或让用户在「ComfyUI 资产」侧边栏保存。";
+			/* 0.8.0 需求①：可拖显示副本同样不是交付物。它落在 isManaged 的两根【里面】，所以上面那条
+			   已经会拦住 —— 但文案得说清「这是副本，交付要交原图」，否则模型会以为插件在挡它交付一张
+			   能拖的图，转头去会话里另存一份副本当产物（那才是 0.8.0 最坏的用户可见后果）。 */
+			if (isThumbPath(abs)) return "thumb/ 下的是大图的可拖显示副本（0.8.0 需求①：只为让托盘/画廊能拖出去而存在），不是交付物。要交付请使用它对应的原图路径：资产列表同一行的 originPath（回执里的 Saved: 就是原图）。副本随时会被重新生成或被连带删除，present 出去等于交给用户一个会消失的文件。";
+		}
+		return undefined;
+	});
+
+	/* 0.7.1 需求② (t8): 四个生成工具 + comfy_tts_form 先遮，comfy_inspect 之后放出。
+	   账本本体是上面那个 createToolVisibilityGate（纯函数，tests/verify-tool-visibility.mjs 直接驱动），
+	   这一段只负责接线：① guard 兜底通道（永远挂，restrict 模式下它也不会拦）；
+	   ② agent/created / agent/disposed 两个监听器。监听器必须整段 try/catch —— 宿主的
+	   agent/created 是 serial 派发，监听器抛错会让 agent 注册失败（types/index.d.ts:289/:332）。
+	   `{ global: true }` 不是可选的风格问题：agent/created 带 Scoped<Agent> carrier 派发，
+	   cordis 会拿 carrier 的 filter 过滤 hook（cordis/lib/index.js:262-263），根 scope 的插件
+	   只有标了 global 才收得到；写成 `true` 是 prepend 简写，等于没标。 */
+	const visibility = createToolVisibilityGate({
+		log: (message) => console.log(message),
+		warn: (message) => ctx.logger.warn(message),
+		/* 宿主连事件都不给 ⇒ 只能全程 guard 拦（工具仍在清单里，省不了 token，但模型瞎调会被拒）。 */
+		guardAll: typeof ctx.on !== "function",
+	});
+	/* 0.8.1 需求 2.1 (t3): 目录/技能/中文透传三段的 inspect 门，账本本体是纯函数
+	   createPromptCatalogueGate（tests/verify-inspect-gate.mjs 直接驱动），这一段只接线。
+	   三段在全局注册的 text 恒空（见上面 registerPromptSections），真清单由门在 comfy_inspect
+	   之后按 agent 现算填进那一次的 assemble —— 与工具可见性是同一道门、同一个 agent 维度、同样
+	   「下一轮才生效」；区别只在工具那边靠 restrict，这边靠 system-prompt/assemble 监听器。
+	   三个真清单函数一个字没改，只是从注册处搬到这里，所以目录文本与 comfy_* 运行路径不会分叉。 */
+	const catalogueGateTexts = {
+		"comfyui-workflow-skills": () => workflowSkillsSection(wfStore),
+		"comfyui-workflows": () => workflowsCatalogSection(wfStore, config),
+		"comfyui-zh-passthrough": () => passthroughZhSection(settings, (kind) => candidatesFor(wfStore, kind)),
+	};
+	const catalogueGate = createPromptCatalogueGate({
+		log: (message) => console.log(message),
+		warn: (message) => ctx.logger.warn(message),
+		texts: catalogueGateTexts,
+	});
+	ctx.tools.guard((exec) => visibility.gateFor(exec));
+	if (typeof ctx.on === "function") {
+		try {
+			ctx.on("agent/created", (payload) => {
+				try {
+					visibility.armAgent(payload?.agent);
+				} catch (error) {
+					ctx.logger.warn(`dsh-comfyui: agent/created 处理抛错（已吞掉，不能让它拖垮会话创建）: ${error instanceof Error ? error.message : error}`);
+				}
+				try {
+					catalogueGate.armAgent(payload?.agent);
+				} catch (error) {
+					ctx.logger.warn(`dsh-comfyui: agent/created 目录门接线抛错（已吞掉）: ${error instanceof Error ? error.message : error}`);
+				}
+			}, { global: true });
+			ctx.on("agent/disposed", (payload) => {
+				try {
+					visibility.forgetAgent(payload?.agent);
+				} catch (error) {
+					ctx.logger.warn(`dsh-comfyui: agent/disposed 处理抛错（已吞掉）: ${error instanceof Error ? error.message : error}`);
+				}
+				try {
+					catalogueGate.forgetAgent(payload?.agent);
+				} catch (error) {
+					ctx.logger.warn(`dsh-comfyui: agent/disposed 目录门清账抛错（已吞掉）: ${error instanceof Error ? error.message : error}`);
+				}
+			}, { global: true });
+			console.log("[dsh-comfyui] tool visibility: 已订阅 agent/created —— 新会话里四个生成工具与 comfy_tts_form 默认不进清单，comfy_inspect 之后放出（下一步生效）");
+			console.log("[dsh-comfyui] catalogue gate: 已订阅 agent/created —— 工作流目录 / 技能清单 / 中文透传声明三段默认是空文本，comfy_inspect 之后才在该 agent 的下一轮出现（0.8.1 需求 2.1）");
+		} catch (error) {
+			/* t13-f2：这里原来只打一行「只能走 guard 兜底」，但那时 guardAll 仍是 false ⇒ gateFor 对
+			   没见过的 agent 直接放行，等于既不装遮罩也不懒拦，而文案却说会被拒。先切模式再报文案，
+			   两者必须说同一件事；文案出自纯函数 visibilityFallbackNotice，套件能直接求值断言它。 */
+			visibility.enableGuardAll();
+			console.warn(visibilityFallbackNotice("subscribe-threw", error instanceof Error ? error.message : String(error)));
+		}
+	} else {
+		console.warn(visibilityFallbackNotice("no-ctx-on"));
+	}
+
+	/* 0.7.0 (t3) 崩溃日志根因: 11-17 与 11-25 的真机日志里每个回合都有 5 行
+	   `dsh-comfyui: … prompt section not registered: cannot get property "systemPrompt" without
+	   inject` —— 本插件顶部的 static inject 列表里没有 systemPrompt，而 cordis 只把 static inject
+	   声明过的根服务挂到 ctx 上，所以这五次取值全部抛错、被 try/catch 吞掉：五段纪律文本一次都没
+	   进过模型 prompt（需求④顽固的结构性原因，也是「模型看不到本插件所有纪律」的总账）。
+	   宿主认可的写法是迟到注入 —— ctx.inject(["systemPrompt"], (scope) => …)，服务到达那一刻才注册
+	   （同 client/index.js 里 uiConversation 的写法，以及 @deepseek-ai/dsh-user-approval 的
+	   approval:policy）。宿主没有这个服务时只剩下面 if/else 的一行 warn，不再刷 5 条错误。
+	   这里原来的 0.5.0 注释断言「这一段注册形状不变（cordis 允许不经 static inject 直接取根服
+	   务）」——那个前提是错的，错的就是本次要修的点。0.5.0 真机 m03486（技能联动）修的是另一件事，
+	   它的三个可见入口仍然有效：技能字段、目录段 [skill] 标记与工具描述已在下面补齐。 */
+	function registerPromptSections(scope) {
+	   /* 函数体刻意保持 0.6.x 的原缩进不重排：这五段的 name 与 warn 文案都是 tests 里的切片锚点
+	      （verify-asset-copy-discipline 以 `\n\t\t});` 收口 comfyui:assets 段），本次只把 ctx. 换成
+	      scope.。每段各留一个 try/catch：旧宿主可能已有 systemPrompt 但没有 getSectionOrder，那种
+	      版本差异只会让对应那一段消失，warn 点名是哪一段，一轮最多一条。 */
+	try {
+		scope.systemPrompt.section({
+			name: "comfyui:assets",
+			order: scope.systemPrompt.getSectionOrder("DELIVERABLE_FILE_REFERENCES"),
+			text: "Files generated by the dsh-comfyui tools are auto-delivered into the conversation (live artifact strip + turn-tail gallery) and listed in the ComfyUI 资产 sidebar; never call present with their paths, and never paste or re-send the artifacts yourself — after a generation just give a brief assessment and suggestions. Do NOT copy, move, rename, export or re-save those artifacts into the session workspace or any other directory (no cp, Copy-Item, mv, Move-Item, xcopy or robocopy, and no write-then-attach round trip): the plugin already lands them in its own asset store and delivers them, so duplicating them only clutters the user's working directory. To inspect pixels yourself, just read_image the absolute path the comfy_* tool result already gives you. When the user wants a file kept somewhere of their own choosing, tell them to save it from the ComfyUI 资产 sidebar (or ask for that exact destination first). The same rule runs on the input side: a reference image the user hands you — a tray file, a chat attachment, or a path written in their message — goes to the comfy_* tool exactly as given, as its absolute path; never copy, move, rename or re-encode it into the session workspace or any temp directory beforehand, because the tool uploads that file itself and a duplicate in the workspace is pure clutter.",
+		});
+	} catch (error) {
+		console.warn(`dsh-comfyui: system prompt section not registered: ${error instanceof Error ? error.message : error}`);
+	}
+
+	/* Constraint model: comfy_* generation knobs are user-owned. The tool descriptions say it
+	   per-parameter; this section states the rule once for every knob, names the authoritative
+	   defaults (workflow defaults block + panel settings), and keeps re-runs/present under user
+	   control. Static text — nothing to re-read per assemble, so it follows the comfyui:assets
+	   registration shape exactly. */
+	try {
+		scope.systemPrompt.section({
+			name: "comfyui:parameters",
+			order: scope.systemPrompt.getSectionOrder("DELIVERABLE_FILE_REFERENCES"),
+			text: "ComfyUI parameter discipline: for the comfy_* tools (comfy_generate, comfy_edit, comfy_outpaint, comfy_tts, comfy_video) pass steps, cfg, seed, count, duration, upscale and stage1Steps ONLY when the user has explicitly stated that exact value or draw-count in this conversation. Never choose, guess, tune, \"improve\", or copy these values from your own experience — omit them and the workflow's defaults block plus the ComfyUI panel settings apply as the authoritative defaults. Never add extra draws the user did not ask for (count/draws), never re-run or \"re-roll\" a finished generation unless the user asks for it, and never call present or paste/re-send comfy_* artifacts yourself — the plugin auto-delivers them into the conversation (live artifact strip + turn-tail gallery), so close a generation turn with a brief assessment and suggestions instead of any re-delivery. ComfyUI workflows, their prompt-skill files and their zh-passthrough state are discoverable ONLY through comfy_inspect: since 0.8.1 the standing prompt carries no workflow catalogue, no skill paths and no PASSTHROUGH declaration, so before a successful comfy_inspect you hold no entry names at all — query first, then choose. Selection discipline: the plugin never matches your prompt text against entry names or tags, and an omitted \`workflow\` ALWAYS runs that kind's ★ entry (the smallest order the user arranged in the panel). \`tags\` in an inspect result are author metadata for your reading only — they select nothing by themselves. If the user's request fits a different entry in MEANING, make that judgement visible by passing \`workflow\` with that exact name copied verbatim from an inspect result (a wrong name is refused and lists the available ones); never name an entry merely because it looks stronger or more capable, and never invent a name. The bracketed markers quoted in the disciplines below ([基于主图尺寸] / [mp=… count=…] / [含改写链，运行时旁路]) ride on the comfy_inspect entry rows under the field names each clause names, so you can read them straight off the query without waiting for the catalogue section. 「基于主图尺寸」纪律：目录行带 [基于主图尺寸] 的条目（comfy_inspect 里同名透出为 mainImageSized / mainImageSizeNote），它的输出宽高来自输入图或缩放链，改不了——用户明确给了输出宽高或比例时不要选它，改选尺寸可控的条目（slots 里有 width/height，或用 ResolutionSelector 控制尺寸的条目）；用户没提尺寸时可以选。没有这个标记的条目不受此限。「每工作流百万像素/重抽」纪律：目录行带 [mp=… count=…] 的条目（comfy_inspect 里透出为 settingsRaw / settingsEffective）已经把这个 API 的百万像素或出图张数固定在自己的值上——用户没有明说尺寸/张数时，不要传 size 或 count 去覆盖它，直接按条目值预期（要确认数值就查 comfy_inspect 的 settingsEffective）；用户明说了尺寸或张数才传对应参数，工具参数对这一次调用优先。video 永远只出 1 张，条目设置也不例外，目录里也不会给它印 count=。「含改写链，运行时旁路」纪律：目录行带 [含改写链，运行时旁路] 的条目（comfy_inspect 里同名透出为 rewriteBypass / rewriteBypassNote）把用户的提示词先交给一条作者接上的改写管线（TextGenerate / StringReplace / ComfySwitchNode 之类），插件在提交前已经把那条链剪掉、把 \`prompt\` 直接接进生成节点——你不需要做任何额外处理：不要为了「关闭改写」去动别的参数、删节点或换条目，用户的提示词就是模型看到的文本。「TTS 数值旋钮（13 键）」纪律：TTS 能调的数值旋钮只有 13 个——max_chars_per_chunk、max_text_tokens_per_segment、temperature、top_p、top_k 与 Happy/Angry/Sad/Surprised/Afraid/Disgusted/Calm/Melancholic 八项情绪；它们各自的作用、取值范围与默认表都写在 comfy_tts_form 的说明里，只有用户提出跟某项作用相符的要求时才在该工具的 params 里传那一项，没提就一个都别传，插件从不替你测算。条目已经把某个键绑上就走绑定（显式 params 优先）；没绑上的，插件在提交前按输入名把你显式传的值直接写进这一批语音的运行时图副本——只影响这批语音，绝不改写条目 defaults、settings.json 或任何 API 默认设置；那份图上找不到可写的同名输入时插件不动它，回执会点名「这个参数没写进去」，要生效请在面板里把该参数绑定到对应节点输入。 目录 / 技能 / 中文透传三段的门（0.8.1 需求①）：这三段以前常驻在你的上下文里，现在改成「查过才有」——comfy_inspect 成功返回之前它们是空的（不是被删掉，是还没解锁），所以别去回忆「上次那份目录」：本会话里你可能一次都没见过它。查过一次之后，清单（含 ★ 默认、tags、slots、条目级 mp/count、技能文件的绝对路径、真正开着的中文透传条目）会在你【下一轮】的上下文里出现，与工具清单同一条时序规则。之后用户在面板改了条目顺序 / tags / 勾选，重新 comfy_inspect 就以最新答案为准；本轮就直接用查询结果，不要拿旧印象补全。 工具可见性（0.7.1 需求②）：默认你的工具清单里 comfy 只有一个——comfy_inspect；comfy_generate / comfy_edit / comfy_outpaint / comfy_video 要先成功调用一次 comfy_inspect 才会放回清单，comfy_tts_form 更要那次查询覆盖到 tts（kind 填 tts，或干脆不填 kind 查全部）。放回清单发生在你的**下一步**，不是同一步：宿主每次请求都重算工具清单，所以在 comfy_inspect 的同一轮里点名生成工具是无效的。正确顺序永远是 comfy_inspect → 下一步 → 该 kind 的生成工具。某个生成工具此刻不在你的清单里，只说明你还没查过本机能力，不等于 ComfyUI 没有这个能力，也不需要用户去开任何开关——先调 comfy_inspect 就够了。",
+		});
+	} catch (error) {
+		console.warn(`dsh-comfyui: parameters prompt section not registered: ${error instanceof Error ? error.message : error}`);
+	}
+
+	/* 0.8.1 需求 2.1 (t3): 下面三段（技能清单 / 工作流目录 / 中文透传声明）注册的 text 一律是空串 ——
+	   清单不再常驻 prompt，而是由 createPromptCatalogueGate 在【这个 agent 查过一次 comfy_inspect 之后】
+	   按 agent 现算填进那一次的 assemble（真清单函数在门那侧的 catalogueGateTexts 里，一个字没改）。
+	   为什么必须这样：这三段里有全部条目名、全部技能 .md 绝对路径、以及哪些条目开着中文透传；0.6.x 把它们
+	   常驻在每次请求里，模型于是跳过 comfy_inspect、照目录行上的 tag 猜条目（0.8.1 勘探日志第 31 行就是
+	   这么挑中了不吃 aspectRatio 的条目然后报错）。注册本身保留（段还在、名字与 warn 文案都在），空 text 被
+	   宿主 renderPrompt 跳过，所以未 inspect 时模型看不到这三段，也看不到「有技能文件存在」这件事。
+	   三段仍各留一个 try/catch：旧宿主没有 getSectionOrder 时只让对应那一段消失，一轮最多一条 warn。 */
+	try {
+		scope.systemPrompt.section({
+			name: "comfyui-workflow-skills",
+			order: scope.systemPrompt.getSectionOrder("DELIVERABLE_FILE_REFERENCES"),
+			text: () => "",
+			interpolate: false,
+		});
+	} catch (error) {
+		console.warn(`dsh-comfyui: workflow-skill prompt section not registered: ${error instanceof Error ? error.message : error}`);
+	}
+
+	try {
+		scope.systemPrompt.section({
+			name: "comfyui-workflows",
+			order: scope.systemPrompt.getSectionOrder("DELIVERABLE_FILE_REFERENCES"),
+			text: () => "",
+			interpolate: false,
+		});
+	} catch (error) {
+		console.warn(`dsh-comfyui: workflow-catalogue prompt section not registered: ${error instanceof Error ? error.message : error}`);
+	}
+
+	/* 中文透传声明的条目口径（0.8.1 需求 2.2 已由 lib/settings.js 改成条目表权威）：settings 里存在
+	   passthroughZh 整表时，条目没有布尔行就是关 —— kind 级 imagePassthroughZh/editPassthroughZh 不再抬人；
+	   只有整表缺失或表是脏值时才回退那份 kind 布尔（兼容老 settings.json）。这里注册的 text 恒空，
+	   真清单同样在门那侧。 */
+	try {
+		scope.systemPrompt.section({
+			name: "comfyui-zh-passthrough",
+			order: scope.systemPrompt.getSectionOrder("DELIVERABLE_FILE_REFERENCES"),
+			text: () => "",
+			interpolate: false,
+		});
+	} catch (error) {
+		console.warn(`dsh-comfyui: zh-passthrough prompt section not registered: ${error instanceof Error ? error.message : error}`);
+	}
+	}
+
+	/* 注册时机交给宿主：inject 只投递它确实有的服务，所以这段在 systemPrompt 到达时才跑。
+	   else 分支是「宿主没有 inject 机制」的兜底 —— 只此一行，五段一起点名，不再刷 5 条。 */
+	if (typeof ctx.inject === "function") {
+		ctx.inject(["systemPrompt"], (scope) => registerPromptSections(scope));
+	} else {
+		console.warn("dsh-comfyui: 本宿主没有 ctx.inject —— 五段系统提示（comfyui:assets / comfyui:parameters / comfyui-workflow-skills / comfyui-workflows / comfyui-zh-passthrough）无法注册，模型这一轮看不到这些纪律");
+	}
+
+	/* 插件回执 (t22): register a comfy tool by wrapping its execute so the call is snapshotted
+	   BEFORE it runs (that record is what the 重抽 button replays — see lib/retry-store.js), and
+	   keep the tool object itself so a replay re-enters this very same execute: same schema
+	   validation, same run path, no second copy of the execution logic. The wrapper only
+	   records and delegates; a failed record never blocks a draw (retry-store is fail-soft). */
+	function registerComfyTool(tool) {
+		const run = tool.execute;
+		tool.execute = async (args, exec) => {
+			retryStore.noteLastCall(exec, tool.name, args, sessionCwdOf(exec));
+			return run(args, exec);
+		};
+		toolExecutors.set(tool.name, tool);
+		ctx.tools.register(tool);
+	}
+
+	/* F-35 选型纪律 (t1): the read-only capability query. The catalogue prints at most
+	   CATALOG_SLOTS_LIMIT slot names per entry and never prints an entry's pinned defaults, so a
+	   model that is not sure whether an entry binds aspect_ratio / width+height / video1 had
+	   nothing to consult — the real-device log this answers is three guessed calls in a row.
+	   Registered WITHOUT registerComfyTool on purpose: that wrapper snapshots the call as the
+	   session's last drawable call, and a query must never become what 重抽 replays. The
+	   derivation itself is lib/inspect.js reusing storeRow/slotsLabel — the panel's own row
+	   builder — so this tool and the catalogue cannot disagree about what an entry takes. */
+	ctx.tools.register(
+		defineTool({
+			name: "comfy_inspect",
+			description:
+				"Read-only capability query — what your ComfyUI configuration actually accepts, before you call a comfy_* tool. Returns the stored workflow entries (filter with `kind` and/or an exact `workflow` name) in selection order, each with name, kind, family, the TAGS the user attached to it, the placeholders it binds (slots + the uncapped slotNames), its pinned defaults, order, tags and twoPass; an entry that carries a prompt SKILL also reports `skill` (store-relative) and `skillPath` (absolute) — when either is present, read that file with the read tool BEFORE calling the matching comfy_* tool and fold its style/composition/negative requirements into the prompt; for kind=tts each entry also carries `languages` (the languages its engine node can actually speak) and `languageCodes`; `autoDefaults` names each queried kind's ★ entry, i.e. what an omitted `workflow` resolves to. It never contacts ComfyUI's queue, draws nothing and writes nothing, so it is cheap and safe. Use it FIRST and often: since 0.8.1 this query is the ONLY place your stored workflow entries, their prompt-skill file paths and their zh-passthrough state are ever shown to you — the standing system prompt no longer carries the catalogue, the skill list or the passthrough declaration, so before a successful comfy_inspect you have no entry names at all. It answers which slots an entry accepts, so call this instead of guessing an entry name or a parameter it does not bind. Each entry line also carries that entry's own pixel/draw override (`settingsRaw`) and the number a run of it will actually use (`settingsEffective`), plus `rewriteBypass` when the author wired a prompt-rewrite chain the plugin cuts at submit time. Reading is repeatable and side-effect-free: call it again after the user edits the panel (↑/↓ order, tags, per-entry mp/count, passthrough checkboxes) and the answer follows. Selection rule: `tags` are author metadata for you to read — the plugin NEVER matches your prompt text against entry names or tags, and an omitted `workflow` always runs that kind's ★ entry (smallest order), so when a different entry fits the request in meaning you have to name it explicitly with `workflow`. For TTS: call comfy_inspect with kind=\"tts\" FIRST, read `languages` off each entry, and only then call comfy_tts_form with a language some entry actually supports; if no entry supports the user's language, say so and do not call comfy_tts_form for that language. Reading does not translate: when the text you are about to read is not written in the language you will pass, translate it yourself before calling comfy_tts_form — the form (and IndexTTS) never translates for you. Each entry also carries settingsRaw — that entry's OWN megapixel / draw-count override, null when it follows the global panel settings — and settingsEffective {mp, count, source}: the numbers a run of THIS entry will actually use, so read them instead of guessing an entry's pixel budget or draw count. A null mp means that kind has no megapixel figure at all (outpaint sizes off the input image plus its own expansion; tts has no pixels), so never pass, infer or advertise a megapixel budget for such an entry — the catalogue and this render line likewise print no `mp=` for it. An entry whose author wired a prompt-rewrite pipeline onto the prompt input (TextGenerate / StringReplace / JsonExtractString / ComfySwitchNode …) carries `rewriteBypass` (the detector answer: which node/input, the node ids that get cut, the injection id) plus `rewriteBypassNote`, and its catalogue line carries [含改写链，运行时旁路]: the plugin cuts that chain before submitting and hangs a `{{prompt}}` string node straight on the conditioning node, so the user's text reaches the model unmodified — there is nothing for you to switch off, and such an entry is not a reason to pick another one. TOOL VISIBILITY (0.7.1 需求②): this is the ONLY comfy tool the host shows you by default — comfy_generate / comfy_edit / comfy_outpaint / comfy_video are hidden from your tool list until this tool has returned once, and comfy_tts_form stays hidden until your call covered TTS (kind=\"tts\", or omit `kind` to cover every kind). Once this tool returns, the unlocked tools appear in your NEXT step, never inside the current one: the host re-assembles the tool list per request, so asking for them in the same step as this call cannot work. Correct order is always comfy_inspect → next step → that kind's generation tool. If a generation tool is missing from your list right now, that means you have not inspected yet — call this tool; it does NOT mean ComfyUI lacks that capability, and there is nothing for the user to enable.",
+			parameters: {
+				kind: { type: "string", description: "Restrict to one kind: image / edit / outpaint / tts / video. Omit for every kind. An unknown kind is an error, not an empty list." },
+				workflow: { type: "string", description: 'Exact stored entry name to describe (e.g. "krea2-t2i"). Omit to list every entry of the queried kind(s) in selection order (★ first).' },
+			},
+			output: {
+				schema: { type: "json" },
+				render: (_args, value) => [{
+					type: "text",
+					text: (() => {
+						/* ★ here means the same thing as in the catalogue: that kind's auto default, i.e. what an
+						   omitted `workflow` resolves to. It is keyed off autoDefaults, NOT off order===0 — a
+						   panel-reordered store carries order values like 10/20/1002 (store/index.json today), so
+						   an order comparison would print no star at all. */
+						const stars = new Set(Object.values(value?.autoDefaults ?? {}));
+						/* 0.8.1 需求 2.1/2.2: 中文透传声明以前常驻 system prompt，现在只在这里说 ——
+						   而且只说【这次结果里真正开着】的条目（口径来自 lib/settings.js 的条目表权威：
+						   有 passthroughZh 整表时缺行即关，kind 级布尔不再抬人），文本用的还是
+						   passthroughZhSection 那一个生成器，所以这里和面板/回执注记不会三处不一致。 */
+						const zhBlock = passthroughZhSection(settings, (kindOfRow) => (value?.entries ?? []).filter((row) => row.kind === kindOfRow));
+						return [
+							`comfy_inspect — ${value?.count ?? 0} stored workflow(s) for kind=${value?.kind ?? "all"}`,
+							...Object.entries(value?.autoDefaults ?? {}).map(([kindOfAuto, autoName]) => `★ auto default for ${kindOfAuto}: "${autoName}" (what an omitted \`workflow\` resolves to)`),
+							...(value?.entries ?? []).map((row) => `${stars.has(row.name) ? "★" : " "} "${row.name}" (kind=${row.kind}, family=${row.family}, order=${row.order})${row.twoPass ? " [two-pass]" : ""}${row.mainImageSized ? MAIN_IMAGE_SIZE_MARK : ""}${row.rewriteBypass ? REWRITE_BYPASS_MARK : ""}${entrySettingsMarkFragment(row.settingsRaw ?? null, row)}${(row.tags ?? []).length > 0 ? ` tags=${row.tags.join(",")}` : ""} slots=${row.slots === "" ? "(none)" : row.slots}${Array.isArray(row.languages) ? ` languages=${row.languages.length > 0 ? row.languages.join(",") : "(none declared)"}` : ""}${typeof row.skillPath === "string" && row.skillPath !== "" ? ` skill=${row.skillPath}` : ""}${Object.keys(row.defaults ?? {}).length > 0 ? ` defaults=${Object.entries(row.defaults).map(([key, val]) => `${key}=${JSON.stringify(val)}`).join(", ")}` : ""}`),
+							...(zhBlock === "" ? [] : [zhBlock]),
+							...(value?.note ? [value.note] : []),
+						].join("\n");
+					})(),
+				}],
+			},
+			isConcurrencySafe: () => true,
+			async execute(args, exec) {
+				/* 0.7.1 需求② (t8): 这次查询就是「模型真的看过本机能力」的唯一凭据，所以放遮罩
+				   （把四个生成工具放回清单）挂在这里，而且只在整条查询成功 resolve 之后放：
+				   inspectWorkflows 对未知 kind 是 throw（lib/inspect.js:77），那种情况不放，
+				   模型下一步仍然看不见生成工具，只能先把 kind 查对。kindAsked 归一化成小写串交给
+				   账本判断要不要顺带放 comfy_tts_form——只有查 tts 或不带 kind 查全部才算数。
+				   放开的效果在**下一步**（宿主每次请求重算清单，docs/0.7.1-design.md §2.1）。 */
+				const kindAsked = typeof args?.kind === "string" ? args.kind.trim().toLowerCase() : "";
+				const value = inspectWorkflows(wfStore, config, { kind: args.kind, workflow: args.workflow, settingsStore: settings });
+				// 0.5.0 真机 m02125: TTS 条目要带「能读哪些语种」，模型才能先挑 API 再看表单。
+				const result = await attachTtsLanguages(value, { wfStore, baseUrl: settings.resolveBaseUrl(config.baseUrl) });
+				visibility.releaseOnInspect(exec?.agent, kindAsked);
+				/* 0.8.1 需求 2.1: 同一次成功查询也是「目录/技能/中文透传三段可以进 prompt」的唯一凭据，
+				   所以门在这里开——账同样是 agent 维度，效果在下一轮（宿主每次请求重新 assemble）。
+				   只有整条查询成功 resolve 才走到这一行：inspectWorkflows 对未知 kind 是 throw
+				   （lib/inspect.js:77），那种情况既不放工具也不开门，模型只能把 kind 查对。
+				   面板直跑的替身 exec 没有 agent ⇒ releaseOnInspect 认不出账、直接返回 open:false，
+				   三段仍是空文本：那本来就是插件自己跑的，模型不需要清单。 */
+				catalogueGate.releaseOnInspect(exec?.agent);
+				return result;
+			},
+		}),
+	);
+
+	/* 0.5.0 TTS 表单 (t2, 用户 m00003 需求①): the 重抽矩阵 has to exist BEFORE a clip is drawn — the
+	   user picks 音色 × 重抽次数 in the chat, and the plugin then runs the matrix itself (POST
+	   /comfyui/tts/run) without another model turn. That needs three facts only ComfyUI knows, so this
+	   read-only tool hands them over: the narrator_voice roster parsed to {path,label,lang,gender}, the
+	   音色 suggestions for the asked 语种/性别 (or the script of the line itself), and defaults.count
+	   (= settings ttsCount, clamped to the card's 1–4). Registered WITHOUT registerComfyTool: a roster
+	   query must never become what the 重抽 button replays. Nothing is submitted here. */
+	ctx.tools.register(
+		defineTool({
+			name: "comfy_tts_form",
+			description:
+				"Read-only TTS 表单数据 — the speaker roster and the form defaults, straight from ComfyUI's /object_info for the TTS text node (the node class is UnifiedTTSTextNode for both IndexTTS and F5). FIRST call comfy_inspect with kind=\"tts\" to read each TTS entry's `languages`, then call this with the language the user wants and some entry actually supports: it returns every narrator_voice option of that workflow as voices[{path,label,lang,gender}] (\"none\" filtered out), suggested (the paths matching the asked language / gender), defaults.count (the 重抽次数 default) and the kind=tts workflow that would run. YOU own translation: `text` must already be written in the requested language — if the user's words are in another language (e.g. Chinese text with language=\"英文\"), translate them yourself FIRST and pass the translated text; the plugin never translates, IndexTTS reads whatever string it is handed, and the payload's `warn` says so when the script does not match. If no stored TTS workflow can speak the asked language the payload refuses instead of answering: `errorKind:\"language-unsupported\"`, `error` naming the languages that DO exist, and `supportedLanguages` — do NOT retry with another spelling of the same language, do NOT fall back to another tool: tell the user this ComfyUI has no TTS workflow for that language, and the 勾选卡 is not rendered at all (so do not tell the user to fill it in). The GUI renders a successful payload as an inline 勾选卡: the user ticks speakers and 重抽 1–4, and the plugin submits that matrix itself through POST /comfyui/tts/run — one clip per 音色 × 重抽, each with its own seed — so do not run generation yourself for the same request. ComfyUI unreachable → the payload carries a readable `error` instead of throwing. TEXT RULES: Traditional Chinese (繁體中文) is NOT supported by these engines — convert such text to Simplified Chinese first, and rewrite punctuation into TTS-friendly marks before calling (the engines read ，。！？、；： and , . ! ? as breath boundaries, so em dashes, bare ellipses, brackets, markdown syntax and long undivided digit strings make the prosody worse; split long runs into sentences). VOICE KNOBS: a TTS entry can now also bind max_chars_per_chunk, max_text_tokens_per_segment, temperature, top_p, top_k and the eight IndexTTS emotion weights (Happy / Angry / Sad / Surprised / Afraid / Disgusted / Calm / Melancholic). Do NOT pass them unless the user asks for a parameter — when nothing is passed the plugin uses the entry's own literal, or for a bound-but-unsupplied knob its default table (max_chars_per_chunk 250, max_text_tokens_per_segment 120, temperature 0.6, top_p 0.8, top_k 30, every emotion 0). When the user DOES ask, estimate a sensible max_chars_per_chunk yourself from the length of `text` (the plugin never measures or estimates it for you) and send the numbers as `params`; they are validated again by POST /comfyui/tts/run (max_chars_per_chunk 50–2000 integer, max_text_tokens_per_segment 20–1000 integer, temperature 0–2, top_p 0–1, top_k 0–200 integer, each emotion 0–1) and an unknown key or an out-of-range value comes back as a 400 naming that key. The 勾选卡 submits no params of its own today, so whatever you pass is echoed into the payload as `params` for whoever submits the run to carry. 13 个参数各自的作用（用户的话对上哪一项，才传那一项）：max_chars_per_chunk＝一次喂给引擎的字符上限（长文本据此分段朗读，值越大读得越整、越小切得越碎）；max_text_tokens_per_segment＝按 token 计的每段上限（同上，只是换了一个单位）；temperature＝采样温度，越大语气越活泼、也越容易飘（默认 0.6）；top_p＝核采样保留的候选比例，越大候选越多（默认 0.8）；top_k＝候选数上限（默认 30）；Happy / Angry / Sad / Surprised / Afraid / Disgusted / Calm / Melancholic＝八项情绪权重，0＝不带该情绪，越大越明显（默认全 0）。纪律：① 只有用户提出与某项作用相符的要求时才传那一项，没提就一个都别传——不传就用条目字面值或上面那张默认表，插件从不替你测算；② 一次运行里每个旋钮只有一个落点：条目已绑定的走绑定（优先级 调用方显式 params > 条目 defaults > 图内字面值 > 默认表），没有绑定的插件按输入名把值直接写进这批语音的运行时图副本；③ 直注只作用于这一批语音，绝不改写条目 defaults、settings.json 或任何 API 默认设置；④ 那份图上找不到同名输入（或该输入已被清成 null／空串、或已经接了线）时插件不动它，回执会点名「这个参数没写进去」，要生效请在面板里把该参数绑定到对应节点输入。",
+			parameters: {
+				text: { type: "string", description: "要朗读的文本（{{text}}）。也是语种判断与音色建议的依据。" },
+				language: { type: "string", description: "可选：按语种筛建议，中/英/日/韩/泰/法/德/西/俄/意/葡/印尼/越/阿/波/印地… 或 zh/en/ja/ko/th/pl/hi；F5 引擎的多语种 checkpoint（F5TTS_Base 等）用 multi。" },
+				gender: { type: "string", description: "可选：按性别筛建议，男 / 女（或 male / female）。" },
+				voice: { type: "string", description: "可选：用户已点名某音色路径时原样带上，它成为表单的预勾选。" },
+				/* 0.6.3 T13 (t38): 只有用户点名要参数时才传；工具自己从不测算，只校验 + 回显。 */
+				params: { type: "object", additionalProperties: true, description: "可选：只在用户明确要求调参数时传，不传就用条目字面值或默认表（max_chars_per_chunk 250 / max_text_tokens_per_segment 120 / temperature 0.6 / top_p 0.8 / top_k 30 / 八项情绪 0）。白名单只有这些键：max_chars_per_chunk(50–2000 整数)、max_text_tokens_per_segment(20–1000 整数)、temperature(0–2)、top_p(0–1)、top_k(0–200 整数)、Happy/Angry/Sad/Surprised/Afraid/Disgusted/Calm/Melancholic(0–1)。需要 max_chars_per_chunk 时按 text 长度自己估算，插件不替你算；这条工具路（comfy_tts_form 的回显）会把非白名单或越界的键丢掉，而真正提交语音的 POST /comfyui/tts/run 会 400 并点名键名，所以别指望坏键能生效。每个键的作用见本工具 description 末段的「13 个参数各自的作用」。落点纪律：条目已绑定的旋钮走绑定（优先级 调用方显式 params > 条目 defaults > 图内字面值 > 默认表）；没有绑定的，插件按输入名把值直接写进这一批语音的运行时图副本——只影响这批语音，绝不改写条目 defaults、settings.json 或任何 API 默认设置；那份图上找不到可写的同名输入时不动它，回执会点名「这个参数没写进去」。" },
+			},
+			output: {
+				schema: { type: "json" },
+				render: (_args, value) => [{
+					type: "text",
+					text: (() => {
+						if (value?.errorKind === "language-unsupported") {
+							const supported = Array.isArray(value?.supportedLanguages) ? value.supportedLanguages : [];
+							return [
+								`comfy_tts_form — 当前 ComfyUI 没有支持「${value?.language || "该语种"}」的 TTS 工作流`,
+								`支持：${supported.length > 0 ? supported.join(" / ") : "（没有工作流声明语种）"}`,
+								"→ 不要再调用 comfy_tts_form；直接告诉用户这个语种不可用（可建议改用上面的受支持语种）。",
+							].join("\n");
+						}
+						const rows = value?.voices ?? [];
+						const shown = 40;
+						return [
+							`comfy_tts_form — ${rows.length} 个可选音色${value?.error ? `（读取失败: ${value.error}）` : ""}`,
+							`workflow: ${value?.workflow?.name ? `${value.workflow.name} (kind=${value.workflow.kind})` : (value?.workflowError ?? "(none)")}`,
+							`defaults: count=${value?.defaults?.count ?? 1}  suggested=${(value?.suggested ?? []).length > 0 ? value.suggested.join(", ") : "(none)"}`,
+							"→ 勾选卡已经在会话里渲染；等用户勾选音色/次数并点「开始生成」，插件会自己按矩阵直跑。",
+							...(typeof value?.warn === "string" && value.warn !== "" ? [`⚠ ${value.warn}`] : []),
+							...rows.slice(0, shown).map((row) => `${row.lang ?? "?"}/${row.gender ?? "?"}\t${row.label}\t${row.path}`),
+							...(rows.length > shown ? [`…(+${rows.length - shown} 个音色，完整清单在工具 JSON 与勾选卡里)`] : []),
+							...(value?.note ? [value.note] : []),
+						].join("\n");
+					})(),
+				}],
+			},
+			isConcurrencySafe: () => true,
+			async execute(args) {
+				const baseUrl = settings.resolveBaseUrl(config.baseUrl);
+				const language = typeof args.language === "string" && args.language.trim() !== "" ? args.language : undefined;
+				/* 0.5.0 真机 m02125: 语种能力先问工作流（IndexTTS 引擎节点的 language 枚举）。
+				   language 给了但没有条目支持 → resolved.supported=false，表单拒绝渲染并告诉模型
+				   「支持哪些」，模型应转告用户而不是换语种重试。 */
+				const resolved = language === undefined
+					? { supported: true, entry: undefined, all: [] }
+					: await resolveTtsEntryForLanguage(wfStore, baseUrl, language, { text: String(args.text ?? "") });
+				const roster = await fetchTtsVoices(baseUrl);
+				/* 0.6.3 T13 (t38): the tool never estimates a value — it takes what the model judged
+				   from the text, keeps only whitelisted in-range keys (sanitize, so a typo'd key
+				   cannot reach ComfyUI), and echoes them back. */
+				const givenParams = sanitizeTtsParams(args.params);
+				const payload = ttsFormPayloadOf({
+					roster,
+					wfStore,
+					text: String(args.text ?? ""),
+					language: args.language,
+					gender: args.gender,
+					voice: args.voice,
+					count: settings.resolveTtsCount(config.ttsCount),
+					entry: resolved.supported ? resolved.entry : null,
+					supportedLanguages: resolved.all,
+					languageUnsupported: resolved.supported === false,
+				});
+				/* 0.6.3 T13 (t38): attach only when non-empty — the tool output is checked for lossless
+				   JSON (routes/tts.js:264 note), and every existing form payload must stay exactly as
+				   it is. Whoever submits the run carries these numbers onward; POST /comfyui/tts/run
+				   validates them again before a single clip is queued. */
+				if (Object.keys(givenParams).length > 0) payload.params = givenParams;
+				return payload;
+			},
+		}),
+	);
+
+	registerComfyTool(
+		defineTool({
+			name: "comfy_generate",
+			description:
+				"Generate an image through a ComfyUI text-to-image workflow (kind \"image\"). The prompt and options are injected into the workflow's {{placeholders}} ({{prompt}}, {{negative}}, {{seed}}, {{width}}, {{height}}, {{steps}}, {{cfg}}). Results land in the plugin's asset store (tmp/<sessionId>/image) and are attached when the current model accepts images. Reference images are inputs, not workspace chores: pass the absolute path exactly as the user gave it (a tray file or a chat attachment counts) straight into this tool — the plugin uploads that file itself; never copy, move, rename or re-encode it into the session workspace or a temp directory first.",
+			parameters: {
+				prompt: { type: "string", description: "Positive prompt text ({{prompt}})." },
+				count: COUNT_PARAM,
+				workflow: WORKFLOW_PARAM,
+				size: SIZE_PARAM,
+				seed: SEED_PARAM,
+				negative: NEGATIVE_PARAM,
+				steps: STEPS_PARAM,
+				cfg: CFG_PARAM,
+				aspectRatio: ASPECT_RATIO_PARAM,
+			},
+			output: { schema: { type: "json" }, render: generationResultRender },
+			isConcurrencySafe: () => false,
+			async execute(args, exec) {
+				const size = parseSize(args.size);
+				return runComfyUI(ctx, config, {
+					kind: "image",
+					workflowName: args.workflow,
+					params: {
+						prompt: args.prompt,
+						count: args.count,
+						negative: args.negative,
+						seed: args.seed,
+						width: size?.width,
+						height: size?.height,
+						steps: checkStepLimit("steps", args.steps, "comfyMaxSteps"),
+						cfg: checkStepLimit("cfg", args.cfg, "comfyMaxCfg"),
+						aspect_ratio: aspectRatioOf(args.aspectRatio),
+					},
+					sessionCwd: sessionCwdOf(exec),
+					exec,
+					bus,
+					label: String(args.prompt).slice(0, 48),
+				});
+			},
+		}),
+	);
+
+	registerComfyTool(
+		defineTool({
+			name: "comfy_edit",
+			description:
+				"Edit a local image through a ComfyUI image-edit workflow (kind \"edit\"). The image file is uploaded to ComfyUI ({{image_name}}); prompt and options fill the remaining placeholders. Saved output is attached when possible. Reference images are inputs, not workspace chores: pass the absolute path exactly as the user gave it (a tray file or a chat attachment counts) straight into this tool — the plugin uploads that file itself; never copy, move, rename or re-encode it into the session workspace or a temp directory first.",
+			parameters: {
+				image: IMAGE_PATH_PARAM,
+				image2: { type: "string", description: "Absolute path of a second local image file. The plugin uploads it to ComfyUI and fills {{image_name2}} on a multi-slot edit workflow." },
+				image3: { type: "string", description: "Absolute path of a third local image file. The plugin uploads it to ComfyUI and fills {{image_name3}} on a multi-slot edit workflow." },
+				image4: { type: "string", description: "Absolute path of a fourth local image file. The plugin uploads it to ComfyUI and fills {{image_name4}} on a multi-slot edit workflow." },
+				prompt: { type: "string", description: "Edit instruction prompt ({{prompt}})." },
+				workflow: WORKFLOW_PARAM,
+				size: SIZE_PARAM,
+				seed: SEED_PARAM,
+				negative: NEGATIVE_PARAM,
+				steps: STEPS_PARAM,
+				cfg: CFG_PARAM,
+				denoise: { type: "number", description: "Denoise strength 0..1, for workflows with a {{denoise}} placeholder." },
+				count: COUNT_PARAM,
+				aspectRatio: ASPECT_RATIO_PARAM,
+			},
+			output: { schema: { type: "json" }, render: generationResultRender },
+			isConcurrencySafe: () => false,
+			async execute(args, exec) {
+				const size = parseSize(args.size);
+				return runComfyUI(ctx, config, {
+					kind: "edit",
+					workflowName: args.workflow,
+					params: {
+						image_path: args.image,
+						image2: args.image2,
+						image3: args.image3,
+						image4: args.image4,
+						prompt: args.prompt,
+						negative: args.negative,
+						seed: args.seed,
+						width: size?.width,
+						height: size?.height,
+						steps: checkStepLimit("steps", args.steps, "comfyMaxSteps"),
+						cfg: checkStepLimit("cfg", args.cfg, "comfyMaxCfg"),
+						denoise: args.denoise,
+						count: args.count,
+						aspect_ratio: aspectRatioOf(args.aspectRatio),
+					},
+					sessionCwd: sessionCwdOf(exec),
+					exec,
+					bus,
+					label: String(args.prompt).slice(0, 48),
+				});
+			},
+		}),
+	);
+
+	registerComfyTool(
+		defineTool({
+			name: "comfy_outpaint",
+			description:
+				"Outpaint (extend) a local image through a ComfyUI workflow (kind \"outpaint\"). Margins in pixels fill {{left}}/{{right}}/{{top}}/{{bottom}}; the image is uploaded first ({{image_name}}). Reference images are inputs, not workspace chores: pass the absolute path exactly as the user gave it (a tray file or a chat attachment counts) straight into this tool — the plugin uploads that file itself; never copy, move, rename or re-encode it into the session workspace or a temp directory first.",
+			parameters: {
+				image: IMAGE_PATH_PARAM,
+				prompt: { type: "string", description: "Prompt describing the new surrounding content ({{prompt}})." },
+				left: { type: "integer", description: "Pixels to add on the left ({{left}})." },
+				right: { type: "integer", description: "Pixels to add on the right ({{right}})." },
+				top: { type: "integer", description: "Pixels to add on top ({{top}})." },
+				bottom: { type: "integer", description: "Pixels to add on the bottom ({{bottom}})." },
+				count: COUNT_PARAM,
+				workflow: WORKFLOW_PARAM,
+				seed: SEED_PARAM,
+				negative: NEGATIVE_PARAM,
+				steps: STEPS_PARAM,
+				cfg: CFG_PARAM,
+			},
+			output: { schema: { type: "json" }, render: generationResultRender },
+			isConcurrencySafe: () => false,
+			async execute(args, exec) {
+				return runComfyUI(ctx, config, {
+					kind: "outpaint",
+					workflowName: args.workflow,
+					params: {
+						image_path: args.image,
+						prompt: args.prompt,
+						left: args.left,
+						right: args.right,
+						top: args.top,
+						bottom: args.bottom,
+						count: args.count,
+						negative: args.negative,
+						seed: args.seed,
+						steps: checkStepLimit("steps", args.steps, "comfyMaxSteps"),
+						cfg: checkStepLimit("cfg", args.cfg, "comfyMaxCfg"),
+					},
+					sessionCwd: sessionCwdOf(exec),
+					exec,
+					bus,
+					label: String(args.prompt).slice(0, 48),
+				});
+			},
+		}),
+	);
+
+
+	registerComfyTool(
+		defineTool({
+			name: "comfy_video",
+			description:
+				"Generate a short video clip through a ComfyUI text/image-to-video workflow (kind \"video\"). prompt/duration/seed fill the workflow's {{placeholders}}; unless the call passes an explicit `size`, the plugin injects the panel's videoMp/videoMultiple into the workflow's own sizing node (ResolutionSelector-style, R14). Local reference files travel as paths and the plugin uploads them: image/image2-4 → {{image_name}}/{{image_name2..4}} (first frame), video1/video2 → {{video_name}}/{{video_name2}} (reference clips), audio1/audio2 → {{audio_name}}/{{audio_name2}} (driving audio). One clip per call — video is priced per second, so there is no draw count. Reference images are inputs, not workspace chores: pass the absolute path exactly as the user gave it (a tray file or a chat attachment counts) straight into this tool — the plugin uploads that file itself; never copy, move, rename or re-encode it into the session workspace or a temp directory first.",
+			parameters: {
+				prompt: { type: "string", required: true, description: "Positive prompt text ({{prompt}})." },
+				duration: DURATION_PARAM,
+				workflow: WORKFLOW_PARAM,
+				size: { type: "string", description: "Output size like \"1024x768\". Omit `size` and the panel\u2019s videoMp/videoMultiple settings are the default sizing target for video workflows. An explicit `size` is used as-is and never snapped or rewritten." },
+				seed: SEED_PARAM,
+				negative: NEGATIVE_PARAM,
+				image: IMAGE_PATH_PARAM,
+				image2: { type: "string", description: "Absolute path of a second local image file. The plugin uploads it to ComfyUI and fills {{image_name2}} on a multi-slot video workflow." },
+				image3: { type: "string", description: "Absolute path of a third local image file. The plugin uploads it to ComfyUI and fills {{image_name3}} on a multi-slot video workflow." },
+				image4: { type: "string", description: "Absolute path of a fourth local image file. The plugin uploads it to ComfyUI and fills {{image_name4}} on a multi-slot video workflow." },
+				video1: VIDEO_PATH_PARAM,
+				video2: { type: "string", description: "Absolute path of a second local video file. The plugin uploads it to ComfyUI and fills {{video_name2}} on a multi-clip reference workflow." },
+				audio1: AUDIO_PATH_PARAM,
+				audio2: { type: "string", description: "Absolute path of a second local audio file. The plugin uploads it to ComfyUI and fills {{audio_name2}} on a multi-slot audio-conditioned workflow." },
+				fromVideo: { type: "string", description: "Second pass: absolute path (or file name) of a first-pass video this session produced. The plugin reads its sidecar, reuses the same noise seed, and runs the workflow again (latent-reserve workflows load the saved latent instead). Omit it together with `stage2` for a normal first pass." },
+				stage2: { type: "boolean", description: "Set true to advance an existing first-pass video to its second pass. Combined with `fromVideo` it promotes that clip; alone it takes the session's newest first-pass video. Ignored by workflows that are not two-pass." },
+				aspectRatio: ASPECT_RATIO_PARAM,
+				upscale: UPSCALE_PARAM,
+				stage1Steps: STAGE1_STEPS_PARAM,
+			},
+			output: {
+				schema: { type: "json" },
+				render: (_args, value) => [{
+					type: "text",
+					text: receiptText(
+						value,
+						settings,
+						value.attachments.length > 0 ? `${value.attachments.length} artifact(s) attached below.` : "",
+						"视频在「ComfyUI 资产」面板播放/下载。",
+					),
+				}],
+			},
+			isConcurrencySafe: () => false,
+			async execute(args, exec) {
+				/* the tool schema DSL carries no numeric bound keywords (its vocabulary is
+				description/title/default/examples), so the 5–15 window is enforced here —
+				house-style, like runtime.js resolveDrawCount's count check */
+				if (args.duration !== undefined && (typeof args.duration !== "number" || Number.isNaN(args.duration) || args.duration < DURATION_MIN || args.duration > DURATION_MAX)) {
+					throw new Error(`duration must be a number ${DURATION_MIN}–${DURATION_MAX} seconds (got ${JSON.stringify(args.duration)})`);
+				}
+				checkStepLimit("duration", args.duration, "comfyMaxDuration");
+				const size = parseSize(args.size);
+				return runComfyUI(ctx, config, {
+					kind: "video",
+					workflowName: args.workflow,
+					params: {
+						prompt: args.prompt,
+						// duration is the one 生视频 setting the tool layer resolves: the panel value
+						// (settings.json override → Config default) is the fallback per SPEC §1
+						duration: args.duration ?? settings.resolveVideoDuration(config.videoDuration),
+						negative: args.negative,
+						seed: args.seed,
+						width: size?.width,
+						height: size?.height,
+						image_path: args.image,
+						image2: args.image2,
+						image3: args.image3,
+						image4: args.image4,
+						video1: args.video1,
+						video2: args.video2,
+						audio1: args.audio1,
+						audio2: args.audio2,
+						/* SPEC-video-twopass.md §4: the two-pass switches travel as params, not
+						placeholders — runComfyUI strips them before the leftover check */
+						fromVideo: args.fromVideo,
+						stage2: args.stage2,
+						aspect_ratio: aspectRatioOf(args.aspectRatio),
+						upscale: checkUpscale(args.upscale),
+						stage1_steps: checkStage1Steps(args.stage1Steps),
+					},
+					sessionCwd: sessionCwdOf(exec),
+					exec,
+					bus,
+					label: String(args.prompt).slice(0, 48),
+				});
+			},
+		}),
+	);
+
+	/* progress bridge for the client decoration (dynamic inject: webServer must be acquired via ctx.inject, not static inject) */
+	ctx.inject(["webServer"], (injected) => {
+		const webServer = injected.get("webServer");
+		if (webServer === undefined || typeof webServer.register !== "function") return;
+		/* ctx.effect(fn) runs fn immediately and keeps its return value as fiber-teardown dispose;
+		webServer.register() RETURNS A DISPOSER — wrap the call in a thunk so the disposer runs at
+		teardown, not as the effect body (passing the disposer itself would revoke the route at once) */
+		/* host-side settings store (settings.json in the bundle dir):
+		GET/POST /comfyui/settings — same envelope on both success paths */
+
+		registerStatusRoutes(ctx, webServer, config, bus, settings);
+		registerSettingsRoutes(ctx, webServer, config, settings);
+		registerWorkflowRoutes(ctx, webServer, config, wfStore, settings);
+		registerAssetRoutes(ctx, webServer, {
+			/* 0.8.0 需求①（契约⑤的 POST /comfyui/assets/thumb-build）：懒生成副本的 seam。连接解析走
+			   runtime 的同一套规则（settings.json 覆盖优先 → profile config 兜底），所以用户在托盘里
+			   点「补副本」和模型发起的生成指的是同一个 ComfyUI —— 资产路由那层只管门禁、串行和响应
+			   形状，不自己读配置，也就没有第二份会漂移的配置读取逻辑。 */
+			buildThumb: createThumbBuilder({ ctx, config, logger: ctx.logger }),
+		});
+		/* GET /comfyui/card-art?family=<key>: the nine glass-card webp files under
+		<bundle>/cards, allowlisted by family key (lib/routes/card-art.js). */
+		registerCardArtRoutes(ctx, webServer);
+		/* 插件回执 (t22): POST /comfyui/retry replays that session's last comfy tool call with
+		the same parameters and the seed cleared (the runtime then draws a fresh one per
+		attempt), and GET /comfyui/receipts?sessionId= hands the client the results to render as
+		插件回执 cards. dispatch() goes through the CAPTURED tool object, so a replay keeps the
+		same schema validation and the same run path as a model-initiated call — no second copy
+		of the execution logic exists to drift. F-34: the route also hands over the turn that
+		pressed 重抽, and retryExec tags the stand-in exec with it, so the replay's progress job
+		reports origin "retry" + that turnId instead of masquerading as a fresh tool call. */
+		registerRetryRoutes(ctx, webServer, {
+			retryStore,
+			hasTool: (toolName) => toolExecutors.has(toolName),
+			dispatch: async ({ tool, args, sessionId, cwd, turnId, retryBatch }) => {
+				const executor = toolExecutors.get(tool);
+				if (executor === undefined) throw new Error(`unknown comfy tool: ${tool}`);
+				return executor.execute(args, retryExec(sessionId, cwd, turnId, retryBatch));
+			},
+		});
+		/* 0.5.0 TTS 表单 (t2): GET /comfyui/tts/voices (roster + defaults, the same payload as the
+		comfy_tts_form tool) and POST /comfyui/tts/run, which submits the user's 音色 × 重抽 matrix with
+		no model in the loop. runRow below is the ONLY execution the route gets, and it is the very same
+		runComfyUI path the comfy_tts tool takes — kind=tts, one draw per row, the row's own seed — so a
+		form run and a tool run cannot disagree. The audio lands in tmp/<sessionId>/tts, which is exactly
+		what GET /comfyui/assets?scope=session&sessionId= lists, and the progress job carries the session
+		id, so the client shows it live without any new plumbing. */
+		registerTtsRoutes(ctx, webServer, {
+			config,
+			settings,
+			wfStore,
+			// TTS 矩阵把落盘音频改名后，用它把 bus job 的 files 换成新路径（OBS-1）。
+			republishFiles: (jobId, files) => publishLandedFiles(bus, jobId, files),
+			runRow: async ({ sessionId, cwd, text, voice, seed, label, workflowName, ttsParams }) =>
+				runComfyUI(ctx, config, {
+					kind: "tts",
+					workflowName: typeof workflowName === "string" && workflowName !== "" ? workflowName : undefined,
+					params: { text, voice, count: 1, seed },
+					// 0.6.3 T13 (t38): the voice knobs are per-submission, not per-row (one batch has ONE
+					// text and N voices), so they ride as a sibling option instead of being folded into the
+					// row map above — that literal stays byte-identical. The runner merges them UNDERNEATH
+					// the row parameters, so a row-level text/voice/seed can never be shadowed.
+					ttsParams,
+					sessionCwd: typeof cwd === "string" && cwd !== "" ? cwd : process.cwd(),
+					exec: formExec(sessionId, cwd),
+					bus,
+					label: typeof label === "string" && label !== "" ? label : String(text).slice(0, 48),
+				}),
+		});
+		/* 0.8.1 需求1c (t4): POST /comfyui/video/stage2 —— 画廊里的「二采」按钮推进二采，零对话回合。
+		执行入口照 TTS 表单那个同一形状：runComfyUI(kind:"video") + 两段开关照 SPEC-video-twopass §4 走
+		params，exec 用 formExec(sessionId, cwd)（不 markReplayExec，进度条才被客户端当成一次新作业显示），
+		资产照旧落 tmp/<sessionId>/video，所以 GET /comfyui/assets?scope=session 那条列表自动看得见它。
+		工作流名取自那支视频自己的归档（路由读出来传进来），不是当前选中的条目——回溯一支旧视频时
+		planStageTwoRun 会按归档里的名字核对，用错条目就会被它拒掉。一采的 prompt/steps/cfg/seed/duration
+		也全在那份归档里，由 planStageTwoRun 读回来，路由这边一份参数都不再传。 */
+		registerVideoRoutes(ctx, webServer, {
+			config,
+			wfStore,
+			runStage2: async ({ sessionId, cwd, videoPath, workflowName, label }) =>
+				runComfyUI(ctx, config, {
+					kind: "video",
+					workflowName,
+					params: { stage2: true, fromVideo: videoPath },
+					sessionCwd: typeof cwd === "string" && cwd !== "" ? cwd : process.cwd(),
+					exec: formExec(sessionId, cwd),
+					bus,
+					label: typeof label === "string" && label !== "" ? label : "视频二采",
+				}),
+		});
+	});
+}
+
+/* ------------------------------------------------------------------ */
+/* workflow store routes (SPEC-workflow-tabs.md 路由契约)               */
+/* ------------------------------------------------------------------ */
+

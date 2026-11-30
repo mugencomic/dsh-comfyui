@@ -1,0 +1,87 @@
+{
+  "name": "dsh-comfyui",
+  "version": "0.8.1",
+  "description": "ComfyUI workflow bridge for DeepSeek Harness: model-facing tools (comfy_generate / comfy_edit / comfy_outpaint / comfy_video / comfy_inspect / comfy_tts_form) that submit API-format workflows with per-workflow placeholder params, plus a live progress bar under the composer. ComfyUI 工作流桥接插件:模型侧生图/图像编辑/扩图/生视频工具与只读查询,TTS 走表单勾选卡;按占位符向不同工作流发送参数,每条工作流可独立覆盖百万像素与抽卡数,DSH 客户端输入框下方显示 ComfyUI 进度条。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client/index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json",
+    "./client/index.js": "./client/index.js",
+    "./index.js": "./index.js"
+  },
+  "files": [
+    "index.js",
+    "lib",
+    "client/index.js",
+    "workflows",
+    "cards",
+    "skills",
+    "icon.svg",
+    "cordis.patch.yml",
+    "README.md",
+    "HANDOFF-comfyui-plugin.md"
+  ],
+  "dependencies": {
+    "@deepseek-ai/cosmokit": "1.8.6",
+    "@deepseek-ai/dsh-tools": "0.2.0-rc.2",
+    "@deepseek-ai/dsh-util-values": "0.1.2-alpha.2",
+    "@deepseek-ai/schemastery": "3.18.5"
+  },
+  "bundledDependencies": [
+    "@deepseek-ai/cosmokit",
+    "@deepseek-ai/dsh-tools",
+    "@deepseek-ai/dsh-util-values",
+    "@deepseek-ai/schemastery"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    },
+    "compatibility": {
+      "dsh": ">=0.2.0-rc.1 <0.3.0-0"
+    }
+  },
+  "dshhub": {
+    "schemaVersion": 1,
+    "displayName": "ComfyUI 工作流",
+    "summary": "把 ComfyUI API 工作流接到 DSH:模型可调用生图、图像编辑、扩图、生视频工具,TTS 走列表勾选卡,按占位符向不同工作流传参,每条工作流可单独覆盖百万像素与抽卡数;输入框下方显示 ComfyUI 实时进度条,API 地址与工作流清单可配置。",
+    "categories": [
+      "生图",
+      "ComfyUI",
+      "工具",
+      "Web UI"
+    ],
+    "surfaces": [
+      "host",
+      "web"
+    ],
+    "compatibility": {
+      "dsh": ">=0.2.0-rc.1 <0.3.0-0",
+      "node": ">=20"
+    },
+    "permissions": {
+      "network": [
+        "http://127.0.0.1:8188"
+      ]
+    }
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "comfyui",
+    "image-generation",
+    "tts",
+    "outpaint",
+    "workflow"
+  ]
+}
