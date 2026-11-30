@@ -2,6 +2,16 @@
 
 本文件记录 dsh-comfyui 的对外变化。每个版本的安装包（`dsh-comfyui-<version>.tgz`）与源码一一对应；版本号同时钉在三处（`package.json`、客户端 `CARD_ART_ASSET_REV`、`__dshComfyDiag.version`），可从 GUI 控制台 `__dshComfyDiag.version` 反查当前加载的是哪一版。
 
+## 0.8.4 — 2026-11-30
+
+远端 ComfyUI 的行为修复：没有传参数的媒体输入，连节点一起摘掉。
+
+- **规则**：工作流里有 `image` / `image2…4` / `audio` / `video` 输入、而本次调用没给对应参数时，插件把那个加载节点的连线与节点本身一起从提交的图里删掉，不再把工作流里写死的默认文件名（作者机器 `ComfyUI/input/` 的相对路径）发给 ComfyUI。
+- **为什么不是只断线**：ComfyUI 的 `/prompt` 会校验整张图里的每个节点，只要 `LoadImage` 还留在 prompt 里，它那个失效的文件名照样报 `Invalid image file`。0.8.2/0.8.3 只断下游连线，因此真机上仍会失败。
+- 覆盖 `LoadImage` / `LoadImageMask` / `LoadImageBatch` / `LoadAudio` / `LoadAudioFile` / `VHS_LoadVideo` / `VHS_LoadVideoPath` / `LoadVideo`；判据是「这个槽有没有绑定占位符且本次真的给了参数」，与值是占位符还是字面文件名无关。空串、纯空白、`null` 都算没给。
+- 顺手补一条已知限制：要固定使用某个输入文件，请绑成占位符每次传值（或把文件放进目标机的 `input/`）；插件不再替你沿用工作流里的默认文件名。
+- 新增 `tests/verify-unsupplied-media-slots.mjs`（42 条断言：纯函数真值表 + 真机形态 `qwen-image-edit-4slot.json` 的 4 张预设图 + 接线自证）；全量离线基线 **71 套件 / 0 失败**。
+
 ## 0.8.3 — 2026-11-30
 
 远端 ComfyUI 的可读性修复，不改图、不改工作流语义。
