@@ -77,13 +77,13 @@ ComfyUI 的任务进度（队列 / 采样步数 / 解码）以进度条形式显
 
 ### 步骤
 
-1. 下载本仓库根目录的 **`dsh-comfyui-0.8.5.tgz`**（已含运行时文件与卡面图，无需 `npm install`）。
+1. 到本仓库的 [Releases](https://github.com/mugencomic/dsh-comfyui/releases/tag/v0.8.5) 下载 **`mugencomic-dsh-comfyui-0.8.5.tgz`**（已含运行时文件与卡面图，无需 `npm install`）。
 2. DSH GUI → **Settings → Plugins → Install from package**，选择该 tgz。
-3. 在插件管理里把 **ComfyUI 工作流**（bundle `dsh-comfyui`）**启用**（默认装完是关闭的），然后**刷新 GUI 页面**。
+3. 在插件管理里把 **ComfyUI 工作流**（bundle `@mugencomic/dsh-comfyui`）**启用**（默认装完是关闭的），然后**刷新 GUI 页面**。
 
 > 插件详情页会先渲染本说明文档，**配置面板在文档下方**，往下滚即可；也可以用搜索直接跳到「ComfyUI 工作流」。
 
-源码方式（开发用）：把仓库放到任意目录，在 DSH profile 的 `node_modules/dsh-comfyui` 上做 `link:` 挂载并执行一次 `pnpm install`（依赖均为已 vendor 的 `@deepseek-ai/*`）。改宿主侧需要重启 / 重载插件，改 `client/index.js` 只需刷新页面。
+源码方式（开发用）：把仓库放到任意目录，在 DSH profile 的 `node_modules/@mugencomic/dsh-comfyui` 上做 `link:` 挂载并执行一次 `pnpm install`（依赖均为已 vendor 的 `@deepseek-ai/*`）。改宿主侧需要重启 / 重载插件，改 `client/index.js` 只需刷新页面。
 
 ### 首次配置
 
@@ -132,8 +132,8 @@ ComfyUI 的任务进度（队列 / 采样步数 / 解码）以进度条形式显
 ## 版本与文档
 
 - 逐版记录：[CHANGELOG.md](CHANGELOG.md)
-- 完整使用手册（含目录结构、TTS 可调旋钮、逐条限制）：[docs/GUIDE.md](docs/GUIDE.md)
-- 开发 / 发版交接：[docs/DEV-README.md](docs/DEV-README.md)
+- 完整使用手册（含目录结构、TTS 可调旋钮、逐条限制）：[docs/GUIDE.md](https://github.com/mugencomic/dsh-comfyui/blob/main/docs/GUIDE.md)
+- 开发 / 发版交接：[docs/DEV-README.md](https://github.com/mugencomic/dsh-comfyui/blob/main/docs/DEV-README.md)
 
 ## 致谢
 

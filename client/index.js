@@ -8712,7 +8712,7 @@ window.__ModuleLoader__.load({
 				key-slot shape as dsh-cost-meter's plugins.bundle.config row. */
 				ctx.effect(
 					() => slots.inject("plugins.bundle.config", () => {
-						const unregister = slots.register({ name: "plugins.bundle.config", key: "dsh-comfyui" }, ComfySettings);
+						const unregister = slots.register({ name: "plugins.bundle.config", key: "@mugencomic/dsh-comfyui" }, ComfySettings);
 						return unregister;
 					}),
 					"comfyui: plugin card settings panel",

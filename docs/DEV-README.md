@@ -11,8 +11,8 @@
 
 ## 安装
 
-1. 安装 bundle：DSH GUI Settings → Plugins → Install from package，选择本目录的 `dsh-comfyui-0.8.1.tgz`（或开发态用 `link:` 源安装并 `pnpm install`）。
-2. 启用：`plugin_manager` 里把 **ComfyUI 工作流** 打开（bundle `dsh-comfyui`）。
+1. 安装 bundle：DSH GUI Settings → Plugins → Install from package，选择 Releases 上的 `mugencomic-dsh-comfyui-<版本>.tgz`（或开发态用 `link:` 源安装并 `pnpm install`）。
+2. 启用：`plugin_manager` 里把 **ComfyUI 工作流** 打开（bundle `@mugencomic/dsh-comfyui`）。
 3. 确认 ComfyUI 已启动（默认 `http://127.0.0.1:8188`）。
 
 ## 配置（Settings → Plugins → ComfyUI 工作流）
@@ -41,7 +41,7 @@
 
 ```yaml
 - id: comfyui
-  name: dsh-comfyui
+  name: '@mugencomic/dsh-comfyui'
   config:
     baseUrl: http://127.0.0.1:8188
     timeoutMs: 600000

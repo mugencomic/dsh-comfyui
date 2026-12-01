@@ -127,13 +127,23 @@ const pkg = JSON.parse(pkgRaw);
 ok(Array.isArray(pkg.files), "package.json 的 files 必须是数组");
 ok((pkg.files ?? []).includes("skills"), `package.json 的 files 必须含 "skills"（否则 tgz 里没有随包技能），实得 ${JSON.stringify(pkg.files)}`);
 eq(pkg.version, "0.8.5", "package.json 的版本应是 0.8.5（0.8.5：视频不自评 / BUG1 形态守卫 / 视频二采插件自注拆流节点 / BUG2 默认不留 ComfyUI 副本；这一处是每轮发版要跟着动的字面钉）");
+eq(pkg.name, "@mugencomic/dsh-comfyui", "package.json 的包名应是 scoped 的 @mugencomic/dsh-comfyui（npm 上裸名 dsh-comfyui 已被他人占用；改名连带下面三条同源钉）");
 
 // ---------- §7 README 的当前版本段：两个路径 + 挂载用法 ----------
 // 0.8.4 起包内 README 是**用户手册**，逐版历史段与技能适用面这类开发向内容移到 docs/DEV-README.md。
 // 面向用户的事实（包名、两份技能路径）仍钉 README；逐版段与文本侧建议钉开发文档。
 const readme = read("README.md");
 const devReadme = read("docs/DEV-README.md");
-ok(readme.includes(`dsh-comfyui-${pkg.version}.tgz`), `README 的安装包名应是 dsh-comfyui-${pkg.version}.tgz（与 package.json 同源 ⇒ 发版不必再翻这条）`);
+// 包名可能是 scoped：npm pack 会去掉 `@` 并把 `/` 换成 `-` ⇒ 安装文件名从 pkg.name 推导，不写死裸名。
+const packFile = pkg.name.replace(/^@/, "").replace("/", "-") + `-${pkg.version}.tgz`;
+ok(readme.includes(packFile), `README 的安装包名应是 ${packFile}（由 package.json 的 name+version 推导 ⇒ 改名/发版不必再翻这条）`);
+// 身份同源三钉：宿主把 bundle 设置卡按 **npm 包名** keyed（实测见 app.asar 的 slot-contract：
+// 「plugins.bundle.config … keyed by the bundle's package name」，插件详情页传的是 `entryKey: pkg.name`），
+// bundle patch 的 row `name:` 按官方模板也等于包名。⇒ 改包名时这两处必须一起改，否则设置卡不显示 / profile 层覆盖脱钩。
+const clientSrc = read("client/index.js");
+ok(clientSrc.includes(`key: "${pkg.name}"`), `client/index.js 里 plugins.bundle.config 的注册 key 应等于包名 ${pkg.name}（改包名漏改这里 ⇒ 插件详情页的设置面板不出现）`);
+const patchSrc = read("cordis.patch.yml");
+ok(patchSrc.includes(`name: '${pkg.name}'`), `cordis.patch.yml 里 row 的 name 应等于包名 ${pkg.name}（官方模板是 name: '@scope/pkg' ⇒ 改包名要同步，profile 层同名 row 的覆盖才会跟着走）`);
 for (const path of [SKILL_TTS, SKILL_TAGS]) {
 	ok(readme.includes(path), `README 必须点名随包技能路径 ${path}`);
 	ok(devReadme.includes(path), `docs/DEV-README.md 必须点名随包技能路径 ${path}`);

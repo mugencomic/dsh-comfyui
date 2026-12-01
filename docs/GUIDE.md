@@ -87,14 +87,14 @@
 
 ### 方式 A：装包（推荐）
 
-1. 从本仓库根目录下载 **`dsh-comfyui-0.8.1.tgz`**（已含运行时文件与卡片图，不需要额外 `npm install`）。
+1. 从本仓库的 [Releases](https://github.com/mugencomic/dsh-comfyui/releases) 下载最新的 **`mugencomic-dsh-comfyui-<版本>.tgz`**（已含运行时文件与卡片图，不需要额外 `npm install`）。
 2. DSH GUI → **Settings → Plugins → Install from package**，选择这个 tgz。
-3. 在插件管理里把 **ComfyUI 工作流**（bundle `dsh-comfyui`）打开。
+3. 在插件管理里把 **ComfyUI 工作流**（bundle `@mugencomic/dsh-comfyui`）打开。
 4. 确认 ComfyUI 在跑，然后**刷新 GUI 页面**（客户端组件在页面加载时挂载）。
 
 ### 方式 B：源码目录（开发）
 
-把本仓库放到任意目录，在 DSH profile 的 `node_modules/dsh-comfyui` 上做 `link:` 挂载，然后在插件包目录执行一次 `pnpm install`（依赖见 `package.json`，均为已 vendor 的 `@deepseek-ai/*` 包）。改完 `index.js` / `lib/**` 需要重启宿主或重载插件；改 `client/index.js` 后刷新页面即可。
+把本仓库放到任意目录，在 DSH profile 的 `node_modules/@mugencomic/dsh-comfyui` 上做 `link:` 挂载，然后在插件包目录执行一次 `pnpm install`（依赖见 `package.json`，均为已 vendor 的 `@deepseek-ai/*` 包）。改完 `index.js` / `lib/**` 需要重启宿主或重载插件；改 `client/index.js` 后刷新页面即可。
 
 ---
 
@@ -108,6 +108,7 @@
 | `timeoutMs` | `300000` | 单次生成超时，超时自动 `/interrupt` |
 | `progressPosition` | `below` | 进度条位置：输入框下方 / 上方 / 侧边栏 |
 | `galleryPosition` | `strip` | 画廊位置：紧贴进度条 / 放进对话框 |
+| `saveCopies`（面板「ComfyUI 保存副本」） | 不勾选 | ComfyUI 是否在自己的 `output` 留副本，详见下文「产物落点与「ComfyUI 保存副本」」 |
 | `imageMp` / `editMp` / `videoMp` | `1` / `1` / `0.5` | 未指定尺寸时的默认百万像素（全局滑杆 0.5–4） |
 | `imageCount` / `editCount` / `outpaintCount` / `ttsCount` | `1` | 该 kind 的抽卡数（1–8） |
 | `videoDuration` | `5` | 生视频默认时长（5–15 秒） |
@@ -116,6 +117,17 @@
 面板还会按 kind 分页展示工作流卡片，支持拖拽排序、上传、标签、技能、条目级 mp/count、中文透传勾选。所有面板改动**即时生效**，不需要改配置文件或重载插件。
 
 > 数值类覆盖写在插件包目录的 `settings.json` 里，优先级高于 `cordis.patch.yml`；**不要手工往里塞工作流**，工作流统一走面板的「工作流」页签（存 `store/`，升级插件不丢）。
+
+### 产物落点与「ComfyUI 保存副本」
+
+面板（ComfyUI 设置 → 通用）的「**ComfyUI 保存副本**」复选框决定 ComfyUI 侧留不留中间副本；两种模式下你在 DSH 里拿到的产物都在插件的会话归档（bundle 的 `sessions/<会话>/<类型>`），位置不变：
+
+| 模式 | ComfyUI 侧落点 | 说明 |
+|---|---|---|
+| 不勾选（默认） | `ComfyUI/temp/dsh-comfyui/<类型>/…` | 图像交付节点改写成核心 `PreviewImage`、音频改写成核心 `PreviewAudio`、视频 `VHS_VideoCombine` 置 `save_output=false`——ComfyUI 不再往自己的 `output/` 写中间物；0.46 起 temp 随 ComfyUI 启停清空，插件自己不删 ComfyUI 侧的任何文件 |
+| 勾选 | `ComfyUI/output/dsh-comfyui/<类型>/<文件名>` | 保留作者原交付节点与原格式（TTS 仍走 `SaveAudioAdvanced`），只把 `filename_prefix` 改写成 `dsh-comfyui/<类型>/<文件名>` |
+
+代价与例外：**音频走 temp 时一律是 FLAC 128k**（核心 `PreviewAudio` 的固定输出，作者原格式只在勾选副本时保留）；**latent（`.latent` / `.audio.latent`）不受开关影响，一律留在 `output/`**——二采的 `LoadLatent` 要读它。旧版 ComfyUI（0.46 之前）不会自动清 temp，见[已知限制](#已知限制)。
 
 ---
 
@@ -218,14 +230,15 @@ dsh-comfyui/
 
 ## 已知限制
 
+- **旧版 ComfyUI（0.46 之前）不会自动清理 `temp/`**：默认不勾「ComfyUI 保存副本」时，中间物会留在 `ComfyUI/temp/dsh-comfyui/` 里随使用堆积（插件绝不替你删 ComfyUI 侧的任何文件）。退出方式就是面板里勾上「ComfyUI 保存副本」——副本回到 `output/dsh-comfyui/<类型>/`，由 ComfyUI / 你自己管理。
 - 宿主 `imageLimits.mediaTypes` 不含 `image/png` 时，超出闸门的大图无法生成缩略图副本，拖入仍会被宿主任一闸门拒收（插件不替宿主猜类型表）。
 - `.gif` 一律不生成缩略图副本。
 - 旧资产（0.8.0 之前产生的大图）靠"超限且无副本"时自动懒生成补齐，失败静默回退原图、不显徽标。
-- 二采的 latent 通道只保证 AV（拆流 + 两路 `SaveLatent`）与 plain 图两条路径；其它形态判为 `mode=none` 并给中文说明，不猜图结构。
+- 二采的 latent 通道有两条被实测担保的路径：**AV**（切点音画一体时，插件自己注入核心 `LTXVSeparateAVLatent` 拆流 + 两路 `SaveLatent`，前提是 ComfyUI 里 `LTXVSeparateAVLatent` 与 `LTXVConcatAVLatent` 两个核心类都在）与 **plain 图**。其它形态、或拆流类缺失时判为 `mode=none` 并给中文说明，不猜图结构、也不往一采图里注入 `SaveLatent`（避免崩在半路的 `NestedTensor` 上白烧一采的采样时间）。
 - 二采按钮路由不读 200 回执里的降级说明，`path B` 合法降级在 UI 上是静默的。
 - 提示词技能文件、`基于主图尺寸` 判定都依赖网络结构启发式，边缘图可能漏判；手动绑定永远优先。
 
-完整清单（0.8.1 共 12 条实测口径）见发布说明。
+上面只列用户最常撞到的几条；逐版的实测口径变更记录在 **[CHANGELOG.md](CHANGELOG.md)** 各版的「已知限制」段落里。
 
 ---
 
@@ -235,6 +248,10 @@ dsh-comfyui/
 
 | 版本 | 关键变化 |
 |---|---|
+| **0.8.5** | 视频不自评、不擅自重跑（判决权交用户）；音画一体的视频二采由**插件自己注入拆流节点**拿下 latent，不再白烧一采；面板新增「**ComfyUI 保存副本**」（默认不勾＝中间副本落 ComfyUI 的 `temp/`，勾选才落 `output/`）；包内 README 重写为用户手册 + 四张实机截图 + 新图标 |
+| 0.8.4 | 本次没给参数的媒体输入（`LoadImage` / `LoadAudio` / `VHS_LoadVideo` …）**连节点一起摘掉**，不再把作者机器 `input/` 里写死的文件名发给远端 ComfyUI（只断线不够，`/prompt` 会校验整张图） |
+| 0.8.3 | 写死的 `input/` 文件名找不到时会**点名 #节点 + 文件名**并给三条出路（传参 / 改占位符 / 拷文件），不再只回 `Invalid image file` |
+| 0.8.2 | 包内 README 换成用户手册（开发说明移到仓库 `docs/DEV-README.md`），详情页描述缩短，安装说明补「装完要手动启用」 |
 | **0.8.1** | 视频二采改「latent 通道 + 插件直跑」；`comfy_inspect` 变成清单唯一入口（目录/技能/透传"查过才可见"）；tags 不再参与选型；条目级 mp/count 真正生效；中文透传改条目表权威 |
 | 0.8.0 | 交付即生成"可拖显示副本"，绕过宿主 20 MiB 收图闸门；原图保留、另存/定位仍拿原图 |
 | 0.7.8 | 图片拖拽交还浏览器原生；大图改「复制缩略图」按钮（后由 0.8.0 取代） |

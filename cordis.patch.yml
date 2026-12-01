@@ -5,7 +5,7 @@
 # ComfyUI 工作流) without touching this file.
 - insert:
     - id: comfyui
-      name: dsh-comfyui
+      name: '@mugencomic/dsh-comfyui'
       config:
         # ComfyUI server root (no trailing slash).
         baseUrl: http://127.0.0.1:8188
