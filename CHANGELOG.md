@@ -1,6 +1,6 @@
 # Changelog
 
-本文件记录 dsh-comfyui 的对外变化。每个版本的安装包（`dsh-comfyui-<version>.tgz`）与源码一一对应；版本号同时钉在三处（`package.json`、客户端 `CARD_ART_ASSET_REV`、`__dshComfyDiag.version`），可从 GUI 控制台 `__dshComfyDiag.version` 反查当前加载的是哪一版。
+本文件记录 dsh-comfyui 的对外变化。每个版本的安装包与源码一一对应（0.8.4 及更早的产物名是 `dsh-comfyui-<version>.tgz`；**0.8.5 起包名为 scoped `@mugencomic/dsh-comfyui`，产物名 `mugencomic-dsh-comfyui-<version>.tgz`，同一个包同时发布到 npm**）；版本号同时钉在三处（`package.json`、客户端 `CARD_ART_ASSET_REV`、`__dshComfyDiag.version`），可从 GUI 控制台 `__dshComfyDiag.version` 反查当前加载的是哪一版。
 
 ## 0.8.5 — 2026-11-30
 
@@ -10,7 +10,9 @@
 - **BUG1：一采不再崩 `NestedTensor`**：切点上只有「音画一体的痕迹」而无拆流节点时，形态守卫不再往一采图里注入 `SaveLatent`（核心 `SaveLatent` 拿到打包 AV latent 会报 `'NestedTensor' object has no attribute 'contiguous'`，`nodes.py:558`），并在回执里点名：这个切点上没有拆流节点可证已拆流、本轮二采 latent 不可用、一采照常出片。防白烧靠形态守卫，不靠把支路排到图尾——ComfyUI 0.46 的 `ux_friendly_pick_node` 会优先挑 `OUTPUT_NODE`，`SaveLatent` 本身就是 `OUTPUT_NODE`。
 - **视频二采现在能拿下 latent：插件自己注入拆流节点**（用户在 minimax-h3 真机实测的方案）。先用 `/object_info` 探测核心 `LTXVSeparateAVLatent` + `LTXVConcatAVLatent` 是否都在（不解析版本号、不用 `/system_stats`，每次运行最多探测一次、结果缓存 60 秒）；都在就在切点注入拆流节点，两份 latent 分别存成 `<stem>.latent` 与 `<stem>.audio.latent`，二采两路 `LoadLatent` → `LTXVConcatAVLatent` 回接原槽，**不重跑一采**。探测不过关 / 缺类 ⇒ 退回上一条的保守降级，一采照常出图。
 - **BUG2：ComfyUI 侧默认不留副本**：面板新增「ComfyUI 保存副本」复选框（默认不勾选）。不勾选时图像/音频交付节点整节点换成核心 `PreviewImage`/`PreviewAudio`（产物落 `ComfyUI/temp/dsh-comfyui/…`，0.46 在启动与关闭时都会清 temp），视频类 `VHS_VideoCombine` 强制 `save_output=false`；勾选才保留作者原本的交付节点与格式（落 `ComfyUI/output/dsh-comfyui/…`）。代价：图像 PNG 不带元数据、音频强制 FLAC 128k。latent 不受这个开关影响，始终落 `output/`（二采要读它）；插件不会删除 ComfyUI 侧任何文件。
-- **用户向 README + 四张实机截图 + 新图标**：包内 README 改为面向用户的特性介绍与安装/配置说明；仓库 `docs/screenshots/` 放四张实机截图（t2i 实机 / edit 实机 / 工作流设置 / 参数绑定），仓库根 `screenshots.json` 声明它们，新图标 `assets/icon.png`（官方 ComfyUI 标识 + 蓝色透视环）。
+- **用户向 README + 实机截图 + 新图标**：包内 README 改为面向用户的特性介绍与安装/配置说明；仓库 `docs/screenshots/` 放实机截图（工作流设置 / t2i 实机 / edit 实机 / 参数绑定 / 面板「通用」页 / TTS 音色清单与重抽矩阵 / 条目 tag 编辑，共 **7 张**），仓库根 `screenshots.json` 声明它们，新图标 `assets/icon.png`（官方 ComfyUI 标识 + 蓝色透视环）。
+- **包名改成 scoped：`@mugencomic/dsh-comfyui`**（12-01，同版本号就地热修，不另起版本）。npm 上裸名 `dsh-comfyui` 已被第三方占用，所以从 0.8.5 起包名、profile 里 patch 行的 `name:`、面板 slot 的 `key`、以及客户端 bundle 自报的 `__ModuleLoader__` 模块 id **四处必须同源**（bundle id 那处先前漏改，会让插件加载时撞 `client-modules: duplicate factory registration for "dsh-comfyui"`，GUI 报 `web boot: 1 entry did not activate`）。产物文件名相应变成 **`mugencomic-dsh-comfyui-<version>.tgz`**；`id: comfyui`（profile 层的补丁 id）不变。
+- **同一个 0.8.5 已发布到 npm：`@mugencomic/dsh-comfyui@0.8.5`**（`--access public`，npmmirror 已同步）⇒ 也可以直接 `npm i @mugencomic/dsh-comfyui`。**先前 11-30 上传的那份 GitHub Release 资产对 scoped 安装者是坏的，已替换**为修好的那份（`mugencomic-dsh-comfyui-0.8.5.tgz`，907,411 B / sha256 前缀 `f21d6cc7`）⇒ 装过旧资产的用户请重装一次（或直接换成 npm 安装）。npm 为 staged publishing 自动留的占位版 `0.0.0-stage` 已标 deprecated。
 - 已知限制：能力探测结果有 60 秒缓存（窗口内若 ComfyUI 重启并换了类集可能误判，失败可重试）；探测只证「拆流类可用」，不证该切点的形态确为 AV。
 - 测试基线：新增 `tests/verify-av-latent-channel.mjs`（145 条断言：探测五态真跑、注入档一采→二采 e2e、缺音频侧车点名、降级档 e2e、回执三写入方共存）与 `tests/verify-temp-sink-rewrite.mjs`（158 条断言）。全量离线基线 **75 套件（70 个 `verify-*.mjs` + 5 个 `*.cjs` fixture）/ 12,524 条断言 / 0 失败**，入口语法检查 24 个文件（`index.js` + `lib` 递归 22 + `client/index.js`）全部通过。
 

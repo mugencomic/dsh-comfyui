@@ -4,13 +4,11 @@
 
 把本机 / 局域网的 **[ComfyUI](https://github.com/comfyanonymous/ComfyUI) 工作流接进 [DeepSeek Harness](https://github.com/deepseek-ai)**：你在 ComfyUI 里搭好的 **API 格式**工作流就是插件的"模型库"。在 DSH 对话框里说一句"画一张雨中的霓虹街景"，插件把工作流跑起来，图当场出现在对话里——进度条在输入框下面，托盘在右边，下一句"把右边那栋楼改成中式塔楼"接着改。
 
-实机截图（左：插件面板；右：DSH 对话框）：
+实机截图（左起：插件面板「工作流」页 / t2i 实机 / edit 实机；「通用」页、TTS 音色卡、tag 编辑等更多截图见下文对应小节）：
 
-| 工作流设置：模型自动选型的优先级、默认分辨率与抽卡数 | t2i 实机：一次出 2 张，模型点评并给出可调整方向 |
-| --- | --- |
-| <img src="https://raw.githubusercontent.com/mugencomic/dsh-comfyui/main/docs/screenshots/settings-workflows.png" width="440" alt="工作流设置面板"> | <img src="https://raw.githubusercontent.com/mugencomic/dsh-comfyui/main/docs/screenshots/chat-text2img.png" width="440" alt="文生图实机"> |
-| edit 实机：把刚出的图直接说"换成叮当猫"，进度条在输入框下方 | 参数绑定：导入后的 98 个节点绑定与二采大倍率，都能手改 |
-| <img src="https://raw.githubusercontent.com/mugencomic/dsh-comfyui/main/docs/screenshots/chat-image-edit.png" width="440" alt="图像编辑实机"> | <img src="https://raw.githubusercontent.com/mugencomic/dsh-comfyui/main/docs/screenshots/workflow-bindings.png" width="440" alt="参数绑定与工作流参数设置"> |
+| 工作流设置：模型自动选型的优先级、默认分辨率与抽卡数 | t2i 实机：一次出 2 张，模型点评并给出可调整方向 | edit 实机：把刚出的图直接说"换成叮当猫"，进度条在输入框下方 |
+| --- | --- | --- |
+| <img src="https://raw.githubusercontent.com/mugencomic/dsh-comfyui/main/docs/screenshots/settings-workflows.png" width="380" alt="工作流设置面板"> | <img src="https://raw.githubusercontent.com/mugencomic/dsh-comfyui/main/docs/screenshots/chat-text2img.png" width="380" alt="文生图实机"> | <img src="https://raw.githubusercontent.com/mugencomic/dsh-comfyui/main/docs/screenshots/chat-image-edit.png" width="380" alt="图像编辑实机"> |
 
 ## 你会得到什么
 
@@ -48,6 +46,10 @@ ComfyUI 里 **Save (API format)** 导出的 JSON 拖进插件面板对应页签�
 ### 7. TTS：先试听，再抽卡矩阵
 
 对 **TTS-Audio-Suite**（以及 IndexTTS 类）工作流说一句 TTS 需求，插件把工作流里**已有的克隆声音样本**列成一张勾选卡：可按语种、性别筛选，每行都有「试听」按钮，**任务启动前就能听到那个音色长什么样**。勾中的音色 × 重抽次数 = 一张矩阵，插件逐行直跑，一次拿到多份结果横着对比，挑出最贴合你这段任务的那支声音——不用一个音色一轮对话地试。（模型侧走的是 TTS 表单工具 `comfy_tts_form`：语种、音色、情绪、分段与采样参数由它按你的话填成表单，你只管在勾选卡上挑。）
+
+实机：说一句「生成一段语音：我要擦皮鞋」，插件列出该工作流里 35 个音色样本（已按语种筛剩 2/12），勾两支、重抽次数填 2 ⇒ 2×2 矩阵逐行直跑，卡片下方直接排队出结果：
+
+<img src="https://raw.githubusercontent.com/mugencomic/dsh-comfyui/main/docs/screenshots/tts-voice-matrix.png" width="620" alt="TTS 音色清单：语种筛选、每行试听、重抽次数矩阵">
 
 ### 8. DSH 原生 UI 注入：进度条在客户端里，结果在对话框里
 
@@ -96,6 +98,10 @@ ComfyUI 的任务进度（队列 / 采样步数 / 解码）以进度条形式显
 - **回合尾画廊位置**：紧贴进度条 / 放进对话框（`galleryPosition`）。
 - **ComfyUI 保存副本**：默认不勾选（temp 模式，见上文第 2 条）；勾选后 ComfyUI 才在 `output/dsh-comfyui/<类型>/` 留一份作者原格式副本（`saveCopies`）。
 
+面板「通用」页实机（连接地址与生效地址、进度条位置、回合尾画廊位置、「ComfyUI 保存副本」默认不勾）：
+
+<img src="https://raw.githubusercontent.com/mugencomic/dsh-comfyui/main/docs/screenshots/settings-general.png" width="620" alt="ComfyUI 设置面板通用页">
+
 #### 每个工作流分页
 
 - **调用顺序**：拖拽（或 ↑↓）排序，最上面带 ★ 的就是默认条目；还能给条目打标签、挂技能（见下文「导出 / 增加工作流」）。
@@ -113,7 +119,15 @@ ComfyUI 的任务进度（队列 / 采样步数 / 解码）以进度条形式显
 
 > 高级用户可在 JSON 里用 `{{...}}` 占位符手工指定绑定（如 `"{{seed}}"`、`"{{width}}"`、`"{{image_name}}"`；数值框打不出花括号就先导出再手改，或用 `INTConstant` 中转）。未填充的占位符会让调用**直接报错并点名该传什么**，不会把 `{{...}}` 原样发给 ComfyUI。
 
+导入后插件认出的绑定长这样（实机：一条 98 节点的工作流，提示词 / 种子 / 步数 / 宽高 / 二采大倍率都自动落位，不满意可以手改）：
+
+<img src="https://raw.githubusercontent.com/mugencomic/dsh-comfyui/main/docs/screenshots/workflow-bindings.png" width="400" alt="参数绑定与工作流参数设置">
+
 **给条目打 tag**：tag 是给模型读的元数据——模型按任务语义判断后**显式点名**条目，不做字符串自动匹配（这条纪律写在 `comfy_inspect` 的说明里）。比如给 qwen2.1 打上「透明通道」，模型接到「要透明背景 / 带 alpha 的素材」这类任务时就会优先选它。
+
+条目卡上的 tag 编辑实机（卡片下方那行就是 tag 输入，回车添加、逗号也可分隔；已打的 tag 带 × 可摘）：
+
+<img src="https://raw.githubusercontent.com/mugencomic/dsh-comfyui/main/docs/screenshots/entry-tags.png" width="300" alt="条目卡上的 tag 编辑">
 
 **给条目绑 skill**：卡片抽屉里给某条工作流挂一个 markdown 技能文件，模型提交前先按它的规范写提示词；不同工作流挂不同 skill 互不干扰，你可以换别的作者的版本，也可以自己迭代。例如 qwen2.1 的 skill 规范了透明通道开场句——透明背景 / 抠图 / 带 alpha 素材（图标、贴纸、按钮、组件、游戏资产）时以 `这是一张带透明通道的图片，扁平矢量风格的圆角方形应用图标，主体是一只⟨…⟩，背景完全透明（alpha 通道），无任何底板或环境。` 起头，英文等价 `This is a transparent-background image with an alpha channel, …`——模型接到这类指令就会用正确的提示词，从而真的生成带透明通道的图。
 

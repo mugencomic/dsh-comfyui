@@ -21,7 +21,12 @@
  * @module dsh-comfyui/client
  */
 window.__ModuleLoader__.load({
-	id: "dsh-comfyui",
+	// 这条 id 必须等于 npm 包名（0.8.5 起 scoped）：dsh-client-modules 的 boot graph 行按
+	// **包名** keyed（Node 半 `graphRow(packageName…)`），而浏览器半 `register()` 按**本 bundle
+	// 自报的 id** keyed（`stripClientSuffix(registration.id)`）。两者不同源 ⇒ 行永远「loaded
+	// without registering」⇒ 回退单资源 URL 再执行一次 ⇒ `duplicate factory registration`
+	// ⇒ `web boot: N entry did not activate`（2026-12-01 本机现场）。同源钉在 tests/verify-bundled-skill.mjs §7。
+	id: "@mugencomic/dsh-comfyui",
 	factory(require) {
 		console.log("dsh-comfyui: client factory executed");
 		const React = require("react");
