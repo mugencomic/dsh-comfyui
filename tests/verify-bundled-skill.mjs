@@ -126,7 +126,7 @@ const pkgRaw = read("package.json");
 const pkg = JSON.parse(pkgRaw);
 ok(Array.isArray(pkg.files), "package.json 的 files 必须是数组");
 ok((pkg.files ?? []).includes("skills"), `package.json 的 files 必须含 "skills"（否则 tgz 里没有随包技能），实得 ${JSON.stringify(pkg.files)}`);
-eq(pkg.version, "0.8.5", "package.json 的版本应是 0.8.5（0.8.5：视频不自评 / BUG1 形态守卫 / 视频二采插件自注拆流节点 / BUG2 默认不留 ComfyUI 副本；这一处是每轮发版要跟着动的字面钉）");
+eq(pkg.version, "0.8.6", "package.json 的版本应是 0.8.6（0.8.6：卡片标签视口浮层 / 内联画廊回合账本 / 大图缩略副本与拖拽闸门 / 设置导出导入含技能正文 / GitHub 家族预设技能 / 多图输入槽位重绑；这一处是每轮发版要跟着动的字面钉）");
 eq(pkg.name, "@mugencomic/dsh-comfyui", "package.json 的包名应是 scoped 的 @mugencomic/dsh-comfyui（npm 上裸名 dsh-comfyui 已被他人占用；改名连带下面三条同源钉）");
 
 // ---------- §7 README 的当前版本段：两个路径 + 挂载用法 ----------
@@ -144,6 +144,13 @@ const clientSrc = read("client/index.js");
 ok(clientSrc.includes(`key: "${pkg.name}"`), `client/index.js 里 plugins.bundle.config 的注册 key 应等于包名 ${pkg.name}（改包名漏改这里 ⇒ 插件详情页的设置面板不出现）`);
 const patchSrc = read("cordis.patch.yml");
 ok(patchSrc.includes(`name: '${pkg.name}'`), `cordis.patch.yml 里 row 的 name 应等于包名 ${pkg.name}（官方模板是 name: '@scope/pkg' ⇒ 改包名要同步，profile 层同名 row 的覆盖才会跟着走）`);
+// 第四同源钉：客户端 bundle 自报的模块 id。dsh-client-modules 的 boot graph 行按**包名** keyed
+// （Node 半 `graphRow(packageName, rev…)` / `table.set(packageName…)`），浏览器半 `register()` 却按
+// `stripClientSuffix(registration.id)` keyed ⇒ 这一行不等于包名时，行永远判成 "loaded without
+// registering"，回退单资源 URL 二次执行，最后炸 `duplicate factory registration` +
+// `web boot: N entry did not activate`（2026-12-01 本机 scoped 改名的现场）。
+const moduleIdLine = (clientSrc.match(/^\t*id: "([^"]+)",\n\t+factory\(/m) ?? [])[1];
+eq(moduleIdLine, pkg.name, "client/index.js 里 window.__ModuleLoader__.load({ id }) 必须等于包名（浏览器半按这条 id 注册 factory；改包名漏这里 ⇒ 客户端 web boot 起不来）");
 for (const path of [SKILL_TTS, SKILL_TAGS]) {
 	ok(readme.includes(path), `README 必须点名随包技能路径 ${path}`);
 	ok(devReadme.includes(path), `docs/DEV-README.md 必须点名随包技能路径 ${path}`);

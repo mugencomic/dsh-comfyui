@@ -2,6 +2,24 @@
 
 本文件记录 dsh-comfyui 的对外变化。每个版本的安装包与源码一一对应（0.8.4 及更早的产物名是 `dsh-comfyui-<version>.tgz`；**0.8.5 起包名为 scoped `@mugencomic/dsh-comfyui`，产物名 `mugencomic-dsh-comfyui-<version>.tgz`，同一个包同时发布到 npm**）；版本号同时钉在三处（`package.json`、客户端 `CARD_ART_ASSET_REV`、`__dshComfyDiag.version`），可从 GUI 控制台 `__dshComfyDiag.version` 反查当前加载的是哪一版。
 
+## 0.8.6 — 2026-12-01
+
+用户报的五项 BUG 全部收口，另加用户直接点名的两项新能力（通用设置导出/导入、按 kind+模型家族从 GitHub 拉预设技能），以及一条实机反馈（多图输入工作流）。版本号同步钉在 `package.json`、客户端 `CARD_ART_ASSET_REV`、`__dshComfyDiag.version` 三处；**本版尚未打包**，tgz 体积与 sha256 发版时回填。
+
+- **BUG①：卡片排第二行时标签编辑被裁切** —— 工作流条目的标签编辑改成视口级浮层（不再挤在卡片内部），卡片落在网格第二行时编辑框不再被卡片边缘裁掉，也仍能一次提交多个标签并清空。
+- **BUG②：内联画廊逐张「掉回会话底部」** —— 卡片下方那一屏内联画廊改读**回合持久事实账本**（作业落盘即入账，不按时窗剪），不再依赖实时产物带那个 10 分钟窗口。旧行为是窗口一到点内联那格逐张空掉、图退回「本回合生成的 ComfyUI 产物」那一行，看起来像被踩到下面去。账本只在内存里：每回合最多 24 行、全局 96 行，超出淘汰最旧，不落盘。
+- **BUG③：temp 出图后大图缩略副本失效 / 拖动大图让 DSH 客户端报错** —— 关闭「ComfyUI 保存副本」（temp 模式）时仍然生成插件侧缩略副本，大图的预览与拖拽都读副本；没有副本的超限原图不再被交给原生拖放 —— 先按需补建副本，建不出来给中文提示而不是把几十 MB 原图塞进宿主剪贴板。
+- **新增：通用设置的「导出设置 / 导入设置」** —— 导出包是一个 JSON（`plugin`/`schema`/`version`/`exportedAt`/`settings`/`skills`），**含 `store/skills/` 下全部技能文件正文**，换机时技能一起走。导入按「先全量校验、不合格零写入」：任一条目不合格就整包拒绝并在报告里逐项点名（坏路径、超 262,144 bytes、非 UTF-8、同一路径出现两次都会拒），未知设置键跳过不动本机配置。
+- **新增：按 kind + 模型家族下载 GitHub 预设技能** —— 技能抽屉里条目没有技能文件时，可按「条目 kind + 模型家族」从公开镜像仓库拉家族级预设技能（`presets/skills/<kind>/<family>.md`，7 份随镜像发布：`image/krea2`、`image/qwen`、`image/minimax-h3`、`edit/qwen`、`edit/minimax-h3`、`video/minimax-h3`、`tts/index-tts`；未识别的 `blank` 族故意不提供）。拉取走服务端代理：主机闸门（默认拒绝环回 / 链路本地 / 内网 / ULA 与元数据地址，只有环境变量 `DSH_COMFYUI_PRESET_ALLOW_HOSTS` 能放行）、抓取超时硬上限 15 s、不可用时按钮不亮而不是报错。
+- **新增：多图输入工作流自动识别与打标** —— 第 5 张及以后的图片输入（`LoadImage` 第 5–8 个、以及 `Qwen3VLInpaintBatch` 这类批处理类）不再被静默丢掉：槽名补成 `image_5…8`，`comfy_inspect` 追加 `image_name5..8` 与多图说明，导入时按传入顺序重绑槽位（MiniMax / Qwen 主图恒为 `image_1`、MOSS 是 0 基），运行时按本次实际图片数插连线。
+- **改进：图像编辑卡片上的「主图定尺寸」标记** —— 输出尺寸由主图决定的条目（`mainImageSized`）在卡片上显示该标记，避免用户对着一个改不了尺寸的条目调分辨率。
+- **`comfy_edit` 接受 `image_name5..8`** —— 与上面那条配套：模型侧可以给到第 5–8 张输入图的占位符名。
+- **修复：公开镜像缺需求④的客户端入口** —— `github-export/client/index.js` 此前落后开发侧，从 GitHub / npm 装的镜像因此缺 0.8.5 需求④（条目 tag 编辑）的客户端代码。本轮把镜像按开发侧字节全量对齐（`index.js`、`client/index.js`、`lib/**`、`tests/**`、`cards/`、`skills/`、`cordis.patch.yml`、`package.json`、`README.md`、本文件），`presets/` 只在镜像侧发布。
+- **修复：全新克隆的公开仓库首跑 `verify-stream-safety` 会假红** —— 该套件拿插件的资产临时目录当「传进来的是目录」这一分支的夹具，开发侧那个目录早就存在，新克隆里第一次跑它拿到的是 404 而不是 400（第二次跑才「恰好」绿）。现在在断言前把该目录建出来，只动夹具、不动断言，两种布局下都是确定的 400。
+- 已知行为（不是缺陷）：重开会话时，如果那一回合的作业项已被宿主持久记录淘汰，首帧 `/comfyui/jobs` 回填拿不到它们，那一回合会退回「本回合生成的 ComfyUI 产物」那一行的显示 —— 这是 0.3.0 就有的既有语义；导入包里的预设技能换源基址不会被回填（报告里标为「未回填 · 需重设」），导入后要在面板重设一次。
+- 已知限制：`reasonCode` 未做 ⇒ 模型侧对服务端错误的分诊仍按中文措辞匹配；预设源的换源基址本身不做导入（见上条），换源只能靠面板设置或环境变量 `DSH_COMFYUI_PRESET_BASE`，白名单只能靠环境变量 `DSH_COMFYUI_PRESET_ALLOW_HOSTS`（导入包改不到）；抓取超时只包「连上之后」的预算，换源域名解析不计入那 15 s，解析慢会白等；设置导入与技能写入不做 realpath 收口：若 `store/skills/` 下已存在目录联接，导入可写到 store 之外（需已有该联接，属纵深加固，排在 0.8.7）。
+- 离线基线（本轮收口实测，按 `tests/` 根目录现字节枚举）：**82 个可跑套件 = 77 个 `verify-*.mjs` + 5 个 fixture `.cjs`（`tests/` 根共 85 个文件，`probe-f2-entry-legacy.mjs` 不在闸门里），全部退出码 0、零失败**；**带数字打印的 79 套断言合计 13,453**（另有 3 套成功行不带数字：`verify-no-bare-style-props`、`verify-inspect-gate`、`verify-pick-no-tag` ⇒ 这是下界；本轮口径＝每套日志里最大那个数字行求和）。对照 0.8.5 的 75 套 / 12,524 条只能比套件数（只增不减），**断言口径不同不做同比**，别把它读成同比下降。本轮中途出现过、随后由 **t25** 收口的两处测试侧红灯（都不涉及功能）：① `tests/gallery_fixture_test.cjs` 报 `ReferenceError: assetDragGuardPropsOf is not defined` —— 该夹具 `eval` 客户端片段做渲染断言，R5 拖拽闸门的 `assetDragGuardPropsOf`（定义在 `client/index.js:5487`，调用于 :5508/:6467/:6585/:8424）没进它的打桩作用域清单，补桩后 331 checks 全过；② `tests/verify-tts-voice-autobind.mjs` 把 `lib/runtime.js` 那条 import 的**整串字面量**当字面钉（钉的是 `import { applyBindings, bypassResolutionSelector, findTtsSeedTarget, findTtsVoiceTarget…`），而 t16 按字母序往里插了 `applyMultiImageSlots`（现 `lib/runtime.js:11`）⇒ 子串不匹配而红；`findTtsVoiceTarget` 一直在导入表里、`tts-voice-autobind` 那一步一直在 `lib/runtime.js:3109`，**TTS 语音功能从未缺失**，改法是把它改成按名字判定（现 89 checks 全过）。版本与镜像对齐之后，另在公开镜像目录里单独跑 `verify-bundled-skill`、`verify-stream-safety`、`verify-settings-export-import`、`verify-skill-preset-import` 四套自证（确切断言数写在收口记录里）：依赖 `store/` 夹具的段落按设计打 `SKIP`（公开仓库故意不带用户数据），不假绿也不硬红。
+
 ## 0.8.5 — 2026-11-30
 
 视频类任务的判决权交回用户；音画一体的视频二采现在能真正续上；ComfyUI 侧的中间产物默认不再留副本。

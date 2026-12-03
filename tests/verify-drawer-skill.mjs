@@ -14,8 +14,10 @@
 	  × 走 POST /comfyui/workflows/skill/delete，body 只有 {name,kind}；启用走 POST /comfyui/workflows/skill，
 	  body 是 {name,kind,text}。三个请求体的形状由 skillDeleteBodyOf／skillSaveBodyOf 真跑证明。
 	  · 关闭三条：Escape、点在面板与触发按钮之外、scroll(capture)／resize ⇒ setSkillEdit(null)。
-	  · 抽屉本身一字未动：只剩触发按钮（它交出 skillAnchorRef 当锚点），所以无技能条目的卡片 DOM
-		与 0.6.4 逐字节一致（旧面板那一支本来就渲染 null）。
+	  · 抽屉本身没有绝对定位的展开块：只剩触发按钮（技能按钮交出 skillAnchorRef、标签按钮交出 tagAnchorRef）。
+		0.6.5 T15 那次无技能条目的卡片 DOM 与 0.6.4 逐字节一致；0.8.6 t4（用户 0.8.6 需求①）又把标签编辑行从
+		抽屉里搬走 —— 它原来那条 absolute 覆盖层（top:DRAWER_ROW_H）正是「卡片在第二行时编辑 tag 被边缘遮挡」的
+		根因，新形态的落位与形状钉在 tests/verify-drawer-tags.mjs。
 
 	证据级别：离线源码切片 ＋ 把纯函数喂进 new Function 真跑（含视口收窄的containment 扫描）
 	＋ DOM 形状钉（面板里到底渲染了什么）。不读 store/、不起子进程、不写盘、不联网、不开浏览器。
@@ -213,14 +215,14 @@ const DRAW = stripComments(sliceBetween("const renderDrawer = (entry) => {", "co
 	ok(DRAW.includes("skillAnchorRef.current = node"), "触发按钮交出锚点 ref（浮层落位靠它）");
 	eq([...DRAW.matchAll(/drawerIcon\(DRAWER_ICON_PATHS\./g)].length, 4, "抽屉仍是四枚图标：编辑／标签／删除／提示词技能（没多没少）");
 	ok(DRAW.includes('position: "absolute"') && /top: "100%"/.test(DRAW), "抽屉本体仍是锚在卡片底下的 absolute ＋ top:100%（这次改动没碰它）");
-	eq(DRAW.includes('position: "fixed"'), false, "抽屉本体不是 fixed（fixed 只有网格外那块技能面板）");
-	ok(DRAW.includes("tagDraft(entry)"), "标签编辑行原样还在抽屉里（absolute 覆盖层，本次没动）");
+	eq(DRAW.includes('position: "fixed"'), false, "抽屉本体不是 fixed（fixed 只有网格外那两块浮层：提示词技能面板 ＋ 0.8.6 t4 的标签编辑器，两块都在 renderDrawer 之外）");
+	ok(!DRAW.includes("tagDraft(") && !DRAW.includes("linkStyle"), "0.8.6 t4：标签编辑行也已搬出抽屉（抽屉里只剩那枚标签触发按钮，与技能按钮同构）—— 旧钉「标签行还在抽屉里」随实现改钉，正钉见 tests/verify-drawer-tags.mjs");
 }
 {
 	const gridLine = LINES[lineWith('gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))"')];
 	ok(gridLine.includes('gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))", gap: "12px"'), "网格仍是 minmax(240px,1fr) ＋ gap 12px 原文（没靠改网格修裁切）");
 	ok(gridLine.includes('overflow: "hidden"'), "网格的 overflow:hidden 故意留着（C4 的上浮边界）—— 面板是被搬出网格修的，不是把裁切关掉");
-	eq(LINES.filter((l) => l.includes("top: DRAWER_ROW_H")).length, 1, "absolute top:DRAWER_ROW_H 只剩标签行一处：技能面板已改 fixed");
+	eq(LINES.filter((l) => l.includes("top: DRAWER_ROW_H")).length, 0, "absolute top:DRAWER_ROW_H 全文件计数 0：技能面板（0.6.5 T15）与标签编辑行（0.8.6 t4）两块展开块都已改成网格外的 fixed（旧钉「只剩标签行一处」随实现改钉）");
 	eq(stripComments(LINES[lineWith("const DRAWER_ROW_H =")]).replace(/[^0-9]/g, ""), "44", "DRAWER_ROW_H 仍是 44（卡片上浮量＝抽屉行高，没被顺手改）");
 	const rev = SRC.match(/const CARD_ART_ASSET_REV = "([0-9.]+)";/);
 	/* 0.7.0 t8 同步：这里原本钉 /^0\.6\.[3-9]$/，意图是「抽屉/技能面板那次改动没顺手改卡图版本号」。

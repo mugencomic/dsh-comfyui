@@ -264,7 +264,19 @@ const seedStep = RUN_PREPARE_STEPS.find((step) => step.id === "tts-seed-rotation
 	const rtSrc = read("lib", "runtime.js");
 	ok(/export function findTtsVoiceTarget\(graph, nodeClass = TTS_VOICE_NODE\)/.test(wfSrc), "findTtsVoiceTarget is exported with the findTtsSeedTarget-shaped signature");
 	ok(wfSrc.indexOf("export function findTtsVoiceTarget") < wfSrc.indexOf("export function applyBindings"), "…declared before applyBindings, next to its seed sibling");
-	ok(rtSrc.includes('import { applyBindings, bypassResolutionSelector, findTtsSeedTarget, findTtsVoiceTarget'), "runtime imports it");
+	/* 0.8.6 t16（多图输入）在 lib/runtime.js 的这条 import 里按字母序插进了 applyMultiImageSlots，
+	   与语音无关；旧断言把整串字面量钉死，于是被「同一份导入表加了个名字」误伤。
+	   这里不再钉整串：先正则取出 ./workflows.js 那条 import 的花括号内容，再【按名字】逐个断言 ——
+	   比整串字面量更抗无关插入，也比 rtSrc.includes("findTtsVoiceTarget") 更强（后者连注释/字符串里
+	   提一句都能过，names 只认真正进导入表的标识符）。 */
+	const wfImportMatch = /import \{([^}]*)\} from "\.\/workflows\.js";/.exec(rtSrc);
+	const wfImportedNames = new Set(
+		(wfImportMatch === null ? "" : wfImportMatch[1]).split(",").map((name) => name.trim()).filter((name) => name !== ""),
+	);
+	ok(wfImportMatch !== null, "runtime has a named import from ./workflows.js (the binding helpers travel through it)");
+	for (const importedName of ["applyBindings", "bypassResolutionSelector", "findTtsSeedTarget", "findTtsVoiceTarget"]) {
+		ok(wfImportedNames.has(importedName), `runtime's ./workflows.js import list carries ${importedName}`);
+	}
 	ok(/export function ttsVoiceBindingIsLive\(graph, binding\)/.test(rtSrc), "OBS-D: the liveness check is exported next to the prepare steps");
 	ok(/id: "tts-voice-autobind",\s*\n\s*applies: \(state\) => state\.kind === "tts",/.test(rtSrc), "the step is gated to kind=tts");
 	ok(rtSrc.includes('if (voiceBindings.some((binding) => ttsVoiceBindingIsLive(state.graph, binding))) return;'), "OBS-D: the early exit requires a LIVE voice binding, not merely one that is named");

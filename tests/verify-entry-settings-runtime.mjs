@@ -12,7 +12,8 @@
  * 不连 ComfyUI。对真机 store 的读取是只读的（不调 applyPatch，不改 index.json）。
  *
  * 盯的八件事：
- *  §1 pickWorkflow 显式点名那条路：条目自己的 settings 原样带出（真机 store 三个条目：4/2、2.5/3、null），
+ *  §1 pickWorkflow 显式点名那条路：条目自己的 settings 原样带出（真机三条条目：t2i 激活档、edit 激活档、krea2-t2i 未存档；
+ *    具体 mp/count/order/tags 一律从 store/index.json 现读，见下面 RAW 块 —— 用户面板随时可改这些值，写死就会假红）。
  *     tags/order 一并带出，json/defaults/bindings/source 等既有字段一个不少，graph 仍可解析。
  *  §2 另外三条选型分支（name / tag / default 兜底）同样带 settings —— 修的是它们共用的 storedEntry，
  *     不是只补 requested 那条；pickVia 标记（F-37）不被新字段顶掉 —— 0.8.1 需求 2.3 之后 pickVia
@@ -30,7 +31,7 @@
  *  §8 回归：没存 settings 的条目读回来是 null（不是 undefined、也不是 {}），条目级不激活时全局值逐字不变；
  *     perWorkflow:false 的条目不抬任何一档。
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -79,13 +80,36 @@ try {
 	// 真机 store：只读
 	const realStore = createWorkflowStore(join(BUNDLE_DIR, "store"), { log: QUIET });
 
+	/* 真机条目那几条断言的【期望值从盘上现读】，不写死字面 —— 这一档是**用户数据**，面板那格随时可改。
+	   触发这次更正的事实：2026-12-01 10:39:35 用户在面板把 image_minimax_h3_image_t2i 的 mp 从 4 改成 5，
+	   代码一行没动 ⇒ §1/§3/§4 三条写死 4 的钉同时红（同族教训 0.8.1 记过一次：verify-unknown-node-tolerance
+	   曾硬钉用户条目名 Minimax-H3，后来改成按图形状断言）。所以这里钉的不变式是
+	   「pick 带出的 == store/index.json 那一行存的」＋「条目档与本套件的临时全局档可分辨」，不是具体数字。
+	   面板把值改回去或改成别的数字，本套件都不用动；若哪天改到与临时全局撞值，下面两条判别式会先红并点名改哪一边。 */
+	const rawIndex = JSON.parse(readFileSync(join(BUNDLE_DIR, "store", "index.json"), "utf8"));
+	const rawRow = (name) => rawIndex.entries?.[name];
+	const EXP_T2I = rawRow("image_minimax_h3_image_t2i")?.settings;
+	const EXP_EDIT = rawRow("image_minimax_h3_image_edit")?.settings;
+	const EXP_T2I_ORDER = rawRow("image_minimax_h3_image_t2i")?.order;
+	const EXP_T2I_TAGS = rawRow("image_minimax_h3_image_t2i")?.tags ?? [];
+	const EXP_EDIT_TAGS = rawRow("image_minimax_h3_image_edit")?.tags ?? [];
+	const EXP_KREA_SETTINGS = rawRow("krea2-t2i")?.settings ?? null;
+	const EXP_KREA_ORDER = rawRow("krea2-t2i")?.order;
+	const EXP_KREA_TAGS = rawRow("krea2-t2i")?.tags ?? [];
+	ok(EXP_T2I?.perWorkflow === true && Number.isFinite(EXP_T2I.mp) && Number.isFinite(EXP_T2I.count), "前置：真机 t2i 条目确实存了 perWorkflow 档（面板没勾就先勾上，或本套件改用夹具 —— 别把断言削平）");
+	ok(EXP_EDIT?.perWorkflow === true && Number.isFinite(EXP_EDIT.mp) && Number.isFinite(EXP_EDIT.count), "前置：真机 edit 条目确实存了 perWorkflow 档");
+	ok(EXP_KREA_SETTINGS === null, "前置：krea2-t2i 这条【没】存条目级 settings —— §1/§3/§7 的「回退全局」正例全靠它（在面板勾了那格就请改夹具，别改断言）");
+	ok(EXP_EDIT_TAGS.length > 0, "前置：真机 edit 条目至少有一个 tag（§1 要靠它验「非空 tag 也带出」这条通道）");
+	ok(EXP_T2I.mp !== 0.9 && EXP_T2I.count !== 5 && EXP_T2I.count !== 7, `判别式：t2i 条目档 (${EXP_T2I.mp}MP/${EXP_T2I.count}张) 必须与本套件临时全局档 (0.9MP/5张) 及显式 count 7 都可分辨 ⇒ 撞值时改上面那份临时 settings.json，别削断言`);
+	ok(EXP_EDIT.mp !== 1.2 && EXP_EDIT.count !== 4, `判别式：edit 条目档 (${EXP_EDIT.mp}MP/${EXP_EDIT.count}张) 必须与本套件临时全局档 (1.2MP/4张) 可分辨`);
+
 	/* ---------------------------------------------------------------- §1 显式点名：settings/tags/order 带出 */
 	const t2i = pickWorkflow({}, "image", "image_minimax_h3_image_t2i", "", realStore);
 	eq(t2i.source, "store", "§1 真机 t2i 条目来自 store");
 	eq(t2i.pickVia, "requested", "§1 F-37 pickVia 仍在（新增字段没顶掉选型标记）");
-	eqJson(t2i.settings, { perWorkflow: true, mp: 4, count: 2 }, "§1 pickWorkflow 把条目自己的 settings 原样带出（2.4 的根因就断在这一跳）");
-	eq(t2i.order, 10, "§1 顺带带出 order（面板排序值）");
-	eqJson(t2i.tags, [], "§1 顺带带出 tags（空数组也如实是空）");
+	eqJson(t2i.settings, EXP_T2I, "§1 pickWorkflow 把条目自己的 settings 原样带出（期望值＝盘上 store/index.json 那一行存的；2.4 的根因就断在这一跳）");
+	eq(t2i.order, EXP_T2I_ORDER, "§1 顺带带出 order（面板排序值，同样从盘上现读）");
+	eqJson(t2i.tags, EXP_T2I_TAGS, "§1 顺带带出 tags（空数组也如实是空）");
 	ok(typeof t2i.json === "string" && t2i.json !== "", "§1 graph 仍随 entry 走 json 内联（loadWorkflow 的 json-first 路没被动）");
 	const parsedGraph = JSON.parse(t2i.json);
 	ok(Object.keys(parsedGraph).length > 0 && Object.values(parsedGraph).every((node) => node && typeof node === "object"), "§1 内联的 graph 仍是可解析的 API 图");
@@ -93,13 +117,13 @@ try {
 	ok(t2i.defaults !== undefined && t2i.kind === "image" && t2i.name === "image_minimax_h3_image_t2i", "§1 kind/name/defaults 三个既有字段原样");
 
 	const editEntry = pickWorkflow({}, "edit", "image_minimax_h3_image_edit", "", realStore);
-	eqJson(editEntry.settings, { perWorkflow: true, mp: 2.5, count: 3 }, "§1 edit 条目（超高分辨率那张）的 settings 也带出");
-	eqJson(editEntry.tags, ["超高分辨率"], "§1 中文 tag 也带出（不是只带空数组那种）");
+	eqJson(editEntry.settings, EXP_EDIT, "§1 edit 条目（超高分辨率那张）的 settings 也带出（同样＝盘上那一行）");
+	eqJson(editEntry.tags, EXP_EDIT_TAGS, "§1 中文 tag 也带出（不是只带空数组那种）");
 
 	const krea = pickWorkflow({}, "image", "krea2-t2i", "", realStore);
-	eq(krea.settings, null, "§1 没存 settings 的条目读回来是 null，不是 undefined / {}（条目档未激活）");
-	eq(krea.order, 20, "§1 无 settings 条目的 order 照样带出");
-	eqJson(krea.tags, [], "§1 无 settings 条目的 tags 照样带出");
+	eq(krea.settings, EXP_KREA_SETTINGS, "§1 没存 settings 的条目读回来是 null，不是 undefined / {}（条目档未激活）");
+	eq(krea.order, EXP_KREA_ORDER, "§1 无 settings 条目的 order 照样带出（从盘上现读）");
+	eqJson(krea.tags, EXP_KREA_TAGS, "§1 无 settings 条目的 tags 照样带出");
 
 	/* ---------------------------------------------------------------- §2 另外三条选型分支同样带 settings */
 	const fxDir = join(tmpRoot, "store");
@@ -137,12 +161,12 @@ try {
 
 	/* ---------------------------------------------------------------- §3 effectiveEntrySettings 吃到的就是条目档 */
 	const effT2i = effectiveEntrySettings(settings, {}, t2i);
-	eq(effT2i.mp, 4, "§3 被选中的 t2i 条目：mp 是条目自己的 4，不是全局 0.9");
-	eq(effT2i.count, 2, "§3 被选中的 t2i 条目：count 是条目自己的 2，不是全局 5");
+	eq(effT2i.mp, EXP_T2I.mp, `§3 被选中的 t2i 条目：mp 是条目自己的 ${EXP_T2I.mp}（从盘上现读），不是临时全局 0.9`);
+	eq(effT2i.count, EXP_T2I.count, `§3 被选中的 t2i 条目：count 是条目自己的 ${EXP_T2I.count}，不是临时全局 5`);
 	eq(effT2i.source, "entry", "§3 source 说清是哪一档赢的");
 	const effEdit = effectiveEntrySettings(settings, {}, editEntry);
-	eq(effEdit.mp, 2.5, "§3 edit 条目 mp=2.5");
-	eq(effEdit.count, 3, "§3 edit 条目 count=3（不是全局 editCount=4）");
+	eq(effEdit.mp, EXP_EDIT.mp, `§3 edit 条目 mp=${EXP_EDIT.mp}（从盘上现读）`);
+	eq(effEdit.count, EXP_EDIT.count, `§3 edit 条目 count=${EXP_EDIT.count}（不是临时全局 editCount=4）`);
 	const effKrea = effectiveEntrySettings(settings, {}, krea);
 	eq(effKrea.mp, 0.9, "§3 没勾选的条目仍回退全局 imageMp=0.9");
 	eq(effKrea.count, 5, "§3 没勾选的条目仍回退全局 imageCount=5");
@@ -175,7 +199,7 @@ try {
 	const preparedT2i = await runPrepare(t2i, "image", { prompt: "一只在雨里走路的柴犬" });
 	eq(preparedT2i.entryHasSelector, true, "§4 t2i 条目 bindings 里有 megapixel ⇒ size-context 认出这条条目自带 ResolutionSelector");
 	eq(preparedT2i.sizeMode, "auto", "§4 sizeMode 取自（临时）settings.json 的 imageSizeMode");
-	eq(preparedT2i.baseParams.megapixel, 4, "§4 注入 ResolutionSelector 的是条目自己的 4MP（2.4 的正例：真机条目经真机选型进真机步骤）");
+	eq(preparedT2i.baseParams.megapixel, EXP_T2I.mp, `§4 注入 ResolutionSelector 的是条目自己的 ${EXP_T2I.mp}MP（2.4 的正例：真机条目经真机选型进真机步骤）`);
 	eq(preparedT2i.baseParams.multiple, 32, "§4 对齐步长仍取全局 imageMultiple（条目档只管 mp/count，不动节点对齐）");
 	notEq(preparedT2i.baseParams.megapixel, 0.9, "§4 拿到的不是全局 imageMp —— 上一条断言不是因为全局恰好等于条目值");
 
@@ -187,8 +211,8 @@ try {
 	/* ---------------------------------------------------------------- §5 无 ResolutionSelector 的条目走 size-defaults */
 	const preparedEdit = await runPrepare(editEntry, "edit", { prompt: "把背景换成夜晚" }, PREPARE_DERIVED);
 	eq(preparedEdit.entryHasSelector, false, "§5 真机 edit 条目没有 megapixel 绑定 ⇒ 走派生宽高那条路");
-	const wantEdit = defaultWH(2.5e6, 1, 32);
-	eqJson([preparedEdit.baseParams.width, preparedEdit.baseParams.height], [wantEdit.width, wantEdit.height], `§5 条目 mp=2.5 ⇒ 派生宽高就是 2.5MP 的那一档（${wantEdit.width}×${wantEdit.height}）`);
+	const wantEdit = defaultWH(EXP_EDIT.mp * 1e6, 1, 32);
+	eqJson([preparedEdit.baseParams.width, preparedEdit.baseParams.height], [wantEdit.width, wantEdit.height], `§5 条目 mp=${EXP_EDIT.mp}（从盘上现读）⇒ 派生宽高就是 ${EXP_EDIT.mp}MP 的那一档（${wantEdit.width}×${wantEdit.height}）`);
 	const preparedEditOff = await runPrepare(stripEntry(editEntry), "edit", { prompt: "把背景换成夜晚" }, PREPARE_DERIVED);
 	const wantEditGlobal = defaultWH(1.2e6, 1, 32);
 	eqJson([preparedEditOff.baseParams.width, preparedEditOff.baseParams.height], [wantEditGlobal.width, wantEditGlobal.height], `§5 对照组：抹掉 settings ⇒ 回到全局 editMp=1.2 的 ${wantEditGlobal.width}×${wantEditGlobal.height}`);
@@ -205,8 +229,8 @@ try {
 	eq(preparedVideoOff.entryHasSelector, true, "§6 对照组仍然自带 selector（上一条差异只来自 settings 那一层）");
 
 	/* ---------------------------------------------------------------- §7 抽卡数那一跳走真机 resolveDrawCount */
-	eq(resolveDrawCount({}, "image", undefined, t2i), 2, "§7 条目 count=2 压过全局 imageCount=5（count 通道同样吃得到条目档）");
-	eq(resolveDrawCount({}, "edit", undefined, editEntry), 3, "§7 edit 条目 count=3 压过全局 editCount=4");
+	eq(resolveDrawCount({}, "image", undefined, t2i), EXP_T2I.count, `§7 条目 count=${EXP_T2I.count}（从盘上现读）压过临时全局 imageCount=5（count 通道同样吃得到条目档）`);
+	eq(resolveDrawCount({}, "edit", undefined, editEntry), EXP_EDIT.count, `§7 edit 条目 count=${EXP_EDIT.count} 压过临时全局 editCount=4`);
 	eq(resolveDrawCount({}, "image", undefined, krea), 5, "§7 未勾选的条目仍是全局 imageCount=5");
 	eq(resolveDrawCount({}, "image", 7, t2i), 7, "§7 工具显式传的 count 仍然压过条目（既有优先级不许被改动）");
 

@@ -52,7 +52,7 @@ const LM_START = clientSrc.indexOf("/* ---- 0.3.0 live-draw helpers");
 const LM_END = clientSrc.indexOf("/* ---- /live-draw helpers ---- */");
 ok("live-draw marker block bounds present", LM_START > 0 && LM_END > LM_START);
 const L = new Function(`${clientSrc.slice(LM_START, LM_END).replace(/\/\*[\s\S]*?\*\//g, "")}
-	return { IMAGE_EXT_RE, VIDEO_EXT_RE, AUDIO_EXT_RE, fileBaseOf, fileIconOf, STRIP_TILE_H, STRIP_W_MIN, STRIP_W_MAX, STRIP_FILES_PER_JOB, GALLERY_TILE_H, GALLERY_W_MIN, GALLERY_W_MAX, tileBoxOf, inlineGalleryShownFiles, inlineGalleryRoundFiles, publishInlineGalleryShown, claimInlineGalleryTurn, releaseInlineGalleryTurn, hasInlineGalleryTurn, GALLERY_TOOL_NAMES, ASSET_REVEAL_ROUTE, assetRevealBodyOf, assetRevealFailureNote, assetRevealTransportNote, ASSET_REVEAL_SUCCESS_NOTE, ASSET_REVEAL_SUCCESS_MS, stage2ButtonVisible, STAGE2_BUTTON_TITLE, STAGE2_BUTTON_LABEL, STAGE2_RUN_ROUTE, stage2RunBodyOf, stage2RunFailureNote, stage2RunTransportNote, STAGE2_RUN_BUSY_LABEL, STAGE2_RUN_BUSY_TITLE, STAGE2_RUN_DONE_NOTE, STAGE2_RUN_DONE_MS, assetStageMapOf, assetStageOf, videoThumbSrcOf, VIDEO_THUMB_STYLE, assetRawSrcOf, assetOriginPathOf, assetThumbSrcOf, assetDisplaySrcOf, assetThumbFactsMapOf, assetThumbFactsOf, assetItemWithThumbFacts, thumbDisplayNoteOf, thumbBadgeTitleOf };`)();
+	return { IMAGE_EXT_RE, VIDEO_EXT_RE, AUDIO_EXT_RE, fileBaseOf, fileIconOf, STRIP_TILE_H, STRIP_W_MIN, STRIP_W_MAX, STRIP_FILES_PER_JOB, GALLERY_TILE_H, GALLERY_W_MIN, GALLERY_W_MAX, tileBoxOf, inlineGalleryShownFiles, inlineGalleryRoundFiles, publishInlineGalleryShown, claimInlineGalleryTurn, releaseInlineGalleryTurn, hasInlineGalleryTurn, GALLERY_TOOL_NAMES, ASSET_REVEAL_ROUTE, assetRevealBodyOf, assetRevealFailureNote, assetRevealTransportNote, ASSET_REVEAL_SUCCESS_NOTE, ASSET_REVEAL_SUCCESS_MS, stage2ButtonVisible, STAGE2_BUTTON_TITLE, STAGE2_BUTTON_LABEL, STAGE2_RUN_ROUTE, stage2RunBodyOf, stage2RunFailureNote, stage2RunTransportNote, STAGE2_RUN_BUSY_LABEL, STAGE2_RUN_BUSY_TITLE, STAGE2_RUN_DONE_NOTE, STAGE2_RUN_DONE_MS, assetStageMapOf, assetStageOf, videoThumbSrcOf, VIDEO_THUMB_STYLE, assetRawSrcOf, assetOriginPathOf, assetThumbSrcOf, assetDisplaySrcOf, assetThumbFactsMapOf, assetThumbFactsOf, assetItemWithThumbFacts, thumbDisplayNoteOf, thumbBadgeTitleOf, INLINE_THUMB_PENDING_NOTE };`)();
 /* 0.7.0 需求③⑤：那段 builders 标记块也在客户端真源码里、只依赖 h + buttonStyle + 标记块里的纯函数。
    0.8.1 需求1c：这一段里的二采按钮已经删掉（它要 useState 管 busy/提示，纯 builder 装不下），改切
    AssetStage2Button 组件本体那段字节 —— 两边都切真代码，不抄副本。 */
@@ -87,6 +87,25 @@ const make = new Function(
 	return { GALLERY_WINDOW_BEFORE_MS, GALLERY_WINDOW_AFTER_MS, GALLERY_MAX_ITEMS, GALLERY_FALLBACK_ANCHOR_MS, GALLERY_FALLBACK_BEFORE_MS, ASSET_EXT_SET, GALLERY_SKIP_EXT_SET, assetPathExt, parseSavedPaths, blockText, nodeTimestamp, readTurnId, GALLERY_SIG_UNAVAILABLE, GALLERY_SIG_NO_COMFY, GALLERY_SIG_EMPTY, extractComfyTurn, gallerySignature, readGallerySignature, matchAssetRows, windowAssetRows, liveAssetItems, liveGroupVisible, liveFileSources, liveGroupsOwned, groupAttr, liveGroupsForTurn, LIVE_ANCHOR_BEFORE_MS, LIVE_NO_ANCHOR_SPAN_MS, RECEIPT_MAX_CARDS, receiptTurnMatch, receiptStamp, pickReceipts, receiptImagePaths, mergeAnchorPaths, assetRowIndexOf, onlyAssetItems, retryAssetRows, excludePaths, receiptClock, receiptLine, liveRowsForGroups, liveRowHeading };`,
 );
 const H = make(L.IMAGE_EXT_RE, L.VIDEO_EXT_RE, L.AUDIO_EXT_RE, L.fileBaseOf, L.GALLERY_TOOL_NAMES);
+/* 0.8.6 t6（BUG5 收尾，t6 交付后画廊那一格才接上拖拽闸门）：画廊 <img> 上的
+   `...assetDragGuardPropsOf(item, assetDragLimitsBox.value, assetThumbTry)` 是模块级 t6 标记块里的真实现
+   （不在 live-draw 块里）⇒ 这里照样切真源码求值，不桩、不抄副本：
+   · dragItemTooLarge 从 0.7.1 drag-shrink 块切（t6 闸门的超限判据就是它，拿空函数糊弄等于测不到闸门）；
+   · assetThumbSrcOf / assetOriginPathOf / INLINE_THUMB_PENDING_NOTE 从 live-draw 块注入。
+   两个锚点都自证存在/顺序，重构挪位会直接 anchor not found 整套红。 */
+const T6_START = clientSrc.indexOf("/* ---- 0.8.6 t6 缩略副本共用能力上提");
+const T6_END = clientSrc.indexOf("/* ---- /0.8.6 t6 缩略副本共用能力上提");
+ok("0.8.6 t6 shared-helper marker block bounds present", T6_START > 0 && T6_END > T6_START);
+const DRAG_START = clientSrc.indexOf("/* ---- 0.7.1 需求⑦ drag-shrink helpers");
+const DRAG_END = clientSrc.indexOf("/* ---- /0.7.1 需求⑦ drag-shrink helpers");
+ok("0.7.1 drag-shrink marker block bounds present（t6 闸门的 dragItemTooLarge 来自这里）", DRAG_START > 0 && DRAG_END > DRAG_START);
+const DRAG = new Function(`${clientSrc.slice(DRAG_START, DRAG_END).replace(/\/\*[\s\S]*?\*\//g, "")}
+	return { dragItemTooLarge };`)();
+const T6 = new Function(
+	"assetThumbSrcOf", "assetOriginPathOf", "dragItemTooLarge", "INLINE_THUMB_PENDING_NOTE",
+	`${clientSrc.slice(T6_START, T6_END).replace(/\/\*[\s\S]*?\*\//g, "")}
+	return { assetDragLimitsBox, assetThumbTry, assetBlobCacheMap, assetDragGateOf, assetDragGuardPropsOf, assetDragActionGateOf };`,
+)(L.assetThumbSrcOf, L.assetOriginPathOf, DRAG.dragItemTooLarge, L.INLINE_THUMB_PENDING_NOTE);
 
 /* ---- 2. 常量基线 ---- */
 eq("window before ms", H.GALLERY_WINDOW_BEFORE_MS, 2000);
@@ -930,6 +949,9 @@ function renderGalleryTree({ sessionId, turn, snapshot, assetRows, receiptRows, 
 		// 0.8.0：回合尾那五格现在先并上资产行的副本事实、图 src 走 assetDisplaySrcOf（有副本＝thumb-src，
 		// 没有＝回退插件自己的 raw）。这四样同样从标记块取真实现，不是桩。
 		"assetRawSrcOf", "assetThumbFactsMapOf", "assetThumbFactsOf", "assetItemWithThumbFacts", "assetDisplaySrcOf",
+		// 0.8.6 t6（BUG5）：那一格 <img> 还要挂拖拽闸门（assetDragGuardPropsOf + 共用的上限/在飞账本），
+		// 三样都从上面那条 t6 切片取真实现 —— 拖拽路径不是桩。
+		"assetDragGuardPropsOf", "assetDragLimitsBox", "assetThumbTry",
 		`${galleryCode}
 	return ComfyTurnGallery;`) (
 		React, SyncPromise, fakeWindow,
@@ -948,6 +970,7 @@ function renderGalleryTree({ sessionId, turn, snapshot, assetRows, receiptRows, 
 		() => inlineClaim === true, () => () => {}, L.inlineGalleryShownFiles,
 		L.assetStageMapOf, L.assetStageOf, L.videoThumbSrcOf, L.VIDEO_THUMB_STYLE, stage2ButtonComp,
 		L.assetRawSrcOf, L.assetThumbFactsMapOf, L.assetThumbFactsOf, L.assetItemWithThumbFacts, L.assetDisplaySrcOf,
+		T6.assetDragGuardPropsOf, T6.assetDragLimitsBox, T6.assetThumbTry,
 	);
 	/* 0.7.0 需求⑤时这里是「记录 sendUser 发出去的那句话」；0.8.1 需求1c 把二采改成直跑路由，这个桩留着
 	是反证用的：整条链路（含点「二采」）跑完，它必须还是空的 —— 会话里一条消息都不许多出来。 */

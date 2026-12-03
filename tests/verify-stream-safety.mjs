@@ -176,11 +176,11 @@ ok(/function ensureDir\(\) \{\s*try \{/.test(SCAN.get("lib/retry-store.js")), "r
 /* ---------- 5. 每条 handler 都被兜住；不得有进程级错误兜底 ---------- */
 const ROUTE_COUNTS = {
 	"lib/routes/assets.js": 7, // GET 列表 / save / delete / raw / reveal + 0.8.0 thumb-src(prefix) / thumb-build
-	"lib/routes/workflows.js": 10,
+	"lib/routes/workflows.js": 12,
 	"lib/routes/tts.js": 3,
 	"lib/routes/status.js": 4, // jobs / progress(SSE) / client-config / client-report(0.7.7 诊断)
 	"lib/routes/retry.js": 2,
-	"lib/routes/settings.js": 1,
+	"lib/routes/settings.js": 3,
 	"lib/routes/card-art.js": 1,
 };
 const SITE = /(?:webServer\.register|guardedRegister)\(\s*(?:webServer,\s*)?\{/g;
@@ -202,13 +202,14 @@ for (const name of Object.keys(ROUTE_COUNTS)) {
 		if (!boundary && !/handler:\s*guardRoute\(/.test(window)) unguarded.push(`${name}:${code.slice(0, m.index).split("\n").length}`);
 	}
 }
-eq(sites, 28, "全插件路由注册总数（assets 7（含 0.8.0 的 thumb-src/thumb-build）+ workflows 10 + tts 3 + status 4 + retry 2 + settings 1 + card-art 1）");
+eq(sites, 32, "全插件路由注册总数（assets 7（含 0.8.0 的 thumb-src/thumb-build）+ workflows 12 + tts 3 + status 4 + retry 2 + settings 3 + card-art 1）");
 eq(unguarded.length, 0, `每条注册的 handler 都在兜底之内（直写 guardRoute 或 guardedRegister 代包）${unguarded.length ? `：未兜 ${unguarded.join(" | ")}` : ""}`);
 /* 需求⑥「崩溃不再复发」的验收面：0.6.x 里有 13 条 handler 完全裸着（workflows 10 + settings 1 +
-   retry 2）—— 它们的同步抛错与 async rejection 一路冒到宿主进程。现在这 13 条走 guardedRegister，
-   由注册边界代包；另外 12 条（assets 5 + card-art 1 + tts 3 + status 3）在 handler 位直写 guardRoute，
-   因为它们还要接 streamFileResponse 的桩位。两条路都必须存在，条数必须钉死。 */
-eq(boundarySites, 13, "曾经裸着的 13 条 handler（workflows 10 + settings 1 + retry 2）改走 guardedRegister，由注册边界代包");
+   retry 2）—— 它们的同步抛错与 async rejection 一路冒到宿主进程。如今走 guardedRegister 的是 17 条
+   （workflows 12 + settings 3 + retry 2；0.8.6 多出 workflows 的 preset 两条与 settings 的导出/导入两条），
+   由注册边界代包；另外 15 条（assets 7（含 0.8.0 的 thumb-src/thumb-build）+ card-art 1 + tts 3 + status 4）
+   在 handler 位直写 guardRoute，因为它们还要接 streamFileResponse 的桩位；两条路合计 32 条注册。两条路都必须存在，条数必须钉死。 */
+eq(boundarySites, 17, "曾经裸着的 17 条 handler（workflows 12 + settings 3 + retry 2）改走 guardedRegister，由注册边界代包");
 eq(directSites, 15, "另外 15 条在 handler 位直写 guardRoute（assets 7（含 0.8.0 的 thumb-src/thumb-build）+ card-art 1 + tts 3 + status 4）");
 for (const name of ["lib/routes/settings.js", "lib/routes/workflows.js", "lib/routes/retry.js"]) {
 	ok(countOf(SCAN.get(name), "webServer.register(") === 0 && countOf(SCAN.get(name), "guardedRegister(webServer, {") > 0, `${name} 不再直连 webServer.register（改走 guardedRegister，handler 由边界代包）`);
@@ -338,6 +339,10 @@ const fileStat = (size) => ({ isFile: () => true, isDirectory: () => false, size
 	eq(res.statusCode, 404, "statSync ENOENT → 404（helper 自己包 try）");
 	ok(String(res.json()?.error).startsWith("no such file:"), "404 文案是 no such file:");
 	const dirRes = fakeRes();
+	/* 这个分支要的是「传进来的路径本身不存在」与「是目录」两种情况的分界：TMP_ROOT 在 dev 侧早就
+	   被插件跑出来了，但公开镜像（或任何全新克隆）里还没有 tmp/ —— 不先把它建出来，这条会走到
+	   上面的 ENOENT→404 分支，只有第二次运行才「恰好」变绿。先建目录，让两种布局下都是确定的 400。 */
+	mkdirSync(TMP_ROOT, { recursive: true });
 	streamFileResponse(dirRes, TMP_ROOT, { status: 200 });
 	eq(dirRes.statusCode, 400, "目录不能当文件回 → 400");
 	ok(String(dirRes.json()?.error).includes("must be a file"), "400 文案说 path must be a file");

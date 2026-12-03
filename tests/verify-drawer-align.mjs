@@ -10,7 +10,10 @@
 		网格内部永不被推动；网格容器 overflow:hidden，最上一行的顶部允许被裁掉（用户明确允许）。
 	  · 操作区只有一行图标：编辑（笔）／标签／删除（垃圾桶）＋ 中文透传紧凑 chip ＋ 提示词技能图标；
 		不渲染 API 名字，也不渲染绑定／占位符计数行；nowrap 不换行。
-	  · 标签编辑行是 absolute 覆盖层（top:DRAWER_ROW_H），展开不回流；提示词技能面板在 0.6.5 T15 搬出网格改成 fixed 单行（那些钉在 tests/verify-drawer-skill.mjs）。
+	  · 0.8.6 t4（用户 0.8.6 需求①：「当前工作流卡片处于第二行时，编辑 tag 会被边缘遮挡」）：标签编辑行也不再是
+		抽屉里那条 absolute 覆盖层——它挂在卡片 wrapper 里，卡片排到第二行时就被网格那层 overflow:hidden 裁掉。
+		现在与 0.6.5 T15 的提示词技能面板同构：搬出网格、改成视口级 fixed 浮层（落位算术钉在
+		tests/verify-drawer-tags.mjs；技能面板那些仍钉在 tests/verify-drawer-skill.mjs）。
 	  · 关闭三条路：Escape（抽屉本体 onKeyDown）、点空白（根节点 onClick）、再点同一张卡（toggle）。
 	  · prefers-reduced-motion 下没有过渡动画（reduced 时 transition:"none"）。
 	  · 0.6.0 C1 那两条算格子的纯函数（取模／行尾槽位）必须绝迹，旧「插到下一行」的装配不许复活。
@@ -56,6 +59,17 @@ const sliceToTrim = (startNeedle, endTrim) => {
 	}
 	throw new Error(`收尾行找不到：${JSON.stringify(endTrim)}`);
 };
+/* 0.8.6 t4 起这里也要 sliceFn（抄 tests/verify-drawer-skill.mjs 那套）：从锚点行往下走到【与锚点同缩进】的
+   那行 "};"。sliceToTrim 的「任何一行 trim 等于 };」会停在函数体内层那个对象闭合上，切出半个函数体。 */
+const sliceFn = (startNeedle) => {
+	const a = lineWith(startNeedle);
+	const indent = LINES[a].slice(0, LINES[a].length - LINES[a].trimStart().length);
+	const closer = `${indent}};`;
+	for (let i = a + 1; i < LINES.length; i += 1) {
+		if (LINES[i].replace(/\s+$/, "") === closer) return LINES.slice(a, i + 1).join("\n");
+	}
+	throw new Error(`同缩进闭合行 "${closer}" 找不到（锚点 ${JSON.stringify(startNeedle)}）`);
+};
 const stripComments = (text) => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
 
 /* ---- 1) 旧「算格子」机制必须绝迹（抽屉不再进网格） -------------------------------- */
@@ -86,7 +100,7 @@ const ROOT_STYLE = DRAW.slice(DRAW.indexOf("style: {"), DRAW.indexOf("},", DRAW.
 	ok(!DRAW.includes('position: "fixed"'), "抽屉不是 fixed（跟着卡片那一格走，只是脱离网格流）");
 	ok(DRAW.includes('role: "group"') && DRAW.includes('"aria-expanded": "true"'), "抽屉是一段可命名区域（读屏知道这块浮层展开了）");
 	eq([...DRAW.matchAll(/"aria-label"/g)].length, 5, "共 5 枚 aria-label：抽屉本体 1 ＋ 编辑／标签／删除／技能四枚图案");
-	eq([...DRAW.matchAll(/title: /g)].length, 6, "抽屉里 6 枚 title（三枚图案＋中文 chip＋技能＋标签输入），动作名与解释都在");
+	eq([...DRAW.matchAll(/title: /g)].length, 5, "抽屉里 5 枚 title（三枚图案＋中文 chip＋技能），动作名与解释都在；0.8.6 t4 之后标签编辑区搬到网格外浮层，抽屉本体只剩这一行图标（那枚「删除标签」title 随之搬到浮层里，正钉见 tests/verify-drawer-tags.mjs）");
 	ok(DRAW.includes("closeDrawer(entry)") && DRAW.includes('event.key === "Escape"'), "Escape 在抽屉本体上就关闭并把焦点还给卡片（F-05 不变）");
 }
 
@@ -126,19 +140,33 @@ const ROOT_STYLE = DRAW.slice(DRAW.indexOf("style: {"), DRAW.indexOf("},", DRAW.
 	ok(!/color: "#[0-9a-fA-F]/.test(DRAW), "抽屉里没有写死的十六进制颜色（颜色一律走主题 token）");
 }
 
-/* ---- 4) 展开态（标签行）＝覆盖层不回流；技能面板已搬出网格（0.6.5 T15） ---------- */
+/* ---- 4) 展开态＝视口级 fixed 浮层：标签编辑行已搬出抽屉（0.8.6 t4） ---------------- */
 {
+	/* 0.8.6 t4（用户 0.8.6 需求①）：旧位置钉随实现改钉——计数从 1 改 0，并在下面把新形态逐键正钉，
+	   不是把断言删掉。0.6.5 T15 把技能面板搬出网格时改的是同一批钉（先例），这次轮到标签编辑行。 */
 	const overlays = LINES.filter((l) => l.includes("top: DRAWER_ROW_H"));
-	eq(overlays.length, 1, "抽屉里的覆盖层只剩标签编辑行一枚：0.6.5 T15 把提示词技能面板搬出网格改成 fixed（正钉见 tests/verify-drawer-skill.mjs）");
-	ok(overlays.every((l) => l.includes('position: "absolute"')), "两处都是 absolute（展开不回流，不推开别的卡片）");
-	ok(overlays.every((l) => l.includes("left: 0") && l.includes("right: 0")), "覆盖层同样 left:0/right:0 ⇒ 宽度等于卡片宽");
-	ok(overlays.every((l) => l.includes("zIndex: 5")), "覆盖层 zIndex:5（压在操作区与邻居之上）");
-	ok(overlays.every((l) => l.includes('boxSizing: "border-box"')), "覆盖层 box-sizing:border-box：内边距不改变宽度");
-	ok(overlays.every((l) => l.includes("boxShadow:")), "覆盖层自带背景与阴影（浮层观感，不靠把卡片顶起来）");
+	eq(overlays.length, 0, "absolute ＋ top:DRAWER_ROW_H 的覆盖层全文件计数为 0：标签编辑行不再挂在抽屉下方（第二行卡片被网格底边裁掉的那条根因就此绝迹）");
+	eq(LINES.filter((l) => l.includes("zIndex: 5")).length, 0, "旧覆盖层那枚 zIndex:5 一并绝迹（抽屉里不存在第二种展开形态，也没有新旧并存）");
+	ok(!DRAW.includes("tagDraft(") && !DRAW.includes("linkStyle"), "抽屉里既没有标签草稿也没有 chip 的 × —— 编辑区本体已搬出抽屉，只剩那枚标签触发按钮");
+	ok(DRAW.includes("tagAnchorRef.current = node"), "标签按钮交出 tagAnchorRef 当浮层落位锚点（与技能按钮交 skillAnchorRef 同构）");
+	ok(DRAW.includes("openTags(entry)") && DRAW.includes("closeTags()"), "标签按钮仍是 toggle：点开＝openTags（现量锚点算落位），再点＝closeTags");
+	const TAGPANEL = stripComments(sliceFn("const renderTagEditor = () => {"));
+	ok(TAGPANEL.length > 300, `能切出标签编辑浮层的渲染函数（${TAGPANEL.length} 字符）`);
+	ok(TAGPANEL.includes("tagEditorStyleOf(tagEdit.rect)"), "标签浮层的样式来自纯函数 tagEditorStyleOf(rect)（组件里没有写死的 left/top）");
+	ok(!TAGPANEL.includes('position: "absolute"') && !TAGPANEL.includes("top: DRAWER_ROW_H"), "标签浮层里没有 absolute／top:DRAWER_ROW_H（旧形态没有偷偷并存第二份）");
+	ok(TAGPANEL.includes("tagDraft(target)") && TAGPANEL.includes("linkStyle") && TAGPANEL.includes("addTag(target, undefined)") && TAGPANEL.includes("removeTag(target, tag)"), "草稿与提交流程原样跟着搬：回车加一枚／× 删一枚那两条调用一字未改（数据契约不变）");
+	ok(TAGPANEL.includes("ref: tagPanelRef") && TAGPANEL.includes("onClick: (event) => event.stopPropagation()"), "浮层交出自身 ref 供「点外面」判定，并自带 stopPropagation（不会被根节点那条点空白收起误伤）");
+	const TAGPURE = `${stripComments(sliceBetween("const TAG_VIEWPORT_PAD = 8;", "const tagEditorStyleOf = (rect) => {"))}\n${stripComments(sliceFn("const tagEditorStyleOf = (rect) => {"))}`;
+	const TS = new Function(`${TAGPURE}\n; return { TAG_PANEL_MIN_W, TAG_PANEL_H, tagEditorStyleOf };`)();
+	eq(TS.tagEditorStyleOf({ left: 10, top: 20, width: 240, height: 44 }).position, "fixed", "标签编辑浮层是 position:fixed ⇒ 视口坐标，不受卡片 transform 与网格 overflow 摆布（落位算术本身钉在 tests/verify-drawer-tags.mjs）");
+	ok(TS.tagEditorStyleOf(null).zIndex > 40, `标签浮层的 zIndex 压过卡片(6)／抽屉(4)／技能浮层(40)：实测 ${TS.tagEditorStyleOf(null).zIndex}（第二行卡片点开时它盖在所有格子之上）`);
+	ok(TS.tagEditorStyleOf(null).boxSizing === "border-box" && TS.tagEditorStyleOf(null).maxHeight >= 40, "浮层自带 border-box ＋ maxHeight 硬顶：内边距不改变宽度，chips 再多也只在这层内部滚，不撑出视口");
+	const gridAt = lineWith("...gridChildren,");
+	const tagMount = lineWith("renderTagEditor(),");
+	ok(tagMount > gridAt, "标签浮层挂在网格 div 之后（不是网格的孩子 ⇒ 不受那层 overflow:hidden 裁切）");
+	eq(LINES.filter((l) => l.includes("renderTagEditor(),")).length, 1, "标签浮层只挂一处（不会网格内外各画一份）");
 	ok(!DRAW.includes('accept: ".md') && !DRAW.includes("submitSkill"), "负向钉（0.6.5 T15，契约①②）：抽屉里不再有 .md 选择器与旧的技能提交函数 —— 整个面板搬到网格外的 fixed 单行里，只留触发按钮");
 	ok(DRAW.includes("skillAnchorRef"), "触发按钮交出 skillAnchorRef 作为浮层落位锚点（技能面板靠它算 left/top）");
-	ok(DRAW.includes("tagDraft(entry)"), "标签行的草稿与提交流程仍在（回车加一枚、× 删一枚那条行为没动）");
-	ok(DRAW.includes("linkStyle"), "标签 chip 的 × 仍走原来那套 linkStyle（删除标签的调用不变）");
 }
 
 /* ---- 5) 卡片 wrapper ＋ 上浮 ------------------------------------------------------ */

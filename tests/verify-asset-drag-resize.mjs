@@ -322,7 +322,7 @@ document.createElement、以及一个记录调用时序的桩 DataTransfer。这
 「失败退回原图」都是跑出来的，不是 grep 出来的。 */
 const WIRE_A = "const dragLimitsRef = React.useRef(";
 const WIRE_A_END = "\n\t\t\t// 顶栏自适应";
-const WIRE_B = "const prefetchBlob = (item) => {";
+const WIRE_B = "const prefetchBlob = (item) =>";
 const WIRE_B_END = "\n\t\t\tconst load = useCallback(";
 const wireAAt = CLIENT_SRC.indexOf(WIRE_A);
 const wireAEndAt = CLIENT_SRC.indexOf(WIRE_A_END, wireAAt);
@@ -344,6 +344,14 @@ const SMALL_BLOB = new Blob([new Uint8Array(4096)], { type: "image/png" });
 const PLAN_OK = Array.from({ length: 8 }, () => ({ size: 1200000 }));
 const CONFIG_OK = Promise.resolve({ ok: true, json: async () => ({ imageLimits: { maxImageBytes: LIMIT, maxImagesPerMessage: 4, maxMessageImageBytes: null } }) });
 const ASSET = { path: "store/tmp/a.png", name: "a.png", kind: "image", size: 21799865, width: 3000, height: 2000, saved: false };
+
+/* 0.8.6 t6：assetBlobPrefetch 已上提到模块级，接线段直接调它。求值时切真身回来（不是仿写），
+   它只依赖注入的 assetRawSrcOf 与调用方给的 cache。 */
+const SHARED_LEDGER_SRC = CLIENT_SRC.slice(
+	CLIENT_SRC.indexOf("const assetBlobPrefetch = (item, cache, onArrived) => {"),
+	CLIENT_SRC.indexOf("const assetFactsRowOf = (file, facts, dims) => {"),
+);
+ok(SHARED_LEDGER_SRC.includes("force-cache") && SHARED_LEDGER_SRC.includes("item.scaled === true"), "共享账本那段切得出来（含 scaled 守卫与 force-cache）");
 
 const makeWiring = (opts = {}) => {
 	const stateBox = { value: {} };
@@ -396,6 +404,11 @@ const makeWiring = (opts = {}) => {
 		},
 	};
 	const blobCache = { current: new Map() };
+	/* 0.8.6 t6：面板接线把「账本本体」搬到了模块级（assetDragLimitsBox / assetThumbTry /
+	   assetBlobPrefetch / assetThumbBuildRequest），面板里只剩指过去的壳。接线段是按固定名单求值的，
+	   所以这里把那本账按【同一份源码】装回来 —— 语义只有一份，不是测试里另写一份仿制品：
+	   - assetBlobPrefetch 直接切真身（它只依赖注入进来的 assetRawSrcOf 与 cache）；
+	   - 三个账本各给一份新的（每次 makeWiring 互不串味）。 */
 	const api = new Function(
 		"React",
 		"useRef",
@@ -414,7 +427,11 @@ const makeWiring = (opts = {}) => {
 		"shrinkBlobForDrag",
 		"reportClient",
 		"CLIENT_DIAG_VERSION",
-		`${wireA}
+		`const assetDragLimitsBox = { loaded: false, value: null, promise: null };
+		const assetThumbTry = { tried: new Set(), busy: false, within: new Set() };
+		const assetThumbBuildRequest = () => Promise.resolve(null);
+		${SHARED_LEDGER_SRC}
+		${wireA}
 		${wireB}
 		return { dragLimitsRef, prepareDragShrink, readDragImageLimits, setShrinkNote, prefetchBlob, startDrag, eagerShrinkRef, pumpEagerShrink };`,
 	)(

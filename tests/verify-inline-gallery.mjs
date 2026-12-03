@@ -11,6 +11,14 @@
  * 涉及 React/DOM 的部分（渲染器、注册）只能钉源码形状，真机呈现归 T6（docs §5 的选择器清单）。
  * 宿主契约的每条雷区（docs/0.5.0-host-contract.md §3.3 L1-L8）都在这里钉一遍，
  * 因为它们全是「跑起来才炸、且炸掉整个会话渲染」的那种。
+ *
+ * 0.8.6 t5（用户 m00001 需求② + ④ 的客户端这一半）加的是 §5.7 那一节：
+ *   · 这一格的格子来源升成【三路】——实时作业 + 实时产物带 + 这一回合的持久事实账本（inlineArtifactLedger），
+ *     于是 10 分钟窗到点不再逐张出局（症状：生成时在格子里、十几分钟后一张一张「掉到会话底部」）；
+ *     实时带/托盘那侧仍旧按 LIVE_ARTIFACT_WINDOW_MS 活衰减，merge 本体一字未改（对照断言钉着）。
+ *   · 事实表（path→副本事实）从前每会话只取一次 ⇒ 本页刚出的文件查不到副本 ⇒ 显示与拖拽都落到原图；
+ *     现在跟着「这一轮的文件集合」重取（带去抖，仍旧只有一处请求），并钉死「副本没就绪就不许拖」。
+ *   · 去重契约（同一路径归最早认领的回合）与回合尾那条「本回合产物」行不变，原样钉住。
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -43,7 +51,11 @@ const H = new Function(
 		inlineSourceOf, inlineSourceInTurn, inlineCluster, inlineRoundsFor,
 		claimInlineGalleryTurn, releaseInlineGalleryTurn, hasInlineGalleryTurn, subscribeInlineGalleryTurns, inlineGalleryVersionOf,
 		inlineGalleryShownFiles, publishInlineGalleryShown, inlineGalleryRoundFiles,
-		setInlineGalleryRegistered, inlineGalleryReady };`,
+		setInlineGalleryRegistered, inlineGalleryReady,
+		// 0.8.6 t5（需求②/④）：回合的持久事实账本 + 副本就绪才可拖 —— 同块里的新纯函数，本套件真求值。
+		INLINE_LEDGER_CAP, INLINE_LEDGER_ROWS_MAX, INLINE_FACTS_DEBOUNCE_MS, INLINE_THUMB_PENDING_NOTE,
+		inlineLedgerRowOf, inlineLedgerApply, inlineLedgerRowsFor, inlineTileDragBlockOf,
+		assetThumbFactsMapOf, assetThumbFactsOf, assetItemWithThumbFacts, assetThumbSrcOf, assetDisplaySrcOf };`,
 )();
 
 /* ---------- 1. Definition 的宿主契约（备忘录 §3.3 的雷区，一条条钉） ---------- */
@@ -431,7 +443,9 @@ const gStart = clientSrc.indexOf("function ComfyInlineGallery(props) {");
 const gEnd = clientSrc.indexOf("function ComfyTurnGallery(");
 ok(gStart >= 0 && gEnd > gStart, "渲染器 ComfyInlineGallery 在 ComfyTurnGallery 之前（同一块区域，测试能切片）");
 const galleryCode = clientSrc.slice(gStart, gEnd);
-ok(/const rounds = inlineRoundsFor\(live, nodeData\)\.filter\(\(round\) => !\(round\.failed === true && round\.files\.length === 0\)\);/.test(galleryCode), "渲染器每帧现算轮，并滤掉「失败且 0 张」的空轮（m03038①：撞错参数重试时不再出现两层画廊）");
+ok(/const rounds = inlineRoundsFor\(\s*live,\s*nodeData,\s*inlineLedgerRowsFor\(inlineArtifactLedger, sessionId, nodeData && nodeData\.turn\),\s*\)\.filter\(\(round\) => !\(round\.failed === true && round\.files\.length === 0\)\);/.test(galleryCode), "0.8.6 t5：渲染器每帧现算轮，来源是【三路】——实时作业 + 实时产物带 + 这一回合的持久事实账本（10 分钟到点不再逐张出局＝用户说的「图掉到会话底部」），并仍滤掉「失败且 0 张」的空轮（m03038① 那条没动）");
+ok(/inlineArtifactLedger = new Map\(\)/.test(clientSrc), "0.8.6 t5：账本是模块级一份（不随渲染器重建而丢，切会话也不会把别的会话的行读进来——按会话/回合过滤在 inlineLedgerRowsFor）");
+eq((galleryCode.match(/inlineLedgerRowsFor\(inlineArtifactLedger/g) || []).length, 1, "0.8.6 t5：只有会话流这一格读账本 ⇒ 输入框上方那条实时带与托盘仍旧按 10 分钟活衰减（实时语义一点没放宽）");
 ok(galleryCode.includes("tileSlotsOf({ total: round.total, files: round.files }, true)"), "格子来自 tileSlotsOf(..., true) —— 占位与产物同一 attempt 作用域（就是那条修复）");
 ok(/round\.pending \? "准备中" : "生成中"/.test(galleryCode), "占位格文案分『准备中』（tool call 刚到）与『生成中』（作业已开）");
 ok(/title: `\$\{round\.label\} · 第 \$\{index \+ 1\} 张还在生成`/.test(galleryCode), "占位格 title 说清是第几张（用户数得出来）");
@@ -519,6 +533,106 @@ ok(clientSrc.includes("const retryLiveGroups = (() =>") && clientSrc.includes("b
 ok(clientSrc.includes("retry-live-${index}-ph-${slotIndex}") && clientSrc.includes("galleryCard(item, { badge: false })"), "重抽实时块先铺占位格、且不带「临时」徽标（m03038②：与首轮画廊同形）");
 ok(clientSrc.includes("retryReceiptBlocks") && clientSrc.includes("重抽结果 · ${block.items.length} 张"), "每条重抽回执各成一块（m03038③：跑完不并成同一画廊）");
 ok(indexSrc.includes("YOU own translation") && indexSrc.includes("⚠ ${value.warn}"), "comfy_tts_form 描述声明模型负责翻译，渲染行也带上 warn");
+
+/* ---------- 5.7 0.8.6 t5（需求②/④）：格子读「这一回合已落盘的事实」，副本没就绪就不拖 ---------- */
+section("5.7 0.8.6 t5：内联画廊不再每 10 分钟逐张掉到会话底部（用户 m00001 需求②）");
+const NOW5 = Date.UTC(2026, 10, 18, 9, 0, 0);
+// 一轮已经关闭的回合（closed:true ⇒ 不补「准备中」占位轮，格子数只由来源决定，好比对）
+const node7 = {
+	turn: 7,
+	startedAt: NOW5 - 60_000,
+	endedAt: NOW5 - 20_000,
+	closed: true,
+	comfy: [{ name: "comfy_generate", callId: "", when: NOW5 - 58_000, failed: false }],
+};
+const doneJob = (id, endedAt, file, extra) => ({
+	state: "done",
+	promptId: id,
+	workflow: "qwen2.1",
+	endedAt,
+	files: [file],
+	session: "s1",
+	turnId: 7,
+	toolName: "comfy_generate",
+	callId: "",
+	startedAt: endedAt - 8_000,
+	attempt: { index: 1, total: 1 },
+	...(extra || {}),
+});
+
+/* 11 分钟前与 60 分钟前落盘的两张：这是用户看到的现场 —— 产物带早已把它们剪光 */
+const ledger5 = new Map();
+eq(H.inlineLedgerApply(ledger5, [doneJob("p-11", NOW5 - 11 * 60_000, "tmp/s1/image/a11.png"), doneJob("p-60", NOW5 - 60 * 60_000, "tmp/s1/image/a60.png")], NOW5), 2, "inlineLedgerApply：两条已落盘事实进账（11 分钟前与 60 分钟前各一条）");
+const rowsLate = H.inlineLedgerRowsFor(ledger5, "s1", 7);
+eq(H.inlineGalleryRoundFiles(H.inlineRoundsFor({ jobs: [], artifacts: [] }, node7, rowsLate)).length, 2, "11 分钟前与 60 分钟前的已落盘产物照旧在这回合的内联格子里（不再「生成时在、10 分钟后消失」）");
+eq(H.inlineGalleryRoundFiles(H.inlineRoundsFor({ jobs: [], artifacts: [] }, node7)).length, 0, "对照组：只读被 LIVE_ARTIFACT_WINDOW_MS 剪过的产物带就是 0 张 —— 这正是「掉到会话底部」的前半段（实时那侧的语义没动）");
+/* 同一抽在产物带与账本里各有一份：按行 key 只认产物带那条（它的状态更新），不翻倍成两格 */
+const dupRounds = H.inlineRoundsFor(
+	{ jobs: [], artifacts: [{ key: "p-11|qwen2.1", endedAt: NOW5 - 30_000, files: ["tmp/s1/image/a11-fresh.png"], turnId: 7, toolName: "comfy_generate" }] },
+	node7,
+	rowsLate,
+);
+const dupFiles5 = H.inlineGalleryRoundFiles(dupRounds);
+eqJson(dupFiles5, ["tmp/s1/image/a60.png", "tmp/s1/image/a11-fresh.png"], "两路来源合成一格时：产物带那份在场（状态更新）、账本里另一抽 a60 也在场 —— 不翻倍成两格");
+ok(!dupFiles5.includes("tmp/s1/image/a11.png"), "账本里同一抽的旧那份被丢掉（按行 key 去重，产物带优先）—— 同一张不会画两格、也不会显示成旧状态");
+/* 1 分钟内的在飞作业仍旧走实时带那一格，账本不替它伪造 done */
+const running5 = { state: "running", promptId: "p-run", workflow: "qwen2.1", startedAt: NOW5 - 40_000, endedAt: null, files: [], session: "s1", turnId: 7, toolName: "comfy_generate", callId: "", attempt: { index: 1, total: 3 } };
+const ledger6 = new Map();
+eq(H.inlineLedgerApply(ledger6, [running5], NOW5), 0, "账本不替在飞作业伪造事实（state 不是 done 就不进账）");
+const roundsRun = H.inlineRoundsFor({ jobs: [running5], artifacts: [] }, node7, H.inlineLedgerRowsFor(ledger6, "s1", 7));
+eq(roundsRun.length, 1, "1 分钟内的在飞作业仍构成实时那一格（占位/生成中语义原样，账本没有插一脚）");
+eq(roundsRun[0].running, true, "那一轮仍标 running（实时语义不变）");
+eq(H.inlineGalleryRoundFiles(roundsRun).length, 0, "在飞作业没落盘就不交文件（publish 给回合尾的清单不会被它污染）");
+/* 归属边界：账本不是「把谁的图都塞进这一轮」的口子 */
+eq(H.inlineLedgerRowsFor(ledger5, "other-session", 7).length, 0, "账本按会话隔离：别的会话查不到这一会话落盘的事实");
+eq(H.inlineLedgerRowsFor(ledger5, "s1", 8).length, 0, "账本按回合隔离：turn8 不会把 turn7 的落盘图挂到自己那一轮");
+const ledger7 = new Map();
+H.inlineLedgerApply(ledger7, [{ state: "done", promptId: "p-old", workflow: "w", endedAt: NOW5 - 30 * 60_000, startedAt: NOW5 - 31 * 60_000, files: ["tmp/s1/image/legacy.png"], session: "s1" }], NOW5);
+eq(H.inlineLedgerRowsFor(ledger7, "s1", 7).length, 1, "旧载荷不带 turnId 的行不在这里被误杀（归属留给 inlineSourceInTurn 的 callId/时间带兜底，0.3.0 那套不变）");
+eq(H.inlineGalleryRoundFiles(H.inlineRoundsFor({ jobs: [], artifacts: [] }, node7, H.inlineLedgerRowsFor(ledger7, "s1", 7))).length, 0, "但兜底不等于放行：三件套全缺、时刻又落在本回合窗口之外的，仍不会被硬塞进这一轮");
+/* 上限与查询夹逼：长会话不涨、一屏不读爆 */
+const ledger8 = new Map();
+const many5 = [];
+for (let i = 0; i < H.INLINE_LEDGER_CAP + 12; i += 1) many5.push(doneJob(`p-${i}`, NOW5 - i * 1_000, `tmp/s1/image/m${i}.png`));
+H.inlineLedgerApply(ledger8, many5, NOW5);
+eq(ledger8.size, H.INLINE_LEDGER_CAP, `账本有上限（INLINE_LEDGER_CAP=${H.INLINE_LEDGER_CAP}）：SSE 长跑不会无限攒行`);
+eq(H.inlineLedgerRowsFor(ledger8, "s1", 7).length, H.INLINE_LEDGER_ROWS_MAX, `单次查询夹到 INLINE_LEDGER_ROWS_MAX=${H.INLINE_LEDGER_ROWS_MAX}（一屏用不到 96 行，也不该为它排 96 次）`);
+/* 去重契约不变：同一路径仍按「最早认领的回合」归属，内联格与回合尾不重复显示 */
+const turnKeyS = "t5-dedup-session";
+H.publishInlineGalleryShown(turnKeyS, 7, ["tmp/s1/image/shared.png", "tmp/s1/image/a11.png"]);
+H.publishInlineGalleryShown(turnKeyS, 8, ["tmp/s1/image/shared.png", "tmp/s1/image/new8.png"]);
+eqJson(H.inlineGalleryShownFiles(turnKeyS, 8), ["tmp/s1/image/new8.png"], "同一路径不会在内联格与回合尾各出现一次：turn7 先认领 shared.png，turn8 的清单里就没有它（先到先得那条没动）");
+eqJson(H.inlineGalleryShownFiles(turnKeyS, 7), ["tmp/s1/image/shared.png", "tmp/s1/image/a11.png"], "先认领那一轮照旧完整持有（回合尾按这份清单剔图块）");
+
+/* 副本事实：SSE 落地新文件 → 重取一次事实表 → 这一行带着 scaled 出现（从前每会话只取一次，刚出的文件永远查不到） */
+const items5 = [{ path: "tmp/s1/image/cat.png", kind: "image", originPath: "tmp/s1/image/cat.png", size: 31_000_000, scaled: true, displayPath: "tmp/s1/image/.thumbs/cat.png", displayBytes: 240_000 }];
+const FM5 = H.assetThumbFactsMapOf(items5);
+eq(FM5.get("tmp/s1/image/cat.png").scaled, true, "重取后的事实表里这一行 scaled===true（副本就绪）");
+ok(String(FM5.get("tmp/s1/image/cat.png").displayPath).includes(".thumbs/"), "displayPath 指向副本那一份（不在原图目录里）");
+const withCopy5 = H.assetItemWithThumbFacts({ path: "tmp/s1/image/cat.png", name: "cat.png", kind: "image", live: true }, H.assetThumbFactsOf(FM5, "tmp/s1/image/cat.png"));
+ok(String(H.assetDisplaySrcOf(withCopy5)).startsWith("/comfyui/assets/thumb-src/"), "有副本 → 这一格的 src 就是 thumb-src（拖出去携带的是副本字节，不是原图）");
+eq(H.inlineTileDragBlockOf(withCopy5), "", "有副本 → 这一格照旧可拖（不去拦它，拖出去携带的就是副本字节）");
+const noCopy5 = H.assetItemWithThumbFacts({ path: "tmp/s1/image/cat.png", name: "cat.png", kind: "image", live: true }, undefined);
+ok(String(H.assetDisplaySrcOf(noCopy5)).startsWith("/comfyui/assets/raw?path="), "确实没副本时显示仍回退原图（看不见比拖错更糟，这一条没改）");
+eq(H.inlineTileDragBlockOf(noCopy5), H.INLINE_THUMB_PENDING_NOTE, "但没副本就要拦下这一次拖拽：几十 MB 的原图不进宿主剪贴板（0.8.5「temp 出图后拖动大图触发客户端报错」那一半）");
+ok(H.inlineTileDragBlockOf(noCopy5).includes("副本未就绪"), "拦下的理由本身就是可观察的文案（渲染器把它拼进这一格的 title，hover 看得到为什么暂时拖不动）");
+eq(H.inlineTileDragBlockOf(null), H.INLINE_THUMB_PENDING_NOTE, "脏 item / 查不到事实也照样拦（闸门默认成立，不默认放行）");
+eq((clientSrc.match(/draggable: false/g) || []).length, 0, "但全文件不出现 draggable:false —— 0.7.3 那轮把可拖属性关掉换来的是「图片变文件名芯片」，verify-thumb-display:158 与 verify-asset-drag-resize:754/:851 钉死它；这次靠拦 dragstart，不靠关属性");
+ok(/h\("img", \{ src: assetDisplaySrcOf\(item\), alt: name, loading: "lazy"/.test(clientSrc), "内联画廊那张 <img> 的属性顺序保住那两份套件的片段钉（新增的 onDragStart 排在 loading 之后，不挤进它们钉住的那一段）");
+
+/* 接线形状：账本从两个入口喂、事实表跟着这一轮的文件集合走、还是那一处请求 */
+ok(clientSrc.includes("inlineLedgerApply(inlineArtifactLedger, jobs, Date.now())") && /const ingestLiveBatch = \(jobs\) => \{/.test(clientSrc), "账本由 ingestLiveBatch 喂（写在 merge 的调用点，不掺进实时那条链）");
+eq((clientSrc.match(/ingestLiveBatch\(payload\.jobs\)/g) || []).length, 2, "SSE 帧与首帧 /comfyui/jobs 两处都走包装（刷新页面后首帧也要把已落盘的补回这一格）");
+ok(!/merge\(payload\.jobs\)/.test(clientSrc), "没有第三处绕过包装的 merge(payload.jobs)（漏一个入口就会刷新后先空一阵）");
+const mergeBody5 = clientSrc.slice(clientSrc.indexOf("const merge = (incoming) => {"), clientSrc.indexOf("const inlineArtifactLedger"));
+ok(mergeBody5.length > 400 && !mergeBody5.includes("inlineArtifactLedger"), "merge 本体一字未改：实时带的时窗/上限/purge 语义原样，live_strip 那 13 枚注入名也不受牵连");
+ok(/, roundFileSig\]\);/.test(galleryCode) && galleryCode.includes("const roundFileSig ="), "事实表的 effect 跟着「这一轮的文件集合」走（落地才重取，不是每帧都发）");
+eq((galleryCode.match(/inlineGalleryRoundFiles\(rounds\)/g) || []).length, 2, "0.8.6 t5：新签名自己另算，没去复用 inlineGalleryRoundFiles 那枚口径 ⇒ 渲染器里它仍旧只出现两处（认领 + 它自己的依赖）");
+ok(galleryCode.includes("roundFileSig"), "这一轮的文件集合签名在渲染器里算出来，交给事实表那枚 effect 当触发条件");
+eq((galleryCode.match(/\/comfyui\/assets\?/g) || []).length, 1, "重取用的是同一处请求（不逐格一发，跟 verify-gallery-actions 那条计数钉同源）");
+ok(H.INLINE_FACTS_DEBOUNCE_MS > 0 && galleryCode.includes("INLINE_FACTS_DEBOUNCE_MS") && galleryCode.includes("clearTimeout(timer)"), "重取带去抖 + 卸载清定时器（SSE 一帧一渲染，不节流就连发好几发同样的列表请求）");
+ok(galleryCode.includes("const dragBlock = inlineTileDragBlockOf(item);") && galleryCode.includes("onDragStart:") && galleryCode.includes("event.preventDefault()") && galleryCode.includes('dragBlock === "" ? "" : '), "闸门接在线上：判定出自纯函数，组件只接线（title 拼上理由 + dragstart 拦下这一次）");
+ok(galleryCode.includes("拖拽已拦下") && galleryCode.includes("console.warn("), "拦下的那一刻在控制台留一行说明（真机上看得到这一张为什么暂时拖不动，不是静默失败）");
 
 /* ---------- 6. 收尾 ---------- */
 console.log(`\n${pass}/${pass + failures.length} assertions passed`);

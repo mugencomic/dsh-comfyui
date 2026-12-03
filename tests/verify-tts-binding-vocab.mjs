@@ -7,7 +7,7 @@
  *   §2 TTS 排除项逐项不存在（15 项：image / image_name / image_name2..4 / image_subfolder / width / height /
  *      negative / left / right / top / bottom / cfg / denoise）
  *   §3 TTS 新增项逐项存在且顺序稳定（16 项逐位；八枚情绪开关的首字母大写；小写变体绝迹）
- *   §4 非 tts 四种 kind 与 0.6.2 那份 29 项词表逐字相等（快照）
+ *   §4 非 tts 四种 kind 与「0.6.2 的 29 项快照 + 0.8.6 t17 补的 image_name5..8」逐字相等（期望表 33 项）
  *   §5 phOptionsFor：bound 不在词表时仍补成可选项（不丢旧绑定）、bound 在词表时不重复、
  *      空 bound / __custom / 脏 bound 的形状，以及（不绑定）与 自定义… 两档永远在首尾
  *   §6 renderCandidateRow 接线钉：pinned 字面量仍在、走 phVocabFor(kind)/phOptionsFor(kind, bound)、
@@ -117,6 +117,17 @@ const SNAPSHOT_062 = [
 	"audio_name",
 	"audio_name2",
 ];
+/* 0.8.6 t17（需求① R6 配套）：客户端 PH_VOCAB 在 image_name4 之后补 image_name5..8（与服务端
+   lib/workflows.js 的 PH_VOCAB / IMAGE_SLOT_PH 同源，新绑定才不至于在面板上落进「自定义」）。
+   上面那份 0.6.2 的 29 项快照【一字不动】——它仍是 tts 交集与历史口径的参照；只在它上面按位插入
+   四枚 image 槽位名拼出【当前】期望表，29 + 4 = 33 项。 */
+const IMAGE_SLOT_EXT = ["image_name5", "image_name6", "image_name7", "image_name8"];
+const EXPECTED_VOCAB = (() => {
+	const at = SNAPSHOT_062.indexOf("image_name4");
+	return [...SNAPSHOT_062.slice(0, at + 1), ...IMAGE_SLOT_EXT, ...SNAPSHOT_062.slice(at + 1)];
+})();
+eq(EXPECTED_VOCAB.length, 33, "期望表 = 0.6.2 的 29 项 + image_name5..8 四枚（33 项）");
+eq(EXPECTED_VOCAB.filter((ph) => IMAGE_SLOT_EXT.includes(ph)), IMAGE_SLOT_EXT, "四枚新槽位名在期望表里按 5→8 的顺序出现一次");
 /* 契约要求的 tts 词表（顺序也是契约给的顺序；0.6.3 C8 在 voice 之后补 narrator_voice，其余 15 项不动） */
 const TTS_WANT = [
 	"text",
@@ -144,13 +155,13 @@ eq(phVocabFor("tts").length, 17, `phVocabFor("tts") 是 17 项（0.6.3 C8 补 na
 ok(phVocabFor("tts").includes("voice") && phVocabFor("tts").includes("narrator_voice"), "voice 与 narrator_voice 两项同时在 tts 词表里（voice 保留，没被替换掉）");
 eq(phVocabFor("tts").indexOf("narrator_voice"), phVocabFor("tts").indexOf("voice") + 1, "narrator_voice 紧邻 voice 之后，仅此一处新增");
 for (const kind of ["image", "edit", "outpaint", "video"]) {
-	eq(phVocabFor(kind), SNAPSHOT_062, `phVocabFor(${JSON.stringify(kind)}) 与 0.6.2 词表逐字相等`);
+	eq(phVocabFor(kind), EXPECTED_VOCAB, `phVocabFor(${JSON.stringify(kind)}) 与当前期望表逐字相等`);
 }
 const IMG = phVocabFor("image");
 for (const kind of ["edit", "outpaint", "video"]) ok(phVocabFor(kind) === IMG, `phVocabFor(${JSON.stringify(kind)}) 与 image 是同一份引用（四种 kind 零差异，不是复制出来的副本）`);
 ok(phVocabFor("tts") !== IMG && phVocabFor("tts") !== PH_VOCAB, "tts 走的是另一份表，且没有复用 PH_VOCAB");
 for (const dirty of [null, undefined, "", "bogus", "TTS", " tts", 0, 42, {}, []]) {
-	eq(phVocabFor(dirty), SNAPSHOT_062, `脏/未知 kind ${JSON.stringify(dirty)} 兜底回全局词表（不抛错、不收窄）`);
+	eq(phVocabFor(dirty), EXPECTED_VOCAB, `脏/未知 kind ${JSON.stringify(dirty)} 兜底回全局词表（不抛错、不收窄）`);
 }
 ok(phVocabFor("TTS") === phVocabFor("image"), "kind 大小写敏感：\"TTS\" 不等于 tts，按未知名兜底");
 
@@ -197,10 +208,15 @@ function PH_RE_OK(ph) {
 	return /^[A-Za-z_][A-Za-z0-9_]*$/.test(ph);
 }
 
-/* ---------------- §4 非 tts 与 0.6.2 逐字相等 ---------------- */
-eq(PH_VOCAB, SNAPSHOT_062, "PH_VOCAB 源码字面量 = 0.6.2 那份 29 项快照（未被收窄也未被加长）");
-ok(PH_VOCAB.length === 29, `PH_VOCAB 仍是 29 项（实得 ${PH_VOCAB.length}）`);
-for (const kind of ["image", "edit", "outpaint", "video"]) ok(phVocabFor(kind).length === 29, `phVocabFor(${JSON.stringify(kind)}).length === 29`);
+/* ---------------- §4 非 tts 与当前期望表逐字相等 ---------------- */
+eq(PH_VOCAB, EXPECTED_VOCAB, "PH_VOCAB 源码字面量 = 0.6.2 的 29 项快照按位插入 image_name5..8 后的 33 项（快照本体未动）");
+ok(PH_VOCAB.length === 33, `PH_VOCAB 是 33 项（实得 ${PH_VOCAB.length}）`);
+for (const kind of ["image", "edit", "outpaint", "video"]) ok(phVocabFor(kind).length === 33, `phVocabFor(${JSON.stringify(kind)}).length === 33`);
+/* 0.8.6 t17：1..4 的名字与顺序一字不动，四枚新名紧接 image_name4（不是追加到表尾，也不是另一张表） */
+eq(PH_VOCAB.slice(PH_VOCAB.indexOf("image_name"), PH_VOCAB.indexOf("image_name4") + 1), ["image_name", "image_name2", "image_name3", "image_name4"], "image_name..4 仍在各自原位、顺序不变");
+eq(PH_VOCAB.slice(PH_VOCAB.indexOf("image_name4") + 1, PH_VOCAB.indexOf("image_name4") + 5), IMAGE_SLOT_EXT, "image_name5..8 紧接 image_name4 之后，按 5→8 顺序");
+eq(PH_VOCAB.indexOf("image_subfolder"), PH_VOCAB.indexOf("image_name8") + 1, "image_subfolder 仍在整块 image 槽位名之后（只插入了四枚，没挤掉别的位置语义）");
+ok(!PH_VOCAB_TTS.includes("image_name5"), "PH_VOCAB_TTS 一个字符都没动：不含 image_name5");
 eq(SRC.split("const PH_VOCAB = [").length - 1, 1, "PH_VOCAB 只有一处定义（没有第二份偷偷收窄的表）");
 
 /* ---------------- §5 phOptionsFor ---------------- */
@@ -212,7 +228,7 @@ const ttsEmpty = phOptionsFor("tts", "");
 eq(valuesOf(ttsEmpty), ["", ...TTS_WANT, "__custom"], "tts + 空 bound：（不绑定）+ 17 项 + 自定义…");
 eq(head(ttsEmpty), { value: "", label: "（不绑定）" }, "首项是（不绑定）");
 eq(tail(ttsEmpty), { value: "__custom", label: "自定义…" }, "末项是 自定义…");
-eq(valuesOf(phOptionsFor("image", "")), ["", ...SNAPSHOT_062, "__custom"], "image + 空 bound：与 0.6.2 的下拉选项逐字相等");
+eq(valuesOf(phOptionsFor("image", "")), ["", ...EXPECTED_VOCAB, "__custom"], "image + 空 bound：当前期望表（33 项）＋首尾两档逐字相等");
 
 const ttsVoice = phOptionsFor("tts", "voice");
 eq(valuesOf(ttsVoice), valuesOf(ttsEmpty), "tts + bound 已在表内：不追加重复项");
@@ -233,7 +249,7 @@ eq(ttsCfg[ttsCfg.length - 2], { value: "cfg", label: "cfg" }, "补进来的旧�
 eq(valuesOf(ttsCfg), ["", ...TTS_WANT, "cfg", "__custom"], "tts + bound=cfg 的完整选项表");
 const ttsBoth = phOptionsFor("tts", "老式自定义名");
 eq(valuesOf(ttsBoth), ["", ...TTS_WANT, "老式自定义名", "__custom"], "tts + 任意旧绑定名也原样补进选项（保留可显示、可选中）");
-eq(valuesOf(phOptionsFor("image", "foo")), ["", ...SNAPSHOT_062, "foo", "__custom"], "image + 词表外 bound 也补项（纯函数口径统一，非 tts 的行仍走那份字面列表）");
+eq(valuesOf(phOptionsFor("image", "foo")), ["", ...EXPECTED_VOCAB, "foo", "__custom"], "image + 词表外 bound 也补项（纯函数口径统一，非 tts 的行仍走那份字面列表）");
 
 eq(valuesOf(phOptionsFor("tts", "__custom")), valuesOf(ttsEmpty), "bound === __custom 不重复补项（自定义档本来就在）");
 for (const dirty of [null, undefined, 0, 42, {}, [], true]) {

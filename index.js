@@ -24,7 +24,7 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { COUNT_MAX, COUNT_MIN, createSettingsStore, DURATION_MAX, DURATION_MIN, kindTakesEntryCount, kindTakesEntryMp } from "./lib/settings.js";
 import { MULT_MAX, MULT_MIN, MP_MAX, MP_MIN } from "./lib/pixels.js";
-import { ASPECT_RATIOS, KIND_TOOL_NAME, MAIN_IMAGE_SIZE_MARK, REWRITE_BYPASS_MARK, UPSCALE_MAX, UPSCALE_MIN, WORKFLOW_KINDS, createWorkflowStore, mainImageSizeOf, normalizeAspectRatio, rewriteBypassEntryFields } from "./lib/workflows.js";
+import { ASPECT_RATIOS, KIND_TOOL_NAME, MAIN_IMAGE_SIZE_MARK, MULTI_IMAGE_MARK, REWRITE_BYPASS_MARK, UPSCALE_MAX, UPSCALE_MIN, WORKFLOW_KINDS, createWorkflowStore, mainImageSizeOf, multiImageEntryFields, normalizeAspectRatio, rewriteBypassEntryFields } from "./lib/workflows.js";
 import { PREVIEW_ROOT, SESSIONS_ROOT, TMP_ROOT, isManaged, isPreviewPath, isThumbPath, sweepOrphanThumbs, sweepPreviewRoot } from "./lib/assets.js";
 import { createThumbBuilder, markReplayExec, parseSize, publishLandedFiles, runComfyUI, sessionCwdOf } from "./lib/runtime.js";
 import { registerWorkflowRoutes } from "./lib/routes/workflows.js";
@@ -46,7 +46,7 @@ import { registerTtsRoutes, resolveTtsEntryForLanguage, ttsFormPayloadOf } from 
 /* 0.8.1 需求1c (t4): 视频「二采」也改成插件直跑（POST /comfyui/video/stage2）。执行入口照 TTS 那条
    老规矩：路由只校验 + 调度，exec 由这里的 formExec 提供，跑的是同一个 runComfyUI(kind:"video")。 */
 import { registerVideoRoutes } from "./lib/routes/video.js";
-import { deriveSlots, slotsLabel } from "./lib/slots.js";
+import { appendImageSlotNames, deriveSlots, slotsLabel } from "./lib/slots.js";
 import { attachTtsLanguages, inspectWorkflows } from "./lib/inspect.js";
 export { ASSET_KIND_BY_EXT, isManaged, isThumbPath, SESSIONS_ROOT, THUMB_DIR_NAME, THUMB_EXT, TMP_ROOT } from "./lib/assets.js";
 export { loadWorkflow, pickWorkflow } from "./lib/pick.js";
@@ -1068,7 +1068,8 @@ function catalogFacts(store, meta) {
 	const cached = CATALOG_FACTS_CACHE.get(key);
 	if (cached !== undefined) return cached;
 	const graph = store.graphOf(meta.name);
-	const slotList = deriveSlots(graph, meta.bindings);
+	const multiImage = multiImageEntryFields(graph, meta.kind);
+	const slotList = multiImage.multiImageInput === true ? appendImageSlotNames(deriveSlots(graph, meta.bindings), multiImage.imageSlotMax) : deriveSlots(graph, meta.bindings);
 	const facts = {
 		slotList,
 		mainImageSized: mainImageSizeOf(graph) !== false,
@@ -1076,6 +1077,9 @@ function catalogFacts(store, meta) {
 		// entry stored before 0.6.2 still gets its marker instead of waiting for a re-save.
 		rewriteBypass: rewriteBypassEntryFields(graph).rewriteBypass,
 		settingsRaw: meta.settings ?? null,
+		// 0.8.6 R6: same graph-derived answer as storeRow/inspect — one marker, three surfaces.
+		multiImageInput: multiImage.multiImageInput === true,
+		imageSlotMax: multiImage.multiImageInput === true ? multiImage.imageSlotMax : 0,
 	};
 	if (CATALOG_FACTS_CACHE.size > 64) CATALOG_FACTS_CACHE.clear();
 	CATALOG_FACTS_CACHE.set(key, facts);
@@ -1101,6 +1105,13 @@ function catalogMainImageMark(store, meta) {
  */
 function catalogRewriteMark(store, meta) {
 	return catalogFacts(store, meta).rewriteBypass === null ? "" : REWRITE_BYPASS_MARK;
+}
+
+/** 0.8.6 R6 (t16 需求6): the ` [多图输入]` fragment, empty for every single-image entry. It tells
+ * the model it may pass image_name/image_name2…image_name8 on this entry without consulting the
+ * panel; how many it can take is the entry's imageSlotMax (inspect), not the catalogue line's job. */
+function catalogMultiImageMark(store, meta) {
+	return catalogFacts(store, meta).multiImageInput ? MULTI_IMAGE_MARK : "";
 }
 
 /**
@@ -1191,7 +1202,7 @@ function renderCatalogSection(store, prepared, tier) {
 			   (the plugin already cuts the author's rewrite pipeline, so `prompt` goes straight in — do not try
 			   to switch it off or pick another entry over it). The T5 ladder shortens ONLY the slots fragment:
 			   everything before it is the entry's identity. */
-			return `${index === 0 ? "★" : " "}${index + 1}. "${candidate.name}"${candidate.tags.length > 0 ? ` (tags: ${candidate.tags.join(",")})` : ""}${candidate.source === "store" ? " [stored]" : ""}${candidate.entry?.skill ? " [skill]" : ""}${candidate.entry ? catalogMainImageMark(store, candidate.entry) : ""}${candidate.entry ? catalogRewriteMark(store, candidate.entry) : ""}${candidate.entry ? catalogEntrySettingsMark(store, candidate.entry) : ""}${slots === "" ? "" : ` slots: ${slots}`}`;
+			return `${index === 0 ? "★" : " "}${index + 1}. "${candidate.name}"${candidate.tags.length > 0 ? ` (tags: ${candidate.tags.join(",")})` : ""}${candidate.source === "store" ? " [stored]" : ""}${candidate.entry?.skill ? " [skill]" : ""}${candidate.entry ? catalogMainImageMark(store, candidate.entry) : ""}${candidate.entry ? catalogRewriteMark(store, candidate.entry) : ""}${candidate.entry ? catalogEntrySettingsMark(store, candidate.entry) : ""}${candidate.entry ? catalogMultiImageMark(store, candidate.entry) : ""}${slots === "" ? "" : ` slots: ${slots}`}`;
 		});
 		// one general rule per kind header, never one clause per entry (prompt cost is
 		// paid on every assemble, and the rule is identical for every entry of a kind).
@@ -1717,7 +1728,7 @@ export function apply(ctx, config) {
 		defineTool({
 			name: "comfy_inspect",
 			description:
-				"Read-only capability query — what your ComfyUI configuration actually accepts, before you call a comfy_* tool. Returns the stored workflow entries (filter with `kind` and/or an exact `workflow` name) in selection order, each with name, kind, family, the TAGS the user attached to it, the placeholders it binds (slots + the uncapped slotNames), its pinned defaults, order, tags and twoPass; an entry that carries a prompt SKILL also reports `skill` (store-relative) and `skillPath` (absolute) — when either is present, read that file with the read tool BEFORE calling the matching comfy_* tool and fold its style/composition/negative requirements into the prompt; for kind=tts each entry also carries `languages` (the languages its engine node can actually speak) and `languageCodes`; `autoDefaults` names each queried kind's ★ entry, i.e. what an omitted `workflow` resolves to. It never contacts ComfyUI's queue, draws nothing and writes nothing, so it is cheap and safe. Use it FIRST and often: since 0.8.1 this query is the ONLY place your stored workflow entries, their prompt-skill file paths and their zh-passthrough state are ever shown to you — the standing system prompt no longer carries the catalogue, the skill list or the passthrough declaration, so before a successful comfy_inspect you have no entry names at all. It answers which slots an entry accepts, so call this instead of guessing an entry name or a parameter it does not bind. Each entry line also carries that entry's own pixel/draw override (`settingsRaw`) and the number a run of it will actually use (`settingsEffective`), plus `rewriteBypass` when the author wired a prompt-rewrite chain the plugin cuts at submit time. Reading is repeatable and side-effect-free: call it again after the user edits the panel (↑/↓ order, tags, per-entry mp/count, passthrough checkboxes) and the answer follows. Selection rule: `tags` are author metadata for you to read — the plugin NEVER matches your prompt text against entry names or tags, and an omitted `workflow` always runs that kind's ★ entry (smallest order), so when a different entry fits the request in meaning you have to name it explicitly with `workflow`. For TTS: call comfy_inspect with kind=\"tts\" FIRST, read `languages` off each entry, and only then call comfy_tts_form with a language some entry actually supports; if no entry supports the user's language, say so and do not call comfy_tts_form for that language. Reading does not translate: when the text you are about to read is not written in the language you will pass, translate it yourself before calling comfy_tts_form — the form (and IndexTTS) never translates for you. Each entry also carries settingsRaw — that entry's OWN megapixel / draw-count override, null when it follows the global panel settings — and settingsEffective {mp, count, source}: the numbers a run of THIS entry will actually use, so read them instead of guessing an entry's pixel budget or draw count. A null mp means that kind has no megapixel figure at all (outpaint sizes off the input image plus its own expansion; tts has no pixels), so never pass, infer or advertise a megapixel budget for such an entry — the catalogue and this render line likewise print no `mp=` for it. An entry whose author wired a prompt-rewrite pipeline onto the prompt input (TextGenerate / StringReplace / JsonExtractString / ComfySwitchNode …) carries `rewriteBypass` (the detector answer: which node/input, the node ids that get cut, the injection id) plus `rewriteBypassNote`, and its catalogue line carries [含改写链，运行时旁路]: the plugin cuts that chain before submitting and hangs a `{{prompt}}` string node straight on the conditioning node, so the user's text reaches the model unmodified — there is nothing for you to switch off, and such an entry is not a reason to pick another one. TOOL VISIBILITY (0.7.1 需求②): this is the ONLY comfy tool the host shows you by default — comfy_generate / comfy_edit / comfy_outpaint / comfy_video are hidden from your tool list until this tool has returned once, and comfy_tts_form stays hidden until your call covered TTS (kind=\"tts\", or omit `kind` to cover every kind). Once this tool returns, the unlocked tools appear in your NEXT step, never inside the current one: the host re-assembles the tool list per request, so asking for them in the same step as this call cannot work. Correct order is always comfy_inspect → next step → that kind's generation tool. If a generation tool is missing from your list right now, that means you have not inspected yet — call this tool; it does NOT mean ComfyUI lacks that capability, and there is nothing for the user to enable.",
+				"Read-only capability query — what your ComfyUI configuration actually accepts, before you call a comfy_* tool. Returns the stored workflow entries (filter with `kind` and/or an exact `workflow` name) in selection order, each with name, kind, family, the TAGS the user attached to it, the placeholders it binds (slots + the uncapped slotNames), its pinned defaults, order, tags and twoPass; an entry that carries a prompt SKILL also reports `skill` (store-relative) and `skillPath` (absolute) — when either is present, read that file with the read tool BEFORE calling the matching comfy_* tool and fold its style/composition/negative requirements into the prompt; for kind=tts each entry also carries `languages` (the languages its engine node can actually speak) and `languageCodes`; `autoDefaults` names each queried kind's ★ entry, i.e. what an omitted `workflow` resolves to. It never contacts ComfyUI's queue, draws nothing and writes nothing, so it is cheap and safe. Use it FIRST and often: since 0.8.1 this query is the ONLY place your stored workflow entries, their prompt-skill file paths and their zh-passthrough state are ever shown to you — the standing system prompt no longer carries the catalogue, the skill list or the passthrough declaration, so before a successful comfy_inspect you have no entry names at all. It answers which slots an entry accepts, so call this instead of guessing an entry name or a parameter it does not bind. Each entry line also carries that entry's own pixel/draw override (`settingsRaw`) and the number a run of it will actually use (`settingsEffective`), plus `rewriteBypass` when the author wired a prompt-rewrite chain the plugin cuts at submit time. An entry marked `multiImageInput:true` is a multi-image edit workflow: it accepts up to `imageSlotMax` pictures, passed as image, image2…image8 (placeholders image_name…image_name8), and the plugin wires them to the graph's images.image_N slots in that order — the first picture is always the main one (MOSS numbers from image_0, MiniMax/Qwen from image_1). Reading is repeatable and side-effect-free: call it again after the user edits the panel (↑/↓ order, tags, per-entry mp/count, passthrough checkboxes) and the answer follows. Selection rule: `tags` are author metadata for you to read — the plugin NEVER matches your prompt text against entry names or tags, and an omitted `workflow` always runs that kind's ★ entry (smallest order), so when a different entry fits the request in meaning you have to name it explicitly with `workflow`. For TTS: call comfy_inspect with kind=\"tts\" FIRST, read `languages` off each entry, and only then call comfy_tts_form with a language some entry actually supports; if no entry supports the user's language, say so and do not call comfy_tts_form for that language. Reading does not translate: when the text you are about to read is not written in the language you will pass, translate it yourself before calling comfy_tts_form — the form (and IndexTTS) never translates for you. Each entry also carries settingsRaw — that entry's OWN megapixel / draw-count override, null when it follows the global panel settings — and settingsEffective {mp, count, source}: the numbers a run of THIS entry will actually use, so read them instead of guessing an entry's pixel budget or draw count. A null mp means that kind has no megapixel figure at all (outpaint sizes off the input image plus its own expansion; tts has no pixels), so never pass, infer or advertise a megapixel budget for such an entry — the catalogue and this render line likewise print no `mp=` for it. An entry whose author wired a prompt-rewrite pipeline onto the prompt input (TextGenerate / StringReplace / JsonExtractString / ComfySwitchNode …) carries `rewriteBypass` (the detector answer: which node/input, the node ids that get cut, the injection id) plus `rewriteBypassNote`, and its catalogue line carries [含改写链，运行时旁路]: the plugin cuts that chain before submitting and hangs a `{{prompt}}` string node straight on the conditioning node, so the user's text reaches the model unmodified — there is nothing for you to switch off, and such an entry is not a reason to pick another one. TOOL VISIBILITY (0.7.1 需求②): this is the ONLY comfy tool the host shows you by default — comfy_generate / comfy_edit / comfy_outpaint / comfy_video are hidden from your tool list until this tool has returned once, and comfy_tts_form stays hidden until your call covered TTS (kind=\"tts\", or omit `kind` to cover every kind). Once this tool returns, the unlocked tools appear in your NEXT step, never inside the current one: the host re-assembles the tool list per request, so asking for them in the same step as this call cannot work. Correct order is always comfy_inspect → next step → that kind's generation tool. If a generation tool is missing from your list right now, that means you have not inspected yet — call this tool; it does NOT mean ComfyUI lacks that capability, and there is nothing for the user to enable.",
 			parameters: {
 				kind: { type: "string", description: "Restrict to one kind: image / edit / outpaint / tts / video. Omit for every kind. An unknown kind is an error, not an empty list." },
 				workflow: { type: "string", description: 'Exact stored entry name to describe (e.g. "krea2-t2i"). Omit to list every entry of the queried kind(s) in selection order (★ first).' },
@@ -1740,7 +1751,7 @@ export function apply(ctx, config) {
 						return [
 							`comfy_inspect — ${value?.count ?? 0} stored workflow(s) for kind=${value?.kind ?? "all"}`,
 							...Object.entries(value?.autoDefaults ?? {}).map(([kindOfAuto, autoName]) => `★ auto default for ${kindOfAuto}: "${autoName}" (what an omitted \`workflow\` resolves to)`),
-							...(value?.entries ?? []).map((row) => `${stars.has(row.name) ? "★" : " "} "${row.name}" (kind=${row.kind}, family=${row.family}, order=${row.order})${row.twoPass ? " [two-pass]" : ""}${row.mainImageSized ? MAIN_IMAGE_SIZE_MARK : ""}${row.rewriteBypass ? REWRITE_BYPASS_MARK : ""}${entrySettingsMarkFragment(row.settingsRaw ?? null, row)}${(row.tags ?? []).length > 0 ? ` tags=${row.tags.join(",")}` : ""} slots=${row.slots === "" ? "(none)" : row.slots}${Array.isArray(row.languages) ? ` languages=${row.languages.length > 0 ? row.languages.join(",") : "(none declared)"}` : ""}${typeof row.skillPath === "string" && row.skillPath !== "" ? ` skill=${row.skillPath}` : ""}${Object.keys(row.defaults ?? {}).length > 0 ? ` defaults=${Object.entries(row.defaults).map(([key, val]) => `${key}=${JSON.stringify(val)}`).join(", ")}` : ""}`),
+							...(value?.entries ?? []).map((row) => `${stars.has(row.name) ? "★" : " "} "${row.name}" (kind=${row.kind}, family=${row.family}, order=${row.order})${row.twoPass ? " [two-pass]" : ""}${row.mainImageSized ? MAIN_IMAGE_SIZE_MARK : ""}${row.rewriteBypass ? REWRITE_BYPASS_MARK : ""}${entrySettingsMarkFragment(row.settingsRaw ?? null, row)}${row.multiImageInput ? MULTI_IMAGE_MARK : ""}${(row.tags ?? []).length > 0 ? ` tags=${row.tags.join(",")}` : ""} slots=${row.slots === "" ? "(none)" : row.slots}${Array.isArray(row.languages) ? ` languages=${row.languages.length > 0 ? row.languages.join(",") : "(none declared)"}` : ""}${typeof row.skillPath === "string" && row.skillPath !== "" ? ` skill=${row.skillPath}` : ""}${Object.keys(row.defaults ?? {}).length > 0 ? ` defaults=${Object.entries(row.defaults).map(([key, val]) => `${key}=${JSON.stringify(val)}`).join(", ")}` : ""}`),
 							...(zhBlock === "" ? [] : [zhBlock]),
 							...(value?.note ? [value.note] : []),
 						].join("\n");
@@ -1910,6 +1921,10 @@ export function apply(ctx, config) {
 				image2: { type: "string", description: "Absolute path of a second local image file. The plugin uploads it to ComfyUI and fills {{image_name2}} on a multi-slot edit workflow." },
 				image3: { type: "string", description: "Absolute path of a third local image file. The plugin uploads it to ComfyUI and fills {{image_name3}} on a multi-slot edit workflow." },
 				image4: { type: "string", description: "Absolute path of a fourth local image file. The plugin uploads it to ComfyUI and fills {{image_name4}} on a multi-slot edit workflow." },
+				image5: { type: "string", description: "Absolute path of a fifth local image file. The plugin uploads it to ComfyUI and fills {{image_name5}} on a multi-image edit workflow (multiImageInput)." },
+				image6: { type: "string", description: "Absolute path of a sixth local image file. The plugin uploads it to ComfyUI and fills {{image_name6}} on a multi-image edit workflow (multiImageInput)." },
+				image7: { type: "string", description: "Absolute path of a seventh local image file. The plugin uploads it to ComfyUI and fills {{image_name7}} on a multi-image edit workflow (multiImageInput)." },
+				image8: { type: "string", description: "Absolute path of an eighth local image file. The plugin uploads it to ComfyUI and fills {{image_name8}} on a multi-image edit workflow (multiImageInput)." },
 				prompt: { type: "string", description: "Edit instruction prompt ({{prompt}})." },
 				workflow: WORKFLOW_PARAM,
 				size: SIZE_PARAM,
@@ -1933,6 +1948,10 @@ export function apply(ctx, config) {
 						image2: args.image2,
 						image3: args.image3,
 						image4: args.image4,
+						image5: args.image5,
+						image6: args.image6,
+						image7: args.image7,
+						image8: args.image8,
 						prompt: args.prompt,
 						negative: args.negative,
 						seed: args.seed,

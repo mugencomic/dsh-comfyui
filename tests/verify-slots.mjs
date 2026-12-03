@@ -33,11 +33,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { detectFamily, FAMILIES } from "../lib/families.js";
-import { deriveSlots, slotNames, slotsLabel } from "../lib/slots.js";
+import { appendImageSlotNames, deriveSlots, slotNames, slotsLabel } from "../lib/slots.js";
 import { assertAspectRatioSlot, parseAspectToken, RUN_PREPARE_STEPS, foldRedundantAspectRatio, ASPECT_RATIO_SIZE_TOLERANCE } from "../lib/runtime.js";
 import { defaultWH, MP_MAX, MP_MIN, MULT_MAX, MULT_MIN } from "../lib/pixels.js";
 import { createSettingsStore } from "../lib/settings.js";
-import { createWorkflowStore } from "../lib/workflows.js";
+import { createWorkflowStore, multiImageEntryFields } from "../lib/workflows.js";
 import { storeRow } from "../lib/routes/workflows.js";
 import { inspectWorkflows, INSPECT_SLOTS_LIMIT } from "../lib/inspect.js";
 import { candidatesFor } from "../lib/pick.js";
@@ -428,10 +428,19 @@ if (realSlots.length <= REAL_LIMIT) {
 	}
 	ok(ordered, `溢出时可见窗口就是前 ${REAL_LIMIT} 个名字、顺序不变(不猜名字、不重排)`);
 }
+/* t22（测试基线修正，不是实现缺陷）:0.8.6 R6 起，目录行对「已标记多图输入」的条目打印的是
+   deriveSlots 之后再由 appendImageSlotNames 补上 image_name5..8 的最终槽位表（index.js:1072 的
+   catalogFacts 口径，docs/0.8.6-multi-image-input.md §4）。这一段原先只看 deriveSlots 的原始槽数，
+   t16 落地后 edit 的最宽条目从 12 涨到 16、超过实际窗口 12，目录行出现 …，于是 635/636 单条红。
+   修正方式:按与渲染同源的口径算最终槽位表 —— 未标记条目（multiImageInput 不为 true）原样走
+   deriveSlots，期望值与修正前逐字不变；只有标记条目的上限按补名后的长度算。断言强度不降。 */
 const perKindMax = new Map();
 for (const entry of realStore.list()) {
-	const count = deriveSlots(realStore.graphOf(entry.name), entry.bindings).length;
-	perKindMax.set(entry.kind, Math.max(perKindMax.get(entry.kind) || 0, count));
+	const graph = realStore.graphOf(entry.name);
+	const multiImage = multiImageEntryFields(graph, entry.kind);
+	const slots = deriveSlots(graph, entry.bindings);
+	const finalSlots = multiImage.multiImageInput === true ? appendImageSlotNames(slots, multiImage.imageSlotMax) : slots;
+	perKindMax.set(entry.kind, Math.max(perKindMax.get(entry.kind) || 0, finalSlots.length));
 }
 if (REAL_LIMIT === 0) {
 	// 档位 0 = 整段不列 slots：条目身份必须全在，槽位信息由 comfy_inspect（只读、不进 system prompt）承担。

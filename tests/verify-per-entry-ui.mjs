@@ -86,6 +86,13 @@ const indexTrimEqual = (text, from = 0) => {
 	ok(false, `找不到整行＝${JSON.stringify(text)}`);
 	return -1;
 };
+/* 从某行起、到【之后】第一次出现某锚点的行前收尾（用于「这块组装逻辑」的切片，不含收尾注释行） */
+const blockFrom = (startNeedle, endNeedle) => {
+	const a = lineWith(startNeedle);
+	const b = lines.findIndex((line, index) => index > a && line.includes(endNeedle));
+	ok(b > a, `块收尾锚点在切片起点之后：${JSON.stringify(endNeedle)}`);
+	return b > a ? lines.slice(a, b).join("\n") : "";
+};
 
 /* ---------------- 1) 常量：与服务端同一把【条目尺】 ----------------
    0.7.1 需求④之后有两把尺：全局 MP_MIN/MP_MAX（0.5–4）与条目 MP_MIN/NODE_MP_MAX（0.5–16）。
@@ -359,6 +366,53 @@ eq(step4.mpError, "", "outpaint：mp 那一栏不适用 ⇒ 空文本不该报�
 eq(step4.schedule, 1, "outpaint：count 改动照常保存");
 eq(Object.keys(step4.saved.settingsPending).join(","), "perWorkflow,count", "outpaint：发出去的补丁不带 mp");
 eq(step4.saved.entrySettings.mp, null, "outpaint：草稿里 mp 保持 null（不是 Number(\"\")=0）");
+
+/* ---------------- 14) 0.8.6 t17（需求⑦ R7）：卡片「主图定尺寸」chip ----------------
+   判据只有服务端列表行的 mainImageSized === true（服务端 mainImageSizeOf 按图结构判的，客户端不重算）；
+   title 优先 mainImageSizeNote，缺失落固定中文；tts 没有图，一律不显示。
+   纯函数在 client/index.js 顶层，与新加的 chips 接线一起按源码现势切片求值。 */
+const chipFallbackLine = lines[lineWith("const MAIN_IMAGE_SIZE_FALLBACK_NOTE =")].trim();
+const CHIP_SRC = braceBalance("const mainImageSizeChipOf = (entry) => {");
+ok(CHIP_SRC.length > 150, `mainImageSizeChipOf 切片完整（${CHIP_SRC.length} 字符）`);
+const CHIP = new Function(`${chipFallbackLine}\n${CHIP_SRC}\nreturn { mainImageSizeChipOf, MAIN_IMAGE_SIZE_FALLBACK_NOTE };`)();
+const chipOf = CHIP.mainImageSizeChipOf;
+
+const note = chipOf({ name: "A", kind: "edit", mainImageSized: true, mainImageSizeNote: "基于主图尺寸：宽高由输入图/缩放链决定，输出尺寸不可自由指定" });
+eq(note.text, "主图定尺寸", "mainImageSized=true 且带 note：chip 文案＝主图定尺寸");
+eq(note.title, "基于主图尺寸：宽高由输入图/缩放链决定，输出尺寸不可自由指定", "title 优先用服务端 mainImageSizeNote（原文，不另拼一句）");
+eq(chipOf({ name: "B", kind: "image", mainImageSized: true }).title, CHIP.MAIN_IMAGE_SIZE_FALLBACK_NOTE, "note 缺失：title 落固定中文「宽高由输入图或缩放链决定，不能自由指定输出尺寸」");
+eq(chipOf({ name: "C", kind: "image", mainImageSized: true, mainImageSizeNote: "   " }).title, CHIP.MAIN_IMAGE_SIZE_FALLBACK_NOTE, "note 是全空白字符串也算缺失（trim 后为空）");
+eq(chipOf({ name: "D", kind: "image", mainImageSized: false }), null, "mainImageSized=false：不显示");
+eq(chipOf({ name: "E", kind: "image" }), null, "字段缺失（老服务端）：不显示，零变化");
+eq(chipOf({ name: "F", kind: "image", mainImageSized: "true" }), null, "只认布尔 true：字符串 \"true\" 不算（不替服务端做类型转换）");
+eq(chipOf(null), null, "脏输入 null 不抛错、不显示");
+eq(chipOf(undefined), null, "脏输入 undefined 同样返回 null");
+eq(chipOf("garbage"), null, "非对象输入（字符串）返回 null");
+eq(chipOf({ name: "T", kind: "tts", mainImageSized: true, mainImageSizeNote: "x" }), null, "tts 条目没有图：哪怕服务端误标 true 也不显示");
+
+const chipsSrc = blockFrom("const chips = [];", "0.6.1 C4");
+ok(chipsSrc.includes("const sizeChip = mainImageSizeChipOf(entry);"), "chips 组装处调用 mainImageSizeChipOf(entry)（判定只有这一处）");
+ok(chipsSrc.includes('key: "main-size"') && chipsSrc.includes("style: cardChip(CARD_INK_SOFT)") && chipsSrc.includes("title: sizeChip.title"), "chip 用 cardChip(CARD_INK_SOFT) 样式对象（不写裸 style 键）＋ title 来自 sizeChip.title");
+const skillIdx = chipsSrc.indexOf('key: "skill"');
+const sizeIdx = chipsSrc.indexOf('key: "main-size"');
+const tagIdx = chipsSrc.indexOf("for (const tag of tags.slice(0, 3))");
+ok(skillIdx >= 0 && sizeIdx > skillIdx && tagIdx > sizeIdx, "chip 插在技能 chip 之后、标签之前（既有 chip 顺序未动）");
+ok(!/mainImageSizeOf|graph|\.width|\.height/.test(chipsSrc), "chips 这一段不重算宽高、不读 graph（只消费服务端字段）");
+eq(SRC_CHIP_DEFS(), 1, "mainImageSizeChipOf 只有一处定义（没有第二份判定）");
+function SRC_CHIP_DEFS() { return CLIENT_SRC.split("const mainImageSizeChipOf =").length - 1; }
+ok(lines.some((line) => line.trim() === 'const CARD_INK_SOFT = "rgba(34,38,46,0.7)";'), "CARD_INK_SOFT 仍是原来那一枚色（没有为新 chip 改卡面配色常量）");
+ok(lines.some((line) => line.trim() === 'const CARD_INK = "#22262e";') && lines.some((line) => line.trim() === 'const CARD_HALO = "0 1px 0 rgba(255,255,255,0.6)";'), "CARD_INK / CARD_HALO 也一字未动");
+
+/* ---------------- 15) 0.8.6 t17（需求① R6 配套）：面板词表补 image_name5..8 ---------------- */
+const PH_VOCAB_CLIENT = new Function(`return ${CLIENT_SRC.slice(CLIENT_SRC.indexOf("const PH_VOCAB = [") + "const PH_VOCAB = ".length, CLIENT_SRC.indexOf("];", CLIENT_SRC.indexOf("const PH_VOCAB = [")) + 1)};`)();
+const PH_VOCAB_TTS_CLIENT = new Function(`return ${CLIENT_SRC.slice(CLIENT_SRC.indexOf("const PH_VOCAB_TTS = [") + "const PH_VOCAB_TTS = ".length, CLIENT_SRC.indexOf("];", CLIENT_SRC.indexOf("const PH_VOCAB_TTS = [")) + 1)};`)();
+const IMAGE_SLOTS_1_4 = ["image_name", "image_name2", "image_name3", "image_name4"];
+const IMAGE_SLOTS_5_8 = ["image_name5", "image_name6", "image_name7", "image_name8"];
+for (const ph of IMAGE_SLOTS_5_8) ok(PH_VOCAB_CLIENT.includes(ph), `客户端 PH_VOCAB 含 ${ph}`);
+eq(PH_VOCAB_CLIENT.slice(PH_VOCAB_CLIENT.indexOf("image_name"), PH_VOCAB_CLIENT.indexOf("image_name4") + 1), IMAGE_SLOTS_1_4, "1..4 的名字与顺序一字不动");
+eq(PH_VOCAB_CLIENT.slice(PH_VOCAB_CLIENT.indexOf("image_name4") + 1, PH_VOCAB_CLIENT.indexOf("image_name4") + 5), IMAGE_SLOTS_5_8, "5..8 紧接 image_name4，按 5→8 顺序（与服务端 IMAGE_SLOT_PH 同源）");
+eq(PH_VOCAB_CLIENT.length, 33, "词表从 29 项长到 33 项（只多这四枚）");
+ok(IMAGE_SLOTS_5_8.every((ph) => !PH_VOCAB_TTS_CLIENT.includes(ph)), "tts 那份表不含 image_name5..8（一个字符都没动）");
 
 console.log(`OK: verify-per-entry-ui.mjs 全绿（${assertions} 条断言）`);
 process.exit(failed === 0 ? 0 : 1);
