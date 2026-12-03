@@ -634,6 +634,37 @@ ok(H.INLINE_FACTS_DEBOUNCE_MS > 0 && galleryCode.includes("INLINE_FACTS_DEBOUNCE
 ok(galleryCode.includes("const dragBlock = inlineTileDragBlockOf(item);") && galleryCode.includes("onDragStart:") && galleryCode.includes("event.preventDefault()") && galleryCode.includes('dragBlock === "" ? "" : '), "闸门接在线上：判定出自纯函数，组件只接线（title 拼上理由 + dragstart 拦下这一次）");
 ok(galleryCode.includes("拖拽已拦下") && galleryCode.includes("console.warn("), "拦下的那一刻在控制台留一行说明（真机上看得到这一张为什么暂时拖不动，不是静默失败）");
 
+/* ---------- 5.8 0.8.7 BUG①：thumbTick 的 TDZ（会话流里那一格整块不再渲染） ---------- */
+/* 0.8.6 t6 把 thumbTick 塞进两张 effect 的依赖数组，却把那枚 useState 留在依赖数组【后面】
+   （旧 client/index.js:7871，而首个依赖数组在旧 :7860）：组件函数体自上而下求值 ⇒ 求值第一个
+   依赖数组时 thumbTick 还在 TDZ ⇒ 每次渲染都抛 ReferenceError: Cannot access 'thumbTick'
+   before initialization ⇒ React 的渲染边界吞掉错误 ⇒ 这一格永远 return 不了内容（用户报的
+   「实时内联画廊再也不出现」）。所以钉三层：源码顺序（声明先于首个依赖数组、也先于第二张）
+   ＋ 一份不依赖 React 的最小复现（坏顺序必抛、修好的顺序不抛）。只钉源码顺序不够 —— 依赖写法
+   不变、只是把 useState 挪回后面时，只有真跑起来才炸，而这正是 0.8.6 漏掉的那一步。 */
+const thumbDeclAt = galleryCode.indexOf("const [thumbTick, setThumbTick] = useState(0);");
+const thumbDepAt = galleryCode.indexOf("[sessionId, thumbTick, roundFileSig]");
+const thumbDepLastAt = galleryCode.lastIndexOf("[sessionId, thumbTick, roundFileSig]");
+ok(thumbDeclAt >= 0 && thumbDepAt >= 0, "0.8.7 BUG①：thumbTick 的 useState 与那两张依赖数组都在 ComfyInlineGallery 的切片里（gStart..gEnd 取得到，钉的不是空切片）");
+ok(thumbDeclAt < thumbDepAt, `0.8.7 BUG①：thumbTick 的 useState 必须先于依赖数组声明（TDZ 回归）— 声明 @${thumbDeclAt}，首个依赖数组 @${thumbDepAt}`);
+ok(thumbDeclAt >= 0 && thumbDeclAt < thumbDepLastAt, "0.8.7 BUG①：两张依赖数组（事实表重取 + 副本排队）都在声明之后 —— 两处都读 thumbTick，任一处先于声明就整格崩");
+const tdzBad = () => new Function("useEffect", "useEffect(function () {}, [thumbTick]); const [thumbTick] = [0];");
+let tdzError = null;
+try {
+	tdzBad()(() => undefined);
+} catch (error) {
+	tdzError = error;
+}
+ok(tdzError instanceof ReferenceError, `0.8.7 BUG① 最小复现（坏顺序＝0.8.6 的写法）：依赖数组先引用 thumbTick、const 声明在后 ⇒ 必须抛 ReferenceError，实得 ${tdzError === null ? "没抛错" : tdzError.constructor.name}`);
+ok(tdzError instanceof ReferenceError && /thumbTick/.test(String(tdzError.message)), `0.8.7 BUG① 最小复现（坏顺序）：抛的就是 thumbTick 那枚 TDZ（message 命中 /thumbTick/），实得 ${tdzError === null ? "—" : String(tdzError.message)}`);
+let tdzFixedError = null;
+try {
+	new Function("useEffect", "const [thumbTick] = [0]; useEffect(function () {}, [thumbTick]);")(() => undefined);
+} catch (error) {
+	tdzFixedError = error;
+}
+ok(tdzFixedError === null, `0.8.7 BUG① 最小复现（好顺序＝本次修复的写法）：const 声明在前、依赖数组在后 ⇒ 不抛错，实得 ${tdzFixedError === null ? "no throw" : String(tdzFixedError.message)}`);
+
 /* ---------- 6. 收尾 ---------- */
 console.log(`\n${pass}/${pass + failures.length} assertions passed`);
 if (failures.length > 0) {

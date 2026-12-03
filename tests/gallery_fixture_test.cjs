@@ -1244,5 +1244,85 @@ eq("0.7.0 不误伤：图片格照旧是 <img>（视频那两处改动没动图�
 ok("0.7.0 接线：回合尾不再为 stage 另开请求（整个组件仍只有一处 /comfyui/assets?）",
   [...galleryCode.matchAll(/\/comfyui\/assets\?/g)].length === 1 && galleryCode.includes("assetStageMapOf(assetRows)"));
 
+/* ---- 26. 0.8.7 t9：保存到会话之后，「重抽结果」那张不再消失（资产行 savedFrom 别名） ---- */
+/* 真机 m00306：点「保存到会话」＝复制（lib/routes/assets.js:720-744，tmp 原件留在原地），随后
+   GET /comfyui/assets 把 tmp 那一行【改写】成会话行（lib/routes/assets.js:616-622：path → 会话副本、
+   saved:true、savedFrom → tmp 原件；0.7.1 需求⑥ 的既定契约）。可客户端所有锚点说的还是 tmp 那串
+   （回执 paths / 实时组 files / 内联清单）⇒ 账本一重拉（重挂载、effect 重跑）就查不到行：
+   retryAssetRows 空 ⇒ blockItems 空 ⇒ 「重抽结果 · N 张」连标题一起消失；matchAssetRows 空 ⇒ 交付行同样没了。
+   修法只有两处、都在 client/index.js：assetRowIndexOf 给 tmp 原件补一个别名键（同一个 row 对象）、
+   matchAssetRows 在既有两轮【之前】先认一次精确 savedFrom。先把两个纯函数钉住，再用真渲染钉「保存后仍出图」。 */
+const SESS_R1 = "C:/sessions/sess-a/image/r1.png";
+const TMP_R1 = "C:/retry/r1.png";
+const savedRow = aRow(SESS_R1, { saved: true, savedFrom: TMP_R1, mtime: 1700, size: 2048 });
+const savedIdx = H.assetRowIndexOf([savedRow]);
+eq("0.8.7 t9: 会话副本自己的 path 照样建行（改写契约没被动）", savedIdx.get(SESS_R1) === savedRow, true);
+ok("0.8.7 t9: tmp 原件那串命中【同一个】会话行对象（别名键，不是又造了一份行）", savedIdx.get(TMP_R1) === savedRow);
+eq("0.8.7 t9: 一行只多一个别名键（不膨胀、不互相覆盖）", [...savedIdx.keys()], [SESS_R1, TMP_R1]);
+eq("0.8.7 t9: 没有 savedFrom 的行 —— 账本行为与 0.8.6 一字不变", [...H.assetRowIndexOf([aRow("C:/out/a.png")]).keys()], ["C:/out/a.png"]);
+eq("0.8.7 t9: savedFrom 与 path 同名 → 不多任何键，也不产生怪键", [...H.assetRowIndexOf([aRow(SESS_R1, { saved: true, savedFrom: SESS_R1 })]).keys()], [SESS_R1]);
+eq("0.8.7 t9: savedFrom 空串 / 空白 / 非字符串 / null → 一个额外键都不加", [
+	H.assetRowIndexOf([aRow(SESS_R1, { savedFrom: "" })]).size,
+	H.assetRowIndexOf([aRow(SESS_R1, { savedFrom: "   " })]).size,
+	H.assetRowIndexOf([aRow(SESS_R1, { savedFrom: 7 })]).size,
+	H.assetRowIndexOf([aRow(SESS_R1, { savedFrom: null })]).size,
+], [1, 1, 1, 1]);
+eq("0.8.7 t9: 那个键已被先出现的行占着就不覆盖（账本里同时有 tmp 行与会话行时，tmp 键仍归 tmp 行）", (() => {
+	const tmpFirst = aRow(TMP_R1);
+	const rewritten = aRow(SESS_R1, { saved: true, savedFrom: TMP_R1 });
+	const idx = H.assetRowIndexOf([tmpFirst, rewritten]);
+	return [idx.size, idx.get(TMP_R1) === tmpFirst, idx.get(SESS_R1) === rewritten];
+})(), [2, true, true]);
+eq("0.8.7 t9: retryAssetRows —— 回执里的 tmp path 现在换回【会话副本行】（保存后那一块不再被过滤空）",
+	H.retryAssetRows([aRcpt([TMP_R1])], savedIdx).map((row) => row.path), [SESS_R1]);
+eq("0.8.7 t9: retryAssetRows 不误伤 —— 没保存过的行仍按自己的 path 命中，盘上没有的 path 仍不出格",
+	H.retryAssetRows([aRcpt([TMP_R1, "C:/retry/gone.png"])], H.assetRowIndexOf([aRow(TMP_R1)])).map((row) => row.path), [TMP_R1]);
+eq("0.8.7 t9: matchAssetRows 认 savedFrom —— 锚点是 tmp 那串时命中会话行（交付行不再跟着一起消失）",
+	H.matchAssetRows([TMP_R1], [savedRow]).map((row) => row.path), [SESS_R1]);
+eq("0.8.7 t9: matchAssetRows 一个 anchor 只产出一行 —— 锚点同时含 tmp 与会话 path 也只出 1 行（不重复出格）",
+	H.matchAssetRows([TMP_R1, SESS_R1], [savedRow]).map((row) => row.path), [SESS_R1]);
+eq("0.8.7 t9: 既有两轮的结果一字不变（精确 1 / 反斜杠后缀 1 / 两种拼写仍是两行 —— 都没有 savedFrom）",
+	[H.matchAssetRows(["C:/out/a.png"], [aRow("C:/out/a.png")]).length,
+		H.matchAssetRows(["C:\\out\\a.png"], [aRow("C:/out/a.png")]).length,
+		H.matchAssetRows(["C:/out/a.png", "C:\\out\\a.png"], [aRow("C:/out/a.png")]).length],
+	[1, 1, 2]);
+eq("0.8.7 t9: 链式（保存后）—— known 认会话行 / retry 只剩那张会话行 / delivered 不再重复它", (() => {
+	const idx = H.assetRowIndexOf([savedRow, aRow("C:/out/a.png")]);
+	const known = H.onlyAssetItems([aRow(SESS_R1), aRow("C:/out/a.png"), aRow("C:/out/deleted.png")], idx);
+	const retry = H.retryAssetRows([aRcpt([TMP_R1])], idx);
+	const delivered = H.excludePaths(known, [...retry.map((row) => row.path), TMP_R1]);
+	return [known.map((row) => row.path), retry.map((row) => row.path), delivered.map((row) => row.path)];
+})(), [[SESS_R1, "C:/out/a.png"], [SESS_R1], ["C:/out/a.png"]]);
+/* 渲染层：保存后的那一回合 —— 账本里只有会话行（path 是副本、savedFrom 是 tmp），回执锚仍是 tmp。
+   真组件真渲染（同一个 renderGalleryTree 桩），按 src/key 数格子，并确认 tmp 那串在树里一次都不出现。 */
+const savedRender = renderGalleryTree({ sessionId: RUN_SESSION, turn: RUN_TURN, snapshot: runSnapshot, assetRows: [savedRow], receiptRows: [runReceipt], assetsOk: true, position: "strip", live: emptyLive });
+ok("0.8.7 t9 渲染层：保存到会话后「重抽结果」那块仍在（修复前 blockItems 为空 ⇒ 连标题一起消失，就是 m00306）",
+	savedRender.root !== null && blockOf(savedRender.root, "retry-items") !== null && blockOf(savedRender.root, "receipts") !== null);
+eq("0.8.7 t9 渲染层：重抽块里画的就是会话副本那一格（卡片 key 是 durable 路径，tmp 被清扫后图还在）",
+	cardsUnder(blockOf(savedRender.root, "retry-items")), [SESS_R1]);
+eq("0.8.7 t9 渲染层：那块的小标题仍在数得清（用户看得见的那行「重抽结果 · 1 张」）",
+	JSON.stringify(savedRender.root).includes("重抽结果 · 1 张"), true);
+eq("0.8.7 t9 渲染层：会话副本的 <img> 恰一张", srcCount(savedRender.root, SESS_R1), 1);
+eq("0.8.7 t9 渲染层：整棵树不再出现 tmp 原件那串（0 格 / 0 key / 整棵树的 JSON 里也没有）",
+	[srcCount(savedRender.root, TMP_R1), keyCount(savedRender.root, TMP_R1), JSON.stringify(savedRender.root).includes(TMP_R1)],
+	[0, 0, false]);
+eq("0.8.7 t9 渲染层：全树图总数＝1（既不重复出格，也没有空窗格）",
+	walkNodes(savedRender.root).filter((node) => node.type === "img").length, 1);
+/* 交付行那一半：锚点来自工具回执那句 Saved:（反斜杠拼写），行已被服务端改写成会话行 ⇒ 只有 savedFrom 能认回来 */
+const TMP_A = "C:\\out\\a.png";
+const SESS_A = "C:/sessions/sess-a/image/a.png";
+const deliveredRender = renderGalleryTree({ sessionId: RUN_SESSION, turn: RUN_TURN, snapshot: runSnapshot, assetRows: [aRow(SESS_A, { saved: true, savedFrom: TMP_A })], receiptRows: [], assetsOk: true, position: "strip", live: emptyLive });
+eq("0.8.7 t9 渲染层：交付行经 matchAssetRows 认回会话行 —— 只剩会话那一格、不重复",
+	[blockOf(deliveredRender.root, "delivered") !== null, cardsUnder(blockOf(deliveredRender.root, "delivered")), srcCount(deliveredRender.root, SESS_A), srcCount(deliveredRender.root, TMP_A)],
+	[true, [SESS_A], 1, 0]);
+eq("0.8.7 t9 反向对照：同一份数据把 savedFrom 拿掉就查不到行（整格都不渲染 ⇒ 上面那两条钉不是白给的）",
+	(() => {
+		const noAlias = renderGalleryTree({ sessionId: RUN_SESSION, turn: RUN_TURN, snapshot: runSnapshot, assetRows: [aRow(SESS_A, { saved: true })], receiptRows: [], assetsOk: true, position: "strip", live: emptyLive });
+		return [noAlias.root, srcCount(noAlias.root, SESS_A)];
+	})(), [null, 0]);
+eq("0.8.7 t9 纪律：保存后仍然只有那一次资产 GET + 一次回执 GET（别名不靠额外请求，纯在既有账本里认）",
+	[savedRender.fetchUrls.filter((url) => url.startsWith("/comfyui/assets?")).length, savedRender.fetchUrls.filter((url) => url.startsWith("/comfyui/receipts?")).length, deliveredRender.fetchUrls.filter((url) => url.startsWith("/comfyui/assets?")).length],
+	[1, 1, 1]);
+
 console.log(failed === 0 ? `ALL PASS (${passed} checks)` : `FAILED (${passed} passed, ${failed} failed)`);
 process.exit(failed === 0 ? 0 : 1);

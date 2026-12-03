@@ -81,7 +81,7 @@ ComfyUI 的任务进度（队列 / 采样步数 / 解码）以进度条形式显
 
 ### 步骤
 
-1. 到本仓库的 [Releases](https://github.com/mugencomic/dsh-comfyui/releases/tag/v0.8.6) 下载 **`mugencomic-dsh-comfyui-0.8.6.tgz`**（已含运行时文件与卡面图，无需 `npm install`）。
+1. 到本仓库的 [Releases](https://github.com/mugencomic/dsh-comfyui/releases/tag/v0.8.7) 下载 **`mugencomic-dsh-comfyui-0.8.7.tgz`**（已含运行时文件与卡面图，无需 `npm install`）。
 2. DSH GUI → **Settings → Plugins → Install from package**，选择该 tgz。
 3. 在插件管理里把 **ComfyUI 工作流**（bundle `@mugencomic/dsh-comfyui`）**启用**（默认装完是关闭的），然后**刷新 GUI 页面**。
 

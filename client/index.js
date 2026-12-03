@@ -206,7 +206,7 @@ window.__ModuleLoader__.load({
 		const GALLERY_TOOL_NAMES = new Set(["comfy_generate", "comfy_edit", "comfy_outpaint", "comfy_video"]);
 		/* 0.7.8：客户端自报的版本号，只用于真机诊断（启动时打一行、合成拖动时带上）。
 		   它必须与 package.json 的 version 同步——tests/verify-client-report.mjs 钉着这条。 */
-		const CLIENT_DIAG_VERSION = "0.8.6";
+		const CLIENT_DIAG_VERSION = "0.8.7";
 		/* 0.7.7 真机诊断：把「客户端自己看到的事实」（本包版本、拖动时那份 File 的 name/type/size）
 		   记到服务端环形表里（GET /comfyui/client-report 读回）。宿主按 File.type 分桶，而 synthetic
 		   File 的 type 在浏览器侧与宿主侧未必一致，只有把实际塞进 DataTransfer 的那份记下来，才能
@@ -1115,9 +1115,24 @@ window.__ModuleLoader__.load({
 			const top = Math.round(Math.min(Math.max(flipped ? above : below, minTop), maxTop));
 			return { left, top, width, height, flipped };
 		};
+		/* 0.8.7 BUG②（真机 m00104/m00105：浮层里长出滚动条、输入框被切掉半截）：把「面板里现量到的 scrollHeight」
+		换算成 tagEditorRectOf 的 panelSize.height 该传的值。scrollHeight 是 padding box 那一侧的量法——含上下
+		那 8px padding，但【不含】边框；而面板走 box-sizing:border-box，maxHeight 说的却是 border box 的高 ⇒ 不补
+		上边框，内容永远比 maxHeight 高出那条 1px×2 的边框，滚动条只是从「切掉半截输入框」变成「切掉 2px」。
+		纯函数：只吃三个数字，脏输入退 0；量不到（未挂载／隐藏 ⇒ scrollHeight 0 或 NaN）就返回 0，调用方据此
+		保持原 rect 不动，绝不把浮层高度写成 0 那种塌缩。 */
+		const tagPanelBoxHOf = (scrollHeight, borderTop, borderBottom) => {
+			const content = Math.ceil(tagNum(scrollHeight, 0));
+			if (!Number.isFinite(content) || content <= 0) return 0;
+			const frame = Math.max(0, tagNum(borderTop, 0)) + Math.max(0, tagNum(borderBottom, 0));
+			return Math.ceil(content + frame);
+		};
 		/* 样式：与 skillPanelStyleOf 同一套（fixed ＋ 视口坐标 ＋ 主题令牌 ＋ 投影）。zIndex 41 压在卡片(6)、
-		抽屉(4)、旧覆盖层(5)、技能浮层(40) 之上；maxHeight 就是 rect.height 这道硬顶 ⇒ chips 再多也只在这层
-		内部滚，不会把浮层撑回视口外。rect 缺失（ref 未就绪）时退到左上边距处一条最小面板，不抛异常。 */
+		抽屉(4)、旧覆盖层(5)、技能浮层(40) 之上；maxHeight 就是 rect.height 这道硬顶，但 0.8.7 BUG② 之后
+		rect.height 不再是写死的 TAG_PANEL_H：它是组件那侧现量到的真实内容高（tagPanelRef 的 scrollHeight ＋
+		边框，矮视口下由 tagEditorRectOf 夹进 vh-2*pad）⇒ 正常情况这一格刚好装得下、内部不再长出滚动条；
+		只有视口装不下时 overflowY:auto 才作为退化态兜底。这里没有写死的 height：高度只由 minHeight/maxHeight
+		两道界夹出来。rect 缺失（ref 未就绪）时退到左上边距处一条最小面板，不抛异常。 */
 		const tagEditorStyleOf = (rect) => {
 			const r = rect && typeof rect === "object" ? rect : {};
 			return {
@@ -2129,7 +2144,7 @@ window.__ModuleLoader__.load({
 		素材版本号：换图（或改了 cards/*.webp 的内容）就把这里 bump 一次，浏览器自然当新资源取。
 		tests/verify-card-art.mjs 断言它等于 package.json 的 version，等于把「发版时别忘」变成断言。
 		路由只读 family 这个 query key，多带一个 v 对它完全透明（那边没动，也不在本轮改动范围内）。 */
-		const CARD_ART_ASSET_REV = "0.8.6";
+		const CARD_ART_ASSET_REV = "0.8.7";
 		const FAMILY_RULES = [
 			{ family: "index-tts", tokens: [], joinedPrefixes: ["indextts"] },
 			{ family: "minimax-h3", tokens: ["minimax", "hailuo"], joinedPrefixes: ["minimax", "hailuo"] },
@@ -2671,6 +2686,34 @@ window.__ModuleLoader__.load({
 			浮层自身＝「点外面」判定。与技能那三个 ref 互不共用：两块浮层各自算各自的落位。 */
 			const tagAnchorRef = useRef(null);
 			const tagPanelRef = useRef(null);
+			/* 0.8.7 BUG②（真机 m00104/m00105）：0.8.6 把浮层搬出网格之后，落位高仍是 tagEditorRectOf 的缺省期望
+			高 TAG_PANEL_H=44，而这一格真实内容（chips 一行 ＋ 上下 8px padding ＋ 200px 宽输入框 ＋ 可能的
+			「已到 8 枚上限」/「保存中…」提示）自然高约 76–84px ⇒ maxHeight=44 就在浮层内部长出一条滚动条，
+			把输入框切掉半截。这里改成按真实内容高自适应：挂载后（paint 前，所以不闪）现量 tagPanelRef 的
+			scrollHeight，把量到的内容高交给【同一个】tagEditorRectOf 重算 rect ⇒ 首行下挂／底部装不下上翻／
+			四边留 8px／矮视口夹到 vh-2*pad 这套落位语义与内部滚动兜底全部原样复用，绝不自己算 top。
+			四条硬规矩：① 这是无条件的顶层调用，`React.useLayoutEffect || useEffect` 是一次性的常量选择
+			（不是条件调用），hooks 顺序每帧一致；② 只在浮层真的渲染出来那一格量（openName 必须等于
+			tagEdit.name，否则面板根本不在 DOM 里）；③ 量不到（未挂载／隐藏到 0／脏值）就原样返回，绝不把
+			高度写坏；④ 新 rect 与旧 rect 四值全同就一次 setState 都不发——否则 setTagEdit 会把自己依赖的
+			[tagEdit, openName] 重新点着，无限自激。anchor 一路带在草稿里（openTags 存、writeTags 三个分支带过），
+			重算才有锚点可用；拿不到锚点时 tagEditorRectOf 退到边距处那条最小面板，不抛异常。 */
+			const layoutEffect = React.useLayoutEffect || useEffect;
+			layoutEffect(() => {
+				if (!tagEdit || openName !== tagEdit.name) return undefined;
+				const panel = tagPanelRef.current;
+				if (!panel) return undefined;
+				const content = Math.ceil(panel.scrollHeight);
+				if (!Number.isFinite(content) || content <= 0) return undefined;
+				const cs = typeof window.getComputedStyle === "function" ? window.getComputedStyle(panel) : null;
+				const wanted = tagPanelBoxHOf(content, cs && Number.parseFloat(cs.borderTopWidth), cs && Number.parseFloat(cs.borderBottomWidth));
+				if (!(wanted > 0)) return undefined;
+				const next = tagEditorRectOf(tagEdit.anchor || null, { width: window.innerWidth, height: window.innerHeight }, { height: wanted });
+				const prev = tagEdit.rect || {};
+				if (next.left === prev.left && next.top === prev.top && next.width === prev.width && next.height === prev.height) return undefined;
+				setTagEdit((current) => (current && current.name === tagEdit.name ? { ...current, rect: next } : current));
+				return undefined;
+			}, [tagEdit, openName]);
 			/* 0.6.5 T15（契约③）：浮层脱离文档流 ⇒ 关闭只能挂在事件上。Escape、点在面板与触发按钮之外、
 			页面滚动、窗口尺寸变化都收起它（契约允许「关闭」或「重算」二选一，这里选关闭：卡片正在上浮动画里
 			时重算出来的位置反而更飘）。scroll 必须 capture —— 面板可能被任何可滚的容器带着走，只订阅 window 会漏。 */
@@ -3076,22 +3119,28 @@ window.__ModuleLoader__.load({
 			const TAG_MAX = 8;
 			const tagDraft = (entry) => (tagEdit && tagEdit.name === entry.name ? tagEdit : { name: entry.name, tags: (entry && entry.tags) || [], value: "", busy: false });
 			/* 0.8.6 t4：openTags 现量标签按钮的矩形 ＋ 当前视口，把算好的落位存进草稿 —— 浮层之后不再猜位置。
-			（ref 未就绪时 tagEditorRectOf 退到边距处一条最小面板，不抛异常，也不写死任何卡片像素。） */
+			（ref 未就绪时 tagEditorRectOf 退到边距处一条最小面板，不抛异常，也不写死任何卡片像素。）
+			0.8.7 BUG②：同一个 box 也照存进 anchor —— 上面那条测量 effect 之后要按真实内容高重算 rect，得有锚点
+			才落得回原来那一格；box 拿不到就存 null，tagEditorRectOf 那侧本来就认 null（退到边距处那条最小面板）。 */
 			const openTags = (entry) => {
 				const box = tagAnchorRef.current && typeof tagAnchorRef.current.getBoundingClientRect === "function" ? tagAnchorRef.current.getBoundingClientRect() : null;
-				setTagEdit({ name: entry.name, tags: (entry.tags || []).slice(), value: "", busy: false, rect: tagEditorRectOf(box, { width: window.innerWidth, height: window.innerHeight }) });
+				setTagEdit({ name: entry.name, tags: (entry.tags || []).slice(), value: "", busy: false, rect: tagEditorRectOf(box, { width: window.innerWidth, height: window.innerHeight }), anchor: box });
 			};
 			const closeTags = () => setTagEdit(null);
 			const writeTags = async (entryName, previousTags, tags) => {
 				// 0.8.6 t4：rect 一路带过去 —— busy／回滚都不重算落位，浮层不会在保存那一瞬跳到别处。
+				// 0.8.7 BUG②：anchor 也一路带过去（三个 setTagEdit 都带）。保存那一帧内容高会变（多一枚 chips
+				// ⇒ 多一个 chip 换行／多出「（已到 8 枚上限）」），测量 effect 要按内容高重算，锚点丢了就会被
+				// 重算到边距处那条最小面板上 —— 浮层瞬跳位。rect 仍是「不重算」，只有高度随内容走。
 				const rect = tagEdit && tagEdit.name === entryName ? tagEdit.rect : undefined;
-				setTagEdit({ name: entryName, tags, value: "", busy: true, rect });
+				const anchor = tagEdit && tagEdit.name === entryName ? tagEdit.anchor : undefined;
+				setTagEdit({ name: entryName, tags, value: "", busy: true, rect, anchor });
 				try {
 					await jsonPost("/comfyui/workflows/meta", { name: entryName, tags });
 					await reload();
-					setTagEdit({ name: entryName, tags, value: "", busy: false, rect });
+					setTagEdit({ name: entryName, tags, value: "", busy: false, rect, anchor });
 				} catch (error) {
-					setTagEdit({ name: entryName, tags: previousTags, value: "", busy: false, rect }); // 回滚到改动前
+					setTagEdit({ name: entryName, tags: previousTags, value: "", busy: false, rect, anchor }); // 回滚到改动前
 					flash(`标签保存失败：${error.message}`, "error");
 				}
 			};
@@ -7387,6 +7436,21 @@ window.__ModuleLoader__.load({
 		const matchAssetRows = (paths, items) => {
 			const rows = [];
 			const seen = new Set();
+			/* 0.8.7 t9：同一件事的另一半——保存到会话后服务端把 tmp 那一行改写成会话行（path → 会话副本，
+			savedFrom 记下 tmp 原件），而锚点（回执 paths、工具回执解析出的 Saved:）说的还是 tmp 那串 ⇒
+			只按 path 精确/后缀匹配，交付行也会在账本重拉后一起消失。所以先在【精确 savedFrom】这一轮把锚点
+			认回来：每个 anchor 只产出一行，命中行的 path 一并记进 seen，后面两轮不会再重复出格。
+			行里没有 savedFrom 时这一轮一个匹配都不产生 ⇒ 下面两轮的顺序与结果一字不变
+			（含「同一文件的两种拼写 = 两行」那条既有钉），也不改 row.path、不新增请求。 */
+			for (const anchorPath of paths) {
+				if (seen.has(anchorPath)) continue;
+				const alias = items.find((item) => item && typeof item.savedFrom === "string" && item.savedFrom === anchorPath);
+				if (alias) {
+					seen.add(anchorPath);
+					seen.add(alias.path);
+					rows.push(alias);
+				}
+			}
 			for (const item of items) {
 				if (!item || typeof item.path !== "string") continue;
 				if (paths.includes(item.path) && !seen.has(item.path)) {
@@ -7717,6 +7781,13 @@ window.__ModuleLoader__.load({
 			for (const row of Array.isArray(rows) ? rows : []) {
 				if (!row || typeof row !== "object" || typeof row.path !== "string" || row.path.trim() === "") continue;
 				if (!index.has(row.path)) index.set(row.path, row);
+				/* 0.8.7 t9：保存到会话之后，服务端把 tmp 那一行【改写】成会话行（path → 会话副本、saved:true、
+				savedFrom → tmp 原件），而客户端所有锚点（回执 paths、实时组 files、内联清单）说的还是 tmp 那串。
+				账本一旦重拉（组件重挂载 / effect 重跑）就查不到行 ⇒ 重抽块被过滤空、连标题一起消失（真机 m00306）。
+				这里给 tmp 原件补一个【别名键】，指向同一个 row 对象 ⇒ 锚点命中会话副本行，tmp 被清扫后图还在。
+				savedFrom 缺失 / 空白 / 与 path 同名 ⇒ 一个额外键都不加；那个键已被先出现的行占着就不覆盖。
+				row.path 一字不改，也不为此多发任何请求。 */
+				if (typeof row.savedFrom === "string" && row.savedFrom.trim() !== "" && !index.has(row.savedFrom)) index.set(row.savedFrom, row);
 			}
 			return index;
 		};
@@ -7808,6 +7879,11 @@ window.__ModuleLoader__.load({
 			   「这一张有显示副本、原图在哪」。请求失败 ⇒ 空表 ⇒ 显示回退原图 raw、另存为/reveal 指向 path
 			   自己，等于 0.7.8 的行为，绝不会因为表没到货就画不出图。 */
 			const [assetThumbs, setAssetThumbs] = useState(null);
+			/* 0.8.7 BUG①：这枚 state 必须先声明 —— 下面 factsGateRef（事实表重取）与副本排队那两张
+			   effect 的依赖数组都引用 thumbTick，声明写在依赖数组之后就是 TDZ：每次渲染都抛
+			   ReferenceError（Cannot access 'thumbTick' before initialization），渲染器被边界吞掉
+			   ⇒ 会话流里那一格永远画不出来（0.8.6 t6 就是这么埋的；回归钉在 verify-inline-gallery §5.8）。 */
+			const [thumbTick, setThumbTick] = useState(0);
 			/* 0.8.6 t5（需求②）：rounds 先算 —— 它既是这一格的格子来源，也是「事实表要不要重取」的信号。
 			   第三实参 = 这一回合的持久事实账本（inlineArtifactLedger，不按时窗剪），所以 10 分钟到点
 			   不再逐张出局；同一抽在产物带里那份优先（inlineRoundsFor 内按行 key 去重）。
@@ -7868,7 +7944,6 @@ window.__ModuleLoader__.load({
 			   一次 effect 只发一发（assetThumbTry.busy 也把并发兜住）：真机那 15 张 31MB 的图同时打
 			   thumb-build 会把 sharp 排成长队，而这一格要的是「按文件顺序在后台补、别互相抢」。
 			   副本建成 ⇒ setThumbTick 顶一下 ⇒ 上面那张事实表重取 ⇒ 这一格换成 thumb-src ⇒ 拖走的也是副本。 */
-			const [thumbTick, setThumbTick] = useState(0);
 			useEffect(() => {
 				if (sessionId === "" || rounds.length === 0) return undefined;
 				if (assetDragLimitsBox.value === null && !assetDragLimitsBox.promise) {

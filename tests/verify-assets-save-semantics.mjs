@@ -315,7 +315,29 @@ const listItems = async (query) => {
 		(CLIENT_SRC.match(/assetRawSrcOf\(/g) ?? []).length >= 10,
 		(CLIENT_SRC.match(/assetDisplaySrcOf\(/g) ?? []).length >= 5,
 	], [1, 3, true, true], "切片自证:内联画廊 / 回合尾 / 灯箱 / 音频 / 托盘全都回落到同一根 raw 锚点（0.8.0 起 helper 是唯一工厂，渲染链路没被改成 dest）");
-	eq(CLIENT_SRC.includes("savedFrom"), false, "切片自证:客户端不用 savedFrom 改写渲染（方案 C 没有混进来）");
+	/* 0.8.7 t9（真机 m00306）：旧钉「CLIENT_SRC 里 savedFrom 出现 0 次」随修法必然失效 —— 客户端现在要拿
+	   savedFrom 当【查找别名】：保存到会话后服务端把 tmp 行改写成会话行（path 换、savedFrom 记原件），而回执 /
+	   实时组 / 内联清单里的锚点还是 tmp 那串，只按 path 查就查不到行 ⇒ 「重抽结果」整块连标题一起消失。
+	   「方案 C 没混进来」的真正反证因此改钉成两半（上面 312-317 那组 raw / assetDisplaySrcOf 计数钉一条不动）：
+	   ① 那两个查表函数各自的切片里确实出现 savedFrom；② 全文件出现次数 = 两切片之内出现次数之和
+	   ⇒ 切片之外一次都没有，渲染地址、删除/reveal 的键、保存请求体都没拿 savedFrom 改写。 */
+	const indexOfSliceAt = CLIENT_SRC.indexOf("const assetRowIndexOf = (rows) => {");
+	const indexOfSliceEnd = CLIENT_SRC.indexOf("const onlyAssetItems = ", indexOfSliceAt);
+	ok(indexOfSliceAt > 0 && indexOfSliceEnd > indexOfSliceAt, "切片自证:assetRowIndexOf 与它下面那行 onlyAssetItems 都能定位（别名钉的切片边界自证）");
+	const indexOfSlice = CLIENT_SRC.slice(indexOfSliceAt, indexOfSliceEnd);
+	const matchSliceAt = CLIENT_SRC.indexOf("const matchAssetRows = (paths, items) => {");
+	const matchSliceEnd = CLIENT_SRC.indexOf("/** Fallback: rows whose mtime", matchSliceAt);
+	ok(matchSliceAt > 0 && matchSliceEnd > matchSliceAt, "切片自证:matchAssetRows 与它下面那段 windowAssetRows 注释都能定位（别名钉的切片边界自证）");
+	const matchSlice = CLIENT_SRC.slice(matchSliceAt, matchSliceEnd);
+	ok(indexOfSlice.includes("savedFrom"), "切片自证:assetRowIndexOf 认 savedFrom 别名（保存后回执里的 tmp 锚点仍能命中会话副本行）");
+	ok(matchSlice.includes("savedFrom"), "切片自证:matchAssetRows 认 savedFrom 别名（保存后交付行不会跟着消失）");
+	ok(indexOfSlice.indexOf("index.set(row.savedFrom, row)") > indexOfSlice.indexOf("index.set(row.path, row)"), "切片自证:别名键是在主键之后补的，且只在 !index.has 时写（同键先出现的行不被覆盖）");
+	ok(matchSlice.indexOf("item.savedFrom === anchorPath") < matchSlice.indexOf("paths.includes(item.path)"), "切片自证:savedFrom 精确匹配排在既有精确/后缀两轮【之前】（不改变后两轮的顺序与结果）");
+	const savedFromTotal = (CLIENT_SRC.match(/savedFrom/g) ?? []).length;
+	const savedFromInSlices = (indexOfSlice.match(/savedFrom/g) ?? []).length + (matchSlice.match(/savedFrom/g) ?? []).length;
+	eq(savedFromTotal - savedFromInSlices, 0, `切片自证:savedFrom 只出现在这两处查表别名里（全文件 ${savedFromTotal} 次 = 两切片 ${savedFromInSlices} 次），一次都没混进渲染地址或删除/保存的键`);
+	eq((CLIENT_SRC.match(/\.savedFrom\s*=[^=]/g) ?? []).length, 0, "切片自证:客户端只【读】savedFrom，从不写它（行改写只在服务端做）");
+	eq((CLIENT_SRC.match(/row\.path\s*=[^=]/g) ?? []).length, 0, "切片自证:客户端不给资产行改 path —— t9 的别名只往 Map 里加一个键，行对象一个字节没动");
 }
 
 /* ---------- 4.5 客户端按钮态：真跑一遍 saveResultToSession，dest 才是主键 ---------- */
