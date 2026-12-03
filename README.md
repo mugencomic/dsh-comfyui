@@ -6,7 +6,7 @@
 
 实机截图（左起：插件面板「工作流」页 / t2i 实机 / edit 实机；「通用」页、TTS 音色卡、tag 编辑等更多截图见下文对应小节）：
 
-| 工作流设置：模型自动选型的优先级、默认分辨率与抽卡数 | t2i 实机：一次出 2 张，模型点评并给出可调整方向 | edit 实机：把刚出的图直接说"换成叮当猫"，进度条在输入框下方 |
+| 工作流设置：模型自动选型的优先级、默认分辨率与抽卡数 | t2i 实机：默认按设定的抽卡数生成，模型点评并给出可调整方向 | edit 实机：把刚出的图直接说"换成叮当猫"，进度条在输入框下方 |
 | --- | --- | --- |
 | <img src="https://raw.githubusercontent.com/mugencomic/dsh-comfyui/main/docs/screenshots/settings-workflows.png" width="380" alt="工作流设置面板"> | <img src="https://raw.githubusercontent.com/mugencomic/dsh-comfyui/main/docs/screenshots/chat-text2img.png" width="380" alt="文生图实机"> | <img src="https://raw.githubusercontent.com/mugencomic/dsh-comfyui/main/docs/screenshots/chat-image-edit.png" width="380" alt="图像编辑实机"> |
 
@@ -41,7 +41,7 @@ ComfyUI 里 **Save (API format)** 导出的 JSON 拖进插件面板对应页签�
 
 ### 6. `comfy_inspect` 统一调度，平时不注册一堆工具
 
-常态下 DSH 只挂一个 `comfy_inspect`。它查过一次，才放出该类型的生成工具；工作流目录、技能路径、中文透传状态也是查询成功后的**下一轮**才进上下文。也就是说：你在 DSH 里做别的会话任务（写代码、查资料）时，这套工作流清单不会白占上下文，也不会干扰其它工具。
+常态下 DSH 只挂一个 `comfy_inspect`。它查过一次后，生成工具会在**下一轮**一次性放出：`comfy_generate` / `comfy_edit` / `comfy_outpaint` / `comfy_video` 四个一起注册（TTS 表单 `comfy_tts_form` 要查询覆盖到 `tts` 才放出）；工作流目录、技能路径、中文透传状态也是查询成功后的**下一轮**才进上下文。一次性注册这几个工具没有问题，也不会常驻占用——也就是说：你在 DSH 里做别的会话任务（写代码、查资料）时，这套工作流清单不会白占上下文，也不会干扰其它工具。
 
 ### 7. TTS：先试听，再抽卡矩阵
 
@@ -62,6 +62,8 @@ ComfyUI 的任务进度（队列 / 采样步数 / 解码）以进度条形式显
 ### 10. 二采工作流自动识别、自动调度
 
 插件认出"一采 → 二采"结构的视频工作流：一采会自动把潜空间存下来（AV 图拆两路 latent），二采直接从 `LoadLatent` 起跑，不再重跑一遍一采。**一采结果先给你预览**——你在哪一张卡片上点「二采」，就用哪份结果去做高清二采；这一步由插件直跑，不占对话回合，已经是二采结果的卡片不再挂这个按钮。
+
+它比原生的二采工作流好在**可以回溯**：插件能拿**任意一份过往的一采结果**直接做二采（点哪张卡片就用哪份 latent），而原生 ComfyUI 的二采只能对**上一次**结果起跑——往前回溯哪怕种子还留着，也只能按记录重新采样一遍，等不到那份现成的潜空间。
 
 ---
 
@@ -130,6 +132,8 @@ ComfyUI 的任务进度（队列 / 采样步数 / 解码）以进度条形式显
 <img src="https://raw.githubusercontent.com/mugencomic/dsh-comfyui/main/docs/screenshots/entry-tags.png" width="300" alt="条目卡上的 tag 编辑">
 
 **给条目绑 skill**：卡片抽屉里给某条工作流挂一个 markdown 技能文件，模型提交前先按它的规范写提示词；不同工作流挂不同 skill 互不干扰，你可以换别的作者的版本，也可以自己迭代。例如 qwen2.1 的 skill 规范了透明通道开场句——透明背景 / 抠图 / 带 alpha 素材（图标、贴纸、按钮、组件、游戏资产）时以 `这是一张带透明通道的图片，扁平矢量风格的圆角方形应用图标，主体是一只⟨…⟩，背景完全透明（alpha 通道），无任何底板或环境。` 起头，英文等价 `This is a transparent-background image with an alpha channel, …`——模型接到这类指令就会用正确的提示词，从而真的生成带透明通道的图。
+
+**0.8.6 起还能直接下载插件预设的技能**：条目没挂技能时，抽屉会按「kind + 模型家族」去插件预设库里探一下（例如 qwen 家族有 Qwen-Image 的提示词改写规范）——有就亮起「**从 GitHub 下载预设技能（family）**」按钮，点一下即下载并绑到条目上，效果与手工上传一份技能文件完全等效；没探到就把按钮置灰并说明原因。预设在服务端代理抓取（带主机闸门与 15 秒上限），客户端不直连 GitHub。
 
 ## 排障
 
