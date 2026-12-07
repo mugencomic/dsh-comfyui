@@ -16,6 +16,7 @@
 - **已知限制**：客户端 `PH_VOCAB` 仍为 33 项（服务端 45 项），扩图新增的占位符在手绑下拉里显示「自定义」；`client/index.js` 的 `settingsReportSummaryOf` 未汇总 `report.workflows` 计数（客户端靠 written/report 行数兜底，数字正确）；`lib/outpaint.js` 快照不含实际抽数段（回执“抽数”按输入窗口值报）；拖框越界静默切档、半格死区、原图块短边无下限、`mode` 在尺寸框漂移时偶发错误分支（T38 的 L1–L4）等均为显示层细节，记 0.9.1；真实 GUI 的拖拽手感 / zip 解包 / 入口点击需在带 DSH cookie 的浏览器里补验（本轮环境无 cookie）。
 - **0.9.0 已知限制补充（均不阻塞，记 0.9.1）**：`lib/outpaint.js` 的 note 文案说「九个白名单比例」而派生表是 7 个（T50-N1）；卡片侧保留 `X!` 反向记法、服务端不认，但 UI 不产生该形状、真实路径不可达（T50-N2）；`pixels` 模式下 `snap` 不影响画布几何（只影响 latent 取整与节点整除数），卡片标签已按此说明；原图「能力票」绑 `stat`（size+mtimeMs）不绑 inode，符号链接重指到同尺寸同 mtime 的文件不会作废；`/comfyui/outpaint/source` 的会话根按调用方自带的 `sessionId` 划窗、无归属校验（与既有 `/comfyui/assets` 同口径，无 ACAO + CORP same-origin）；签名 URL 失效后换签出同一枚 URL 时预览格可能「先闪一次碎图再回落占位」（T53-OBS1），静态无死锁。
 - 版本六处同源：`package.json:3`、`client/index.js:209`（`CLIENT_DIAG_VERSION`）、`client/index.js:2256`（`CARD_ART_ASSET_REV`）、`tests/verify-bundled-skill.mjs:129`、`README.md:84`（Release 链接 + tgz 名）。
+- **发布记录（2026-12-07）**：npm `@mugencomic/dsh-comfyui@0.9.0` 已发布（shasum `ebdc9fc2…`，142 文件 / 1.1 MB，bundled deps 6 个）；GitHub Release `v0.9.0` 与资产 `mugencomic-dsh-comfyui-0.9.0.tgz`（1,112,180 B / sha256 `f6f41c70…`）已上线；发版前回读 npm tarball 逐字节核对 `index.js`（`1FED3CB6…`）与 `client/index.js`（`B4FEBED8…`）与仓库一致；冻结树全量回归 **89 套 / PASS=89 / FAIL=0**、断言 15,474（见 `docs/0.9.0-final-verify-t22.md`，未随本仓发布）。
 
 ## 0.8.7 — 2026-12-03
 
