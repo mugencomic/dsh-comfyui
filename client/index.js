@@ -206,7 +206,7 @@ window.__ModuleLoader__.load({
 		const GALLERY_TOOL_NAMES = new Set(["comfy_generate", "comfy_edit", "comfy_outpaint", "comfy_video"]);
 		/* 0.7.8：客户端自报的版本号，只用于真机诊断（启动时打一行、合成拖动时带上）。
 		   它必须与 package.json 的 version 同步——tests/verify-client-report.mjs 钉着这条。 */
-		const CLIENT_DIAG_VERSION = "0.8.7";
+		const CLIENT_DIAG_VERSION = "0.9.0";
 		/* 0.7.7 真机诊断：把「客户端自己看到的事实」（本包版本、拖动时那份 File 的 name/type/size）
 		   记到服务端环形表里（GET /comfyui/client-report 读回）。宿主按 File.type 分桶，而 synthetic
 		   File 的 type 在浏览器侧与宿主侧未必一致，只有把实际塞进 DataTransfer 的那份记下来，才能
@@ -241,6 +241,13 @@ window.__ModuleLoader__.load({
 		const TTS_FORM_NODE_KIND = "comfyui-tts-form";
 		const TTS_FORM_TOOL_NAME = "comfy_tts_form";
 		const TTS_FORM_ANCHOR_OFFSET = 0.02;
+		/* 0.9.0 需求②（T3/C1）：扩图预览表用同一套 A2 机制，但 kind / tool 名与 TTS 卡不同名
+		   （comfyui-outpaint-form / comfy_outpaint），两张表互不干扰、各自 materialize。
+		   偏移 0.03 排在画廊 0.025、TTS 表单 0.02 之后：画廊画这一回合的产物、表单是发起那次的表，
+		   扩图表是「同一张图还要不要再往外补一层」的后续控件，落在它们下面读着顺。 */
+		const OUTPAINT_FORM_NODE_KIND = "comfyui-outpaint-form";
+		const OUTPAINT_FORM_TOOL_NAME = "comfy_outpaint";
+		const OUTPAINT_FORM_ANCHOR_OFFSET = 0.03;
 		// 直跑重抽不开新回合（F-39 那条），服务端也没把 receiptId 挂到 bus job 上，所以「第 N 轮」只能
 		// 按落盘时间成簇：同一轮里几张抽张相隔几秒，两轮重抽之间至少隔着「用户看完回执再点一次按钮」。
 		const INLINE_ROUND_GAP_MS = 20000;
@@ -638,6 +645,176 @@ window.__ModuleLoader__.load({
 						id: context.id,
 						target: "chat",
 						anchorSeq: value.anchorSeq + TTS_FORM_ANCHOR_OFFSET,
+						location,
+						visibility: "visible",
+						groupTree: "turn",
+						data: value,
+					};
+				},
+			};
+		}
+		/* 0.9.0 需求②（T3/C1）：扩图表的 A2 折叠态，跟 ttsFormFold 同一个形状 —— 一个回合里调多次
+		   comfy_outpaint 就按 callId 记成一张 list，每个 call 渲染一张独立的表（各自改参数、各自提交、
+		   各自一份「已提交」态）。没有任何 comfy_outpaint 调用的回合不出节点，也不会跟 TTS 表抢位置
+		   （kind / tool 名都不同名，materialize 各走各的 WeakMap）。 */
+		const outpaintFormInit = () => ({ turn: null, anchorSeq: null, calls: [] });
+		/* 0.9.0 t31（用户验收：「工具报错时不要发出扩图编辑工具」）：给这张表补上失败过滤。谓辞照抄
+		   画廊先例（本文件 :431-452，m03038① 那一版），再补宿主 tool/result 的另一路形状 ——
+		   @deepseek-ai/dsh-client-ui-chat lib/client.js:10178-10198（rootResult）证明该事件的
+		   event.data.message = { source:{callId}, content, isError }，外加可选 event.data.error / meta。
+		   本插件的工具报错时不一定标 isError（路由回的是 {ok:false,error:"…"} 文本，宿主照样当正常结果
+		   喂给模型），所以结果文本也要判。失败标记只来自事件流 ⇒ 刷新 / 历史重放能重建同一结论。 */
+		const outpaintResultTextOf = (content) => {
+			if (typeof content === "string") return content;
+			if (!Array.isArray(content)) return "";
+			const parts = [];
+			for (const block of content) {
+				if (typeof block === "string") parts.push(block);
+				else if (block && typeof block.text === "string") parts.push(block.text);
+			}
+			return parts.join("\n");
+		};
+		const outpaintPayloadFailedText = (text) => {
+			if (text === "") return false;
+			const trimmed = text.trim();
+			if (trimmed.startsWith("{")) {
+				try {
+					const parsed = JSON.parse(trimmed);
+					if (parsed && typeof parsed === "object") {
+						return parsed.ok === false || (typeof parsed.error === "string" && parsed.error !== "");
+					}
+				} catch {
+					// 不是纯 JSON（前后还裹了说明文字），退回形状探针
+				}
+			}
+			return /"(?:ok|success)"\s*:\s*false/.test(text) || /"error"\s*:\s*"[^"]/.test(text);
+		};
+		const outpaintResultFailedOf = (event) => {
+			const data = event && event.data && typeof event.data === "object" ? event.data : {};
+			if (data.ok === false) return true;
+			if (typeof data.error === "string" && data.error !== "") return true;
+			if (data.state === "error" || data.state === "canceled") return true;
+			const message = data.message && typeof data.message === "object" ? data.message : null;
+			if (message !== null && message.isError === true) return true;
+			const content = message !== null ? message.content : data.output === undefined ? data.content : data.output;
+			return outpaintPayloadFailedText(outpaintResultTextOf(content));
+		};
+		const outpaintResultCallIdOf = (event) => {
+			const data = event && event.data && typeof event.data === "object" ? event.data : {};
+			const direct = data.callId === undefined || data.callId === null ? "" : String(data.callId);
+			if (direct !== "") return direct;
+			const message = data.message && typeof data.message === "object" ? data.message : null;
+			const source = message !== null && message.source && typeof message.source === "object" ? message.source : null;
+			return source === null || source.callId === undefined || source.callId === null ? "" : String(source.callId);
+		};
+		function outpaintFormFold(state, event) {
+			const base = state ?? outpaintFormInit();
+			const turn = galleryEventTurn(event);
+			if (turn === null) return base;
+			// 锚点取第一条 comfy_outpaint 的 tool/call seq（跟 TTS 同一处修正，0.5.0 真机第 49 轮）：
+			// turn/start 排在用户发言前面，会把表顶到会话顶端。
+			const next = base.turn === null ? { ...base, turn } : base;
+			/* 0.9.0 t31：tool/result 只用来给已有的 call 打 failed 标记，不新增条目、不改顺序、不改去重。
+			   callId 是权威键；拿不到才退回「同名且还没交 callId」那一条（画廊先例同款兜底）。 */
+			if (event && event.type === "tool/result") {
+				if (!outpaintResultFailedOf(event)) return next;
+				const callId = outpaintResultCallIdOf(event);
+				const name = event.data && typeof event.data.name === "string" ? event.data.name : "";
+				const hit = (call) =>
+					callId !== "" ? call.callId === callId : call.callId === "" && name === OUTPAINT_FORM_TOOL_NAME;
+				if (!next.calls.some(hit)) return next;
+				return { ...next, calls: next.calls.map((call) => (hit(call) ? { ...call, failed: true } : call)) };
+			}
+			if (!event || event.type !== "tool/call") return next;
+			const name = event.data && typeof event.data.name === "string" ? event.data.name : "";
+			if (name !== OUTPAINT_FORM_TOOL_NAME) return next;
+			const rawCallId = event.data ? event.data.callId : undefined;
+			const callId = rawCallId === undefined || rawCallId === null ? "" : String(rawCallId);
+			if (callId !== "" && next.calls.some((call) => call.callId === callId)) return next;
+			const argsRaw = typeof event.data.arguments === "string" ? event.data.arguments : "";
+			const anchorSeq =
+				next.anchorSeq === null && Number.isFinite(Number(event.seq)) ? Number(event.seq) : next.anchorSeq;
+			return { ...next, anchorSeq, calls: [...next.calls, { callId, argsRaw }] };
+		}
+		/* 0.9.0 t31：failed 的 call 不进 data ⇒ 那张表根本不出（同回合里成功那几条照常出，顺序与去重不变）。
+		   全失败时 calls 为空 ⇒ 这里返回 null，已经 materialize 过的 Context 走 buildViewNode 既有的
+		   visibility:"hidden" 那条路（宿主不许收回已交出的节点，见上面 :467-470 的备忘），界面上不留空容器。 */
+		const outpaintFormNodeValue = (state) => {
+			if (state === null || state === undefined || state.turn === null) return null;
+			const calls = state.calls.filter((call) => call.failed !== true);
+			if (calls.length === 0) return null;
+			return {
+				turn: state.turn,
+				anchorSeq: Number.isFinite(state.anchorSeq) ? state.anchorSeq : 0,
+				calls,
+			};
+		};
+		const outpaintFormMaterialized = new WeakMap();
+		function comfyOutpaintFormDefinition() {
+			const match = (event) => {
+				const type = event ? event.type : "";
+				// 同 TTS：必须从 turn/start 就认领这个回合，否则 Context 的 start.location 落在 step 上
+				// （tool/call 是 step 级事件）⇒ buildLocationData 的 scope 不是 "turn" ⇒ 返回 null ⇒
+				// 节点根本不 materialize。
+				// 0.9.0 t31：也认领 tool/result —— 失败过滤全靠它（宿主那条事件带 message.source.callId
+				// 与 isError，见 @deepseek-ai/dsh-client-ui-chat lib/client.js:10178-10198）。这条事件不带
+				// 工具名，所以先收下、由 outpaintFormFold 按 callId 落到本回合已有的 call 上；对不上就原样返回。
+				if (type !== "turn/start" && type !== "turn/end" && type !== "tool/call" && type !== "tool/result") return null;
+				if (type === "tool/call") {
+					const name = event.data && typeof event.data.name === "string" ? event.data.name : "";
+					if (name !== OUTPAINT_FORM_TOOL_NAME) return null;
+				}
+				const turn = galleryEventTurn(event);
+				if (turn === null) return null;
+				try {
+					window.__dshComfyOutpaintFormMatch = (window.__dshComfyOutpaintFormMatch ?? 0) + 1;
+					window.__dshComfyOutpaintFormLastMatchType = type;
+				} catch {
+					// 诊断写入失败不影响匹配
+				}
+				return { id: String(turn), role: "start" };
+			};
+			return {
+				kind: OUTPAINT_FORM_NODE_KIND,
+				target: "chat",
+				match,
+				start: (_context, matched) => outpaintFormFold(outpaintFormInit(), matched.event),
+				update: (context, matched) => outpaintFormFold(context.state, matched.event),
+				buildLocationData: (context, scope) => {
+					if (scope !== "turn") return null;
+					const value = outpaintFormNodeValue(context.state);
+					return value === null ? null : { kind: "turn", turn: value.turn, key: OUTPAINT_FORM_NODE_KIND, value };
+				},
+				buildViewNode: (context) => {
+					try {
+						window.__dshComfyOutpaintFormBuild = (window.__dshComfyOutpaintFormBuild ?? 0) + 1;
+					} catch {
+						// 诊断写入失败不影响构建
+					}
+					const { location, store } = turnDataOf(context);
+					const published = store ? store.get(OUTPAINT_FORM_NODE_KIND) : undefined;
+					const value = published === undefined || published === null ? null : published;
+					if (value === null) {
+						if (outpaintFormMaterialized.get(context) !== true) return null;
+						return {
+							key: context.key,
+							kind: OUTPAINT_FORM_NODE_KIND,
+							id: context.id,
+							target: "chat",
+							anchorSeq: OUTPAINT_FORM_ANCHOR_OFFSET,
+							location: location ?? { kind: "unresolved" },
+							visibility: "hidden",
+							groupTree: "turn",
+							data: null,
+						};
+					}
+					outpaintFormMaterialized.set(context, true);
+					return {
+						key: context.key,
+						kind: OUTPAINT_FORM_NODE_KIND,
+						id: context.id,
+						target: "chat",
+						anchorSeq: value.anchorSeq + OUTPAINT_FORM_ANCHOR_OFFSET,
 						location,
 						visibility: "visible",
 						groupTree: "turn",
@@ -2144,7 +2321,7 @@ window.__ModuleLoader__.load({
 		素材版本号：换图（或改了 cards/*.webp 的内容）就把这里 bump 一次，浏览器自然当新资源取。
 		tests/verify-card-art.mjs 断言它等于 package.json 的 version，等于把「发版时别忘」变成断言。
 		路由只读 family 这个 query key，多带一个 v 对它完全透明（那边没动，也不在本轮改动范围内）。 */
-		const CARD_ART_ASSET_REV = "0.8.7";
+		const CARD_ART_ASSET_REV = "0.9.0";
 		const FAMILY_RULES = [
 			{ family: "index-tts", tokens: [], joinedPrefixes: ["indextts"] },
 			{ family: "minimax-h3", tokens: ["minimax", "hailuo"], joinedPrefixes: ["minimax", "hailuo"] },
@@ -4168,10 +4345,16 @@ window.__ModuleLoader__.load({
 					h(
 						"div",
 						{ style: { position: "relative", display: "flex", flexDirection: "column", justifyContent: "space-between", height: "100%", boxSizing: "border-box", minWidth: 0, padding: "12px 38% 12px 12px" } },
+						/* 0.9.0 需求①：名字字号 13→26（恰好×2）；badges（二采/latent保存）与 kind chip
+						从名字同一行挪到名字下一行；2:1 卡面靠右侧 38% 预留 + 卡片高度撑行，不破版。 */
 						h(
 							"div",
 							{ style: { display: "flex", alignItems: "center", gap: "4px", minWidth: 0, overflow: "hidden" } },
-							h("span", { key: "name", style: { color: CARD_INK, fontWeight: 600, fontSize: "13px", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", textShadow: CARD_HALO }, title: entry.name }, entry.name),
+							h("span", { key: "name", style: { color: CARD_INK, fontWeight: 600, fontSize: "26px", lineHeight: "30px", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", textShadow: CARD_HALO }, title: entry.name }, entry.name),
+						),
+						h(
+							"div",
+							{ style: { display: "flex", alignItems: "center", gap: "4px", minWidth: 0, overflow: "hidden" } },
 							...badges.map((text) => h("span", { key: `b:${text}`, style: cardChip(CARD_INK), title: badgeTitle(text) }, text)),
 							h("span", { key: "kind", style: cardChip() }, KIND_LABELS[entry.kind] || entry.kind),
 						),
@@ -5602,13 +5785,19 @@ window.__ModuleLoader__.load({
 		   的 NON_IMPORTABLE_SETTING_KEYS → lib/routes/settings.js:242 记 {key, action:"ignored", reason}，
 		   整包仍 200、其余设置照常写入）、rejected（不合格，整包拒写）。
 		   ⇒ ignored 是【正常】结果，不是失败也不能被吞：它单独一档报「未回填·需要在面板里重设」，
-		   并把服务端那句 reason 带进明细，用户才知道为什么这一项没跟着回来。 */
+		   并把服务端那句 reason 带进明细，用户才知道为什么这一项没跟着回来。
+		   0.9.0（t10-F1）：report.workflows 接进同一套账——200 回执报「工作流恢复 N 条」，skipped/rejected
+		   的行进明细（绑定降级 entry:"bindings[i]"、只有元数据缺图文件、解包落位失败这三类服务端都会
+		   给 reason，t21 的逐条降级不再不可见）；400 拒收回执的「逐项明细」也由 rejected 行撑起来，
+		   不再是空列表。恢复条数优先取 written.workflows（服务端权威），没有该键时按 written 行数兜底
+		   （旧 json 包回执没有 written.workflows，两者都为 0，等价）。 */
 		const settingsReportSummaryOf = (report) => {
-			const rows = { settings: [], skills: [] };
+			const rows = { settings: [], skills: [], workflows: [] };
 			const src = report && typeof report === "object" ? report : null;
 			if (src) {
 				if (Array.isArray(src.settings)) rows.settings = src.settings;
 				if (Array.isArray(src.skills)) rows.skills = src.skills;
+				if (Array.isArray(src.workflows)) rows.workflows = src.workflows;
 			}
 			const count = (list, action) => list.filter((row) => row && row.action === action).length;
 			const counts = (list) => ({
@@ -5619,9 +5808,14 @@ window.__ModuleLoader__.load({
 			});
 			const sc = counts(rows.settings);
 			const kc = counts(rows.skills);
-			const bits = [`设置已写入 ${sc.written} 项`, `已跳过 ${sc.skipped} 项`, `技能恢复 ${kc.written} 份`];
+			const wc = counts(rows.workflows);
+			const srcWritten = src && typeof src.written === "object" && src.written !== null ? src.written : null;
+			const wfRestored = srcWritten && Number.isFinite(srcWritten.workflows) ? srcWritten.workflows : wc.written;
+			const wfSkipped = wc.skipped + wc.rejected;
+			const bits = [`设置已写入 ${sc.written} 项`, `已跳过 ${sc.skipped} 项`, `技能恢复 ${kc.written} 份`, `工作流恢复 ${wfRestored} 条`];
+			if (wfSkipped > 0) bits.push(`工作流跳过 ${wfSkipped} 条`);
 			if (sc.ignored > 0) bits.push(`未回填·需在面板重设 ${sc.ignored} 项`);
-			if (sc.rejected + kc.rejected > 0) bits.push(`不合格 ${sc.rejected + kc.rejected} 项`);
+			if (sc.rejected + kc.rejected + wc.rejected > 0) bits.push(`不合格 ${sc.rejected + kc.rejected + wc.rejected} 项`);
 			const details = [];
 			for (const row of rows.settings) {
 				if (!row || typeof row.reason !== "string" || row.reason === "") continue;
@@ -5631,6 +5825,14 @@ window.__ModuleLoader__.load({
 			}
 			for (const row of rows.skills) {
 				if (row && row.action === "rejected" && typeof row.reason === "string" && row.reason !== "") details.push(`技能 ${row.path}：不合格 —— ${row.reason}`);
+			}
+			for (const row of rows.workflows) {
+				if (!row || typeof row !== "object") continue;
+				const label = typeof row.name === "string" && row.name !== "" ? row.name : typeof row.entry === "string" && row.entry !== "" ? row.entry : "未具名工作流";
+				// 绑定降级这类行带 entry（如 "bindings[2]"）⇒ 把它亮出来，用户才知道是哪一处绑定被降级
+				const where = typeof row.entry === "string" && row.entry !== "" && row.entry !== label ? `（${row.entry}）` : "";
+				if (row.action === "rejected" && typeof row.reason === "string" && row.reason !== "") details.push(`工作流 ${label}${where}：不合格 —— ${row.reason}`);
+				else if (row.action === "skipped" && typeof row.reason === "string" && row.reason !== "") details.push(`工作流 ${label}${where}：已跳过 —— ${row.reason}`);
 			}
 			return { text: bits.join("，"), details: details.slice(0, 8), allDetails: details };
 		};
@@ -5721,6 +5923,65 @@ window.__ModuleLoader__.load({
 			link.remove();
 			window.setTimeout(() => URL.revokeObjectURL(link.href), 10000);
 		};
+		/* 0.9.0 需求③：导出改成压缩包后，响应体是二进制 zip（t4 的 lib/export-package.js 在服务端
+		拼 Buffer），不能再走 response.json() / 文本 Blob —— 用 arrayBuffer 收，Content-Type
+		按服务端给的实际值落 Blob（application/zip）。 */
+		const downloadBytesAs = (bytes, fileName, mime) => {
+			const blob = new window.Blob([bytes], { type: String(mime || "application/zip") });
+			const link = document.createElement("a");
+			link.href = URL.createObjectURL(blob);
+			link.download = String(fileName ?? "dsh-comfyui-export.zip");
+			link.rel = "noopener";
+			document.body.appendChild(link);
+			link.click();
+			link.remove();
+			window.setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+		};
+		/* 0.9.0 需求③：导入要同时吃旧单 json 与新 zip。zip 按字节读（服务端 t4 靠包体前 4 字节
+		PK magic 分流，客户端这边把整个文件原样发过去即可），json 沿用 FileReader 文本路。 */
+		const readFileBytesAs = (file) =>
+			new Promise((resolve, reject) => {
+				const reader = new window.FileReader();
+				reader.onload = () => resolve(reader.result instanceof ArrayBuffer ? new Uint8Array(reader.result) : new Uint8Array(0));
+				reader.onerror = () => reject(new Error("文件读不出来"));
+				reader.readAsArrayBuffer(file);
+			});
+		/* 0.9.0 需求③：从 Content-Disposition 里取服务端起的包名（attachment; filename="dsh-comfyui-export-<yyyyMMdd>-<HHmm>.zip"）。
+		RFC 5987 filename*=UTF-8''… 优先；拿不到回退 filename="…"；再拿不到就按同一格式本地拼一个
+		（ stamps 与服务端同款 yyyyMMdd-HHmm 本地时区）。 */
+		const settingsZipFileNameOf = (disposition) => {
+			const head = String(disposition || "");
+			const utf8Match = head.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
+			if (utf8Match) {
+				try {
+					const name = decodeURIComponent(utf8Match[1].trim().replace(/^"|"$/g, ""));
+					if (name !== "") return name;
+				} catch {
+					/* 编码坏了就走下面的普通 filename */
+				}
+			}
+			const plainMatch = head.match(/filename\s*=\s*"?([^";]+)"?/i);
+			if (plainMatch && plainMatch[1].trim() !== "") return plainMatch[1].trim();
+			const pad2 = (value) => String(value).padStart(2, "0");
+			const now = new Date();
+			const stamp = `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}-${pad2(now.getHours())}${pad2(now.getMinutes())}`;
+			return `dsh-comfyui-export-${stamp}.zip`;
+		};
+		/* 0.9.0 需求③：zip 导入的确认文案。zip 里没有 manifest 之外的可读 settings 文本，
+		没法像旧 json 那样点名技能份数 —— 就按包的形态讲清楚要覆盖什么（工作流按名字整条重建）。 */
+		const settingsZipImportConfirmText = () =>
+			"导入这份压缩包会覆盖本机设置、按名字重建同名工作流（整条覆盖），并覆盖 skills/ 下的同名技能文件。要继续吗？";
+		/* 0.9.0 需求③：zip 字节原样 POST（服务端靠前 4 字节 PK magic 分流，不看 content-type；
+		成功/失败语义与旧 json 一致：先全量校验零写入 → report 逐项 → 部分成功）。 */
+		const postZipImportStatus = async (bytes) => {
+			const response = await window.fetch(SETTINGS_IMPORT_ROUTE, {
+				method: "POST",
+				headers: { "content-type": "application/zip" },
+				body: bytes,
+			});
+			const data = await response.json().catch(() => null);
+			return { status: response.status, ok: response.ok, data };
+		};
 		const skillPresetCacheKeyOf = (kind, family) => `${String(kind || "")}::${String(family || "")}`;
 		/* 同一 kind+family 的探测结果在模块级缓存一次（验收④「同一抽屉重复打开不重复打网络」）；
 		   404 只缓存这一份 kind::family，绝不缓存「全部」（没有通配预设，不能一棍子打死其它条目）。 */
@@ -5730,10 +5991,11 @@ window.__ModuleLoader__.load({
 			skillPresetCache.set(skillPresetCacheKeyOf(kind, family), value);
 			return value;
 		};
-		/* 通用设置卡里那一行（0.8.6 需求③ 的客户端一侧）：两颗按钮 + 一份逐项中文报告。
-		   导出＝GET /comfyui/settings/export → 存成 dsh-comfyui-settings-<yyyyMMdd-HHmm>.json；
-		   导入＝隐藏的 <input type=file> 读 JSON → 本地先验包（plugin/schema/至少一个字段）→
-		   window.confirm 说清「会覆盖技能文件」→ POST /comfyui/settings/import → 读 report 讲结果。
+		/* 通用设置卡里那一行（0.8.6 需求③ 的客户端一侧；0.9.0 需求③ 升级为压缩包）：
+		   导出＝GET /comfyui/settings/export?format=zip → 服务端打一个 zip（settings json +
+		   workflows/<名字>.json 全量 API + skills/* 技能文件）→ 按响应头文件名落盘；
+		   导入＝同一个入口吃两种包：新 zip（前 4 字节 PK magic → 字节原样 POST，校验在服务端），
+		   旧单 json（本地先验包 → window.confirm 说清「会覆盖技能文件」→ POST）→ 读 report 讲结果。
 		   失败永远只写在这一行下面：面板其它部分照常能用，本机设置也不会被改一半
 		   （服务端那一侧同理：有任何不合格项就整包不写，report 照样回）。 */
 		function SettingsIoRow() {
@@ -5747,14 +6009,26 @@ window.__ModuleLoader__.load({
 				setIoError("");
 				setIoReport(null);
 				void window
-					.fetch(SETTINGS_EXPORT_ROUTE, { cache: "no-store" })
-					.then((response) => (response && response.ok ? response.json() : Promise.reject(new Error(`HTTP ${response ? response.status : 0}`))))
-					.then((payload) => {
-						const fileName = settingsExportFileNameOf(settingsExportStampOf(new Date()));
-						downloadTextAs(settingsExportJsonOf(payload), fileName);
-						const skillCount = payload && Array.isArray(payload.skills) ? payload.skills.length : 0;
-						const settingCount = payload && payload.settings && typeof payload.settings === "object" ? Object.keys(payload.settings).length : 0;
-						setIoReport({ text: `已导出 ${fileName}：设置 ${settingCount} 项、技能正文 ${skillCount} 份。`, details: [] });
+					.fetch(`${SETTINGS_EXPORT_ROUTE}?format=zip`, { cache: "no-store" })
+					.then((response) => {
+						if (!(response && response.ok)) return Promise.reject(new Error(`HTTP ${response ? response.status : 0}`));
+						return response.arrayBuffer().then((bytes) => ({ bytes, response }));
+					})
+					.then(({ bytes, response }) => {
+						// 服务端给的 Content-Disposition 带全名（dsh-comfyui-export-<yyyyMMdd>-<HHmm>.zip）；
+						// 拿不到就按同一格式本地拼，绝不让浏览器落成随机名。
+						const headerOf = (name) => (response.headers && typeof response.headers.get === "function" ? String(response.headers.get(name) || "") : "");
+						const disposition = headerOf("content-disposition");
+						const fileName = settingsZipFileNameOf(disposition);
+						downloadBytesAs(bytes, fileName, "application/zip");
+						// t10-F2：条目数/跳过数是服务端算的（x-dsh-export-entries 总带，形如 "12/4096"；
+						// x-dsh-export-skipped 只在真有落不进包的文件时才带）。有头说头里的事实，没头不吹「全部」。
+						const entries = headerOf("x-dsh-export-entries");
+						const skipped = headerOf("x-dsh-export-skipped");
+						let note = "内含设置与技能文件；工作流按包内条目带走";
+						if (entries !== "") note += `，包内条目 ${entries}`;
+						if (skipped !== "" && skipped !== "0") note += `，${skipped} 个文件没打进包（明细见导出日志）`;
+						setIoReport({ text: `已导出压缩包 ${fileName}：${note}，导入面板可直接还原。`, details: [] });
 						setIoStatus("");
 					})
 					.catch((error) => {
@@ -5767,22 +6041,33 @@ window.__ModuleLoader__.load({
 				setIoStatus("importing");
 				setIoError("");
 				setIoReport(null);
-				void readTextFileAs(file)
-					.then((text) => JSON.parse(text))
-					.then((parsed) => {
-						const why = settingsImportRejectionOf(parsed);
-						if (why !== "") {
-							setIoError(`不能导入：${why}`);
+				void readFileBytesAs(file)
+					.then((bytes) => {
+						const isZip = bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && (bytes[2] === 0x03 || bytes[2] === 0x05) && (bytes[3] === 0x04 || bytes[3] === 0x06);
+						if (!isZip) {
+							const text = new TextDecoder("utf-8").decode(bytes);
+							return { zip: false, parsed: JSON.parse(text) };
+						}
+						// zip 的合法性（manifest / 工作流 / 技能路径）由服务端 t4 全量校验，客户端不重复解包
+						return { zip: true, bytes };
+					})
+					.then((bundle) => {
+						// 不是本插件的旧 json 包：本地就拒，一字节都不发（zip 的校验在服务端）
+						const rejection = bundle.zip ? "" : settingsImportRejectionOf(bundle.parsed);
+						if (rejection !== "") {
+							setIoError(`不能导入：${rejection}`);
 							setIoStatus("");
 							return null;
 						}
 						// 会覆盖技能文件 ⇒ 先让用户看见要覆盖什么（队长给的口径：导入要先确认）
-						if (!window.confirm(settingsImportConfirmTextOf(parsed))) {
+						const confirmText = bundle.zip ? settingsZipImportConfirmText() : settingsImportConfirmTextOf(bundle.parsed);
+						if (!window.confirm(confirmText)) {
 							setIoReport({ text: "已取消：本机设置与技能文件都没动。", details: [] });
 							setIoStatus("");
 							return null;
 						}
-						return jsonPostStatus(SETTINGS_IMPORT_ROUTE, parsed).then((response) => {
+						const request = bundle.zip ? postZipImportStatus(bundle.bytes) : jsonPostStatus(SETTINGS_IMPORT_ROUTE, bundle.parsed);
+						return request.then((response) => {
 							const summary = settingsReportSummaryOf(response.data && response.data.report);
 							if (response.ok) {
 								setIoReport({ text: `导入完成：${summary.text}。`, details: summary.details });
@@ -5808,12 +6093,12 @@ window.__ModuleLoader__.load({
 				h(
 					"div",
 					{ style: { display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" } },
-					h("button", { type: "button", disabled: ioStatus !== "", title: "把本机设置连同 skills/ 下全部技能正文打成一个 JSON 下载下来（备份 / 换机器）", onClick: () => exportSettings(), style: { ...buttonStyle, fontSize: "12px", padding: "3px 10px" } }, ioStatus === "exporting" ? "导出中…" : "导出设置"),
-					h("button", { type: "button", disabled: ioStatus !== "", title: "选一份本插件导出的 .json：先给你看会覆盖什么，确认之后才落盘", onClick: () => { if (ioFileRef.current && typeof ioFileRef.current.click === "function") ioFileRef.current.click(); }, style: { ...buttonStyle, fontSize: "12px", padding: "3px 10px" } }, ioStatus === "importing" ? "导入中…" : "导入设置"),
-					h("span", { style: labelStyle }, "导出包含设置与技能正文；导入会覆盖本机 skills/ 下的同名文件。"),
+					h("button", { type: "button", disabled: ioStatus !== "", title: "把本机设置、包内工作流（API 格式）与技能文件打成一个压缩包下载下来（备份 / 换机器）", onClick: () => exportSettings(), style: { ...buttonStyle, fontSize: "12px", padding: "3px 10px" } }, ioStatus === "exporting" ? "导出中…" : "导出设置"),
+					h("button", { type: "button", disabled: ioStatus !== "", title: "选本插件导出的压缩包或旧版单 JSON：先给你看会覆盖什么，确认之后才落盘", onClick: () => { if (ioFileRef.current && typeof ioFileRef.current.click === "function") ioFileRef.current.click(); }, style: { ...buttonStyle, fontSize: "12px", padding: "3px 10px" } }, ioStatus === "importing" ? "导入中…" : "导入设置"),
+					h("span", { style: labelStyle }, "导出为压缩包（设置 + 包内工作流 + 技能文件）；导入同一入口兼容压缩包与旧版单 JSON，会覆盖本机 skills/ 下的同名文件。"),
 				),
-				// 隐藏的文件选择器只挂在这一行里：选完读文本，本地验包 → 确认 → POST
-				h("input", { ref: ioFileRef, type: "file", accept: ".json,application/json", style: { display: "none" }, onChange: (event) => { const picked = event.target.files && event.target.files[0]; event.target.value = ""; if (!picked) return; importSettings(picked); } }),
+				// 隐藏的文件选择器只挂在这一行里：选完按字节读（PK magic 分流 zip / json），本地验 json 包 → 确认 → POST
+				h("input", { ref: ioFileRef, type: "file", accept: ".zip,.json,application/zip,application/json", style: { display: "none" }, onChange: (event) => { const picked = event.target.files && event.target.files[0]; event.target.value = ""; if (!picked) return; importSettings(picked); } }),
 				ioError !== ""
 					? h("span", { style: { ...labelStyle, color: "var(--dsw-alias-state-error-primary)" } }, ioError)
 					: null,
@@ -5833,7 +6118,14 @@ window.__ModuleLoader__.load({
 			const { useEffect, useState, useCallback } = React;
 			// (6) 只在首次挂载解析一次，后续 state 就是当前参数。
 			const [bootPrefs] = useState(readAssetPrefs);
-			const [scope, setScope] = useState(bootPrefs.scope);
+			/* 0.9.0 需求④：开始页入口打开资产页时宿主可能还没建会话（sessionId 为空/非字符串）。
+			此时「当前会话」档没有意义（GET /comfyui/assets scope=session 缺 sessionId 会被服务端
+			400 拒掉，docs/0.9.0-recon.md A4），所以本次强制 scope="all" 并把「当前会话」页签锁成
+			不可选；强制档不写回 ASSET_PREFS/localStorage，拿到 sessionId 后（面板随新会话重挂）
+			恢复既有默认与 localStorage 覆盖行为。 */
+			const sessionLocked = typeof sessionId !== "string" || sessionId.trim() === "";
+			const [scope, setScope] = useState(sessionLocked ? "all" : bootPrefs.scope);
+			const effectiveScope = sessionLocked ? "all" : scope;
 			const [cardSize, setCardSize] = useState(bootPrefs.cardSize);
 			const [ratioIdx, setRatioIdx] = useState(bootPrefs.ratioIdx);
 			const [items, setItems] = useState([]);
@@ -5866,13 +6158,16 @@ window.__ModuleLoader__.load({
 				ensureAssetCardCss();
 			}, []);
 			// (6) 参数一变就写回；storage 不可用时忽略，记忆失效不等于面板坏掉。
+			// 0.9.0 需求④：无会话锁档期间（sessionLocked）不写回——强制 scope=all 是本次兜底，
+			// 不能变成用户的记忆偏好。
 			useEffect(() => {
+				if (sessionLocked) return;
 				try {
 					window.localStorage.setItem(ASSET_PREFS_KEY, JSON.stringify({ scope, cardSize, ratioIdx, kindFilter }));
 				} catch {
 					/* SSR / 隐私模式 / 配额满：静默跳过 */
 				}
-			}, [scope, cardSize, ratioIdx, kindFilter]);
+			}, [sessionLocked, scope, cardSize, ratioIdx, kindFilter]);
 			/* 0.8.6 t6：这份 blob 缓存上提到模块级（assetBlobCacheMap），面板这边只留一个指过去的外壳 ——
 			   会话流画廊与托盘灯箱要用同一个缓存（预取过的字节不该在两个显示面各取一次）。
 			   外壳上的 .current 仍然是那张 Map，所以 0.7.1/0.7.2 钉在面板里的读写口径一字未动。 */
@@ -6104,8 +6399,10 @@ window.__ModuleLoader__.load({
 				setError("");
 				// 0.7.0 需求⑧ A3：重读列表就是把托盘的状态重新对一遍，操作失败那行随之清掉（下次失败再写）。
 				setActionError("");
+				// 0.9.0 需求④：无会话时发 scope=all（sessionLocked 已保证 effectiveScope==="all"），
+				// 不再拿空 sessionId 撞服务端 400。
 				window
-					.fetch(assetQuery(scope, sessionId), { cache: "no-store" })
+					.fetch(assetQuery(effectiveScope, sessionId), { cache: "no-store" })
 					.then((response) => (response.ok ? response.json() : Promise.reject(new Error(String(response.status)))))
 					.then((payload) => {
 						setItems(Array.isArray(payload && payload.items) ? payload.items : []);
@@ -6115,7 +6412,7 @@ window.__ModuleLoader__.load({
 						setStatus("error");
 						setError(String((err && err.message) || err));
 					});
-			}, [scope, sessionId]);
+			}, [effectiveScope, sessionId]);
 
 			useEffect(() => {
 				load();
@@ -6219,7 +6516,7 @@ window.__ModuleLoader__.load({
 				}
 				poll.inFlight = true;
 				window
-					.fetch(assetQuery(scope, sessionId), { cache: "no-store" })
+					.fetch(assetQuery(effectiveScope, sessionId), { cache: "no-store" })
 					.then((response) => (response.ok ? response.json() : Promise.reject(new Error(String(response.status)))))
 					.then((payload) => {
 						const list = Array.isArray(payload && payload.items) ? payload.items : [];
@@ -6239,7 +6536,7 @@ window.__ModuleLoader__.load({
 					.finally(() => {
 						pollRef.current.inFlight = false;
 					});
-			}, [scope, sessionId, markHighlight]);
+			}, [effectiveScope, sessionId, markHighlight]);
 
 			// (0.4.0 需求 8) 托盘开着就自己刷：「当前会话」页签的主路是订阅 t4 的 live store
 			// （/comfyui/progress 的产物计数一涨就刷，绝不再开一条 SSE），慢对账只当兜底；
@@ -6732,8 +7029,19 @@ window.__ModuleLoader__.load({
 				h(
 					"div",
 					{ style: { display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "center" } },
-					h("button", { type: "button", onClick: () => setScope("session"), style: { ...buttonStyle, fontWeight: scope === "session" ? 600 : 400, borderBottom: scope === "session" ? "2px solid var(--dsw-alias-brand-primary)" : "2px solid transparent", borderRadius: 0 } }, "当前会话"),
-					h("button", { type: "button", onClick: () => setScope("all"), style: { ...buttonStyle, fontWeight: scope === "all" ? 600 : 400, borderBottom: scope === "all" ? "2px solid var(--dsw-alias-brand-primary)" : "2px solid transparent", borderRadius: 0 } }, "全部资产"),
+				/* 0.9.0 需求④：无会话时「当前会话」页签锁成不可选（无 sessionId 的 scope=session 会被服务端 400 拒掉）。 */
+					h(
+						"button",
+						{
+							type: "button",
+							disabled: sessionLocked,
+							onClick: () => setScope("session"),
+							title: sessionLocked ? "还没有会话：先发一条消息让会话跑起来，这里才可选。" : "只看本次会话生成的资产",
+							style: { ...buttonStyle, fontWeight: scope === "session" ? 600 : 400, borderBottom: scope === "session" ? "2px solid var(--dsw-alias-brand-primary)" : "2px solid transparent", borderRadius: 0, opacity: sessionLocked ? 0.4 : 1, cursor: sessionLocked ? "not-allowed" : "pointer" },
+						},
+						"当前会话",
+					),
+					h("button", { type: "button", onClick: () => setScope("all"), title: "看本机全部 ComfyUI 资产（不限会话）", style: { ...buttonStyle, fontWeight: scope === "all" ? 600 : 400, borderBottom: scope === "all" ? "2px solid var(--dsw-alias-brand-primary)" : "2px solid transparent", borderRadius: 0 } }, "全部资产"),
 					h("span", { style: { flex: "1 1 auto" } }),
 					h("button", { type: "button", onClick: load, style: buttonStyle, title: "刷新" }, "刷新"),
 				),
@@ -6903,6 +7211,32 @@ window.__ModuleLoader__.load({
 		/* (9) 顶部资产入口的官方 ComfyUI 标志。底色 #111925 与标志黄 #F0FF41 是品牌色，
 		不跟主题变量走；svg 用内联 path，零依赖。 */
 		const COMFY_LOGO_PATH = "M5.485 23.76c-.568 0-1.026-.207-1.325-.598-.307-.402-.387-.964-.22-1.54l.672-2.315a.605.605 0 00-.1-.536.622.622 0 00-.494-.243H2.085c-.568 0-1.026-.207-1.325-.598-.307-.403-.387-.964-.22-1.54l2.31-7.917.255-.87c.343-1.18 1.592-2.14 2.786-2.14h2.313c.276 0 .519-.18.595-.442l.764-2.633C9.906 1.208 11.155.249 12.35.249l4.945-.008h3.62c.568 0 1.027.206 1.325.597.307.402.387.964.22 1.54l-1.035 3.566c-.343 1.178-1.593 2.137-2.787 2.137l-4.956.01H11.37a.618.618 0 00-.594.441l-1.928 6.604a.605.605 0 00.1.537c.118.153.3.243.495.243l3.275-.006h3.61c.568 0 1.026.206 1.325.598.307.402.387.964.22 1.54l-1.036 3.565c-.342 1.179-1.592 2.138-2.786 2.138l-4.957.01h-3.61z";
+
+		/* 0.9.0 t31（开始页白屏修复）：guide 的 icon 必须是【React 组件引用】。宿主 EntryBox 干的是
+		`const Icon = entry.icon ?? CubeGlyph; … jsx(Icon, { size: description === void 0 ? 22 : 26 })`
+		（@deepseek-ai/dsh-client-ui-sidebar-right lib/client.js:517-549，注册契约见其 README.zh.md:115），
+		所以 icon 传对象（旧代码写的是 `icon: { size: 26 }`）会让 React 抛
+		「Element type is invalid: expected a string or a class/function but got: object」，整棵 guide 树
+		连带宿主自带五张卡一起消失 —— 真机现象就是新会话开始页「一个按钮都没有」。
+		这里给一个模块级稳定引用（不是每次 render 现造，避免宿主把它当新组件重挂）：形状按宿主契约收
+		{ size }，画的是与页头资产按钮同一枚官方标志（COMFY_LOGO_PATH + 品牌底色 #111925 / 标志黄 #F0FF41），
+		viewBox 留 3 单位内边距，比例同 AssetsButton 的 15/20；className 宿主不传，留着可选。 */
+		function ComfyLogoGlyph({ size = 26, className }) {
+			const side = Number.isFinite(Number(size)) && Number(size) > 0 ? Number(size) : 26;
+			return h(
+				"svg",
+				{
+					width: side,
+					height: side,
+					viewBox: "-3 -3 30 30",
+					...(className === undefined || className === null || className === "" ? {} : { className }),
+					"aria-hidden": "true",
+					style: { display: "block", flexShrink: 0 },
+				},
+				h("rect", { x: -3, y: -3, width: 30, height: 30, rx: 4.5, fill: "#111925" }),
+				h("path", { d: COMFY_LOGO_PATH, fill: "#F0FF41" }),
+			);
+		}
 
 		function AssetsButton({ open }) {
 			return h(
@@ -8890,6 +9224,1612 @@ window.__ModuleLoader__.load({
 				);
 			}
 		}
+		/* 0.9.0 需求②（T3/C1）：扩图预览表 = 「2x4 控件表 + 原图大小/吸附/抽数 + 生成扩图」。
+		   和 TTS 勾选表同一套 A2 两半（comfyOutpaintFormDefinition 在 :689 → 本组件的渲染器
+		   挂在同名 key 上）；工具参数里模型能预填多少就预填多少，用户改的只是这张表的副本。
+		   结构段只做「能渲染、能提交、能显示目标尺寸」；拖拽原图/拖角/拖尺寸框在 0.9.0 t5 叠上来，
+		   它们只改这里的 draft，不改协议。 */
+		/* ---- 0.9.0 扩图卡 · 常量 + 纯换算段 -------------------------------
+		   这一段里没有 DOM、没有网络、没有 window：tests/outpaint_form_fixture_test.cjs 按这对标记
+		   整段现势求值（并拿 lib/outpaint.js 的 resolveOutpaintGeometry 对拍），所以这里改了什么，
+		   测试跑的就是什么；往这段里塞任何副作用都会把回归网打断。 */
+		const OUTPAINT_FORM_RUN_ROUTE = "/comfyui/outpaint/run";
+		const OUTPAINT_FORM_BOARD_ROUTE = "/comfyui/outpaint/board";
+		const OUTPAINT_FORM_COUNT_MIN = 1;
+		const OUTPAINT_FORM_COUNT_MAX = 4;
+		const OUTPAINT_FORM_MP_MIN = 1;
+		const OUTPAINT_FORM_MP_MAX = 4;
+		const OUTPAINT_FORM_SNAP_MIN = 0;
+		const OUTPAINT_FORM_SNAP_MAX = 20;
+		const OUTPAINT_FORM_SCALE_MIN = 0.2;
+		const OUTPAINT_FORM_SCALE_MAX = 3;
+		// 九档比例：前四档与反向比，最后 1:1（1:1 的反向就是自己）。末尾 ! 表示反向。
+		const OUTPAINT_FORM_RATIO_TOKENS = ["9:16", "2:3", "4:5", "1:1", "5:4", "3:2", "16:9"];
+		const OUTPAINT_FORM_MODE_LABELS = { pixels: "固定像素", ratio: "固定比例", targetRatio: "目标比例", resolution: "目标分辨率" };
+		/* 行标签 radio（F6）下面那行小字：这一档往服务端发的是哪一族字段。 */
+		const OUTPAINT_FORM_MODE_HINTS = { pixels: "四边像素 ±3000", ratio: "四边比例 0–3", targetRatio: "比例 + MP 换算", resolution: "目标宽高 64–4096" };
+		/* F1（t8 复核 F1）：UI 是四档，线上只有三个 mode 词（lib/outpaint.js:46 OUTPAINT_MODES）。
+		   「固定比例」不是新的 mode，它是 mode=pixels 的另一种给法（ratios 而非 padsPx），所以这张表
+		   把 UI 档映射成 wire 词；提交与预填都只走它，fixture 钉的是表里的 wire 值。 */
+		const OUTPAINT_FORM_WIRE_MODE = { pixels: "pixels", ratio: "pixels", targetRatio: "ratio", resolution: "resolution" };
+		/* F3：卡片的输入窗口 = 服务端 OUTPAINT_LIMITS（lib/outpaint.js:60）的窗口，
+		   越界值既不写进 draft、也不进提交体；数值由 fixture 跨侧钉（读 lib/outpaint.js 的常量比对）。 */
+		const OUTPAINT_FORM_RES_MIN = 64;
+		const OUTPAINT_FORM_RES_MAX = 4096;
+		const OUTPAINT_FORM_PAD_ABS = 3000;
+		const OUTPAINT_FORM_ROUND_TO = 32;
+		const OUTPAINT_FORM_RATIO_EXPAND_MAX = 3;
+		// 服务端 OUTPAINT_LIMITS.ratioPairMax：W:H 两个数各自的整数上限（超了就退回白名单档）。
+		const OUTPAINT_FORM_RATIO_PAIR_MAX = 100;
+		// 服务端 OUTPAINT_LIMITS.maxSingleSideCrop（lib/outpaint.js:78）：latent 与画布的单边差超过它，
+		// 编码器就不再补灰边、改走整图缩放 → 内核直接 400，卡片提前禁提交。
+		const OUTPAINT_FORM_CROP_TOL = 64;
+		// 服务端 PAD_COLOR（lib/outpaint.js:44）；board 返回 padColor 时以服务端那份为准。
+		const OUTPAINT_FORM_PAD_COLOR = "#808080";
+		// board/preview 报「这一轮四边是怎么来的」，F4 要求用户能看出吸附有没有改画布
+		const OUTPAINT_FORM_PADS_SOURCE_LABELS = {
+			asked: "用户填的四边原值（吸附没改动画布，原样提交）",
+			snapped: "吸附改了画布 → 按 distributePads 居中重算四边",
+			distributed: "按「目标画布 − 原图」居中分配（distributePads）",
+		};
+		const OUTPAINT_FORM_KIT_LEVEL_LABELS = { "goohai-board": "孤海外补画板", "goohai-trio": "孤海裁剪三件套", "core-pad": "核心补边节点", none: "未命中" };
+		const outpaintNumOf = (value, fallback) => {
+			const parsed = Number(value);
+			return Number.isFinite(parsed) ? parsed : fallback;
+		};
+		const outpaintClampOf = (value, lo, hi, fallback) => {
+			const parsed = Number(value);
+			if (!Number.isFinite(parsed)) return fallback;
+			return Math.min(hi, Math.max(lo, parsed));
+		};
+		/* F4：预览换算不得自成一派。以下五个函数是服务端 lib/outpaint.js 的同一串算式在卡片里的
+		   即时预览版：roundTo(:162) / ratioCanvas(:228) / snapCanvas(:570，只 ceil) / distributePads(:581) /
+		   latent(:453)。tests/outpaint_form_fixture_test.cjs 会 dynamic import 真内核
+		   resolveOutpaintGeometry，把同一份 draft 的 canvas / pads 逐值对拍，漂移就判红。 */
+		const outpaintRoundToOf = (value, multiple) => (multiple > 0 ? Math.round(value / multiple) * multiple : Math.round(value));
+		const outpaintPadIntOf = (value) => Math.max(-OUTPAINT_FORM_PAD_ABS, Math.min(OUTPAINT_FORM_PAD_ABS, Math.round(outpaintNumOf(value, 0))));
+		const outpaintRatioExpandOf = (value) => Math.max(0, Math.min(OUTPAINT_FORM_RATIO_EXPAND_MAX, outpaintNumOf(value, 0)));
+		const outpaintResIntOf = (value) => Math.max(OUTPAINT_FORM_RES_MIN, Math.min(OUTPAINT_FORM_RES_MAX, Math.round(outpaintNumOf(value, OUTPAINT_FORM_RES_MIN))));
+		/* ratios → 像素：服务端 ratioExpandToPixels（lib/outpaint.js:221）就是 trunc(边长 × 比例)。 */
+		const outpaintRatioPxOf = (side, ratio) => {
+			const edge = Number(side);
+			const expand = outpaintRatioExpandOf(ratio);
+			if (!Number.isFinite(edge) || edge <= 0) return 0;
+			return Math.trunc(edge * expand);
+		};
+		/* distributePads（t16 内核 :581-599）：目标画布 − 缩放后的原图 → 四边居中分配，奇数余数给右/下，
+		   ±marginAbs 夹取（超限带 note），任一边为负再补一条「画板保底 10%，可能裁不到底」的 note。
+		   只有 ratio / resolution 两族走它 —— pixels 族的四边是用户填的原值，内核不改（:470-480）。 */
+		const outpaintDistributeOf = (canvas, base, notes) => {
+			if (!canvas || !base) return null;
+			const dw = canvas.width - base.width;
+			const dh = canvas.height - base.height;
+			const pads = { left: Math.trunc(dw / 2), right: dw - Math.trunc(dw / 2), top: Math.trunc(dh / 2), bottom: dh - Math.trunc(dh / 2) };
+			for (const key of ["left", "right", "top", "bottom"]) {
+				if (Math.abs(pads[key]) > OUTPAINT_FORM_PAD_ABS) {
+					if (notes) notes.push(`${key} 边距 ${pads[key]}px 超出画板节点 ±${OUTPAINT_FORM_PAD_ABS} 的范围，已夹取`);
+					pads[key] = Math.max(-OUTPAINT_FORM_PAD_ABS, Math.min(OUTPAINT_FORM_PAD_ABS, pads[key]));
+				}
+			}
+			return pads;
+		};
+		/* ratioCanvas（:228）：mp 先定长边（sqrt(面积 × 长边/短边比)），再按同一长边推短边；
+		   两边各按 32 取整并夹 64–4096 —— 不是「每边各自按 mp 面积开方」，那样长边会偏小。 */
+		const outpaintRatioCanvasOf = (aspect, mp) => {
+			if (!aspect) return null;
+			const w = aspect.w;
+			const h = aspect.h;
+			if (!(w > 0) || !(h > 0)) return null;
+			const area = Math.min(OUTPAINT_FORM_MP_MAX, Math.max(OUTPAINT_FORM_MP_MIN, outpaintNumOf(mp, 1))) * 1000000;
+			const longSide = Math.sqrt(area * (Math.max(w, h) / Math.min(w, h)));
+			const longRounded = Math.min(OUTPAINT_FORM_RES_MAX, Math.max(OUTPAINT_FORM_RES_MIN, outpaintRoundToOf(longSide, OUTPAINT_FORM_ROUND_TO)));
+			const shortRounded = Math.min(OUTPAINT_FORM_RES_MAX, Math.max(OUTPAINT_FORM_RES_MIN, outpaintRoundToOf(longRounded * (Math.min(w, h) / Math.max(w, h)), OUTPAINT_FORM_ROUND_TO)));
+			return { width: w >= h ? longRounded : shortRounded, height: w >= h ? shortRounded : longRounded };
+		};
+		/* ===== 镜像 lib/outpaint.js 的换算（改这里必须同步改内核，fixture 现势对拍） ======
+		   t16 落 X1（内核 :470-480 / :560-578）后语义变成：
+		   · pixels（固定像素 / 固定比例）= 原图(含 scale) + 四边 **精确相加**，插件**不吸画布、
+		     也不居中重算四边**（守恒 `原图 + 四边 == 画布`；snap 只走画板节点「整除数」combo
+		     0/8/16/32/64 与 latent 的 32 取整两条路，四边原样提交）；
+		   · ratio / resolution 画布是插件选的，允许吸，但**只向上取整**（ceil）——向下取整会把
+		     目标画布压到原图以下 = 凭空多一次向内裁；
+		   · 四边还要过识别到的画板变体自己的口径（内核 :617-666 VARIANT_PAD_RULES：按方向 /
+		     核心补边 / 按比例 / 按目标宽高 只接受 ≥0，可视化向内裁每轴保底 10% 原图）；
+		   · 长边超编码器上限（4096）时按这一轴两条边距的相对比例分摊差量（内核 :673-689）；
+		   · latent 按 32 取整，与画布差超过节点 cover-crop 容差 64px 时服务端会直接报错。
+		   卡片按这份语义画预览，**不在交互层另立第二套几何**；内核再改（t16 之后）就同步改这里，
+		   fixture 的 11 组对拍会立刻变红提醒。 */
+		/* snapCanvas(…, { round: "ceil" })（内核 :570-578）：snap 是「几像素一档」，0 = 不吸附；
+		   吸完夹 1–maxSide；snap 为小数或非整数时不吸（内核那句 Number.isInteger(snap)）。 */
+		const outpaintSnapCeilOf = (width, height, snap, maxSide) => {
+			const w = Math.round(width);
+			const h = Math.round(height);
+			if (!Number.isInteger(snap) || snap < 1) return { width: w, height: h, snapped: false };
+			const stepOne = (value) => Math.min(maxSide, Math.max(1, Math.max(snap, Math.ceil(value / snap) * snap)));
+			const next = { width: stepOne(w), height: stepOne(h) };
+			return { width: next.width, height: next.height, snapped: next.width !== w || next.height !== h };
+		};
+		/* 守恒式 canvasFromPads（内核 :601-607）：画布 = 原图(含 scale) + 四边（负 = 向内裁）。
+		   pixels 档只走这一条，不做任何取整。 */
+		const outpaintCanvasFromPadsOf = (base, pads) => ({
+			width: Math.max(1, Math.round(base.width + pads.left + pads.right)),
+			height: Math.max(1, Math.round(base.height + pads.top + pads.bottom)),
+		});
+		/* 画板变体的边距口径（内核 :617-666）。padRule 由 board 路由给（payload.padRule），
+		   认不出变体时是 null。这里镜像的是**夹取**那半边；forbidCrop:true 那半边内核是直接
+		   抛 422（节点会自己把负数夹成 0 = 写的和跑的不是一个数），卡片把它变成 blockedReason，
+		   让用户在点「生成扩图」之前就看得见，而不是等一次 422。 */
+		const outpaintPadFloorOf = (rule, side) => {
+			if (!rule) return null;
+			const edge = Number(side);
+			if (rule.cropFloorRatio && Number.isFinite(edge) && edge > 0) return -Math.floor(edge * rule.cropFloorRatio);
+			return Number.isFinite(rule.min) ? rule.min : null;
+		};
+		const outpaintFitPadsOf = (pads, rule, base, notes) => {
+			if (!rule || !pads) return { pads, blocked: "" };
+			let next = pads;
+			let blocked = "";
+			for (const key of ["left", "right", "top", "bottom"]) {
+				const side = key === "left" || key === "right" ? base.width : base.height;
+				const floor = outpaintPadFloorOf(rule, side);
+				const ceil = Number.isFinite(rule.max) ? rule.max : null;
+				const value = pads[key];
+				if (floor !== null && value < floor) {
+					if (rule.forbidCrop === true) {
+						blocked = `${rule.variant} 画板节点的 ${key} 只接受 ${rule.min}..${rule.max}（这个节点不接受向内裁）：现在填了 ${value}px。把这一边改成 ≥${rule.min}，或换一条用「${"孤海外补画板可视化"}」的工作流（只有它能向内裁）。`;
+						continue;
+					}
+					next = { ...next, [key]: floor };
+					if (notes) notes.push(`${key} 向内裁到 ${floor}（该节点每轴保底 ${Math.round((1 - (rule.cropFloorRatio || 0)) * 100)}% 原图区）`);
+					continue;
+				}
+				if (ceil !== null && value > ceil) {
+					next = { ...next, [key]: ceil };
+					if (notes) notes.push(`${key} 超过该节点上限 ${ceil}px，已夹到 ${ceil}`);
+				}
+			}
+			return { pads: next, blocked };
+		};
+		/* shrinkPadsToMaxSide（内核 :673-689）：长边超上限就把差量按这一轴两条边距的相对比例分摊，
+		   分摊后守恒式仍成立；吸不动（这一轴本来就比上限长，或含向内裁）返回 null = 服务端会 400。 */
+		const outpaintShrinkPadsOf = (pads, canvas, base, limits) => {
+			const maxSide = Number(limits && limits.maxSide) > 0 ? Number(limits.maxSide) : OUTPAINT_FORM_RES_MAX;
+			const horizontal = canvas.width >= canvas.height;
+			const ka = horizontal ? "left" : "top";
+			const kb = horizontal ? "right" : "bottom";
+			const axisSide = horizontal ? base.width : base.height;
+			const longSide = horizontal ? canvas.width : canvas.height;
+			const delta = longSide - maxSide;
+			if (delta <= 0) return { pads, canvas, shrank: 0 };
+			if (pads[ka] < 0 || pads[kb] < 0 || axisSide > maxSide) return { pads, canvas, shrank: 0, impossible: `画布长边 ${longSide} 超过编码器上限 ${maxSide}，而${horizontal ? "左右" : "上下"}两条边距吸不下 ${delta}px 的差量：把原图大小降到 ≤ ${(maxSide / Math.max(1, axisSide)).toFixed(3)}，或把${horizontal ? "左右" : "上下"}边距之和降到 ≤ ${Math.max(0, maxSide - (pads[ka] + pads[kb]))}px` };
+			const total = pads[ka] + pads[kb];
+			if (total < delta) return { pads, canvas, shrank: 0, impossible: `画布长边 ${longSide} 超过上限 ${maxSide}：${horizontal ? "左右" : "上下"}边距之和 ${total}px 吸不下 ${delta}px` };
+			const keep = total - delta;
+			const next = { ...pads };
+			next[ka] = Math.floor((keep * pads[ka]) / total);
+			next[kb] = keep - next[ka];
+			return { pads: next, canvas: outpaintCanvasFromPadsOf(base, next), shrank: delta };
+		};
+		/* 一次预览 = 服务端 resolveOutpaintGeometry(:325) 的同一串。
+		   返回 { canvas, pads, askedPads, padsSource, latent, scaledSource, snap, notes, blocked, cropGap }；
+		   padsSource = "asked"（pixels：用户填的就是最终值，内核原样提交）|
+		                "snapped"（pixels 但长边超上限 → 内核按相对比例改过四边）|
+		                "distributed"（ratio / resolution：按目标画布 − 原图 居中分配）|
+		                "nodeRule"（四边被画板变体口径夹过 → 画布随之重算）；
+		   blocked ≠ "" = 这条参数组合服务端会 422/400，卡片据此禁按钮；
+		   cropGap = |latent − canvas| 的最大单边差，> limits.maxSingleSideCrop(64) 时服务端报错。 */
+		const outpaintPreviewOf = (source, draft, padOptions) => {
+			if (!source || !(outpaintNumOf(source.width, 0) > 0) || !(outpaintNumOf(source.height, 0) > 0)) return null;
+			const notes = [];
+			const rule = padOptions && padOptions.padRule ? padOptions.padRule : null;
+			const limits = padOptions && padOptions.limits ? padOptions.limits : null;
+			const maxSide = Number(limits && limits.maxSide) > 0 ? Number(limits.maxSide) : OUTPAINT_FORM_RES_MAX;
+			const cropTol = Number(limits && limits.maxSingleSideCrop) > 0 ? Number(limits.maxSingleSideCrop) : OUTPAINT_FORM_CROP_TOL;
+			const scale = outpaintClampOf(draft.scale, OUTPAINT_FORM_SCALE_MIN, OUTPAINT_FORM_SCALE_MAX, 1);
+			const base = scale === 1 ? { width: Math.round(source.width), height: Math.round(source.height) } : {
+				width: Math.max(1, Math.round(source.width * scale)),
+				height: Math.max(1, Math.round(source.height * scale)),
+			};
+			const snap = Math.round(outpaintClampOf(draft.snap, OUTPAINT_FORM_SNAP_MIN, OUTPAINT_FORM_SNAP_MAX, 0));
+			let canvas = null;
+			let pads = null;
+			let askedPads = null;
+			let padsSource = "asked";
+			let blocked = "";
+			if (draft.mode === "targetRatio") {
+				const box = outpaintRatioCanvasOf(outpaintRatioAspectOf(draft.ratio), outpaintClampOf(draft.mp, OUTPAINT_FORM_MP_MIN, OUTPAINT_FORM_MP_MAX, 1));
+				if (!box) return null;
+				const snapped = outpaintSnapCeilOf(box.width, box.height, snap, maxSide);
+				canvas = { width: snapped.width, height: snapped.height };
+				pads = outpaintDistributeOf(canvas, base, notes);
+				padsSource = "distributed";
+			} else if (draft.mode === "resolution") {
+				const asked = { width: outpaintResIntOf(draft.width), height: outpaintResIntOf(draft.height) };
+				const snapped = outpaintSnapCeilOf(asked.width, asked.height, snap, maxSide);
+				canvas = { width: snapped.width, height: snapped.height };
+				pads = outpaintDistributeOf(canvas, base, notes);
+				padsSource = "distributed";
+			} else {
+				askedPads = draft.mode === "ratio"
+					? {
+						left: outpaintRatioPxOf(base.width, draft.ratios.left),
+						right: outpaintRatioPxOf(base.width, draft.ratios.right),
+						top: outpaintRatioPxOf(base.height, draft.ratios.top),
+						bottom: outpaintRatioPxOf(base.height, draft.ratios.bottom),
+					}
+					: {
+						left: outpaintPadIntOf(draft.pads.left),
+						right: outpaintPadIntOf(draft.pads.right),
+						top: outpaintPadIntOf(draft.pads.top),
+						bottom: outpaintPadIntOf(draft.pads.bottom),
+					};
+				pads = { ...askedPads };
+				padsSource = "asked";
+				if (snap >= 1) notes.push(`snap=${snap} 在固定像素档不改四边也不吸画布（守恒：原图 + 四边 == 画布），只经画板节点「整除数」与 latent 的 ${OUTPAINT_FORM_ROUND_TO} 取整生效`);
+			}
+			// 四边先过画板变体口径（内核 step 3，:450-467）：改过且画布已知 → 按新四边重算画布。
+			if (rule && pads) {
+				const fitted = outpaintFitPadsOf(pads, rule, base, notes);
+				if (fitted.blocked !== "") blocked = fitted.blocked;
+				if (fitted.pads !== pads) {
+					pads = fitted.pads;
+					padsSource = "nodeRule";
+					if (canvas) canvas = outpaintCanvasFromPadsOf(base, pads);
+				}
+			}
+			// pixels 档的画布在这里才落地（内核 :475-480）：精确相加，不吸附。
+			if (pads && !canvas) canvas = outpaintCanvasFromPadsOf(base, pads);
+			// 长边超上限：按相对比例分摊差量（内核 step 5，:484-497）。
+			if (pads && canvas) {
+				const shrunk = outpaintShrinkPadsOf(pads, canvas, base, limits || { maxSide });
+				if (shrunk.impossible) blocked = blocked || shrunk.impossible;
+				if (shrunk.shrank > 0) {
+					pads = shrunk.pads;
+					canvas = shrunk.canvas;
+					if (padsSource === "asked") padsSource = "snapped";
+					notes.push(`画布长边超 ${maxSide}：已按这一轴两条边距的相对比例分摊掉 ${shrunk.shrank}px（内核 shrinkPadsToMaxSide）`);
+				}
+			}
+			const latent = {
+				width: Math.min(maxSide, Math.max(OUTPAINT_FORM_ROUND_TO, outpaintRoundToOf(canvas.width, OUTPAINT_FORM_ROUND_TO))),
+				height: Math.min(maxSide, Math.max(OUTPAINT_FORM_ROUND_TO, outpaintRoundToOf(canvas.height, OUTPAINT_FORM_ROUND_TO))),
+			};
+			const cropGap = Math.max(Math.abs(latent.width - canvas.width), Math.abs(latent.height - canvas.height));
+			if (cropGap > cropTol) blocked = blocked || `画布 ${canvas.width}×${canvas.height} 与 latent ${latent.width}×${latent.height} 差 ${cropGap}px，超过编码器 cover-crop 容差 ${cropTol}px（服务端会 400）：把四边或目标尺寸调到 ${OUTPAINT_FORM_ROUND_TO} 附近，或把 snap 用 8/16/32/64 让画板按整除数自己对齐`;
+			return { canvas, pads, askedPads, padsSource, latent, scaledSource: base, snap, notes, blocked, cropGap };
+		};
+		/* F5 的等效比例：能约成整数比（两个数都 ≤ ratioPairMax）就写精确值，否则退回白名单里
+		   按 log 距离最近的一档并标 ≈。服务端 parseOutpaintRatio 只接受 W:H 两个 1–100 的整数
+		   （lib/outpaint.js:183），所以约出 1024:576 这种是无效 token，不能直接回填。 */
+		const outpaintGcdOf = (a, b) => {
+			let x = Math.abs(Math.round(outpaintNumOf(a, 0)));
+			let y = Math.abs(Math.round(outpaintNumOf(b, 0)));
+			while (y !== 0) {
+				const next = x % y;
+				x = y;
+				y = next;
+			}
+			return x;
+		};
+		const outpaintEquivalentRatioOf = (canvas) => {
+			const w = Math.round(outpaintNumOf(canvas && canvas.width, 0));
+			const h = Math.round(outpaintNumOf(canvas && canvas.height, 0));
+			if (w <= 0 || h <= 0) return "";
+			const g = outpaintGcdOf(w, h) || 1;
+			const rw = Math.round(w / g);
+			const rh = Math.round(h / g);
+			if (rw >= 1 && rh >= 1 && rw <= OUTPAINT_FORM_RATIO_PAIR_MAX && rh <= OUTPAINT_FORM_RATIO_PAIR_MAX) return `${rw}:${rh}`;
+			let best = null;
+			let bestDistance = Number.POSITIVE_INFINITY;
+			for (const token of OUTPAINT_FORM_RATIO_TOKENS) {
+				const aspect = outpaintRatioAspectOf(token);
+				if (!aspect) continue;
+				const distance = Math.abs(Math.log(w / h) - Math.log(aspect.w / aspect.h));
+				if (distance < bestDistance) {
+					bestDistance = distance;
+					best = token;
+				}
+			}
+			return best ? `≈${best}` : "";
+		};
+		/* F5：非激活行的 placeholder 是「按服务端口径算出来的等效值」，不是空占位符。
+		   像素行 ← 当前档的 pads（ratioExpandToPixels / distributePads 口径）；
+		   比例行 ← pads ÷ 该边原图边长（就是 ratios 的定义）；
+		   分辨率行 ← 当前档算出来的画布宽高。 */
+		const outpaintEquivalentOf = (preview, draft) => {
+			if (!preview || !preview.scaledSource || !preview.pads) return null;
+			const base = preview.scaledSource;
+			const pads = preview.pads;
+			const sideRatio = (side, pad) => (side > 0 ? Math.round((pad / side) * 100) / 100 : 0);
+			const canvas = preview.canvas;
+			return {
+				pads,
+				ratios: {
+					left: sideRatio(base.width, pads.left),
+					right: sideRatio(base.width, pads.right),
+					top: sideRatio(base.height, pads.top),
+					bottom: sideRatio(base.height, pads.bottom),
+				},
+				canvas,
+				base,
+				/* F5 另两路等效：分辨率档看「这画布等效哪个比例」，目标比例档看「等效多少 MP」。
+				   能约成 ≤ratioPairMax 的整数比就直接写整数比，约不出来才退回白名单最近档（前缀 ≈）。 */
+				ratioToken: outpaintEquivalentRatioOf(canvas),
+				mp: canvas && canvas.width > 0 && canvas.height > 0
+					? Math.round(Math.min(OUTPAINT_FORM_MP_MAX, Math.max(OUTPAINT_FORM_MP_MIN, (canvas.width * canvas.height) / 1_000_000)) * 10) / 10
+					: null,
+			};
+		};
+		/* F8：激活档四边全 0 = 这一档没有外扩（服务端 pixels 模式对此直接报错，:391-394）。
+		   目标比例 / 目标分辨率两档永远有目标画布，不算「零外扩」。 */
+		const outpaintZeroExtensionOf = (draft) => {
+			if (draft.mode === "pixels") return ["left", "right", "top", "bottom"].every((key) => outpaintPadIntOf(draft.pads[key]) === 0);
+			if (draft.mode === "ratio") return ["left", "right", "top", "bottom"].every((key) => outpaintRatioExpandOf(draft.ratios[key]) === 0);
+			return false;
+		};
+		/* F1：UI 档 ↔ 线上 mode。提交用 wireModeOf，预填反解用 uiModeOf（服务端把 固定比例 也回成
+		   mode=pixels，所以反解要看 ratios 里有没有非零值）。 */
+		const outpaintWireModeOf = (uiMode) => OUTPAINT_FORM_WIRE_MODE[uiMode] ?? "pixels";
+		/* 预填时模型可能给 padsPx / margins / 平铺 left…，任一给了非零像素就算「固定像素」档。 */
+		const outpaintHasPadsOf = (args) => {
+			const pads = outpaintPadsOf(args);
+			return ["left", "right", "top", "bottom"].some((key) => pads[key] !== 0);
+		};
+		const outpaintHasRatiosOf = (args) => {
+			const ratios = outpaintRatiosOf(args);
+			return ["left", "right", "top", "bottom"].some((key) => ratios[key] !== 0);
+		};
+		/* F2（反解方向）：预填读的是**线上词表**（mode 只有 pixels / ratio / resolution），
+		   缺省 mode 时照抄服务端 resolveOutpaintGeometry:348 的推断顺序
+		   （有边距或有扩大比例 → pixels；否则有 ratio → ratio；否则有 width/height → resolution），
+		   再把 pixels 那一档按 ratios 有没有非零值分回「固定像素 / 固定比例」两行。
+		   模型只给了 ratio + mp 时点亮的是「目标比例」行，不是「固定像素」。 */
+		const outpaintUiModeOf = (args) => {
+			if (!args || typeof args !== "object") return "pixels";
+			const wire = typeof args.mode === "string" ? args.mode : "";
+			if (wire === "ratio") return "targetRatio";
+			if (wire === "resolution") return "resolution";
+			if (wire === "pixels" || wire === "") {
+				const hasPads = outpaintHasPadsOf(args);
+				const hasRatios = outpaintHasRatiosOf(args);
+				if (hasPads || hasRatios) return hasRatios && !hasPads ? "ratio" : "pixels";
+				if (outpaintRatioAspectOf(args.ratio)) return "targetRatio";
+				if (outpaintNumOf(args.width, 0) > 0 && outpaintNumOf(args.height, 0) > 0) return "resolution";
+				return "pixels";
+			}
+			/* 线上词表里没有的 mode（老会话里的脏值）回落到像素档，卡片不因此崩。 */
+			return "pixels";
+		};
+		/* F2：提交体只放**激活档**的字段 + 公共键（sessionId/cwd/workflow/image/scale/snap/count/prompt）。
+		   非激活档的 draft 值不进 body，越界值也就无从伤到别的档（F3）；
+		   sourceWidth/sourceHeight 带上 board 量到的尺寸 —— 路由侧 `params.sourceWidth ?? 盘上文件头`
+		   （lib/routes/outpaint.js:306），带上它才能保证「预览所见 = 执行所得」。 */
+		const outpaintRunBodyOf = (target, draft, source) => {
+			const wire = outpaintWireModeOf(draft.mode);
+			const body = {
+				sessionId: target.sessionId,
+				cwd: target.cwd,
+				workflow: target.workflow,
+				image: target.image,
+				mode: wire,
+			};
+			if (wire === "pixels") {
+				if (draft.mode === "ratio") body.ratios = outpaintRatiosOf({ ratios: draft.ratios });
+				else body.padsPx = { left: outpaintPadIntOf(draft.pads.left), right: outpaintPadIntOf(draft.pads.right), top: outpaintPadIntOf(draft.pads.top), bottom: outpaintPadIntOf(draft.pads.bottom) };
+			} else if (wire === "ratio") {
+				const aspect = outpaintRatioAspectOf(draft.ratio);
+				body.ratio = aspect ? `${aspect.w}:${aspect.h}` : "1:1";
+				body.mp = outpaintClampOf(draft.mp, OUTPAINT_FORM_MP_MIN, OUTPAINT_FORM_MP_MAX, 1);
+			} else {
+				body.width = outpaintResIntOf(draft.width);
+				body.height = outpaintResIntOf(draft.height);
+			}
+			body.scale = outpaintClampOf(draft.scale, OUTPAINT_FORM_SCALE_MIN, OUTPAINT_FORM_SCALE_MAX, 1);
+			body.snap = Math.round(outpaintClampOf(draft.snap, OUTPAINT_FORM_SNAP_MIN, OUTPAINT_FORM_SNAP_MAX, 0));
+			body.count = Math.round(outpaintClampOf(draft.count, OUTPAINT_FORM_COUNT_MIN, OUTPAINT_FORM_COUNT_MAX, 1));
+			body.prompt = draft.prompt;
+			if (source && outpaintNumOf(source.width, 0) > 0 && outpaintNumOf(source.height, 0) > 0) {
+				body.sourceWidth = Math.round(source.width);
+				body.sourceHeight = Math.round(source.height);
+			}
+			return body;
+		};
+		const outpaintFormToolArgs = (block) => {
+			try {
+				const raw = block && block.call ? block.call.argsRaw : "";
+				if (typeof raw !== "string" || raw.trim() === "") return null;
+				const parsed = JSON.parse(raw);
+				return parsed && typeof parsed === "object" ? parsed : null;
+			} catch {
+				return null;
+			}
+		};
+		/* 模型直接传参可能是 {padsPx:{left}}、{margins:{left}} 或平铺 left/right/top/bottom。 */
+		const outpaintPadsOf = (args) => {
+			const bag = args && args.padsPx && typeof args.padsPx === "object" ? args.padsPx : args && args.margins && typeof args.margins === "object" ? args.margins : args || {};
+			const read = (key) => Math.round(outpaintNumOf(bag ? bag[key] : undefined, 0));
+			return { left: read("left"), right: read("right"), top: read("top"), bottom: read("bottom") };
+		};
+		const outpaintRatiosOf = (args) => {
+			const bag = args && args.ratios && typeof args.ratios === "object" ? args.ratios : {};
+			const read = (key) => Math.max(0, Math.min(3, outpaintNumOf(bag[key], 0)));
+			return { left: read("left"), right: read("right"), top: read("top"), bottom: read("bottom") };
+		};
+		/* 「9:16」→ { w: 9, h: 16 }；末尾带 ! 的是反向比。 */
+		const outpaintRatioAspectOf = (ratio) => {
+			const text = String(ratio ?? "").trim();
+			const match = /^(\d+(?:\.\d+)?)\s*[:：]\s*(\d+(?:\.\d+)?)(!?)$/u.exec(text);
+			if (!match) return null;
+			let w = Number(match[1]);
+			let h = Number(match[2]);
+			if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return null;
+			if (match[3] === "!") {
+				const swap = w;
+				w = h;
+				h = swap;
+			}
+			return { w, h };
+		};
+		/* ===== t5：预览交互的纯换算（指针位移 → draft 字段） ======================
+		   这层只干一件事：把「拖了多少像素」翻译成 draft 里的字段（pads / ratios / scale /
+		   ratio+mp / width+height）。几何仍然只有 outpaintPreviewOf 一份说了算 —— 吸附、画布、
+		   四边重算、latent 全走服务端口径，交互层不另立第二套几何，也**不硬编码「像素档到底
+		   吸不吸附」**（那是内核语义，X1 / F4-X1FOLLOW 归 t16）：交互层只把写进去的四边预先落
+		   在吸附格上，于是内核吸不吸附这两种语义下，用户拖出来的位置都能原样活下来。
+		   入参约定：preview 是 pointerdown 那一刻的 outpaintPreviewOf 快照（已经吸附过），
+		   delta 是相对 pointerdown 的**累计**位移，单位已经换算成「画布真实像素」（屏幕像素
+		   除以预览等比系数 fit）。返回值 { patch, switched }：patch 摊进 draft，switched 表示
+		   这次拖动把控件表切到了另一行（线上词表装不下当前行的字段时才切，见各函数注释）。 */
+		const OUTPAINT_FORM_PREVIEW_MAX = 260; // 预览最长边：画进 DOM 前把画布等比压到这里
+		const OUTPAINT_FORM_HIT_PX = 16; // 手柄命中区最小边长（t5 验收：≥16px）
+		const OUTPAINT_FORM_GHOST_OPACITY = "0.35"; // 框外/被裁部分的不透明度（t5 验收：≤0.5）
+		const OUTPAINT_FORM_FRAME_EDGES = ["right", "bottom", "corner"];
+		/* 落点吸附：把值取到「每 snap 像素一档」的格子上；阈值 0 = 只取整、不吸附。
+		   与 outpaintSnapCeilOf 的分工是刻意的：那个镜像内核 snapCanvas，吸的是**目标画布边长**
+		   且只向上取整（只有 ratio / resolution 两族用它）；这里吸的是位移 / 边距 / 手柄落点，
+		   0 与负数都是合法值（向内裁），所以既不抬到一档也不改成 ceil。 */
+		const outpaintSnapStepOf = (value, snap) => {
+			const step = Math.round(outpaintNumOf(snap, 0));
+			const num = outpaintNumOf(value, 0);
+			if (!(step >= 1)) return Math.round(num);
+			return Math.round(num / step) * step;
+		};
+		/* 预览等比系数：画布最长边压到 maxSide（默认 260），只缩不放。 */
+		const outpaintFitOf = (canvas, maxSide) => {
+			const long = Math.max(outpaintNumOf(canvas && canvas.width, 0), outpaintNumOf(canvas && canvas.height, 0));
+			if (!(long > 0)) return 0;
+			return Math.min(1, outpaintNumOf(maxSide, OUTPAINT_FORM_PREVIEW_MAX) / long);
+		};
+		/* 边距 ↔ 屏幕矩形（R3 在这里收）：stage = 目标框，source = 原图块，
+		   source.left/top 直接取 pads 的左/上、**允许负数** —— 负边距就是向内裁，原图块必须
+		   画到框外去，不能再被 Math.max(0,…) 吞掉（t15 复核 R3：那样画布内裁看起来什么都没变）。
+		   frame = stage ∪ source 的外接框：溢出/被裁的部分要有地方画；frameOffset = stage 在
+		   frame 里的原点。cropped 告诉卡片要不要画「被裁掉的那块」的虚线。 */
+		const outpaintFrameGeomOf = (preview, maxSide) => {
+			if (!preview || !preview.canvas || !preview.scaledSource || !preview.pads) return null;
+			const fit = outpaintFitOf(preview.canvas, maxSide);
+			if (!(fit > 0)) return null;
+			const stage = { width: Math.max(1, Math.round(preview.canvas.width * fit)), height: Math.max(1, Math.round(preview.canvas.height * fit)) };
+			const source = {
+				width: Math.max(1, Math.round(preview.scaledSource.width * fit)),
+				height: Math.max(1, Math.round(preview.scaledSource.height * fit)),
+				left: Math.round(outpaintNumOf(preview.pads.left, 0) * fit),
+				top: Math.round(outpaintNumOf(preview.pads.top, 0) * fit),
+			};
+			const minX = Math.min(0, source.left);
+			const minY = Math.min(0, source.top);
+			const maxX = Math.max(stage.width, source.left + source.width);
+			const maxY = Math.max(stage.height, source.top + source.height);
+			const frame = { width: Math.max(1, maxX - minX), height: Math.max(1, maxY - minY) };
+			const cropped = source.left < 0 || source.top < 0 || source.left + source.width > stage.width + 1 || source.top + source.height > stage.height + 1;
+			return { fit, stage, source, frame, frameOffset: { x: -minX, y: -minY }, cropped };
+		};
+		/* 拖原图本体 → 四边边距（t5 验收 1）。画布尺寸守恒：位移是「把原图在框里挪一挪」，
+		   不是缩放，所以左右之和 / 上下之和不变，只换分配。落点先按阈值取档（验收 4：拖完落在
+		   每 snap 一档的格子上；阈值 0 = 只取整），再夹进 [0, ±3000]：拖动期间不产生负边距 =
+		   不把原图推出目标框（向内裁留给输入框/拖尺寸框去做，那里 422 语义清楚）。
+		   写回哪一族由当前行决定：固定像素 → pads；固定比例 → ratios = pads ÷ 该边缩放后原图边长
+		   （服务端 ratioExpandToPixels 的逆运算）；目标比例 / 目标分辨率这两族的四边是
+		   distributePads 居中算出来的，表达不了「原图偏心」，所以连着把行切到「固定像素」。 */
+		const outpaintBodyDragOf = (preview, mode, delta, snap) => {
+			if (!preview || !preview.pads || !preview.scaledSource) return null;
+			const base = preview.scaledSource;
+			const totalX = Math.max(0, outpaintNumOf(preview.pads.left, 0) + outpaintNumOf(preview.pads.right, 0));
+			const totalY = Math.max(0, outpaintNumOf(preview.pads.top, 0) + outpaintNumOf(preview.pads.bottom, 0));
+			const moveAxis = (before, total, shift) => {
+				let first = Math.max(0, Math.min(OUTPAINT_FORM_PAD_ABS, outpaintSnapStepOf(outpaintNumOf(before, 0) + outpaintNumOf(shift, 0), snap)));
+				let second = total - first;
+				if (second < 0) {
+					second = 0;
+					first = Math.min(total, OUTPAINT_FORM_PAD_ABS);
+				}
+				return { first, second };
+			};
+			const x = moveAxis(preview.pads.left, totalX, outpaintNumOf(delta && delta.x, 0));
+			const y = moveAxis(preview.pads.top, totalY, outpaintNumOf(delta && delta.y, 0));
+			const pads = { left: x.first, right: x.second, top: y.first, bottom: y.second };
+			if (mode === "ratio") {
+				const sideRatio = (side, pad) => outpaintRatioExpandOf(Math.round((pad / Math.max(1, side)) * 100) / 100);
+				return { patch: { ratios: { left: sideRatio(base.width, pads.left), right: sideRatio(base.width, pads.right), top: sideRatio(base.height, pads.top), bottom: sideRatio(base.height, pads.bottom) } }, switched: false };
+			}
+			if (mode === "pixels") return { patch: { pads }, switched: false };
+			return { patch: { pads, mode: "pixels" }, switched: true };
+		};
+		/* 拖原图右下角 → 等比缩放（t5 验收 2）。吸附落在「手柄落点」= 缩放后的原图边长上，
+		   再折回 scale（三位小数；slider 的 0.05 步进只管 slider，不管拖拽），并夹在 0.2–3。
+		   宽高各按同一条比例算（取两边增长系数的平均），所以宽高比守恒 = 只改原图大小不改比例。
+		   四边不在这里改（见函数尾部：固定像素/固定比例档画布随原图长，目标比例/目标分辨率档由
+		   distributePads 居中），拖角只写 scale 这一族，语义与「原图大小」slider 完全一致。 */
+		const outpaintScaleDragOf = (preview, source, startScale, delta, snap) => {
+			if (!preview || !preview.scaledSource || !preview.pads) return null;
+			const srcW = Math.max(1, Math.round(outpaintNumOf(source && source.width, preview.scaledSource.width)));
+			const srcH = Math.max(1, Math.round(outpaintNumOf(source && source.height, preview.scaledSource.height)));
+			const base = preview.scaledSource;
+			const grownW = Math.max(1, base.width + outpaintSnapStepOf(outpaintNumOf(delta && delta.x, 0), snap));
+			const grownH = Math.max(1, base.height + outpaintSnapStepOf(outpaintNumOf(delta && delta.y, 0), snap));
+			const factor = (grownW / base.width + grownH / base.height) / 2;
+			const coarse = outpaintClampOf(outpaintNumOf(startScale, 1) * factor, OUTPAINT_FORM_SCALE_MIN, OUTPAINT_FORM_SCALE_MAX, startScale);
+			const landedSide = Math.max(1, outpaintSnapStepOf(srcW * coarse, snap));
+			const scale = outpaintClampOf(Math.round((landedSide / srcW) * 1000) / 1000, OUTPAINT_FORM_SCALE_MIN, OUTPAINT_FORM_SCALE_MAX, startScale);
+			// 只改 scale：固定像素/固定比例档的画布 = 原图(含 scale) + 四边（内核 :475-480 精确相加），
+			// 所以框会跟着原图一起长；目标比例 / 目标分辨率档四边由 distributePads 居中，框不动、
+			// 原图在框里缩放。两种语义都不需要（也不该）在拖角时改四边。
+			return { patch: { scale }, switched: false };
+		};
+		/* 拖尺寸框（右边 / 下边 / 右下角）→ 改目标尺寸，也就是改目标宽高比（t5 验收 3）。
+		   落点吸附与内核同一条口径：固定像素/固定比例档吸的是**四边**（画布 = 原图 + 四边，精确相加，
+		   插件不吸画布），目标比例 / 目标分辨率档吸的是**画布**且只**向上取整**（outpaintSnapCeilOf ≡
+		   内核 snapCanvas(…, {round:"ceil"})，:570-578），再夹 64–4096。
+		   写回哪一族按「线上词表能不能精确表达这次拖出来的框」决定，否则预览就是假数：
+		   · 固定像素 / 固定比例 → 只改这一边的边距（框往里推 = 负值 = 向内裁，服务端允许 ±3000）；
+		     固定比例档要换算成 ratios，超过 0–3 线上装不下 → 退回目标分辨率；
+		   · 目标比例 → 只有「约得成 1–100 的整数比」且「面积落在 mp 的 1–4 窗口里」才留在这行：
+		     ratio 写成拖出来的精确整数比（不在 7 个按钮档里 → 按钮因此全部失活，正是验收 3 要的
+		     「取消原按钮激活态」），mp 按新面积重算（= MP slider 显示值随面积变）；
+		     约不成整数比或面积出窗 → 这族只有按钮档 + 1–4MP，装不下 → 切「目标分辨率」写 width/height；
+		   · 目标分辨率 → width/height 直接改成新画布。 */
+		const outpaintFrameDragOf = (preview, mode, edge, delta, snap) => {
+			if (!preview || !preview.canvas || !preview.scaledSource || !preview.pads) return null;
+			if (!OUTPAINT_FORM_FRAME_EDGES.includes(edge)) return null;
+			const horizontal = edge === "right" || edge === "corner";
+			const vertical = edge === "bottom" || edge === "corner";
+			const asked = {
+				width: preview.canvas.width + (horizontal ? outpaintSnapStepOf(outpaintNumOf(delta && delta.x, 0), snap) : 0),
+				height: preview.canvas.height + (vertical ? outpaintSnapStepOf(outpaintNumOf(delta && delta.y, 0), snap) : 0),
+			};
+			const steppedInt = Math.round(outpaintClampOf(snap, OUTPAINT_FORM_SNAP_MIN, OUTPAINT_FORM_SNAP_MAX, 0));
+			const base = preview.scaledSource;
+			if (mode === "pixels" || mode === "ratio") {
+				// 吸四边：左/上锚住，右/下按「拖到的画布 − 原图 − 另两条边」算，落在 snap 格上。
+				const pads = {
+					left: outpaintPadIntOf(preview.pads.left),
+					top: outpaintPadIntOf(preview.pads.top),
+					right: outpaintPadIntOf(outpaintSnapStepOf(asked.width - base.width - preview.pads.left, snap)),
+					bottom: outpaintPadIntOf(outpaintSnapStepOf(asked.height - base.height - preview.pads.top, snap)),
+				};
+				if (mode === "pixels") return { patch: { pads }, switched: false };
+				const sideRatio = (side, pad) => pad / Math.max(1, side);
+				const ratios = {
+					left: sideRatio(base.width, pads.left),
+					right: sideRatio(base.width, pads.right),
+					top: sideRatio(base.height, pads.top),
+					bottom: sideRatio(base.height, pads.bottom),
+				};
+				if (Math.max(Math.abs(ratios.left), Math.abs(ratios.right), Math.abs(ratios.top), Math.abs(ratios.bottom)) > OUTPAINT_FORM_RATIO_EXPAND_MAX + 1e-9) {
+					// ratios 族装不下（服务端 ratioExpand 上限 0–3）→ 退回目标分辨率族，宽高先夹 64–4096（R1）。
+					return { patch: { mode: "resolution", width: outpaintResIntOf(asked.width), height: outpaintResIntOf(asked.height) }, switched: true };
+				}
+				return { patch: { ratios: { left: outpaintRatioExpandOf(ratios.left), right: outpaintRatioExpandOf(ratios.right), top: outpaintRatioExpandOf(ratios.top), bottom: outpaintRatioExpandOf(ratios.bottom) } }, switched: false };
+			}
+			const snapped = outpaintSnapCeilOf(asked.width, asked.height, steppedInt, OUTPAINT_FORM_RES_MAX);
+			const canvas = { width: outpaintResIntOf(snapped.width), height: outpaintResIntOf(snapped.height) };
+			if (mode === "targetRatio") {
+				const ratioText = outpaintEquivalentRatioOf(canvas);
+				const area = canvas.width * canvas.height;
+				const exact = /^[0-9]+:[0-9]+$/u.test(ratioText);
+				const inMpWindow = area >= OUTPAINT_FORM_MP_MIN * 1000000 && area <= OUTPAINT_FORM_MP_MAX * 1000000;
+				if (exact && inMpWindow) {
+					return { patch: { ratio: ratioText, mp: Math.round((area / 1000000) * 10) / 10 }, switched: false };
+				}
+				return { patch: { mode: "resolution", width: canvas.width, height: canvas.height }, switched: true };
+			}
+			return { patch: { width: canvas.width, height: canvas.height }, switched: false };
+		};
+		/* ==== t41：卡片语义纯函数 ==========================================
+		   这四枚只读「展示语义」，一律不碰几何：几何仍然只有 outpaintPreviewOf 一份。
+		   放在纯段最末尾（closing marker 之前），所以 t27/t28 盯的换算段与拖拽段逐字未动。 */
+		/* 4) 模型经 harness 传布尔时可能被序列化成 "True"/"true"/"1"。服务端 lib/outpaint.js 的 outpaintFlag
+		   先 trim + toLowerCase 再比 OUTPAINT_FLAG_TRUE_WORDS(:61) = ["true","1","yes","on"]，
+		   卡片这边照抄同一份词表与同一步归一（两边只有一份口径），未知词一律按 false，跟服务端一致。
+		   这只影响卡片的展示语义（这条 call 是 preview 预览而非跑完扩图），不参与任何几何换算。 */
+		const OUTPAINT_FORM_FLAG_TRUE_WORDS = ["true", "1", "yes", "on"];
+		const outpaintPreviewFlagOf = (value) => {
+			if (value === true) return true;
+			if (typeof value !== "string") return false;
+			return OUTPAINT_FORM_FLAG_TRUE_WORDS.includes(value.trim().toLowerCase());
+		};
+		/* 3) board/run 的错误一律是 sendError 的 `{"error": 中文}`（lib/http.js:21），不是 ok 字段，
+		   也不是 {error:{message}}。卡片要显示的永远是服务端那句话本身，拿不到才退回通用文案。 */
+		const outpaintBoardErrorTextOf = (payload) => {
+			if (typeof payload === "string") return payload.trim();
+			if (!payload || typeof payload !== "object") return "";
+			if (typeof payload.error === "string") return payload.error.trim();
+			if (payload.error && typeof payload.error.message === "string") return payload.error.message.trim();
+			if (typeof payload.message === "string") return payload.message.trim();
+			return "";
+		};
+		/* 1) workflow 允许缺：服务端 board 会把缺省解析成 kind=outpaint 的 ★ 条目并回填 payload.workflow，
+		   defaulted=true 时卡片要标出「默认条目」，让用户看得见是谁替选的（表里没有选择器，就别谎称有）。 */
+		const outpaintWorkflowNameOf = (boardName, argsName) =>
+			typeof boardName === "string" && boardName !== "" ? boardName : typeof argsName === "string" ? argsName : "";
+		const outpaintWorkflowLabelOf = (boardName, defaulted, argsName) => {
+			const name = outpaintWorkflowNameOf(boardName, argsName);
+			if (name === "") return "";
+			return defaulted === true ? `${name}（默认条目）` : name;
+		};
+		/* t51：「签名 URL 失效」的自救。服务端 t49 把 sig 绑到 path + size + mtimeMs，于是铸过 URL
+		   之后用户就地覆盖 / 删除 / 换名挪走原图，这张 URL 就废了（改过 → 400、票里的路径已不在根内 → 也是 400 ——
+		   这条路由故意不当存在性预言机、stat 能开但读不了 → 503；vet-server 在 t49 回执里点明）。
+		   <img> 读不到响应 body，客户端分辨不出这三态，所以只做「读不进来」这一件事，文案三态兜住。
+		   记账【沿用】画廊那一份，不新造第二套降级：:1826-1828 的 ASSET_MEDIA_BROKEN_NOTE /
+		   assetMediaBrokenOf、:6143-6144 的 brokenMedia + markMediaBroken，:6791 那句注释明确
+		   「别再写第二份 onError 降级」。markMediaBroken 是画廊组件里的局部工厂（跨组件调不到），
+		   这里在同一形状上写卡片自己那一份，键用 sourceUrl（一张卡只有一张原图）；判定仍走模块级
+		   assetMediaBrokenOf(:1827)，所以「坏没坏」的谓辞全仓只有一份。URL 当键也顺手解决了复位：
+		   重试后服务端按新 stat 重签 ⇒ URL 变了 ⇒ 旧账自然不牵连，不靠一次性闭包标记。 */
+		const OUTPAINT_FORM_SRC_BROKEN_NOTE = "原图在磁盘上已经变了或不在原位，按『重试』重新取一次";
+		const outpaintMarkSrcBrokenOf = (url, setMap) => () => {
+			if (typeof url !== "string" || url === "") return;
+			setMap((current) => (current[url] === true ? current : { ...current, [url]: true }));
+		};
+		const outpaintClearSrcBrokenOf = (url, setMap) => () => {
+			if (typeof url !== "string" || url === "") return;
+			setMap((current) => (current[url] !== true ? current : { ...current, [url]: false }));
+		};
+		/* 2) 预览区里的真实原图：有同源 URL（服务端 outpaintSourceUrl，lib/routes/outpaint.js:207 现拼，
+		   带 sig）就交 <img> 的 props，没有（image 为空 / 相对路径 / 服务端给 null）就交 null，
+		   卡片保留原来那块「原图」标注框 ⇒ 不出现破图。第三个参数 handlers 是卡片传进来的
+		   onError / onLoad（t51）：props 仍由纯函数一次性交出，state 接线留在卡片里。 */
+		const outpaintSourceImgPropsOf = (sourceUrl, box, handlers) => {
+			if (typeof sourceUrl !== "string" || sourceUrl === "") return null;
+			if (!box || !(Number(box.width) > 0) || !(Number(box.height) > 0)) return null;
+			return {
+				src: sourceUrl,
+				alt: "原图",
+				"data-outpaint-source-img": "true",
+				/* handlers 只带 onError / onLoad，放在 onDragStart 之前 ⇒ 下面那两层拖拽保险不可能被它覆盖。 */
+				...(handlers && typeof handlers === "object" ? handlers : {}),
+				/* t47：这里【不】写关掉可拖属性的那行字面量 —— 0.7.3 那轮关可拖换来的是「图片变文件名芯片」，
+				   tests/verify-thumb-display.mjs:158 / verify-asset-drag-resize.mjs:772+868 / verify-inline-gallery.mjs:620
+				   三份套件用「冒号后带空格」的同一种写法把它按全文件 0 命中钉死不许回来，本仓 :1889 / :6808 / :8343
+				   三处注释同一教训，合法做法就是拦 dragstart（本仓先例见 :5725 assetDragGuardPropsOf）。两层保险：
+				   ① style.pointerEvents = "none" ⇒ 这张 <img> 根本不是命中目标，拖动无从在它身上发起，
+				      手势全部落到外层 data-outpaint-source-box（t5 的 pointerdown/move/up 接线，与此无关）；
+				   ② onDragStart 兜住「将来有人把 pointerEvents 摘掉」的情况：按下想拖原图的那一次直接作废，
+				      既不交图片字节、也不会变成文件名芯片。 */
+				onDragStart: (event) => {
+					if (event && typeof event.preventDefault === "function") event.preventDefault();
+					return false;
+				},
+				style: { width: `${Math.round(box.width)}px`, height: `${Math.round(box.height)}px`, objectFit: "fill", display: "block", pointerEvents: "none" },
+			};
+		};
+		/* F8 + R2 + t16 + t41：拦提交的原因只有四种（image 空 / 没有 sessionId / preview.blocked / 零外扩）。
+		   t41 删掉了「没有 workflow」那一条：服务端会自己解析 ★ 条目，卡片拦它是说谎。挪成纯函数后
+		   fixture 能直接跑它，所以 (d) 有真断言而不是只看源码串。 */
+		const outpaintBlockedReasonOf = (input) => {
+			const image = input && typeof input.image === "string" ? input.image : "";
+			const sessionId = input && typeof input.sessionId === "string" ? input.sessionId : "";
+			const preview = input ? input.preview : null;
+			const modeLabel = input && typeof input.modeLabel === "string" ? input.modeLabel : "";
+			if (image === "") return "工具参数里没有 image 路径：这张表先只读参数，等 comfy_outpaint 带上原图再提交。";
+			if (sessionId === "") return "没有会话上下文（sessionId 为空），服务端会以 400 拒绝这次提交。";
+			if (preview && preview.blocked) return preview.blocked;
+			if (input && input.zeroExtension)
+				return `${modeLabel}档四边都是 0：没有任何外扩，等于不扩图（服务端 mode=pixels 要求给四边像素或扩大比例）。请给至少一边一个非 0 值，或改选「目标比例 / 目标分辨率」档。`;
+			return "";
+		};
+		/* ---- /0.9.0 扩图卡 · 常量 + 纯换算段 ----------------------------- */
+		const OUTPAINT_FORM_CARD_STYLE = {
+			display: "flex",
+			flexDirection: "column",
+			gap: "8px",
+			maxWidth: "min(760px, 100%)",
+			boxSizing: "border-box",
+			padding: "10px 12px",
+			borderRadius: "10px",
+			border: "1px solid var(--dsw-alias-border-l1)",
+			background: "var(--dsw-alias-bg-layer-1)",
+			color: "var(--dsw-alias-label-primary)",
+			fontSize: "12px",
+			lineHeight: 1.45,
+		};
+		const OUTPAINT_FORM_LABEL_STYLE = { color: "var(--dsw-alias-label-secondary)", fontSize: "12px", minWidth: "64px", paddingTop: "2px" };
+		/* F6（t8 复核）：四档 radio 不另占一行表头——行标签格本身就是这一档的 radio。
+		   样式沿用标签的字号/宽度，只加按钮的重置与选中态（aria-pressed 是选中与否的唯一真相）。 */
+		const OUTPAINT_FORM_RADIO_STYLE = {
+			color: "var(--dsw-alias-label-secondary)",
+			fontSize: "12px",
+			minWidth: "64px",
+			padding: "2px 4px",
+			borderRadius: "6px",
+			border: "1px solid transparent",
+			background: "transparent",
+			fontFamily: "inherit",
+			textAlign: "left",
+			cursor: "pointer",
+		};
+		const OUTPAINT_FORM_RADIO_ACTIVE_STYLE = {
+			...OUTPAINT_FORM_RADIO_STYLE,
+			color: "var(--dsw-alias-brand-primary)",
+			borderColor: "var(--dsw-alias-brand-primary)",
+			fontWeight: 600,
+		};
+		const OUTPAINT_FORM_CELL_STYLE = { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px" };
+		const OUTPAINT_FORM_INPUT_STYLE = {
+			width: "64px",
+			padding: "2px 6px",
+			borderRadius: "6px",
+			border: "1px solid var(--dsw-alias-border-l1)",
+			background: "var(--dsw-alias-bg-layer-1)",
+			color: "var(--dsw-alias-label-primary)",
+			fontSize: "12px",
+			boxSizing: "border-box",
+		};
+		const OUTPAINT_FORM_BUTTON_STYLE = {
+			padding: "2px 8px",
+			borderRadius: "6px",
+			border: "1px solid var(--dsw-alias-border-l1)",
+			background: "transparent",
+			color: "var(--dsw-alias-label-secondary)",
+			fontSize: "12px",
+			cursor: "pointer",
+		};
+		const OUTPAINT_FORM_BUTTON_ACTIVE_STYLE = {
+			...OUTPAINT_FORM_BUTTON_STYLE,
+			background: "var(--dsw-alias-brand-primary)",
+			borderColor: "var(--dsw-alias-brand-primary)",
+			color: "var(--dsw-alias-label-primary-inverse, #fff)",
+			fontWeight: 600,
+		};
+		const OUTPAINT_FORM_SLIDER_STYLE = { flex: "1 1 120px", minWidth: "90px", accentColor: "var(--dsw-alias-brand-primary)" };
+		const OUTPAINT_FORM_PREVIEW_STYLE = {
+			minHeight: "72px",
+			padding: "8px 10px",
+			borderRadius: "8px",
+			border: "1px dashed var(--dsw-alias-border-l1)",
+			background: "var(--dsw-alias-bg-layer-2, rgba(127,127,127,0.08))",
+			color: "var(--dsw-alias-label-secondary)",
+			display: "flex",
+			flexDirection: "column",
+			gap: "2px",
+		};
+
+		/* F7：静态预览（拖拽到 t5 才叠上来，这里只画「所见即所得」的尺寸关系）。
+		   灰底 = 服务端 PAD_COLOR 的画板底色（board 返回 padColor 就用那份），内框 = 缩放后的原图区；
+		   灰层自己半透明，原图框是它的兄弟节点（不是子节点），所以不会被灰层的 opacity 一起淡掉。 */
+		const OUTPAINT_FORM_STAGE_STYLE = { position: "relative", flex: "0 0 auto", borderRadius: "4px", boxSizing: "border-box" };
+		const OUTPAINT_FORM_PAD_LAYER_STYLE = { position: "absolute", left: "0px", top: "0px", borderRadius: "4px", opacity: "0.45" };
+		const OUTPAINT_FORM_SOURCE_BOX_STYLE = {
+			position: "absolute",
+			border: "1px solid var(--dsw-alias-border-l2)",
+			background: "var(--dsw-alias-bg-layer-1)",
+			borderRadius: "3px",
+			boxSizing: "border-box",
+		};
+		const OUTPAINT_FORM_PREVIEW_ROW_STYLE = { display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" };
+		const OUTPAINT_FORM_KIT_STYLE = { display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap", fontSize: "12px" };
+
+		/* ===== t5：可拖拽预览的四层图形 ==============================
+		   层序（从底到顶）：
+		   1) frame  = stage ∪ source 的外接框（outpaintFrameGeomOf.frame）：向内裁 / 溢出要有地方画，
+		      所以画布框不再等于可视框；虚线边 = 目标画布之外的部分。
+		   2) ghost  = **整块**原图矩形，画在 stage 底下、不透明度 OUTPAINT_FORM_GHOST_OPACITY（≤0.5）：
+		      它在 stage 之外的部分就是「被裁掉 / 溢出」的那部分，看得见但不参与最终像素。
+		      （t5 验收 5 二选一里我选的是**半透明 ghost + stage overflow:hidden 裁切**，不是 CSS mask：
+		      mask 要算 mask-image 的偏移串，跨内核改口径时容易和几何算式脱节。）
+		   3) stage  = 目标画布（灰底 = 服务端 PAD_COLOR，**不透明**，这样 ghost 不会从底下透上来），
+		      overflow:hidden 把原图块真裁掉。
+		   4) source = 缩放后的原图块（落在 stage 内，负边距时它的左/上为负 = 已经被 stage 裁了一截）。
+		   手柄层：右下角一个等比缩放手柄（≥16px 命中区）+ 右边/下边/右下角三个尺寸框手柄。
+		   所有 CSS 都写在 style: 对象里（tests/verify-no-bare-style-props.mjs 不许 bare style props）。 */
+		const OUTPAINT_FORM_FRAME_STYLE = { position: "relative", flex: "0 0 auto", boxSizing: "border-box", touchAction: "none" };
+		const OUTPAINT_FORM_GHOST_STYLE = {
+			position: "absolute",
+			boxSizing: "border-box",
+			border: "1px dashed var(--dsw-alias-border-l2)",
+			borderRadius: "3px",
+			background: "var(--dsw-alias-bg-layer-1)",
+			touchAction: "none",
+		};
+		const OUTPAINT_FORM_HANDLE_STYLE = {
+			position: "absolute",
+			boxSizing: "border-box",
+			border: "1px solid var(--dsw-alias-border-l2)",
+			borderRadius: "3px",
+			background: "rgba(127,127,127,0.22)",
+			cursor: "move",
+			touchAction: "none",
+		};
+		const OUTPAINT_FORM_SCALE_HANDLE_STYLE = {
+			position: "absolute",
+			boxSizing: "border-box",
+			border: "1px solid var(--dsw-alias-accent-primary, var(--dsw-alias-border-l2))",
+			borderRadius: "3px",
+			background: "rgba(127,127,127,0.55)",
+			cursor: "nwse-resize",
+			touchAction: "none",
+		};
+		const OUTPAINT_FORM_DRAG_STYLE = { fontSize: "11px", opacity: 0.8 };
+		/* 说明行（preview 旗标 :10596 这类「给用户的解释句」）的公共排版：与 OUTPAINT_FORM_LABEL_STYLE 同族的
+		   secondary 文本，字号/不透明度沿用上面 DRAG_STYLE 那一档，lineHeight 让这一长句折行时不挤。
+		   color 在这里也留一份，且与调用点 :10596 覆盖的值是同一字面量 ⇒ 单独 spread 它也是一条完整可读的说明行，
+		   不会引入 undefined、也不会被覆盖成别的观感。
+		   刻意不写 position / display / padding / background：这一行是卡片 flex 列（OUTPAINT_FORM_CARD_STYLE）的
+		   普通块级子节点，跳出文档流或加内衬会让它跟 2x4 控件表错位。 */
+		const OUTPAINT_FORM_NOTE_STYLE = {
+			color: "var(--dsw-alias-label-secondary)",
+			fontSize: "11px",
+			lineHeight: 1.5,
+			fontWeight: 400,
+			opacity: 0.8,
+		};
+
+		/* 一行「档位 radio（行标签格本身） + 控件」；2 列 × 4 行就是需求里的 2x4 控件表。
+		   F6：label 传进来的是节点（modeRadio 的结果）而不是纯文本——四档的选择器就是这一行的标签，
+		   表头不再另占一排按钮。选中态由 aria-pressed 表达，样式只是它的显示。 */
+		const outpaintFormRow = (label, controls, key) =>
+			h("div", { key, style: { display: "flex", alignItems: "flex-start", gap: "8px" } }, label, h("div", { style: OUTPAINT_FORM_CELL_STYLE }, controls));
+
+		function ComfyOutpaintFormCardSafe(props) {
+			return h(ComfyOutpaintFormBoundary, null, h(ComfyOutpaintFormCard, props));
+		}
+
+		class ComfyOutpaintFormBoundary extends ComfyBoundaryBase {
+			constructor(props) {
+				super(props);
+				this.state = { error: null };
+			}
+			static getDerivedStateFromError(error) {
+				return { error: error || new Error("outpaint form render failed") };
+			}
+			componentDidCatch(error) {
+				try {
+					window.__dshComfyOutpaintCardError = error;
+				} catch {
+					// 诊断写入失败不影响聊天
+				}
+			}
+			render() {
+				const error = this.state ? this.state.error : null;
+				if (!error) return this.props.children;
+				return h(
+					"div",
+					{ style: { ...OUTPAINT_FORM_CARD_STYLE, borderColor: "var(--dsw-alias-state-error-primary)" } },
+					h("div", { style: { fontWeight: 600, color: "var(--dsw-alias-state-error-primary)" } }, "扩图预览表渲染失败（已隔离，不影响对话）"),
+					h("div", null, String((error && error.message) || error)),
+					h("div", { style: { opacity: 0.7 } }, "完整堆栈见 Console：__dshComfyOutpaintCardError"),
+				);
+			}
+		}
+
+		/* A2 渲染器：node.data = { turn, anchorSeq, calls:[{callId,argsRaw}] }，每个 call 一张表。 */
+		function ComfyOutpaintFormNode(props) {
+			const node = props && props.node ? props.node : null;
+			const value = node && node.data ? node.data : null;
+			const calls = value && Array.isArray(value.calls) ? value.calls : [];
+			const sessionId = props && typeof props.sessionId === "string" ? props.sessionId : "";
+			const cwd = props && typeof props.cwd === "string" ? props.cwd : "";
+			if (calls.length === 0) return null;
+			return h(
+				"div",
+				{ "data-comfyui-outpaint-form": value.turn, style: { display: "flex", flexDirection: "column", gap: "10px", maxWidth: "min(760px, 100%)", boxSizing: "border-box" } },
+				calls.map((call, index) =>
+					h(ComfyOutpaintFormCardSafe, {
+						key: call.callId || `outpaint-form-${index}`,
+						phase: "result",
+						callId: call.callId || "",
+						block: { kind: "tool-result", call: { name: OUTPAINT_FORM_TOOL_NAME, argsRaw: call.argsRaw }, content: [] },
+						sessionId,
+						cwd,
+					}),
+				),
+			);
+		}
+
+		function ComfyOutpaintFormCard(props) {
+			const { useEffect, useMemo, useRef, useState } = React;
+			const block = props.block;
+			const sessionId = typeof props.sessionId === "string" ? props.sessionId : "";
+			const cwd = typeof props.cwd === "string" ? props.cwd : "";
+			const args = useMemo(() => outpaintFormToolArgs(block), [block]);
+			/* t41-4) workflow 允许缺（服务端 t40 会解析 ★ 条目）；preview 写成字符串 "True"/"true"/"1"
+			   也算 true —— 内核 lib/outpaint.js:61 的 flag 口径，卡片拿来只多挂一条说明，不参与几何。 */
+			const previewFlag = outpaintPreviewFlagOf(args ? args.preview : undefined);
+			const workflow = args && typeof args.workflow === "string" ? args.workflow : "";
+			const image = args && typeof args.image === "string" ? args.image : "";
+			const [draft, setDraft] = useState(() => ({
+				/* F1/F2（预填反解）：mode 走 outpaintUiModeOf，读的是**线上词表**（服务端只会回
+				   pixels / ratio / resolution，固定像素与固定比例都回 pixels），不是把 args.mode 当 UI 键。 */
+				mode: outpaintUiModeOf(args),
+				pads: outpaintPadsOf(args),
+				ratios: outpaintRatiosOf(args),
+				ratio: args && typeof args.ratio === "string" && outpaintRatioAspectOf(args.ratio) ? String(args.ratio) : "9:16",
+				mp: outpaintClampOf(args ? args.mp : undefined, OUTPAINT_FORM_MP_MIN, OUTPAINT_FORM_MP_MAX, 1),
+				width: Math.max(1, Math.round(outpaintNumOf(args ? (args.width ?? args.targetWidth) : undefined, 1024))),
+				height: Math.max(1, Math.round(outpaintNumOf(args ? (args.height ?? args.targetHeight) : undefined, 1024))),
+				scale: outpaintClampOf(args ? args.scale : undefined, OUTPAINT_FORM_SCALE_MIN, OUTPAINT_FORM_SCALE_MAX, 1),
+				snap: outpaintClampOf(args ? args.snap : undefined, OUTPAINT_FORM_SNAP_MIN, OUTPAINT_FORM_SNAP_MAX, 5),
+				count: Math.round(outpaintClampOf(args ? args.count : undefined, OUTPAINT_FORM_COUNT_MIN, OUTPAINT_FORM_COUNT_MAX, 1)),
+				prompt: args && typeof args.prompt === "string" ? args.prompt : "",
+			}));
+			/* board 路由（GET /comfyui/outpaint/board）带回首条真值：原图尺寸、外补链识别结果、
+			   该画板变体的边距窗口（payload.padRule，t7 F6：±3000 只是「可视化」的口径，按方向 /
+			   核心补边只接受 ≥0）、以及服务端 limits（含 maxSingleSideCrop）。预览与输入夹紧都用它们，
+			   所以表单跑出来的数不会被服务端在背后改过。 */
+			/* t41：board 载荷现在带 workflow / workflowDefaulted / source.url / notes，失败还要带回服务端
+			   那句中文（sendError 的 {"error":…}，lib/http.js:21）⇒ 空态一律走 boardEmpty，
+			   旧写法把同一份字面量抄了 4 处，加字段必漏。 */
+			const boardEmpty = (status, error) => ({
+				status,
+				error: typeof error === "string" ? error : "",
+				workflow: "",
+				defaulted: false,
+				source: null,
+				sourceUrl: "",
+				kit: null,
+				padRule: null,
+				limits: null,
+				notes: [],
+				padColor: OUTPAINT_FORM_PAD_COLOR,
+			});
+			const [board, setBoard] = useState(() => boardEmpty(image === "" ? "missing" : "loading"));
+			/* t41-3) status==="error" 时预览区给「重试」：它只把这个计数 +1，而 effect 的 deps 带着它
+			   ⇒ 走的还是同一条取数路径，不新写第二份 fetch。 */
+			const [boardTick, setBoardTick] = useState(0);
+			/* t51：原图 <img> 读不进来的记账（签名 URL 作废 = 就地覆盖 / 删除 / 挪走 / 读不了）。
+			   形状照画廊 :6143-6144（map + 工厂），判定用模块级 assetMediaBrokenOf(:1827)，
+			   随每次渲染重取（不是闭包里的一次性标记），所以回落 / 复位都在同一条数据路径上。 */
+			const [srcBrokenMap, setSrcBrokenMap] = useState({});
+			const [submitting, setSubmitting] = useState(false);
+			const [note, setNote] = useState("");
+			/* t5：当前正在拖的东西（"" = 没拖）。只用来切光标/取消文本选中，不参与几何。 */
+			const [dragging, setDragging] = useState("");
+			/* 已提交态：切成功后留在卡上（画布 / latent / 四边 / 产物数），参数照旧可读可改，
+			   再改参数就把这条撤掉（见 patch）。 */
+			const [submitted, setSubmitted] = useState(null);
+			const patch = (patchValue) => setDraft((current) => ({ ...current, ...patchValue }));
+			/* R1（t15 复核）：输入即时按窗口夹紧，界面上永远显示**生效值**，不会出现「框里 99999、
+			   实际 3000」这种两套数。窗口优先取 board 给的该画板变体口径（payload.padRule），
+			   没有才退回服务端粗尺 ±marginAbs。 */
+			const padWindow = () => {
+				const rule = board.padRule;
+				const abs = board.limits && Number.isFinite(board.limits.marginAbs) ? board.limits.marginAbs : OUTPAINT_FORM_PAD_ABS;
+				const min = rule && Number.isFinite(rule.min) ? rule.min : -abs;
+				const max = rule && Number.isFinite(rule.max) ? rule.max : abs;
+				return { min, max };
+			};
+			const patchPads = (key, value) => setDraft((current) => {
+				const windowSize = padWindow();
+				return { ...current, pads: { ...current.pads, [key]: Math.max(windowSize.min, Math.min(windowSize.max, Math.round(outpaintNumOf(value, current.pads[key])))) } };
+			});
+			const patchRatios = (key, value) => setDraft((current) => ({ ...current, ratios: { ...current.ratios, [key]: Math.max(0, Math.min(3, outpaintNumOf(value, current.ratios[key]))) } }));
+
+			useEffect(() => {
+				if (image === "") {
+					setBoard(boardEmpty("missing"));
+					return undefined;
+				}
+				let alive = true;
+				setBoard(boardEmpty("loading"));
+				/* t51：每次重新取数都把「原图读不进来」的账清一次。新 board 必然带按当前 stat 重签的
+				   URL（sig 含 size+mtimeMs，vet-server t49 确认重铸是纯函数、零成本），旧账再留着只会
+				   把还能看的图锁死；onLoad 那道清账（下面 sourceImg 的 handlers）是第二重保险。 */
+				setSrcBrokenMap({});
+				const query = new window.URLSearchParams();
+				/* t41-1) workflow 为空就**不带**这个参数，也照常拉 board：服务端 t40 会按目录顺序解析
+				   kind=outpaint 的 ★ 条目（同 comfy_inspect 的 autoDefaults.outpaint），回
+				   data.workflow + data.workflowDefaulted，并在 data.notes 里点名挑了谁。 */
+				if (workflow !== "") query.set("workflow", workflow);
+				query.set("image", image);
+				/* t41-2) 原图 URL 的允许根要按会话工作区算（lib/routes/outpaint.js:491 读这两个参数去签
+				   source.url），不传就签不出桌面/工作区原图的 URL，卡片只能退回占位框。 */
+				query.set("sessionId", sessionId);
+				if (cwd !== "") query.set("cwd", cwd);
+				window
+					.fetch(`${OUTPAINT_FORM_BOARD_ROUTE}?${query.toString()}`, { cache: "no-store" })
+					.then(async (response) => {
+						/* t41-3) 非 2xx 也要读 body：插件所有路由的错误都是 sendError 的 {"error": 中文}
+						   （lib/http.js:19-23）。旧写法 `response.ok ? json : null` 把「原图不在盘上」
+						   「本机没有 kind=outpaint 条目」这类真话整个吞了，只剩界面写死的一句猜测。 */
+						let payload = null;
+						try {
+							payload = await response.json();
+						} catch {
+							payload = null;
+						}
+						return { status: response.status, ok: response.ok, payload };
+					})
+					.then((result) => {
+						if (!alive) return;
+						const data = result.payload;
+						const source = data && data.source && outpaintNumOf(data.source.width, 0) > 0 ? data.source : null;
+						const serverError = outpaintBoardErrorTextOf(data);
+						setBoard({
+							status: source ? "ready" : "error",
+							error:
+								source !== null
+									? ""
+									: serverError !== ""
+										? serverError
+										: `原图 / 画板读取失败（HTTP ${result.status}）：服务端没给出可读的 error 字段。`,
+							workflow: data && typeof data.workflow === "string" ? data.workflow : "",
+							defaulted: data && data.workflowDefaulted === true,
+							source,
+							sourceUrl: source && typeof source.url === "string" ? source.url : "",
+							kit: data ? data.kit : null,
+							padRule: data && data.padRule ? data.padRule : null,
+							limits: data && data.limits ? data.limits : null,
+							notes: Array.isArray(data && data.notes) ? data.notes : [],
+							padColor: data && typeof data.padColor === "string" ? data.padColor : OUTPAINT_FORM_PAD_COLOR,
+						});
+					})
+					.catch((error) => {
+						if (alive) setBoard(boardEmpty("error", `board 请求没走通（网络）：${(error && error.message) || error}`));
+					});
+				return () => {
+					alive = false;
+				};
+			}, [image, workflow, sessionId, cwd, boardTick]);
+
+			/* F4/F7：预览 = outpaintPreviewOf，也就是服务端 resolveOutpaintGeometry(:325) 的同一串
+			   （缩放原图 → 四边 → 画布 → latent；t16 后 pixels 精确相加不吸画布、ratio/resolution 只向上吸）。
+			   卡片显示的画布与四边就是服务端将要执行的数；跨侧对拍在 fixture 里跑（dynamic import
+			   lib/outpaint.js），这里刻意不留第二份算式。 */
+			const preview = outpaintPreviewOf(board.source, draft, { padRule: board.padRule, limits: board.limits });
+			const equivalent = outpaintEquivalentOf(preview, draft);
+			/* F7 + t5：预览的三块矩形（目标框 / 原图块 / 外接框）由纯函数算，负边距（向内裁）在这里
+			   不再被 Math.max(0,…) 吞掉；卡片只把矩形画进 DOM。 */
+			const geom = outpaintFrameGeomOf(preview, OUTPAINT_FORM_PREVIEW_MAX);
+			const previewFit = geom ? geom.fit : 0;
+			const stageSize = geom ? geom.stage : null;
+			const sourceBox = geom ? geom.source : null;
+			/* t41-2) 服务端签得出原图 URL（source.url 非空）就把预览里的「原图」文字换成真图；签不出
+			   （image 是相对路径 / BMP 不在白名单 / 读不出文件头）保留带尺寸标注的占位框，不会白屏。
+			   拖拽仍挂在外层 data-outpaint-source-box 上，img 自己 pointerEvents:false 不抢事件。 */
+			/* t51：URL 非空但读不进来（改过 → 400 / 票里的路径已不在根内 → 也是 400 / 读不了 → 503）时 srcBroken
+			   为真 ⇒ 这一格回落成「原图」占位（与签不出 URL 时同一视觉），状态行给一句三态都兜住的
+			   真话，并把「重试」按钮放行（见下面状态行里那个 data-outpaint-retry 按钮）。整张卡【不】进错误态：参数、几何、
+			   提交、其他状态行照旧可用 —— 失效的只是那张预览图的字节。 */
+			const srcBroken = assetMediaBrokenOf(srcBrokenMap, board.sourceUrl);
+			const sourceImg = outpaintSourceImgPropsOf(board.sourceUrl, sourceBox, {
+				onError: outpaintMarkSrcBrokenOf(board.sourceUrl, setSrcBrokenMap),
+				onLoad: outpaintClearSrcBrokenOf(board.sourceUrl, setSrcBrokenMap),
+			});
+			/* ===== t5：拖拽只换算位移，几何仍由 outpaintPreviewOf 一份说了算 ==============
+			   约定：pointerdown 时把当时的 preview / mode / scale / snap 快照进 ref，之后每次
+			   move 都从**快照** + 累计位移算出绝对值写回 draft（不是增量累加，所以掉帧、重复事件、
+			   丢一次 up 都不会漂移）；move 合并进一帧 rAF。监听器只挂在被拖的那个元素上（React
+			   props），不新增全局监听；卸载时取消待执行的 rAF。 */
+			const dragRef = useRef(null);
+			const rafRef = useRef(0);
+			const applyDragFrame = () => {
+				const drag = dragRef.current;
+				if (!drag || !(drag.fit > 0)) return;
+				const delta = { x: drag.dx / drag.fit, y: drag.dy / drag.fit };
+				const result = drag.kind === "body"
+					? outpaintBodyDragOf(drag.preview, drag.mode, delta, drag.snap)
+					: drag.kind === "scale"
+						? outpaintScaleDragOf(drag.preview, drag.source, drag.scale, delta, drag.snap)
+						: outpaintFrameDragOf(drag.preview, drag.mode, drag.edge, delta, drag.snap);
+				if (!result) return;
+				setDraft((current) => ({ ...current, ...result.patch }));
+				if (result.switched) setNote(`这一档的字段在线上表达不了刚才的拖动（只装得下按钮档 + MP，或四边比例超 0–3），已把控件表切到「${OUTPAINT_FORM_MODE_LABELS[result.patch.mode]}」，参数照旧可读。`);
+			};
+			const beginDrag = (kind, edge) => (event) => {
+				if (!preview || !(previewFit > 0) || submitting) return;
+				/* 验收 7：不冒泡到宿主（会话流的滚动/选中/拖放都会被这一步截掉），并阻止默认（文本选中、
+				   图片原生拖拽）；touch-action:none 在 style 里，触屏的滚动手势因此不会跟手打架。 */
+				event.stopPropagation();
+				if (typeof event.preventDefault === "function") event.preventDefault();
+				const node = event.currentTarget;
+				const pointerId = outpaintNumOf(event.pointerId, null);
+				if (node && pointerId !== null && typeof node.setPointerCapture === "function") {
+					try {
+						node.setPointerCapture(pointerId);
+					} catch (error) {
+						void error;
+					}
+				}
+				dragRef.current = {
+					kind,
+					edge: edge || "",
+					pointerId,
+					startX: outpaintNumOf(event.clientX, 0),
+					startY: outpaintNumOf(event.clientY, 0),
+					dx: 0,
+					dy: 0,
+					fit: previewFit,
+					preview,
+					mode: draft.mode,
+					scale: draft.scale,
+					snap: draft.snap,
+					source: board.source,
+					node,
+				};
+				setDragging(edge ? `${kind}:${edge}` : kind);
+			};
+			const moveDrag = (event) => {
+				const drag = dragRef.current;
+				if (!drag) return;
+				event.stopPropagation();
+				if (drag.pointerId !== null && outpaintNumOf(event.pointerId, null) !== drag.pointerId) return;
+				drag.dx = outpaintNumOf(event.clientX, 0) - drag.startX;
+				drag.dy = outpaintNumOf(event.clientY, 0) - drag.startY;
+				drag.live = { x: drag.dx, y: drag.dy };
+				if (rafRef.current) return;
+				rafRef.current = window.requestAnimationFrame(() => {
+					rafRef.current = 0;
+					applyDragFrame();
+				});
+			};
+			const endDrag = (event) => {
+				const drag = dragRef.current;
+				if (!drag) return;
+				if (event) event.stopPropagation();
+				if (rafRef.current) {
+					window.cancelAnimationFrame(rafRef.current);
+					rafRef.current = 0;
+				}
+				drag.dx = outpaintNumOf(event && event.clientX, drag.startX + drag.dx) - drag.startX;
+				drag.dy = outpaintNumOf(event && event.clientY, drag.startY + drag.dy) - drag.startY;
+				applyDragFrame();
+				const node = drag.node;
+				if (node && drag.pointerId !== null && typeof node.releasePointerCapture === "function") {
+					try {
+						node.releasePointerCapture(drag.pointerId);
+					} catch (error) {
+						void error;
+					}
+				}
+				dragRef.current = null;
+				setDragging("");
+			};
+			// 验收 7：没有全局监听，所以只需要收掉这一张卡自己排的那一帧 rAF。
+			useEffect(() => () => {
+				if (rafRef.current) window.cancelAnimationFrame(rafRef.current);
+				rafRef.current = 0;
+			}, []);
+			/* F8 + R2 + t16：三种拦法都在提交前说清楚，不让用户空跑一趟 GPU 或等一次 422/400。 */
+			const zeroExtension = outpaintZeroExtensionOf(draft);
+			/* t41：这里只剩四种原因（image / sessionId / preview.blocked / 零外扩）。旧的第二条
+			   （以「参数里没交工作流」为由拦下提交）已删：服务端 t40 会解析 ★ 条目，卡片拦它就是谎报。
+			   原因串本身挪进纯函数 outpaintBlockedReasonOf，fixture 能直接跑（也断言 workflow 缺席不影响它）。 */
+			const blockedReason = outpaintBlockedReasonOf({
+				image,
+				sessionId,
+				preview,
+				zeroExtension,
+				modeLabel: OUTPAINT_FORM_MODE_LABELS[draft.mode],
+			});
+			const submitOutpaint = async () => {
+				if (submitting) return;
+				if (blockedReason !== "") {
+					setNote(blockedReason);
+					return;
+				}
+				setSubmitting(true);
+				setNote("");
+				try {
+					/* F2/F3：提交体只带**激活档**那一族的字段（固定像素→padsPx、固定比例→ratios、
+					   目标比例→ratio+mp、目标分辨率→width+height），非激活档的 draft 值一个都不进 body，
+					   所以别的档里越界的数（例如分辨率 99999）不会伤到这次提交；mode 走
+					   OUTPAINT_FORM_WIRE_MODE，线上只出现 pixels / ratio / resolution 三个词。 */
+					const outcome = await jsonPostStatus(OUTPAINT_FORM_RUN_ROUTE, outpaintRunBodyOf({ sessionId, cwd, workflow: outpaintWorkflowNameOf(board.workflow, workflow), image }, draft, board.source));
+					const data = outcome.data;
+					if (!outcome.ok) {
+						setNote(`提交失败（HTTP ${outcome.status}）：${(data && data.error) || "插件没给出可读的 error 字段"}`);
+						return;
+					}
+					const size = data && data.canvas ? `${data.canvas.width}×${data.canvas.height}` : "—";
+					setSubmitted({ canvas: size, latent: data && data.latent ? `${data.latent.width}×${data.latent.height}` : "—", pads: data && data.padsPx ? `L${data.padsPx.left} R${data.padsPx.right} T${data.padsPx.top} B${data.padsPx.bottom}` : "节点自算", files: Array.isArray(data.files) ? data.files.length : 0, notes: Array.isArray(data.notes) ? data.notes : [] });
+					setNote("");
+				} catch (error) {
+					setNote(`提交失败（网络）：${(error && error.message) || error}`);
+				} finally {
+					setSubmitting(false);
+				}
+			};
+
+			const modeRadio = (mode) =>
+				h(
+					"button",
+					{
+						type: "button",
+						onClick: () => patch({ mode }),
+						/* F6：行标签格本身就是这个档的 radio —— aria-pressed 表达选中态，点击切 mode。
+						   表格外那排重复的模式按钮已经删掉，2x4 表因此回到需求里的形状（4 行 × 2 列）。 */
+						"aria-pressed": draft.mode === mode ? "true" : "false",
+						"aria-label": `扩图方式：${OUTPAINT_FORM_MODE_LABELS[mode]}`,
+						/* R4（t15 复核）：每档都有 title，鼠标停上去就知道这一档在线上发什么字段。 */
+						title: `${OUTPAINT_FORM_MODE_LABELS[mode]} · ${OUTPAINT_FORM_MODE_HINTS[mode]} · 线上 mode=${OUTPAINT_FORM_WIRE_MODE[mode]}${mode === "ratio" ? "（和固定像素同一族，只换发 ratios）" : mode === "pixels" ? "（这一族可以发 padsPx 或 ratios）" : ""}`,
+						"data-outpaint-mode": mode,
+						style: draft.mode === mode ? OUTPAINT_FORM_RADIO_ACTIVE_STYLE : OUTPAINT_FORM_RADIO_STYLE,
+					},
+					h("span", { style: { fontWeight: 600 } }, OUTPAINT_FORM_MODE_LABELS[mode]),
+					h("span", { style: { display: "block", fontSize: "11px", opacity: 0.75, fontWeight: 400 } }, OUTPAINT_FORM_MODE_HINTS[mode]),
+				);
+			const ratioButton = (token) =>
+				h(
+					"button",
+					{
+						key: token,
+						type: "button",
+						disabled: draft.mode !== "targetRatio",
+						onClick: () => patch({ mode: "targetRatio", ratio: token }),
+						style: draft.mode === "targetRatio" && draft.ratio === token ? OUTPAINT_FORM_BUTTON_ACTIVE_STYLE : OUTPAINT_FORM_BUTTON_STYLE,
+						"aria-pressed": draft.mode === "targetRatio" && draft.ratio === token ? "true" : "false",
+						/* R4：比例按钮的 title 讲清「按谁算面积」以及 MP 只在这一档起作用；
+						   拖尺寸框换算出的自由比例（如 13:23）不在这七个按钮里，届时全都不高亮。 */
+						title: draft.mode !== "targetRatio"
+							? "先点亮「目标比例」这一行才能选比例"
+							: `目标比例 ${token} · 面积按 MP ${draft.mp}（≈${Math.round(draft.mp * 100) / 100}MP）· 提交发 ratio + mp${draft.ratio === token ? " · 当前选中" : ""}`,
+					},
+					token,
+				);
+			const slider = (value, min, max, step, onInput, key, label, options) => {
+				const off = options && options.disabled === true;
+				return h("input", {
+					key,
+					type: "range",
+					min,
+					max,
+					step,
+					value,
+					disabled: off,
+					"aria-disabled": off ? "true" : "false",
+					title: (options && options.hint) || "",
+					style: off ? { ...OUTPAINT_FORM_SLIDER_STYLE, opacity: 0.5 } : OUTPAINT_FORM_SLIDER_STYLE,
+					onChange: (event) => onInput(Number(event.target.value)),
+					"aria-label": label,
+				});
+			};
+			/* F5：非激活档的输入框 disabled，但**值照旧留着可读**（value 不清空），placeholder 换成按
+			   服务端口径现算的等效值。两路口径都抄服务端：ratioExpandToPixels = trunc(该边原图边长 × 比例)
+			   （lib/outpaint.js:221），distributePads = 目标画布 − 缩放后原图，居中分给四边、奇数余数给右/下
+			   （:514）。等效值来自 outpaintEquivalentOf，不在这里另算一遍。 */
+			const numberInput = (value, onInput, key, label, step, options) => {
+				const optionsOfInput = options ?? {};
+				const off = optionsOfInput.disabled === true;
+				return h("input", {
+					key,
+					type: "number",
+					step: step ?? 1,
+					value,
+					placeholder: optionsOfInput.placeholder ?? "",
+					disabled: off,
+					"aria-disabled": off ? "true" : "false",
+					title: optionsOfInput.hint ?? "",
+					style: off ? { ...OUTPAINT_FORM_INPUT_STYLE, opacity: 0.6 } : OUTPAINT_FORM_INPUT_STYLE,
+					onChange: (event) => onInput(event.target.value),
+					"aria-label": label,
+				});
+			};
+
+			/* F6：四档的选择器就是每行的标签格（modeRadio），表格外不再另占一排按钮。 */
+			const activeRow = (mode) => draft.mode === mode;
+			const padEcho = (key) => (equivalent ? String(equivalent.pads[key]) : "需原图尺寸");
+			const ratioEcho = (key) => (equivalent ? String(equivalent.ratios[key]) : "需原图尺寸");
+			const echoCanvas = equivalent && equivalent.canvas ? `${equivalent.canvas.width}×${equivalent.canvas.height}` : "需原图尺寸";
+			const rows = [
+				outpaintFormRow(
+					modeRadio("pixels"),
+					[
+						numberInput(draft.pads.left, (value) => patchPads("left", value), "px-left", "左扩像素", 1, { disabled: !activeRow("pixels"), placeholder: ratioEcho("left"), hint: "等效四边扩大比例（服务端 ratioExpandToPixels 口径）" }),
+						numberInput(draft.pads.right, (value) => patchPads("right", value), "px-right", "右扩像素", 1, { disabled: !activeRow("pixels"), placeholder: ratioEcho("right"), hint: "等效四边扩大比例（服务端 ratioExpandToPixels 口径）" }),
+						numberInput(draft.pads.top, (value) => patchPads("top", value), "px-top", "上扩像素", 1, { disabled: !activeRow("pixels"), placeholder: ratioEcho("top"), hint: "等效四边扩大比例（服务端 ratioExpandToPixels 口径）" }),
+						numberInput(draft.pads.bottom, (value) => patchPads("bottom", value), "px-bottom", "下扩像素", 1, { disabled: !activeRow("pixels"), placeholder: ratioEcho("bottom"), hint: "等效四边扩大比例（服务端 ratioExpandToPixels 口径）" }),
+						h("span", { key: "px-hint", style: { opacity: 0.7 } }, activeRow("pixels") ? "px · 负数为向内裁 · 提交发 padsPx" : `占位＝当前档等效的扩大比例（÷该边原图边长）`),
+					],
+					"row-pixels",
+				),
+				outpaintFormRow(
+					modeRadio("ratio"),
+					[
+						numberInput(draft.ratios.left, (value) => patchRatios("left", value), "rt-left", "左扩比例", 0.1, { disabled: !activeRow("ratio"), placeholder: padEcho("left"), hint: "等效像素边距（服务端 distributePads 口径）" }),
+						numberInput(draft.ratios.right, (value) => patchRatios("right", value), "rt-right", "右扩比例", 0.1, { disabled: !activeRow("ratio"), placeholder: padEcho("right"), hint: "等效像素边距（服务端 distributePads 口径）" }),
+						numberInput(draft.ratios.top, (value) => patchRatios("top", value), "rt-top", "上扩比例", 0.1, { disabled: !activeRow("ratio"), placeholder: padEcho("top"), hint: "等效像素边距（服务端 distributePads 口径）" }),
+						numberInput(draft.ratios.bottom, (value) => patchRatios("bottom", value), "rt-bottom", "下扩比例", 0.1, { disabled: !activeRow("ratio"), placeholder: padEcho("bottom"), hint: "等效像素边距（服务端 distributePads 口径）" }),
+						h("span", { key: "rt-hint", style: { opacity: 0.7 } }, activeRow("ratio") ? "0–3 · 0.5＝扩大 50% · 线上仍是 mode=pixels，只换发 ratios" : `占位＝当前档等效的像素边距（画布 − 原图 ÷ 2）`),
+					],
+					"row-ratios",
+				),
+				outpaintFormRow(
+					modeRadio("targetRatio"),
+					[
+						h("span", { key: "ratio-buttons", style: { display: "flex", flexWrap: "wrap", gap: "4px" } }, OUTPAINT_FORM_RATIO_TOKENS.map(ratioButton)),
+						h(
+							"span",
+							{ key: "mp", style: { display: "flex", alignItems: "center", gap: "4px" } },
+							h("span", { style: { opacity: activeRow("targetRatio") ? 1 : 0.5 } }, "MP"),
+							slider(draft.mp, OUTPAINT_FORM_MP_MIN, OUTPAINT_FORM_MP_MAX, 0.1, (value) => patch({ mp: value }), "mp-slider", "百万像素", { disabled: !activeRow("targetRatio"), hint: "只在「目标比例」档生效（Captain 裁定 #1：不动条目级 mp）" }),
+							h("span", { key: "mp-readout", style: { fontVariantNumeric: "tabular-nums" } }, `${Math.round(draft.mp * 10) / 10}MP`),
+							/* F5：这一档的等效读数——激活时是「本档 ratio+MP 换算出的画布」，
+							   非激活时是「当前档等效的 ratio + MP」（服务端 ratioCanvas 口径反算）。 */
+							h("span", { key: "ratio-echo", style: { opacity: 0.75, fontVariantNumeric: "tabular-nums" } }, activeRow("targetRatio") ? `→ ${echoCanvas}` : `占位＝当前档等效 ${echoCanvas}${equivalent && equivalent.mp ? ` · ${equivalent.mp}MP` : ""}`),
+						),
+					],
+					"row-ratio",
+				),
+				outpaintFormRow(
+					modeRadio("resolution"),
+					[
+						numberInput(draft.width, (value) => patch({ width: outpaintResIntOf(value) }), "res-w", "目标宽", 32, { disabled: !activeRow("resolution"), placeholder: equivalent && equivalent.canvas ? String(equivalent.canvas.width) : "需原图尺寸", hint: "等效目标宽高（服务端 ratioCanvas / distributePads 口径）· 输入即时夹到 64–4096（R1）" }),
+						h("span", { key: "x", style: { opacity: 0.7 } }, "×"),
+						numberInput(draft.height, (value) => patch({ height: outpaintResIntOf(value) }), "res-h", "目标高", 32, { disabled: !activeRow("resolution"), placeholder: equivalent && equivalent.canvas ? String(equivalent.canvas.height) : "需原图尺寸", hint: "等效目标宽高（服务端 ratioCanvas / distributePads 口径）· 输入即时夹到 64–4096（R1）" }),
+						h("span", { key: "res-hint", style: { opacity: 0.7 } }, `px · 长边 ≤${OUTPAINT_FORM_RES_MAX}${activeRow("resolution") ? " · 提交发 width/height" : ` · 占位＝当前档等效 ${equivalent ? equivalent.ratioToken : "需原图尺寸"}`}`),
+					],
+					"row-resolution",
+				),
+			];
+
+			return h(
+				"div",
+				{ style: OUTPAINT_FORM_CARD_STYLE, "data-comfyui-outpaint-card": OUTPAINT_FORM_TOOL_NAME },
+				h(
+					"div",
+					{ style: { display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: "8px", flexWrap: "wrap" } },
+					h("span", { style: { fontWeight: 600 } }, "扩图预览表"),
+					/* t41-1) 标题右侧显示的是 **board 解析出来的**条目名（workflow 缺省时就是服务端按目录
+					   顺序挑中的 ★ 条目），defaulted 时点名「默认条目」；board 还没回来才退回 args 里的名字。 */
+					h(
+						"span",
+						{ style: { opacity: 0.7 } },
+						[outpaintWorkflowLabelOf(board.workflow, board.defaulted, workflow), image]
+							.filter((part) => typeof part === "string" && part !== "")
+							.join(" · ") || "comfy_outpaint",
+					),
+				),
+				previewFlag
+					? h(
+						"div",
+						{ key: "preview-flag", "data-outpaint-preview-flag": "true", style: { ...OUTPAINT_FORM_NOTE_STYLE, color: "var(--dsw-alias-label-secondary)" } },
+						"这条 comfy_outpaint 带的是 preview=true（字符串也算）：服务端只回了参数预览，没有跑图。下面这张表就是那次预览用的参数；要真出图，改好参数按「生成扩图」。",
+					)
+					: null,
+				/* F6：表格外那排重复的模式按钮已删——四档的选择器就是每行的标签格（modeRadio），
+				   这里只剩 2x4 控件表本身（4 行 × 「档位 radio｜该档控件」两列）。 */
+				...rows,
+				h("div", { style: { opacity: 0.7, fontSize: "11px" } }, "非激活行的输入框置灰但保留可读值；占位符是按当前激活档现算的等效值（服务端口径：ratioExpandToPixels = trunc(该边原图边长 × 比例)；distributePads = 目标画布 − 缩放后原图，居中分四边、余数给右/下；ratioCanvas 先按 MP 定长边再 32 取整，再按 snap 向上吸）。吸附阈值 0 = 不吸；t16 起「固定像素/固定比例」的画布 = 缩放后原图 + 四边（精确相加，不吸画布），吸附通过画板节点的整除数 {0,8,16,32,64} 与 latent 的 32 取整起作用。"),
+				h(
+					"div",
+					{ style: { display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
+					h("span", { style: OUTPAINT_FORM_LABEL_STYLE }, "原图大小"),
+					slider(draft.scale, OUTPAINT_FORM_SCALE_MIN, OUTPAINT_FORM_SCALE_MAX, 0.05, (value) => patch({ scale: value }), "scale-slider", "原图大小", { hint: "缩放系数 0.20–3.00（服务端 round(source × scale) 后再排四边）· 也可以直接拖原图右下角" }),
+					h("span", { style: { fontVariantNumeric: "tabular-nums" } }, draft.scale.toFixed(2)),
+					h("span", { style: OUTPAINT_FORM_LABEL_STYLE }, "像素吸附", h("span", { style: { display: "block", fontSize: "11px", opacity: 0.7, fontWeight: 400 } }, "拖拽落点 + 画板整除数")),
+					slider(draft.snap, OUTPAINT_FORM_SNAP_MIN, OUTPAINT_FORM_SNAP_MAX, 1, (value) => patch({ snap: Math.round(value) }), "snap-slider", "像素吸附", { hint: "0 = 不吸；>0 时拖拽落点对齐到该阈值的整数倍，并把画板节点的整除数设成最接近的 8/16/32/64；latent 与画布差超过 64px 时服务端会 400" }),
+					h("span", { style: { fontVariantNumeric: "tabular-nums" } }, `${draft.snap}px`),
+					h("span", { style: OUTPAINT_FORM_LABEL_STYLE }, "抽数"),
+					slider(draft.count, OUTPAINT_FORM_COUNT_MIN, OUTPAINT_FORM_COUNT_MAX, 1, (value) => patch({ count: Math.round(value) }), "count-slider", "抽数", { hint: "一次跑几张（1–4，与 comfy_outpaint 的 count 同义；默认走条目/全局设置）" }),
+					h("span", { style: { fontVariantNumeric: "tabular-nums" } }, `${draft.count}`),
+				),
+				h(
+					"div",
+					{ style: OUTPAINT_FORM_PREVIEW_STYLE },
+					/* ===== t5：可拖拽预览（层序见上面 OUTPAINT_FORM_FRAME_STYLE 那段注释）=====
+					   frame = stage ∪ source 的外接框 ⇒ 负边距（向内裁）时溢出的一截仍然画得出来；
+					   stage 用不透明 padColor + overflow:hidden 把原图块真裁掉，ghost 层画**整块**原图
+					   （不透明度 OUTPAINT_FORM_GHOST_OPACITY ≤0.5）⇒ 超出目标框的部分就是「会被裁掉」的
+					   那截，看得见也不误导（R3：这里不再有 Math.max(0,…)）。
+					   三处拖：原图本体 = 四边；原图右下角 = 等比缩放（同步「原图大小」slider）；
+					   尺寸框右/下边 + 右下角 = 目标尺寸（切档规则见 outpaintFrameDragOf）。
+					   位移只由纯函数换算，几何仍然只有 outpaintPreviewOf 一份。 */
+					geom && stageSize
+						? h(
+							"div",
+							{
+								key: "frame",
+								"data-outpaint-frame": "true",
+								style: { ...OUTPAINT_FORM_FRAME_STYLE, width: `${geom.frame.width}px`, height: `${geom.frame.height}px`, userSelect: dragging === "" ? "auto" : "none", cursor: dragging === "" ? "default" : "grabbing" },
+							},
+							h("div", {
+								key: "source-ghost",
+								"data-outpaint-source-ghost": "true",
+								title: `原图整块 ${preview.scaledSource.width}×${preview.scaledSource.height}（超出目标框的部分会被裁掉）`,
+								style: { ...OUTPAINT_FORM_GHOST_STYLE, width: `${sourceBox.width}px`, height: `${sourceBox.height}px`, left: `${sourceBox.left + geom.frameOffset.x}px`, top: `${sourceBox.top + geom.frameOffset.y}px`, opacity: OUTPAINT_FORM_GHOST_OPACITY },
+							}),
+							h(
+								"div",
+								{
+									key: "stage",
+									"data-outpaint-stage": "true",
+									title: `目标画布 ${preview.canvas.width}×${preview.canvas.height}（灰底 = 服务端补色 ${board.padColor || OUTPAINT_FORM_PAD_COLOR}）`,
+									style: { ...OUTPAINT_FORM_STAGE_STYLE, position: "absolute", left: `${geom.frameOffset.x}px`, top: `${geom.frameOffset.y}px`, width: `${stageSize.width}px`, height: `${stageSize.height}px`, background: board.padColor || OUTPAINT_FORM_PAD_COLOR, overflow: "hidden" },
+								},
+								h(
+									"div",
+									{
+										key: "source-box",
+										"data-outpaint-source-box": "true",
+										title: `原图（缩放后）${preview.scaledSource.width}×${preview.scaledSource.height} · 按住拖动调四边`,
+										onPointerDown: beginDrag("body", ""),
+										onPointerMove: moveDrag,
+										onPointerUp: endDrag,
+										onPointerCancel: endDrag,
+										style: { ...OUTPAINT_FORM_SOURCE_BOX_STYLE, width: `${sourceBox.width}px`, height: `${sourceBox.height}px`, left: `${sourceBox.left}px`, top: `${sourceBox.top}px`, cursor: dragging === "body" ? "grabbing" : "grab", touchAction: "none" },
+									},
+									sourceImg && !srcBroken
+										? h("img", { key: "source-img", ...sourceImg })
+										: h("span", { style: { fontSize: "11px", opacity: 0.8 } }, "原图"),
+								),
+							),
+							/* 尺寸框手柄：右 / 下 / 右下角，命中区各 OUTPAINT_FORM_HIT_PX（16px）见方起。
+							   右下角最后画，所以它压住右/下两条边（同一点拖角就是两轴一起改）。 */
+							...OUTPAINT_FORM_FRAME_EDGES.map((edge) => h("div", {
+								key: `frame-handle-${edge}`,
+								"data-outpaint-frame-handle": "true",
+								"data-outpaint-frame-edge": edge,
+								title: `拖尺寸框（${edge === "right" ? "改目标宽" : edge === "bottom" ? "改目标高" : "同时改目标宽高 → 新目标比例"}）`,
+								onPointerDown: beginDrag("frame", edge),
+								onPointerMove: moveDrag,
+								onPointerUp: endDrag,
+								onPointerCancel: endDrag,
+								style: {
+									...OUTPAINT_FORM_HANDLE_STYLE,
+									left: `${edge === "right" ? geom.frame.width - OUTPAINT_FORM_HIT_PX : 0}px`,
+									top: `${edge === "bottom" ? geom.frame.height - OUTPAINT_FORM_HIT_PX : 0}px`,
+									width: `${edge === "bottom" ? geom.frame.width : OUTPAINT_FORM_HIT_PX}px`,
+									height: `${edge === "right" ? geom.frame.height : OUTPAINT_FORM_HIT_PX}px`,
+									cursor: edge === "corner" ? "nwse-resize" : edge === "right" ? "ew-resize" : "ns-resize",
+									background: dragging === `frame:${edge}` ? "rgba(127,127,127,0.5)" : "rgba(127,127,127,0.22)",
+								},
+							})),
+							h("div", {
+								key: "scale-handle",
+								"data-outpaint-scale-handle": "true",
+								title: `拖右下角等比缩放原图（当前 ${Math.round(draft.scale * 100) / 100}×）`,
+								onPointerDown: beginDrag("scale", ""),
+								onPointerMove: moveDrag,
+								onPointerUp: endDrag,
+								onPointerCancel: endDrag,
+								style: {
+									...OUTPAINT_FORM_SCALE_HANDLE_STYLE,
+									left: `${sourceBox.left + geom.frameOffset.x + sourceBox.width - OUTPAINT_FORM_HIT_PX}px`,
+									top: `${sourceBox.top + geom.frameOffset.y + sourceBox.height - OUTPAINT_FORM_HIT_PX}px`,
+									width: `${OUTPAINT_FORM_HIT_PX}px`,
+									height: `${OUTPAINT_FORM_HIT_PX}px`,
+									background: dragging === "scale" ? "rgba(127,127,127,0.75)" : "rgba(127,127,127,0.55)",
+								},
+							}),
+						)
+						: null,
+					h(
+						"div",
+						{ key: "preview-text", style: { display: "flex", flexDirection: "column", gap: "2px" } },
+						h("span", { style: { fontWeight: 600 } }, preview ? `目标画布 ${preview.canvas.width}×${preview.canvas.height} · latent ${preview.latent.width}×${preview.latent.height}` : "画布待取原图尺寸"),
+						h(
+							"span",
+							{ key: "pads-line", style: { opacity: 0.8, fontVariantNumeric: "tabular-nums" } },
+							preview && preview.pads
+								? `四边 L${preview.pads.left} R${preview.pads.right} T${preview.pads.top} B${preview.pads.bottom} · 吸附 ${preview.snap}px · 边距来源：${OUTPAINT_FORM_PADS_SOURCE_LABELS[preview.padsSource] ?? preview.padsSource}`
+								: "四边待算（没有原图尺寸时只有「按比例」画板能自算）",
+						),
+						board.source
+							? h("span", { key: "src", style: { opacity: 0.8 } }, `原图 ${board.source.width}×${board.source.height}${board.source.name ? ` · ${board.source.name}` : ""} · 缩放后 ${preview ? `${preview.scaledSource.width}×${preview.scaledSource.height}` : "—"}`)
+							: h("span", { key: "missing", style: { opacity: 0.8 } }, board.status === "loading"
+								? "正在读取原图尺寸…"
+								: board.status === "missing"
+									? "工具参数里没有 image 路径：这张表先只读参数，等 comfy_outpaint 带上原图再提交。"
+									: board.error !== ""
+										? board.error
+										: "原图 / 画板读取失败（服务端 /comfyui/outpaint/board 没有回应可读的 error 字段）"),
+						/* t41-3) board 失败时把服务端那句真话显示在上面，并给一条重试（只 +1 计数，
+						   走的就是同一条 effect 取数路径）；缺省解析出的条目说明也照 board.notes 显示。 */
+						/* t51：签名 URL 作废时 board.status 还是 "ready"（原图尺寸是上一轮读到的真值），
+						   所以这里单独补一行三态都兜住的真话，并把重试的放行条件放宽到 srcBroken。
+						   客户端分不出改过 / 已不在原位 / 读不了哪一种（<img> 读不到 body），文案就写粗一点，
+						   但三种都在「变了或不在原位」里面；重试点下去走上面同一条 effect ⇒ 服务端按当前
+						   stat 重签 ⇒ 新 URL，旧账在 effect 开头已被清掉。 */
+						srcBroken
+							? h("span", { key: "src-broken", "data-outpaint-src-broken": "true", style: { color: "var(--dsw-alias-label-secondary)" } }, OUTPAINT_FORM_SRC_BROKEN_NOTE)
+							: null,
+						board.status === "error" || srcBroken
+							? h(
+								"button",
+								{
+									key: "retry",
+									type: "button",
+									onClick: () => setBoardTick((tick) => tick + 1),
+									"data-outpaint-retry": "true",
+									title: "参数没变，只是再向 /comfyui/outpaint/board 要一次（原图尺寸 / 条目解析 / 原图 URL 重签）",
+									style: { ...OUTPAINT_FORM_INPUT_STYLE, width: "auto", padding: "3px 10px", cursor: "pointer" },
+								},
+								"重试",
+							)
+							: null,
+						board.notes.length > 0
+							? h("span", { key: "board-notes", "data-outpaint-board-notes": "true", style: { opacity: 0.7, fontSize: "11px" } }, board.notes.join("；"))
+							: null,
+						/* F7 后半：board 带回 kit 就把外补链可用性写在卡上。detected=false 时必须可见，
+						   并把服务端 422（kitMissingError，lib/outpaint.js:851）的要点讲清楚：
+						   没有可剪的外补链，这次提交会以 422 被拒。 */
+						board.status === "ready" && board.kit
+							? h(
+								"span",
+								{ key: "kit", "data-outpaint-kit": board.kit.detected ? "detected" : "missing", style: { ...OUTPAINT_FORM_KIT_STYLE, color: board.kit.detected ? "var(--dsw-alias-label-secondary)" : "var(--dsw-alias-state-error-primary)" } },
+								board.kit.detected
+									? `外补链：命中（${OUTPAINT_FORM_KIT_LEVEL_LABELS[board.kit.level] ?? board.kit.level}）${board.kit.ratioSupport === false && draft.mode === "targetRatio" ? " · 这条链不支持按比例，已按四边像素写入" : ""}`
+									: "外补链：未命中 —— 这条工作流里没有「孤海外补画板可视化 / 按目标宽高 / 按比例 / 按方向」任一节点，也没有核心 ImagePadForOutpaint / ImagePadKJ / LayerUtility: ExtendCanvasV2；提交会被服务端以 422 拒绝（请换一条带外补画板的工作流）。",
+							)
+							: null,
+						h("span", { key: "drag-hint", style: OUTPAINT_FORM_DRAG_STYLE }, "按住原图拖 = 调四边 · 拖原图右下角 = 等比缩放原图大小（同步「原图大小」slider）· 拖尺寸框右/下边或右下角 = 改目标尺寸（切到能表达它的档）· 落点按「像素吸附」阈值对齐（0 = 不吸）"),
+						geom && geom.cropped
+							? h(
+								"span",
+								{ key: "crop-line", style: { ...OUTPAINT_FORM_DRAG_STYLE, color: "var(--dsw-alias-state-warn-primary, inherit)" }, "data-outpaint-crop": "true" },
+								`向内裁：原图块有 ${Math.abs(Math.min(0, preview.pads.left)) + Math.abs(Math.min(0, preview.pads.right))}×${Math.abs(Math.min(0, preview.pads.top)) + Math.abs(Math.min(0, preview.pads.bottom))}px 落在目标框外（图上那截虚线半透明 = 会被裁掉的像素；「孤海外补画板（可视化）」保底留原图区 90%，裁不到这么深时服务端会在 notes 里讲）。`,
+							)
+							: null,
+						preview && preview.cropGap !== 0
+							? h(
+								"span",
+								{ key: "latent-gap", style: { ...OUTPAINT_FORM_DRAG_STYLE, color: "var(--dsw-alias-state-warn-primary, inherit)" } },
+								`latent 与画布差 ${preview.cropGap}px：编码器 cover-crop 超过服务端容差 ${OUTPAINT_FORM_CROP_TOL}px 会以 400 拒绝（把「像素吸附」调到 8/16/32/64 即可对齐）。`,
+							)
+							: null,
+					),
+				),
+				h("textarea", {
+					value: draft.prompt,
+					rows: 3,
+					placeholder: "提示词（模型会把「移除图像中的灰色区域，无缝自然延展为完整图像。」拼进去）",
+					style: { ...OUTPAINT_FORM_INPUT_STYLE, width: "100%", minHeight: "56px", resize: "vertical", fontFamily: "inherit" },
+					onChange: (event) => patch({ prompt: String(event.target.value ?? "") }),
+					"aria-label": "扩图提示词",
+				}),
+				h(
+					"div",
+					{ style: { display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
+					h(
+						"button",
+						{
+							type: "button",
+							onClick: submitOutpaint,
+							/* F8：零外扩（或没有 image / 没有 sessionId）时按钮直接禁用，
+							   原因写在 title 和下面那行读得出的中文里，不让用户空跑一趟。 */
+							disabled: submitting || blockedReason !== "",
+							"aria-disabled": submitting || blockedReason !== "" ? "true" : "false",
+							title: blockedReason !== "" ? blockedReason : "",
+							style: {
+								...OUTPAINT_FORM_BUTTON_ACTIVE_STYLE,
+								padding: "4px 12px",
+								opacity: submitting || blockedReason !== "" ? 0.55 : 1,
+								cursor: submitting ? "progress" : blockedReason !== "" ? "not-allowed" : "pointer",
+							},
+						},
+						submitting ? "扩图执行中…" : "生成扩图",
+					),
+					/* 已提交态：切到这里并保留参数可读（输入框照旧显示当前值，可改可再提交）。 */
+					submitted
+						? h(
+							"span",
+							{ key: "submitted", "data-outpaint-submitted": "true", style: { ...OUTPAINT_FORM_KIT_STYLE, color: "var(--dsw-alias-state-success-primary, var(--dsw-alias-label-secondary))" } },
+							`已提交 · 画布 ${submitted.canvas} · latent ${submitted.latent} · 四边 ${submitted.pads} · 产物 ${submitted.files} 张`,
+						)
+						: null,
+					h(
+						"span",
+						{ key: "note", style: { color: blockedReason !== "" && !submitted ? "var(--dsw-alias-state-error-primary)" : "var(--dsw-alias-label-secondary)", fontSize: "12px" } },
+						note !== "" ? note : blockedReason,
+					),
+				),
+				submitted && Array.isArray(submitted.notes) && submitted.notes.length > 0
+					? h("div", { key: "submitted-notes", style: { opacity: 0.75, fontSize: "11px" } }, submitted.notes.join("；"))
+					: null,
+			);
+		}
+
 		function ComfyTtsFormCardSafe(props) {
 			return h(ComfyTtsCardBoundary, null, h(ComfyTtsFormCard, props));
 		}
@@ -9857,7 +11797,22 @@ window.__ModuleLoader__.load({
 						}
 					};
 					ctx.effect(
-						() => rightTabs.register({ id: "dsh-comfyui.assets", kind: "comfyui-assets", multiple: false, title: () => "ComfyUI 资产" }),
+						/* 0.9.0 需求④：宿主开始页入口。guide 列出引导卡（契约 dsh-client-ui-sidebar-right
+						README.zh.md:83；活样本 browser-skill lib/client.cjs:4778-4788——成员形状
+						{order,title,description,icon}）。宿主不给
+						entry.id 兜底，必须显式写 id；点击由宿主 openTab(selected.kind,{replaceTab:true})
+						完成，本插件不写跳转。
+						0.9.0 t31：icon 传的是【组件引用 ComfyLogoGlyph】，不是 {size:26} 那个对象 —— 宿主
+						EntryBox 把 entry.icon 当 jsx 类型调用（jsx(Icon,{size:22|26})，sidebar-right
+						lib/client.js:517-549），传对象会抛「Element type is invalid … got: object」，
+						整棵 guide 树连带宿主五张卡一起白掉（真机：开始页一个按钮都没有）。 */
+						() => rightTabs.register({
+							id: "dsh-comfyui.assets",
+							kind: "comfyui-assets",
+							multiple: false,
+							title: () => "ComfyUI 资产",
+							guide: [{ id: "assets", order: 55, title: () => "ComfyUI 资产", description: () => "浏览本机 ComfyUI 生图 / 扩图 / TTS 产物。", icon: ComfyLogoGlyph }],
+						}),
 						"comfyui: assets tab type",
 					);
 					ctx.effect(
@@ -10008,9 +11963,39 @@ window.__ModuleLoader__.load({
 								);
 								return unregister;
 							});
+							/* 0.9.0 需求②（T3/C1）：扩图预览表的 A2 两半，与 TTS 同款但独立 kind/key。 */
+							const outpaintDefinition = comfyOutpaintFormDefinition();
+							const disposeOutpaintDefinition = uiConversation.events.register({
+								kind: outpaintDefinition.kind,
+								target: outpaintDefinition.target,
+								match: {
+									"turn/start": outpaintDefinition.match,
+									"turn/end": outpaintDefinition.match,
+									"tool/call": outpaintDefinition.match,
+									/* 0.9.0 t31：订阅 tool/result —— 报错的那次调用被标 failed ⇒ 不出扩图表 */
+									"tool/result": outpaintDefinition.match,
+								},
+								start: outpaintDefinition.start,
+								update: outpaintDefinition.update,
+								buildLocationData: outpaintDefinition.buildLocationData,
+								buildViewNode: outpaintDefinition.buildViewNode,
+							});
+							const disposeOutpaintRenderer = slots.inject("conversation.chat.node", () => {
+								const unregister = slots.register(
+									{
+										name: "conversation.chat.node",
+										key: OUTPAINT_FORM_NODE_KIND,
+										inject: (sessionId) => (typeof sessionId === "string" && sessionId !== "" ? { sessionId } : {}),
+									},
+									ComfyOutpaintFormNode,
+								);
+								return unregister;
+							});
 							setInlineGalleryRegistered(true);
 							return () => {
 								setInlineGalleryRegistered(false);
+								if (typeof disposeOutpaintRenderer === "function") disposeOutpaintRenderer();
+								if (typeof disposeOutpaintDefinition === "function") disposeOutpaintDefinition();
 								if (typeof disposeTtsRenderer === "function") disposeTtsRenderer();
 								if (typeof disposeTtsDefinition === "function") disposeTtsDefinition();
 								if (typeof disposeRenderer === "function") disposeRenderer();

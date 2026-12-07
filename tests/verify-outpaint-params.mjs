@@ -1,0 +1,1563 @@
+/* verify-outpaint-params.mjs — 0.9.0 需求②/⑤：扩图全参数 + 外补链识别/剪链（t2）
+ *
+ * 盯的七件事（全离线：不连 ComfyUI、不写 store/、tmp/、sessions/）：
+ *   §A 像素 ↔ 百分比 / 扩大比例 → 像素（孤海 49 节点口径：左右按宽、上下按高）；
+ *   §B 目标比例 + 卡片内 mp → 画布宽高（Captain 裁定 #1：只做这张卡内的换算）；
+ *   §C resolveOutpaintGeometry：0.8.x 的 left/right/top/bottom 原样能用，margins/ratios/ratio+mp/
+ *      width+height/scale/snap/translated 都能算，非法值一律中文且点名字段 + 允许范围；
+ *   §D 外补链识别：孤海外补画板（level=goohai-board）、core-pad（ImagePadForOutpaint）两档命中，
+ *      没有画板的图 level=none，kitMissingError 点名需要哪类节点 + 有哪些条目可用；
+ *   §E planOutpaintGraph：像素直插画板、作者提示词链（DF_Text_Box + easy string → easy promptConcat）
+ *      被剪掉并换成插件注入的 {{prompt}} 节点、GH_MaskCropV2 守恒钉档并摘掉孤海数学链、
+ *      图像缩放V2_孤海 的 将边缩缩放 换成插件常量、keepKit=false 摘掉 GH_CropRestore；
+ *   §F 减灰句「移除图像中的灰色区域，无缝自然延展为完整图像。」：空提示词只发这一句、追加恰好一次、
+ *      用户已写（哪怕标点不同）不重复；
+ *   §G 参数落点走既有占位符机制：autoBind(kind="outpaint") 把中文输入名绑成新的 PH_VOCAB 占位符；
+ *      路由的纯函数侧（体校验 / query→内核入参 / board payload / run params 映射）；
+ *      RUN_PREPARE_STEPS 里 outpaint-params 在 outpaint-canvas 之前、upload-image-slots 之后、
+ *      draw-count-and-landing 之前。
+ *   §H–§J（t16）：真导出夹具上的直插/剪链对账与节点窗口口径；
+ *   §K（t30 验收④）：无损 JSON 出口（makeJsonSafe + geometry 缺席不塞 count 键）、preview:true 的
+ *      预览载荷（与卡片 board 同构）、index.js 那条工具的文案与两条入口都在。
+ *   §L（t40）：preview 的 oneOf + 字符串归一、workflow 省略走 ★ 缺省（含零条目时的中文点名）、
+ *      原图取图 URL 与那条新路由的读盘面（守卫的每条拒绝分支）；
+ *   §M（t45，t42 复审 N1/N2）：flag 三处口径同源（把描述里的枚举反解出来做集合对账）+ 取图路由删掉
+ *      进程 cwd 兜底根 + CORP 响应头（真跑 HTTP 核对响应头）；
+ *   §N（t49，t46 复审 N1/N2）：board 铸出来的 source.url 必须能被 guard 读回（能力票语义 + 票绑
+ *      size/mtimeMs 的防替换反证 + 签名重放反证）+ 「精确拼写」与「内核归一大小写不敏感」分层的文案钉。
+ *   §O（t14，t12 交接③）：路由级 lenient 边界（HTTP 层）—— 卡片首帧 raw={} 走宽松 → 200 + 四边全 0 +
+ *      kit/limits/padRule/ratios/notes 齐备；run 同样空参数仍 400 点名 margins；超大原图（5000×4000）仍 400
+ *      编码器上限那句；坏值（ratio/left/mode）在 board 路由层 400 且文案与严格内核一字不差。
+ */
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join as joinPath, resolve as resolvePath } from "node:path";
+import { PH_VOCAB, autoBind } from "../lib/workflows.js";
+import { RUN_PREPARE_STEPS } from "../lib/runtime.js";
+import {
+	GRAY_CLAUSE,
+	OUTPAINT_FLAG_FALSE_WORDS,
+	OUTPAINT_FLAG_STRING_WORDS,
+	OUTPAINT_FLAG_TRUE_WORDS,
+	OUTPAINT_FLAG_WORDS_HINT,
+	OUTPAINT_LIMITS,
+	OUTPAINT_RATIO_TOKENS,
+	OUTPAINT_RUN_FIELDS,
+	OUTPAINT_SCALE_INJECT_ID,
+	OutpaintKitError,
+	OutpaintParamError,
+	appendGrayClause,
+	detectOutpaintKit,
+	kitMissingError,
+	makeJsonSafe,
+	outpaintBoardPayload,
+	outpaintFlag,
+	outpaintParamSnapshot,
+	outpaintPreviewPayload,
+	parseOutpaintRatio,
+	percentToPixels,
+	pixelsToPercent,
+	planOutpaintGraph,
+	ratioCanvas,
+	ratioExpandToPixels,
+	resolveOutpaintGeometry,
+	resolveOutpaintGeometryLenient,
+} from "../lib/outpaint.js";
+/* §K7 要直接验回执渲染（预览那条不许声称有产物、生成那条一个字没动）—— 跟
+   verify-asset-copy-discipline / verify-seed-sidecar 一样直接 import 这两个纯函数。 */
+import { drawSummary } from "../index.js";
+import {
+	boardQueryError,
+	outpaintBoardQueryToRaw,
+	outpaintRunParams,
+	registerOutpaintRoutes,
+	outpaintSourceGuard,
+	outpaintSourceRoots, outpaintSourceSign, outpaintSourceUrl, outpaintSourceVerify,
+	rankOutpaintEntries, resolveOutpaintEntry,
+	OUTPAINT_ATTACHMENTS_ROOT,
+	OUTPAINT_BOARD_ROUTE_PATH,
+	OUTPAINT_BOARD_QUERY_FIELDS,
+	OUTPAINT_RUN_ROUTE_PATH,
+	OUTPAINT_SOURCE_MAX_BYTES,
+	OUTPAINT_SOURCE_MIME_BY_EXT,
+	OUTPAINT_SOURCE_ROUTE_PATH,
+} from "../lib/routes/outpaint.js";
+/* §L 的取图路由要证明「只发某几类根之下的图」，所以连资产根常量也要拿到（不在测试里另拼一份路径）。 */
+import { PREVIEW_ROOT, SESSIONS_ROOT, TMP_ROOT } from "../lib/assets.js";
+import { validateOutpaintRunBody } from "../lib/outpaint.js";
+
+let checks = 0;
+let failed = 0;
+const ok = (cond, what) => {
+	checks += 1;
+	if (cond !== true) {
+		failed += 1;
+		console.error(`FAIL: ${what}`);
+	}
+};
+const eq = (actual, expected, what) => ok(Object.is(actual, expected), `${what} —— 期望 ${JSON.stringify(expected)}，实得 ${JSON.stringify(actual)}`);
+const eqJson = (actual, expected, what) => ok(JSON.stringify(actual) === JSON.stringify(expected), `${what} —— 期望 ${JSON.stringify(expected)}，实得 ${JSON.stringify(actual)}`);
+const has = (haystack, needle, what) => ok(String(haystack).includes(needle), `${what} —— 应在「${needle}」处命中，实得「${String(haystack).slice(0, 240)}」`);
+/** 非法参数必须是 OutpaintParamError，且文案里同时点名字段与允许范围（验收①的中文 400）。 */
+const badParam = (fn, field, rangeText, what) => {
+	checks += 1;
+	try {
+		fn();
+		failed += 1;
+		console.error(`FAIL: ${what} —— 没有抛错`);
+	} catch (error) {
+		if (!(error instanceof OutpaintParamError)) {
+			failed += 1;
+			console.error(`FAIL: ${what} —— 抛的不是 OutpaintParamError：${error instanceof Error ? error.message : String(error)}`);
+			return;
+		}
+		const msg = error.message;
+		const good = error.statusCode === 400 && (error.field === field || msg.includes(field)) && (rangeText === "" || msg.includes(rangeText));
+		if (!good) {
+			failed += 1;
+			console.error(`FAIL: ${what} —— 期望点名 ${field} / ${rangeText}，实得 status=${error.statusCode} field=${error.field} 「${msg}」`);
+		}
+	}
+};
+
+/* ---------------------------------------------------------------- §A 像素 ↔ 百分比 */
+eq(pixelsToPercent(1000, 200), 20, "§A pixelsToPercent 左右按源宽");
+eq(pixelsToPercent(800, 200), 25, "§A pixelsToPercent 上下按源高（同一函数、另一条边）");
+eq(percentToPixels(1000, 20), 200, "§A percentToPixels 反算");
+eq(pixelsToPercent(0, 200), null, "§A 源边长非法 → null（不猜）");
+eq(ratioExpandToPixels(1000, 0.25), 250, "§A 扩大比例 0.25 → 250px");
+eq(ratioExpandToPixels(1000, 1), 1000, "§A 扩大比例 1 = 扩一倍");
+
+/* ---------------------------------------------------------------- §B 比例 + mp → 宽高 */
+eqJson(ratioCanvas({ w: 9, h: 16 }, 1), { width: 768, height: 1344, longSide: 1344, clamped: false }, "§B 9:16 @1MP → 768×1344（32 取整）");
+eqJson(ratioCanvas({ w: 16, h: 9 }, 1), { width: 1344, height: 768, longSide: 1344, clamped: false }, "§B 16:9 @1MP → 横过来的同一档");
+eqJson(ratioCanvas({ w: 1, h: 1 }, 2), { width: 1408, height: 1408, longSide: 1408, clamped: false }, "§B 1:1 @2MP → 1408×1408");
+eqJson(ratioCanvas({ w: 4, h: 5 }, 1), { width: 896, height: 1120, longSide: 1120, clamped: false }, "§B 4:5 不在节点比例集里，插件自算（Captain 裁定 #3）");
+const tight = ratioCanvas({ w: 16, h: 9 }, 4, { ...OUTPAINT_LIMITS, maxSide: 1500 });
+eq(tight.longSide, 1500, "§B 长边超过 maxSide 时夹取");
+eq(tight.clamped, true, "§B 夹取要标出来（clamped）");
+eq(ratioCanvas({ w: 0, h: 5 }, 1), null, "§B 比例非法 → null");
+
+/* ---------------------------------------------------------------- §C 参数换算与中文 400 */
+const gPixels = resolveOutpaintGeometry({ left: 100, right: 100, top: 0, bottom: 0, sourceWidth: 1000, sourceHeight: 800 });
+eq(gPixels.geometry.mode, "pixels", "§C 只给像素 → mode 推断为 pixels");
+eqJson(gPixels.geometry.padsPx, { left: 100, right: 100, top: 0, bottom: 0 }, "§C 0.8.x 的四个标量参数原样可用（向后兼容）");
+eqJson(gPixels.geometry.canvas, { width: 1200, height: 800 }, "§C pixels 模式画布 = 原图 + pads（snap=0 不吸附）");
+eqJson(gPixels.geometry.latent, { width: 1216, height: 800 }, "§C latent 按 32 取整（编码器 ROUND_TO=32）");
+has(gPixels.geometry.snapshot, "mode=pixels", "§C 快照含 mode");
+has(gPixels.geometry.snapshot, "1200×800", "§C 快照含目标画布");
+has(outpaintParamSnapshot(gPixels.geometry), "原图=1000×800", "§C 快照含原图尺寸");
+
+const gMargins = resolveOutpaintGeometry({ margins: { left: 0, right: 0, top: 0, bottom: 200 }, scale: 2, sourceWidth: 1000, sourceHeight: 800 });
+eqJson(gMargins.geometry.scaledSource, { width: 2000, height: 1600 }, "§C scale=2 → 缩放后的计算基准");
+eqJson(gMargins.geometry.canvas, { width: 2000, height: 1800 }, "§C scale 之后画布跟着长");
+has(gMargins.geometry.snapshot, "×2 = 2000×1600", "§C 快照把 scale 的前后都写出来");
+
+const gRatios = resolveOutpaintGeometry({ ratios: { left: 0.2, right: 0.2 }, sourceWidth: 1000, sourceHeight: 800 });
+eqJson(gRatios.geometry.padsPx, { left: 200, right: 200, top: 0, bottom: 0 }, "§C ratios 四边扩大比例 → 像素");
+eq(gRatios.applied.ratioExpand, true, "§C 用了 ratios 要标出来（运行期没画板就必然落空）");
+
+const gRatio = resolveOutpaintGeometry({ ratio: "9:16", mp: 1, sourceWidth: 1000, sourceHeight: 800 });
+eqJson(gRatio.geometry.targetCanvas, { width: 768, height: 1344 }, "§C ratio 模式的目标画布");
+eqJson(gRatio.geometry.canvas, { width: 768, height: 1344 }, "§C 目标小于原图那一维时画布按目标算，不能被正边距顶回 1000 宽");
+eqJson(gRatio.geometry.latent, { width: 768, height: 1344 }, "§C latent 与灰底画布同比例（编码器 image_01 的宽高比要对齐 latent）");
+eqJson(gRatio.geometry.padsPx, { left: -116, right: -116, top: 272, bottom: 272 }, "§C 目标小于原图的那一维 → 负边距 = 向内裁");
+ok(gRatio.notes.some((n) => n.includes("向内裁")), "§C 负边距必须有中文说明（画板节点保底 10% 原图区）");
+eq(gRatio.geometry.ratio, "9:16", "§C 快照里的比例 token");
+
+const mp3 = resolveOutpaintGeometry({ ratio: "16:9", mp: 3, sourceWidth: 1000, sourceHeight: 800 });
+eqJson(mp3.geometry.targetCanvas, { width: 2304, height: 1312 }, "§C 16:9 @3MP → 32 一档取整的画布（mp 只做这张卡里的换算）");
+eqJson(mp3.geometry.padsPx, { left: 652, right: 652, top: 256, bottom: 256 }, "§C 目标 − 原图 → 居中分配（奇数余数给右/下）");
+eq(mp3.geometry.mp, 3, "§C mp 原样带着（回执要对得上卡片）");
+has(mp3.geometry.snapshot, "mode=ratio", "§C 快照含 mode=ratio");
+has(mp3.geometry.snapshot, "2304×1312", "§C 快照含目标画布");
+const mp3snap = resolveOutpaintGeometry({ ratio: "16:9", mp: 3, sourceWidth: 1000, sourceHeight: 800, snap: 7 });
+eqJson(mp3snap.geometry.targetCanvas, { width: 2310, height: 1316 }, "§C snap=7 → 目标画框吸附到 7 的倍数，只向上（旧实现用四舍五入吸成 2303×1309，比用户按下的目标还小）");
+eqJson(mp3snap.geometry.latent, { width: 2304, height: 1312 }, "§C latent 仍按编码器的 32 一档（TextEncodeQwenImage21GH ROUND_TO=32）");
+ok(mp3snap.notes.some((n) => n.includes("snap=7 向上吸附") && n.includes("2304×1312 → 2310×1316")), `§C 吸附说明要点名吸附前后的数值（用户能核对；实得 ${JSON.stringify(mp3snap.notes)}）`);
+ok(mp3snap.notes.some((n) => n.includes("latent 尺寸按 32 取整")), "§C 画布与 latent 不同值时必须解释");
+const oneByOne = resolveOutpaintGeometry({ ratio: "1:1", mp: 1, sourceWidth: 100, sourceHeight: 100 });
+eq(oneByOne.geometry.targetCanvas.width, 992, "§C 1:1 @1MP → 992 见方（sqrt(1e6)=1000，按编码器 32 一档取整到 992，不是 1024）");
+eq(oneByOne.geometry.targetCanvas.width % 32, 0, "§C 目标画布必须是 32 的倍数（TextEncodeQwenImage21GH ROUND_TO=32）");
+const d45 = resolveOutpaintGeometry({ ratio: "4:5", mp: 2, sourceWidth: 1000, sourceHeight: 800 });
+eqJson(d45.geometry.targetCanvas, { width: 1248, height: 1568 }, "§C 4:5 @2MP（gh_visual_ratio 的比例集里没有 4:5/5:4）→ 插件自算画布");
+eqJson(d45.geometry.padsPx, { left: 124, right: 124, top: 384, bottom: 384 }, "§C 4:5 的边距同样由插件分配（Captain 裁定 #3）");
+const gRes = resolveOutpaintGeometry({ width: 1536, height: 864, sourceWidth: 1000, sourceHeight: 800, snap: 8 });
+eqJson(gRes.geometry.canvas, { width: 1536, height: 864 }, "§C resolution 模式：给了宽高就是宽高");
+eqJson(gRes.geometry.padsPx, { left: 268, right: 268, top: 32, bottom: 32 }, "§C 目标 − 原图 → 四边居中分配");
+eq(gRes.geometry.snap, 8, "§C snap 原样带着");
+
+// t16 F3 之后：resolution 模式的目标框要吸（那是用户按下的目标），但只准 ceil —— 四舍五入会把目标框吸小，
+// 连带把四边重算成向内裁（100/100/0/0 + snap=7 曾被吸成 1197×798，比原图高还小）。所以 1530→1536 而不是 1528。
+const gSnap = resolveOutpaintGeometry({ width: 1530, height: 860, sourceWidth: 1000, sourceHeight: 800, snap: 8 });
+eqJson(gSnap.geometry.canvas, { width: 1536, height: 864 }, "§C snap=8 只向上吸附：1530→1536、860→864（旧的 nearest 会吸成 1528×864，把目标框压小）");
+eqJson(gSnap.geometry.targetCanvas, { width: 1536, height: 864 }, "§C targetCanvas 记的是插件最终要画板产出的画布（latent/缩放常量都从它推）");
+ok(gSnap.notes.some((n) => n.includes("snap=8 向上吸附") && n.includes("1530×860 → 1536×864")), `§C 用户按下的原始值必须留在说明里（对账用；实得 ${JSON.stringify(gSnap.notes)}）`);
+eqJson(gSnap.geometry.latent, { width: 1536, height: 864 }, "§C latent 按 32 一档，与 snap=8 的画布可以不同");
+
+const gPadless = resolveOutpaintGeometry({ ratio: "1:1", mp: 2 });
+eq(gPadless.geometry.padsPx, null, "§C 读不出原图尺寸时不猜 pads（交给按比例画板）");
+has(gPadless.geometry.snapshot, "自算", "§C 快照对「算不出」也照实写");
+
+eq(resolveOutpaintGeometry({ margins: { left: 99999, right: 0, top: 0, bottom: 0 }, sourceWidth: 100, sourceHeight: 100 }).notes.some((n) => n.includes("已夹到 ±3000")), true, "§C 卡片给的边距超范围 → 夹取 + 说明（不是拒）");
+
+badParam(() => resolveOutpaintGeometry({ mode: "bogus", left: 1, right: 1, top: 0, bottom: 0 }), "mode", "pixels / ratio / resolution", "§C mode 非法");
+badParam(() => resolveOutpaintGeometry({ mode: "pixels", sourceWidth: 1000, sourceHeight: 800 }), "margins", "left/right/top/bottom", "§C pixels 模式不给任何边距");
+badParam(() => resolveOutpaintGeometry({ left: 3001, right: 0, top: 0, bottom: 0 }), "left", "±3000", "§C 0.8.x 标量边距超范围（0.8.x 口径：拒，不静默夹）");
+badParam(() => resolveOutpaintGeometry({ margins: { lft: 10 }, sourceWidth: 1000, sourceHeight: 800 }), "margins.lft", "left", "§C margins 拼错键名");
+badParam(() => resolveOutpaintGeometry({ ratios: { left: 4 }, sourceWidth: 1000, sourceHeight: 800 }), "ratios.left", "0–3", "§C ratios 超上限");
+badParam(() => resolveOutpaintGeometry({ ratio: "4:abc", mp: 1 }), "ratio", "9:16", "§C ratio 写法非法（白名单也印在文案里）");
+badParam(() => resolveOutpaintGeometry({ ratio: "9:16", mp: 5 }), "mp", "1–4", "§C mp 超上限（卡片内换算的窗口）");
+badParam(() => resolveOutpaintGeometry({ left: 10, right: 10, top: 0, bottom: 0, scale: 4 }), "scale", "0.2–3", "§C scale 超上限");
+badParam(() => resolveOutpaintGeometry({ left: 10, right: 10, top: 0, bottom: 0, snap: 21 }), "snap", "0–20", "§C snap 超上限");
+badParam(() => resolveOutpaintGeometry({ left: 10, right: 10, top: 0, bottom: 0, count: 5 }), "count", "1–4", "§C 抽数超这张卡的窗口（更大的量走 outpaintCount / 条目 count）");
+badParam(() => resolveOutpaintGeometry({ width: 1536 }), "width", "64–4096", "§C resolution 模式只给宽不给高");
+badParam(() => resolveOutpaintGeometry({ width: 40, height: 300, sourceWidth: 1000, sourceHeight: 800 }), "width", "64–4096", "§C 目标分辨率低于下限");
+
+/* ---------------------------------------------------------------- §D 外补链识别 */
+const goohaiGraph = () => ({
+	"57": { class_type: "LoadImage", inputs: { image: "cat.png", upload: "image" } },
+	"49": { class_type: "孤海外补画板可视化", inputs: { 图像: ["57", 0], 遮罩: ["57", 1], 单位: "百分比", 左: -20, 右: 20, 上: 42, 下: 28, 最大输出长边: 5120, 整除数: 32, 外补颜色: "#808080", gh_visual_ratio: "自由比例", gh_visual_layout: "" } },
+	"24": { class_type: "GH_MaskCropV2", inputs: { 图像: ["49", 0], 遮罩: ["49", 1], 遮罩填充: false, 扩展系数: ["39", 0], 输出尺寸: "原像素", 倍数取整: 0 } },
+	"39": { class_type: "数学运算_孤海", inputs: { a: ["40", 0], expression: "1" } },
+	"40": { class_type: "孤海遮罩分析", inputs: { 遮罩: ["49", 1] } },
+	"30": { class_type: "长边短边", inputs: { 图像: ["24", 1] } },
+	"27": { class_type: "GoohaiUniversalSlider", inputs: { value: 2560 } },
+	"28": { class_type: "数学运算_孤海", inputs: { a: ["27", 0], b: ["30", 0], expression: "min(max(1024,b),a)" } },
+	"5": { class_type: "图像缩放V2_孤海", inputs: { 图像: ["24", 1], 将边缩缩放: ["28", 0], 整除数: 32, 填充颜色: "#808080" } },
+	"7": { class_type: "TextEncodeQwenImage21GH", inputs: { clip: ["17", 0], prompt: ["60", 0], negative_prompt: "", latent_width: ["5", 1], latent_height: ["5", 2], mode: "裁剪", ref_image_size: "768", image_01: ["5", 0] } },
+	"2": { class_type: "DF_Text_Box", inputs: { Text: "延展背景" } },
+	"33": { class_type: "easy string", inputs: { value: "移除图像中的灰色区域，无缝自然延展为完整图像。" } },
+	"60": { class_type: "easy promptConcat", inputs: { prompt1: ["2", 0], prompt2: ["33", 0], separator: "," } },
+	"17": { class_type: "LoraLoaderModelOnly", inputs: { model: ["14", 0] } },
+	"14": { class_type: "UNETLoader", inputs: { unet_name: "qwen21.safetensors" } },
+	"25": { class_type: "GH_CropRestore", inputs: { 裁剪图像: ["21", 0], 接缝: ["24", 0] } },
+	"21": { class_type: "VAEDecode", inputs: { samples: ["19", 0], vae: ["14", 0] } },
+	"19": { class_type: "SamplerCustomAdvanced", inputs: { noise: ["18", 0], guider: ["20", 0], sampler: ["15", 0], sigmas: ["16", 0], latent: ["7", 2] } },
+	"18": { class_type: "RandomNoise", inputs: { noise_seed: 123 } },
+	"46": { class_type: "SaveImage", inputs: { images: ["25", 0], filename_prefix: "dsh" } },
+});
+
+const kit = detectOutpaintKit(goohaiGraph());
+eq(kit.detected, true, "§D 示例工作流的画板节点要认出来");
+eq(kit.level, "goohai-board", "§D 可视化画板 = 最高档");
+eq(kit.boardId, "49", "§D 画板节点 id");
+eq(kit.cropId, "24", "§D 裁剪节点 GH_MaskCropV2");
+eq(kit.restoreId, "25", "§D 还原节点 GH_CropRestore");
+eq(kit.encoderId, "7", "§D 编码节点 TextEncodeQwenImage21GH（带 latent_width/height 的那档）");
+eq(kit.scaleId, "5", "§D 缩放节点 图像缩放V2_孤海");
+eq(kit.loadId, "57", "§D 原图入口 LoadImage");
+eq(kit.keepRestoreForFidelity, true, "§D 有裁剪+还原对 → 缺省保留（Captain 裁定 #4）");
+eq(kit.ratioSupport.pluginComputes.length, 7, "§D 插件自算的比例白名单 7 项");
+
+const coreGraph = () => ({
+	"1": { class_type: "LoadImage", inputs: { image: "cat.png", upload: "image" } },
+	"2": { class_type: "ImagePadForOutpaint", inputs: { image: ["1", 0], left: 0, top: 0, right: 0, bottom: 0, feathering: 40 } },
+	"3": { class_type: "VAEEncode", inputs: { pixels: ["2", 0], vae: ["9", 0] } },
+	"4": { class_type: "SaveImage", inputs: { images: ["3", 0] } },
+});
+const coreKit = detectOutpaintKit(coreGraph());
+eq(coreKit.detected, true, "§D 核心补边节点也算命中（兜底档）");
+eq(coreKit.level, "core-pad", "§D 兜底档的 level 名");
+eq(coreKit.boardId, "2", "§D 兜底档的画板就是补边节点本身");
+
+const bareKit = detectOutpaintKit({ "1": { class_type: "LoadImage", inputs: { image: "a.png" } }, "2": { class_type: "VAEEncode", inputs: { pixels: ["1", 0] } }, "3": { class_type: "SaveImage", inputs: { images: ["2", 0] } } });
+eq(bareKit.detected, false, "§D 没有画板 → 未命中（不猜别的节点）");
+eq(bareKit.level, "none", "§D 未命中的 level");
+eq(bareKit.boardId, null, "§D 未命中时不返回任何节点 id");
+const kitErr = kitMissingError("无痕扩图", ["无痕扩图", "Qwen 扩图"]);
+ok(kitErr instanceof OutpaintKitError && kitErr.statusCode === 422, "§D 缺画板的错误用 422（recon C4）");
+has(kitErr.message, "孤海外补画板可视化", "§D 错误点名需要哪类节点");
+has(kitErr.message, "ImagePadForOutpaint", "§D 错误也点名核心兜底节点");
+has(kitErr.message, "无痕扩图 / Qwen 扩图", "§D 错误点名当前有哪些扩图条目可用");
+
+/* ---------------------------------------------------------------- §E 剪链 + 直插 */
+const graph = goohaiGraph();
+const geo = resolveOutpaintGeometry({ margins: { left: 100, right: 100, top: 0, bottom: 0 }, sourceWidth: 1000, sourceHeight: 800 }).geometry;
+const planned = planOutpaintGraph(graph, detectOutpaintKit(graph), geo, { keepKit: true, padColor: "#808080" });
+eq(graph["49"].inputs["单位"], "像素", "§E 画板单位钉成像素（百分比口径会被二次取整）");
+eqJson([graph["49"].inputs["左"], graph["49"].inputs["右"], graph["49"].inputs["上"], graph["49"].inputs["下"]], [100, 100, 0, 0], "§E 四边像素边距直插画板");
+eq(graph["49"].inputs["gh_visual_layout"], "", "§E 清掉作者残留的画板布局（签名碰巧对上会覆盖我们的 pads）");
+eq(graph["49"].inputs["gh_visual_ratio"], "自由比例", "§E 比例由插件自算（4:5/5:4 不在节点比例集里）");
+eq(graph["7"].inputs.mode, "填充", "§E 编码器 mode 钉成填充（外补走灰区补白）");
+eqJson(graph["7"].inputs.prompt, ["dsh_prompt", 0], "§E 编码器的 prompt 换成插件注入的节点");
+eq(graph["dsh_prompt"].inputs.value, "{{prompt}}", "§E 注入节点的值是既有占位符（不新开私有通道）");
+for (const dead of ["2", "33", "60"]) ok(graph[dead] === undefined, `§E 作者提示词链的 ${dead} 被剪掉`);
+for (const dead of ["39", "40", "27", "28", "30"]) ok(graph[dead] === undefined, `§E 只为「扩展系数/目标长边」服务的孤海数学链 ${dead} 被摘掉`);
+eq(graph["24"].inputs["扩展系数"], 1.0, "§E keepKit=true：GH_MaskCropV2 的扩展系数钉 1.0（原图区逐像素守恒）");
+eq(graph["24"].inputs["遮罩填充"], false, "§E keepKit=true：遮罩填充关掉");
+eq(graph["5"].inputs["将边缩缩放"], 1200, "§E 缩放节点的目标长边换成插件常量（不再走滑杆+数学）");
+ok(graph["25"] !== undefined, "§E keepKit=true 时 GH_CropRestore 保留（无痕扩图靠它还原原图）");
+ok(planned.promptInjected === true, "§E 回执要说清提示词是被插件送进去的");
+ok(planned.pruned.length >= 8, `§E 剪掉的节点数（实得 ${planned.pruned.length}）`);
+ok(planned.written.length >= 10, `§E 直插的输入数（实得 ${planned.written.length}）`);
+ok(planned.written.every((row) => typeof row.node === "string" && typeof row.input === "string" && row.why !== undefined), "§E 「参数 → 节点.输入名」表每一行都能自证");
+const landingPairs = planned.written.map((row) => `${row.node}.${row.input}`);
+for (const pair of ["49.左", "49.右", "49.上", "49.下", "49.单位", "7.mode", "7.prompt", "5.将边缩缩放", "24.扩展系数"]) {
+	ok(landingPairs.includes(pair), `§E 落点表里有 ${pair}（实得 ${landingPairs.join(" ")}）`);
+}
+
+const graph2 = goohaiGraph();
+planOutpaintGraph(graph2, detectOutpaintKit(graph2), geo, { keepKit: false, padColor: "#808080" });
+ok(graph2["25"] === undefined, "§E keepKit=false：把 GH_CropRestore 摘掉");
+eqJson(graph2["46"].inputs.images, ["21", 0], "§E 摘掉还原节点后，下游直接接它的上游（不是留在图里的死线）");
+ok(planOutpaintGraph(goohaiGraph(), { detected: false }, geo, {}).skipped === "kit-none", "§E 未命中时 planOutpaintGraph 一个节点都不改");
+
+const coreGraph2 = coreGraph();
+const corePlanned = planOutpaintGraph(coreGraph2, detectOutpaintKit(coreGraph2), geo, { keepKit: true, padColor: "#808080" });
+eqJson([coreGraph2["2"].inputs.left, coreGraph2["2"].inputs.right, coreGraph2["2"].inputs.top, coreGraph2["2"].inputs.bottom], [100, 100, 0, 0], "§E 兜底档：四边直插 ImagePadForOutpaint");
+eq(coreGraph2["2"].inputs.feathering, 0, "§E 兜底档：羽化关掉（外补色就是纯灰）");
+ok(corePlanned.written.length >= 5, "§E 兜底档也要有落点表");
+
+const translated = goohaiGraph();
+const geoT = resolveOutpaintGeometry({ margins: { left: 40, right: 260, top: 10, bottom: 90 }, translated: true, sourceWidth: 1000, sourceHeight: 800 }).geometry;
+planOutpaintGraph(translated, detectOutpaintKit(translated), geoT, { keepKit: true, padColor: "#808080" });
+const layout = JSON.parse(translated["49"].inputs["gh_visual_layout"]);
+eq(layout.translated, true, "§E 拖原图（translated）要把语义写进 gh_visual_layout");
+eqJson(layout.pads, [40, 260, 10, 90], "§E gh_visual_layout 的 pads 与刚写进 widget 的像素一致");
+eqJson(layout.signature, [1000, 800, "像素", 40, 260, 10, 90], "§E signature 必须逐位等于 widget 值，否则节点会忽略 pads（recon B1:114-118）");
+
+const scaled = goohaiGraph();
+const geoS = resolveOutpaintGeometry({ margins: { left: 10, right: 10, top: 10, bottom: 10 }, scale: 0.5, sourceWidth: 1000, sourceHeight: 800 }).geometry;
+planOutpaintGraph(scaled, detectOutpaintKit(scaled), geoS, { keepKit: true, padColor: "#808080" });
+eq(scaled["dsh_outpaint_scale"].class_type, "ImageScale", "§E scale≠1 → 插一个核心 ImageScale（不是私有通道）");
+eqJson(scaled["49"].inputs["图像"], ["dsh_outpaint_scale", 0], "§E 画板的图像改接缩放节点");
+eq(scaled["dsh_outpaint_scale"].inputs.width, 500, "§E scale=0.5 → 500×400");
+
+/* ---------------------------------------------------------------- §F 减灰句 */
+eq(appendGrayClause(""), GRAY_CLAUSE, "§F 空提示词只发这一句");
+eq(appendGrayClause(undefined), GRAY_CLAUSE, "§F 没传 prompt 同样只发这一句");
+eq(appendGrayClause("延展背景"), `延展背景，${GRAY_CLAUSE}`, "§F 用户文本 + 追加一次");
+eq(appendGrayClause(`延展背景，${GRAY_CLAUSE}`), `延展背景，${GRAY_CLAUSE}`, "§F 用户已经写了就不再重复");
+eq(appendGrayClause(`延展背景。${GRAY_CLAUSE}`), `延展背景。${GRAY_CLAUSE}`, "§F 用户以句号结尾时不再补「，」");
+eq(appendGrayClause(`延展背景 ${GRAY_CLAUSE.replace("。", "！")}`), `延展背景 ${GRAY_CLAUSE.replace("。", "！")}`, "§F 句号换成感叹号也算写过这句（去重比汉字主干，不比标点）");
+eq(appendGrayClause("延展背景，移除图像中的灰色区域 无缝自然延展为完整图像"), "延展背景，移除图像中的灰色区域 无缝自然延展为完整图像", "§F 逗号写成空格 / 末标点缺失，同一句 → 不再追加");
+eq(appendGrayClause(`${GRAY_CLAUSE} ${GRAY_CLAUSE}`), `${GRAY_CLAUSE} ${GRAY_CLAUSE}`, "§F 用户自己贴了两遍，插件不再加第三遍（只保证自己不追加）");
+ok(!appendGrayClause("延展背景").includes("。，"), "§F 不产生「。，」这种连写标点");
+has(GRAY_CLAUSE, "移除图像中的灰色区域，无缝自然延展为完整图像。", "§F 减灰句一字不差（需求⑤的文案）");
+
+/* ---------------------------------------------------------------- §G 占位符 / 路由 / 步骤 */
+for (const ph of ["pad_left", "pad_right", "pad_top", "pad_bottom", "pad_unit", "max_side", "canvas_width", "canvas_height", "latent_width", "latent_height", "source_scale", "mask_name"]) {
+	ok(PH_VOCAB.includes(ph), `§G PH_VOCAB 收录 ${ph}`);
+}
+const bindGraph = goohaiGraph();
+delete bindGraph["49"].inputs["遮罩"];
+const bindings = autoBind(bindGraph, "outpaint");
+const bindPairs = bindings.filter((b) => b.node === "49").map((b) => `${b.input}→${b.ph}`);
+for (const pair of ["左→pad_left", "右→pad_right", "上→pad_top", "下→pad_bottom", "单位→pad_unit", "最大输出长边→max_side"]) {
+	ok(bindPairs.includes(pair), `§G autoBind(outpaint) 把中文输入名绑成占位符：${pair}（实得 ${bindPairs.join(" ")}）`);
+}
+// 整除数 在这份图里有两处（49 画板与 5 缩放节点）：规则按输入名绑、最小 node id 优先（同 R19 口径）
+const multipleBind = bindings.find((b) => b.input === "整除数" && b.ph === "multiple");
+ok(multipleBind !== undefined, `§G autoBind(outpaint) 把 整除数 绑成 multiple（实得 ${bindings.map((b) => `${b.node}.${b.input}→${b.ph}`).join(" ")}）`);
+ok(multipleBind === undefined || multipleBind.node === "5", `§G 同名多输入时最小 node id 优先（实得 #${multipleBind?.node}）`);
+ok(autoBind(coreGraph(), "outpaint").some((b) => b.input === "left" && b.ph === "left"), "§G 0.8.x 的 latin left 绑定仍在（向后兼容）");
+ok(!autoBind(goohaiGraph(), "edit").some((b) => String(b.ph).startsWith("pad_")), "§G 中文绑定规则只在 kind=outpaint 分支里生效");
+
+eqJson([OUTPAINT_BOARD_ROUTE_PATH, OUTPAINT_RUN_ROUTE_PATH], ["/comfyui/outpaint/board", "/comfyui/outpaint/run"], "§G 路由路径照 recon C3");
+/* t40 根因② 改了这条的期望（不是放宽，是语义变了）：workflow **可以省略**，缺省由 handler 按
+   kind=outpaint 的目录顺序取第一条（★）。旧断言要求「缺 workflow 要报错」，正是把模型/子 agent
+   一条正常调用报成 400 的那道闸；这里换成「省略 workflow 的体合法」，缺省挑法由 §L 逐条钉住。 */
+eq(validateOutpaintRunBody({ image: "C:\\a.png" }).error, null, "§G+t40 体校验：省略 workflow 合法（缺省走目录 ★，不再 400）");
+eq(validateOutpaintRunBody({ image: "C:\\a.png", workflow: "   " }).error, null, "§G+t40 空白 workflow 等同省略（卡片那条路以前会拼成「undefined」）");
+has(validateOutpaintRunBody({ image: "C:\\a.png", workflow: 123 }).error, "workflow", "§G+t40 workflow 给了但不是字符串仍然点名 workflow（形状错不等于省略）");
+has(validateOutpaintRunBody({ workflow: "无痕扩图" }).error, "image", "§G 体校验：缺 image 点名 image");
+has(validateOutpaintRunBody({ workflow: "w", image: "a.png", padleft: 1 }).error, "未知字段", "§G 体校验：拼错的键要点名");
+has(validateOutpaintRunBody({ workflow: "w", image: "a.png", padsPx: [1, 2] }).error, "padsPx", "§G 体校验：padsPx 必须是对象");
+eq(validateOutpaintRunBody({ workflow: "w", image: "a.png", mode: "ratio", ratio: "1:1" }).error, null, "§G 合法体放行（数值窗口交给内核同一份校验）");
+const mapped = outpaintRunParams({ workflow: "w", image: "C:\\a.png", mask: "C:\\m.png", mode: "ratio", ratio: "9:16", mp: 2, count: 3 });
+eq(mapped.image_path, "C:\\a.png", "§G body.image → params.image_path（走既有上传口）");
+eq(mapped.mask_path, "C:\\m.png", "§G body.mask → params.mask_path");
+eq(mapped.image_name, undefined, "§G 不自己发明第二套上传字段");
+eqJson([mapped.mode, mapped.ratio, mapped.mp, mapped.count], ["ratio", "9:16", 2, 3], "§G 新参数原样进内核");
+ok(Object.values(mapped).every((v) => v !== undefined), "§G 没给的键不进 params（不覆盖条目 defaults）");
+
+const q1 = outpaintBoardQueryToRaw(new URLSearchParams("workflow=w&mode=ratio&ratio=9:16&mp=2&translated=yes"));
+eq(q1.error, null, "§G board query 合法");
+eqJson([q1.raw.mode, q1.raw.ratio, q1.raw.mp, q1.raw.translated], ["ratio", "9:16", "2", true], "§G query 原样进内核（数值范围由内核判）+ 布尔真值字面量");
+ok(outpaintBoardQueryToRaw(new URLSearchParams("workflow=w&pad_left=1")).error.includes("pad_left"), "§G query 拼错字段直接点名");
+ok(outpaintBoardQueryToRaw(new URLSearchParams("workflow=w&margins=notjson")).error.includes("margins"), "§G query 里的 JSON 对象写法坏了要中文说明");
+/* 同上，t40 根因② 换掉这条：空 query 现在**合法**（handler 会挑 ★ 条目、source 缺席就不算 geometry），
+   旧文案「缺少 workflow…」已从代码里消失；这里改钉「空 query 不再报错」+ image 形状仍要校。 */
+eq(boardQueryError(new URLSearchParams("")), null, "§G+t40 board 空 query 不再报「缺少 workflow」（缺省挑条目，预览表不再无缘由地空白）");
+ok(![...readFileSync(new URL("../lib/routes/outpaint.js", import.meta.url), "utf8"), ...readFileSync(new URL("../lib/outpaint.js", import.meta.url), "utf8")].some((src) => src.includes("缺少 workflow")), "§G+t40 「缺少 workflow」这句文案在两条服务端路径里彻底消失（契约要求：不许再出现）");
+ok(boardQueryError(new URLSearchParams("workflow=w&image=relative.png")).includes("绝对路径"), "§G board 的 image 必须绝对路径（不替用户复制）");
+eq(OUTPAINT_BOARD_QUERY_FIELDS.includes("workflow"), true, "§G query 白名单含 workflow");
+
+const payload = outpaintBoardPayload({ graph: goohaiGraph(), entryName: "无痕扩图", source: { width: 1000, height: 800 }, raw: { mode: "ratio", ratio: "9:16", mp: 1 } });
+eq(payload.workflow, "无痕扩图", "§G payload 带回条目名");
+eq(payload.kit.detected, true, "§G payload 带外补链事实");
+eq(payload.kit.boardNode, "49", "§G payload 点名画板节点");
+eq(payload.kit.classes.length, 1, "§G payload 列出命中的 class");
+eq(payload.padColor, "#808080", "§G 外补色固定灰（Captain 裁定 #2）");
+eq(payload.grayClause, GRAY_CLAUSE, "§G 减灰句随 payload 给客户端（文案只有一份）");
+eq(payload.ratios.length, 7, "§G 比例白名单随 payload 给客户端");
+eq(payload.limits.maxSide, 4096, "§G 上限照编码器口径（MAX_RESOLUTION=4096）");
+eqJson(payload.limits.scale, [0.2, 3], "§G 原图缩放窗口");
+eqJson(payload.limits.snap, [0, 20], "§G 像素吸附窗口");
+eqJson(payload.limits.count, [1, 4], "§G 抽数窗口（更大的量走 outpaintCount / 条目 count）");
+eqJson(payload.geometry.padsPx, { left: -116, right: -116, top: 272, bottom: 272 }, "§G payload 里的 geometry 与内核同一份换算");
+
+const stepIds = RUN_PREPARE_STEPS.map((s) => s.id);
+ok(stepIds.includes("outpaint-params") && stepIds.includes("outpaint-canvas"), "§G 扩图的两个步骤挂进了 RUN_PREPARE_STEPS");
+ok(stepIds.indexOf("upload-image-slots") < stepIds.indexOf("outpaint-params"), "§G 参数步骤在上传原图之后（要用 image_path 量尺寸）");
+ok(stepIds.indexOf("outpaint-params") < stepIds.indexOf("outpaint-canvas"), "§G 先换算参数再改图");
+ok(stepIds.indexOf("outpaint-canvas") < stepIds.indexOf("draw-count-and-landing"), "§G 改图在落盘准备之前");
+ok(stepIds.filter((id) => id.startsWith("outpaint-")).length === 2, "§G 扩图步骤只有两步（不新开第二套流水线）");
+
+/* ------------------------------- §H 两步在真实 state 上的行为：命中 / 未命中 / 两条坏参数路（验收 [1][4][5][6]） */
+const paramsStep = RUN_PREPARE_STEPS.find((s) => s.id === "outpaint-params");
+const canvasStep = RUN_PREPARE_STEPS.find((s) => s.id === "outpaint-canvas");
+const silentLog = { info() {}, warn() {}, error() {} };
+const fakeState = ({ graph, baseParams, params = {}, bindings = [] }) => ({
+	kind: "outpaint",
+	entry: { name: "无痕扩图", bindings },
+	graph,
+	params,
+	baseParams,
+	sessionCwd: process.cwd(),
+	baseUrl: "http://127.0.0.1:1",
+	clientId: "c",
+	exec: { signal: undefined },
+	outpaintEntryNames: ["无痕扩图"],
+	ctx: { logger: silentLog },
+});
+const noteText = (st) => st.outpaint.notes.join(" | ");
+const clauseCount = (text) => String(text).split(GRAY_CLAUSE).length - 1;
+
+{
+	// 命中：原图与参数直插画板 widget、提示词链换成注入节点、减灰句恰好一次并回执 note
+	const g = goohaiGraph();
+	const st = fakeState({
+		graph: g,
+		baseParams: { prompt: "延展背景", negative: "别画多余的手", mode: "pixels", margins: { left: 100, right: 100, top: 0, bottom: 0 }, sourceWidth: 1000, sourceHeight: 800, snap: 8 },
+	});
+	paramsStep.run(st);
+	await canvasStep.run(st);
+	eq(st.outpaint.kit.level, "goohai-board", "§H 命中档：goohai-board");
+	eq(g["49"].inputs["单位"], "像素", "§H 画板 单位 被直插成「像素」（不再按作者接的百分比）");
+	eqJson([g["49"].inputs["左"], g["49"].inputs["右"], g["49"].inputs["上"], g["49"].inputs["下"]], [100, 100, 0, 0], "§H 四边 pads 直插进画板 widget");
+	eq(g["49"].inputs["整除数"], 8, "§H snap=8 直插成画板的 整除数（snap 不在 {8,16,32,64} 时这一步会留 note）");
+	eq(g["49"].inputs["外补颜色"], "#808080", "§H 外补颜色固定 #808080（验收 [6]）");
+	ok(g["60"] === undefined && g["33"] === undefined, "§H 作者的提示词链（33 easy string + 60 promptConcat）被摘掉");
+	eqJson(g["7"].inputs.prompt, ["dsh_prompt", 0], "§H 插件注入的提示词节点直连编码器 prompt");
+	ok(clauseCount(st.baseParams.prompt) === 1, `§H 命中后 prompt 里减灰句恰好一次（实得 ${clauseCount(st.baseParams.prompt)}：${st.baseParams.prompt}）`);
+	has(st.baseParams.prompt, "延展背景，", "§H 用户原文在前，减灰句拼在后面");
+	has(noteText(st), "已自动追加减灰句", "§H note 明确「已自动追加减灰句」（验收 [5]）");
+	ok(g["60"] === undefined && g["33"] === undefined && g["2"] === undefined, "§H 作者的提示词链（2 DF_Text_Box + 33 easy string + 60 promptConcat）整条摘掉（验收 [4]）");
+	ok(st.outpaint.plan.written.some((row) => row.node === "49" && row.input === "左"), "§H 参数落点表（outpaintLanding）记下了 49.左");
+	has(noteText(st), "negative", "§H 这条 Goohai 链上带的 negative 有点名 note（节点把 negative 写成 positive，recon B3:305-318）");
+	// 守恒：原图 + 四边 == 画布，画板节点不会因此整体缩放原图（验收 [2]）
+	eq(st.baseParams.canvas_width, 1000 + st.baseParams.pad_left + st.baseParams.pad_right, "§H 占位符落点自洽：原图+四边 == 画布（原图区逐像素守恒，t16 F3 后 pixels 模式不吸画布也不重算四边）");
+	eq(st.baseParams.canvas_height, 800 + st.baseParams.pad_top + st.baseParams.pad_bottom, "§H 纵向同一守恒");
+}
+{
+	// t16 F3 之后：pixels 模式既不改四边也不吸画布（守恒 原图+四边==画布），snap 只经节点整除数与 latent 取整生效。
+	const padless = resolveOutpaintGeometry({ margins: { left: 100, right: 100, top: 0, bottom: 0 }, snap: 7, sourceWidth: 1000, sourceHeight: 800 });
+	const g7 = padless.geometry;
+	eqJson([g7.canvas.width, g7.canvas.height], [1200, 800], "§H snap=7 不动 pixels 模式的画布（旧实现吸成 1197×798 < 原图高 800）");
+	eq(g7.padsPx.left, 100, "§H pixels 模式下用户手填的四边不被重算");
+	eq(g7.padsPx.top, 0, "§H 纵向四边也不被改成向内裁（旧实现会算出 -1）");
+	eq(g7.canvas.width, 1000 + g7.padsPx.left + g7.padsPx.right, `§H 守恒：原图+四边==画布（画布 ${g7.canvas.width}，pads ${JSON.stringify(g7.padsPx)}）`);
+	eq(g7.canvas.height, 800 + g7.padsPx.top + g7.padsPx.bottom, `§H 纵向同一守恒（画布 ${g7.canvas.height}）`);
+	ok(padless.notes.some((n) => /既不改四边也不吸画布/.test(n)), `§H pixels 模式的 snap 语义留了 note（实得 ${JSON.stringify(padless.notes)}）`);
+}
+{
+	// 用户自己写过减灰句 → 不再重复追加，note 说清「这次没有再加」
+	const g = goohaiGraph();
+	const st = fakeState({ graph: g, baseParams: { prompt: `延展背景，${GRAY_CLAUSE}`, left: 50, right: 50, top: 0, bottom: 0, sourceWidth: 1000, sourceHeight: 800 } });
+	paramsStep.run(st);
+	await canvasStep.run(st);
+	eq(clauseCount(st.baseParams.prompt), 1, "§H 已写过减灰句就不再加（全跑只出现一次）");
+	has(noteText(st), "没有再加", "§H note 说明这次没再加（去重可见）");
+}
+{
+	// 未命中：保持 0.8.x 行为、不改任何节点、note 说明降级；减灰句不追加（没有保证的灰底）
+	// 先走一遍核心补边兜底档（本机 ComfyUI 0.46 有 ImagePadForOutpaint，recon B4）
+	const st = fakeState({
+		graph: coreGraph(),
+		baseParams: { prompt: "延展背景", left: 30, right: 30, top: 0, bottom: 0, sourceWidth: 1000, sourceHeight: 800 },
+		bindings: [
+			{ node: "2", input: "left", ph: "left" },
+			{ node: "2", input: "right", ph: "right" },
+		],
+	});
+	paramsStep.run(st);
+	await canvasStep.run(st);
+	eq(st.outpaint.kit.detected, true, "§H ImagePadForOutpaint 走 core-pad 兜底档（本机 0.46 有，recon B4）");
+	eq(st.outpaint.kit.level, "core-pad", "§H 兜底档 level=core-pad");
+	eqJson([st.graph["2"].inputs.left, st.graph["2"].inputs.right], [30, 30], "§H core-pad 档把四边直插进补边节点");
+	eq(clauseCount(st.baseParams.prompt), 1, "§H core-pad 档也有灰底 → 追加减灰句");
+	const bare = fakeState({ graph: { "1": { class_type: "CLIPTextEncode", inputs: { text: "hi" } }, "2": { class_type: "SaveImage", inputs: { images: ["1", 0] } } }, baseParams: { prompt: "延展背景", left: 30, right: 30, top: 0, bottom: 0, sourceWidth: 100, sourceHeight: 100 }, bindings: [{ node: "9", input: "left", ph: "left" }] });
+	paramsStep.run(bare);
+	await canvasStep.run(bare);
+	eq(bare.outpaint.kit.detected, false, "§H 没有外补节点 → detected=false");
+	eq(clauseCount(bare.baseParams.prompt), 0, "§H 未命中就不追加减灰句（没有保证的 #808080 灰底，验收 [5]）");
+	has(noteText(bare), "减灰句这次没有追加", "§H 未命中的降级 note 说清了为什么不追加");
+	has(noteText(bare), "0.8.x", "§H 未命中 note 说明按 0.8.x 老路继续（验收 [4]）");
+	eq(Object.keys(bare.graph).length, 2, "§H 未命中时一个节点都没改（不猜、不动别的节点）");
+}
+{
+	// strict=true 才 422，并给出 C4 文案（点名需要哪类节点 + 可用条目）
+	const strict = fakeState({ graph: { "1": { class_type: "CLIPTextEncode", inputs: { text: "hi" } } }, baseParams: { prompt: "x", left: 10, right: 10, top: 0, bottom: 0, sourceWidth: 100, sourceHeight: 100 }, params: { strict: true } });
+	paramsStep.run(strict);
+	let strictErr = null;
+	try {
+		await canvasStep.run(strict);
+	} catch (error) {
+		strictErr = error;
+	}
+	ok(strictErr instanceof OutpaintKitError, "§H strict=true 且没画板 → 抛 OutpaintKitError");
+	eq(strictErr?.statusCode, 422, "§H 无外补链的错误码是 422（recon C4）");
+	has(strictErr?.message, "孤海外补画板", "§H 422 文案点名需要的外补节点类");
+	has(strictErr?.message, "无痕扩图", "§H 422 文案列出可用的 kind=outpaint 条目");
+}
+{
+	// 新参数在没有画板时必然落空 → 即便没勾 strict 也要抛可执行错误
+	const needKit = fakeState({ graph: { "1": { class_type: "CLIPTextEncode", inputs: { text: "hi" } } }, baseParams: { mode: "ratio", ratio: "16:9", mp: 2, sourceWidth: 1000, sourceHeight: 800 } });
+	paramsStep.run(needKit);
+	let needErr = null;
+	try {
+		await canvasStep.run(needKit);
+	} catch (error) {
+		needErr = error;
+	}
+	ok(needErr instanceof OutpaintKitError, "§H 用了 ratio/mp 这类「没画板就落空」的参数 → 不静默跑，抛可执行错误");
+}
+{
+	// 工具路丢坏键（验收 [1] 的「工具路丢坏键」+ [6] 的 cfg≤1 提示）
+	const lenient = fakeState({
+		graph: goohaiGraph(),
+		baseParams: { mode: "ratio", ratio: "16:9", mp: 9, scale: 9, sourceWidth: 1000, sourceHeight: 800, cfg: 2 },
+		params: { paramPolicy: "lenient", cfg: 2 },
+	});
+	paramsStep.run(lenient);
+	eq(lenient.outpaint.geometry.mp, 1, "§H 工具路 mp=9 被丢弃后按缺省 mp=1 继续（不炸整跑）");
+	eq(lenient.outpaint.geometry.scale, 1, "§H 工具路 scale=9 同样丢弃按缺省");
+	has(noteText(lenient), "工具路已丢弃非法参数", "§H 丢弃的键逐条进 notes（模型看得见自己哪个参数没生效）");
+	has(noteText(lenient), "mp", "§H note 点名 mp");
+	has(noteText(lenient), "cfg=2 大于 1", "§H cfg>1 给出「negative 就是 positive」的提示（验收 [6]）");
+	ok(lenient.outpaint.dropped.length >= 2, `§H dropped 数组记录了被丢的键（实得 ${lenient.outpaint.dropped.length}）`);
+	// 路由那条路不带 paramPolicy → 同一份内核仍然抛（路由在占用会话槽之前 400）
+	const strictKernel = fakeState({ graph: goohaiGraph(), baseParams: { mode: "ratio", ratio: "16:9", mp: 9, sourceWidth: 1000, sourceHeight: 800 } });
+	let kernelErr = null;
+	try {
+		paramsStep.run(strictKernel);
+	} catch (error) {
+		kernelErr = error;
+	}
+	ok(kernelErr instanceof OutpaintParamError, "§H 不带 paramPolicy 时内核照旧抛（路由路 400 点名键名）");
+	has(kernelErr?.message, "mp", "§H 路由路的 400 文案点名 mp");
+	has(kernelErr?.message, "1–4", "§H 路由路的 400 文案给出允许范围 1–4");
+}
+
+/* -------------------- §I 真机导出夹具（t7 F1/F4/F7）：真图驱动，手搓夹具只留做变体边界
+ * 夹具来源：用户那份 C:\Users\Administrator\Desktop\API导出\Qwen+2.1+无痕扩图.json，只摘掉节点 23
+ * （Image Comparer (rgthree)，inputs 里带 /api/view 的一次性 URL，断言用不上；recon B5 步骤 8 也建议运行期摘掉），
+ * id 不重编号。手搓夹具（goohaiGraph）当年在最关键几处与真图不一致（24 的 扩展系数 写成一条 widget、
+ * 5 的目标长边用了 recon 抄错的名字、49 的整除数与 gh_visual_layout 都是虚构值），所以这段单独跑真图。 */
+const REAL = JSON.parse(readFileSync(new URL("./fixtures/outpaint-goohai-real.json", import.meta.url), "utf8"));
+const realKit = detectOutpaintKit(REAL);
+eq(realKit.detected, true, "§I 真图（用户的无痕扩图导出）认出来");
+eq(realKit.level, "goohai-board", "§I 真图 level=goohai-board");
+eqJson([realKit.boardId, realKit.cropId, realKit.restoreId, realKit.encoderId, realKit.scaleId, realKit.loadId], ["49", "24", "25", "7", "5", "57"], "§I 真图上画板/裁剪/还原/编码/缩放/原图六个角色的 id 全对上");
+eq(realKit.scaleTargetInput, "将边缩放到", "§I F1：5 的目标长边真名是「将边缩放到」（U+5230 结尾；recon B1 抄成「将边缩缩放」，按错名写就是静默丢失）");
+eq(realKit.encoderClass, "TextEncodeQwenImage21GH", "§I 编码器 class 透出，换算内核按它的 cover-crop 容差判画布↔latent");
+eq(realKit.boards[0].variant, "visual", "§I 49 = 可视化画板（四边可负、每轴有 10% 保底）");
+eq(REAL["24"].inputs["扩展系数上"][0], "39", "§I F4 前提：真图 24 的 扩展系数上 是 39 的连线不是 widget");
+eq(REAL["24"].inputs["扩展系数左"][0], "39", "§I F4 前提：四条 扩展系数* 都来自 39（上/下←39[1]、左/右←39[3]）");
+
+const realGraph = structuredClone(REAL);
+const realGeo = resolveOutpaintGeometry({ mode: "ratio", ratio: "4:5", mp: 2, sourceWidth: 1000, sourceHeight: 800, board: realKit.boards[0], encoderClass: realKit.encoderClass }).geometry;
+eqJson([realGeo.canvas.width, realGeo.canvas.height], [1248, 1568], "§I 4:5 不在节点自带比例集里 → 插件自算 pads（Captain 裁定 #3）");
+const realPlanned = planOutpaintGraph(realGraph, detectOutpaintKit(realGraph), realGeo, { keepKit: true, padColor: "#808080" });
+eqJson([realGraph["49"].inputs["单位"], realGraph["49"].inputs["左"], realGraph["49"].inputs["右"], realGraph["49"].inputs["上"], realGraph["49"].inputs["下"]], ["像素", 124, 124, 384, 384], "§I 真图四边按像素直插画板（节点缺省是百分比，混口径会二次取整）");
+eq(realGraph["49"].inputs["gh_visual_layout"], "", "§I F7：作者那份带旧 signature 的 gh_visual_layout 必须清掉（signature 与 widget 值不逐位相符时节点会忽略 pads，recon B1:114-118）");
+eq(realGraph["49"].inputs["最大输出长边"], REAL["49"].inputs["最大输出长边"], "§I 作者的上限（5120）够用就不动——只抬高不压低");
+for (const name of ["扩展系数上", "扩展系数下", "扩展系数左", "扩展系数右"]) {
+	eq(realGraph["24"].inputs[name], 1, `§I F4：真图 24 的 ${name} 钉成 1.0（exceptLinks 点名 39 连进 24 的全部四条连线才写得进）`);
+}
+eq(realGraph["5"].inputs["将边缩缩放"], undefined, "§I F1：不往不存在的输入名上写（写了 writeWidget 只会静默 false）");
+eq(realGraph["5"].inputs["将边缩放到"], 1568, "§I F1：目标长边写进真名，值 = 画布长边（不再走 27 滑杆 + 28 数学那条链）");
+for (const dead of ["2", "33", "60", "39", "40", "27", "28", "30"]) {
+	ok(realGraph[dead] === undefined, `§I 真图上被摘掉的节点 ${dead}（提示词链 + 只为扩展系数/目标长边服务的数学链）`);
+}
+eqJson(realGraph["7"].inputs.prompt, ["dsh_prompt", 0], "§I 真图的 7.prompt 换成插件注入节点（走既有 {{prompt}} 占位符）");
+eq(realGraph["7"].inputs.mode, "填充", "§I 真图的编码器 mode 钉成填充（灰区补白的入口）");
+eqJson(realGraph["49"].inputs["图像"], ["57", 0], "§I 原图入口 LoadImage 不动（不猜、不改别人的线）");
+const realPairs = realPlanned.written.filter((row) => row.skipped === undefined).map((row) => `${row.node}.${row.input}`);
+for (const pair of ["49.左", "49.右", "49.上", "49.下", "49.单位", "24.扩展系数上", "5.将边缩放到", "7.mode", "7.prompt"]) {
+	ok(realPairs.includes(pair), `§I 真图落点表里有 ${pair}（实得 ${realPairs.join(" ")}）`);
+}
+
+/* F2：scale≠1 时注入的核心 ImageScale 必须正好是本机 ComfyUI 0.40 的那五个必填输入
+   （t16 真机 object_info：image / upscale_method / width / height / crop，无 method；
+   与 tests/verify-preview-pipeline.mjs:160 钉的预览图同一份契约）——多写 method 或缺 crop 都会在提交期被 node_errors 拒掉。 */
+const scaledReal = structuredClone(REAL);
+const scaledGeo = resolveOutpaintGeometry({ margins: { left: 100, right: 100, top: 0, bottom: 0 }, scale: 0.5, sourceWidth: 1000, sourceHeight: 800, board: realKit.boards[0], encoderClass: realKit.encoderClass }).geometry;
+const scaledPlanned = planOutpaintGraph(scaledReal, detectOutpaintKit(scaledReal), scaledGeo, { keepKit: true, padColor: "#808080" });
+const inject = scaledReal[OUTPAINT_SCALE_INJECT_ID];
+ok(inject !== undefined, "§I F2：scale≠1 时插件注入核心 ImageScale 先把原图缩到位");
+eqJson(Object.keys(inject.inputs).sort(), ["crop", "height", "image", "upscale_method", "width"], "§I F2：注入节点的输入名 = 真机 ImageScale 必填集（多余的 method 会被提交期拒）");
+eq(inject.inputs.crop, "disabled", "§I F2：crop 给了值（缺它就是必填缺失）");
+eqJson(inject.inputs.image, ["57", 0], "§I F2：缩放节点吃的是原图入口 LoadImage 的输出");
+eqJson(scaledReal["49"].inputs["图像"], [OUTPAINT_SCALE_INJECT_ID, 0], "§I F2：画板的「图像」改接缩放后的图");
+eqJson([inject.inputs.width, inject.inputs.height], [500, 400], "§I F2：缩放目标 = 原图 × scale");
+has(scaledPlanned.notes.join("｜"), "遮罩", "§I F2：scale≠1 时遮罩的对齐有点名（画板节点自己把遮罩 F.interpolate 到图像尺寸，外补画板（可视化）.py:159-160；核心 ImageScale 只有一个 IMAGE 输出，硬接进 MASK 输入是类型错）");
+has(scaledGeo.snapshot, "×0.5", "§I F2：快照里写清原图被缩到的尺寸（回执数字不虚构）");
+
+/* F1b：输入名不存在时不再静默——留一行落点 + 一条中文 note，点名节点实际有哪些输入。 */
+const brokenName = structuredClone(REAL);
+delete brokenName["49"].inputs["外补颜色"];
+const brokenPlan = planOutpaintGraph(brokenName, detectOutpaintKit(brokenName), realGeo, { keepKit: true, padColor: "#808080" });
+const skippedRow = brokenPlan.written.find((row) => row.skipped !== undefined);
+ok(skippedRow !== undefined, "§I F1b：输入名不存在时落点表里留一行（不再静默 return false）");
+has(skippedRow?.skipped, "没有这个输入", "§I F1b：skipped 说清是没这个输入（错名或版本不同）");
+has(skippedRow?.skipped, "整除数", "§I F1b：顺带列出该节点实际有哪些输入，便于排查");
+has(brokenPlan.notes.join("｜"), "外补颜色", "§I F1b：skipped 行同时转成中文 note（回执里看得见，不靠人翻表）");
+
+/* §H 那条路也用真图跑一遍（步骤级：outpaint-params → outpaint-canvas）。 */
+{
+	const st = fakeState({ graph: structuredClone(REAL), baseParams: { mode: "ratio", ratio: "16:9", mp: 1, sourceWidth: 1000, sourceHeight: 800 }, params: {} });
+	paramsStep.run(st);
+	await canvasStep.run(st);
+	eq(st.outpaint.kit.scaleTargetInput, "将边缩放到", "§I 真图：outpaint-params 认出的 kit 被 outpaint-canvas 复用（不重复扫图）");
+	ok((st.outpaint.plan?.written ?? []).some((row) => row.node === "5" && row.input === "将边缩放到" && row.skipped === undefined), "§I 真图步骤级：目标长边真名进了落点表");
+	eq(clauseCount(st.baseParams.prompt), 1, "§I 真图步骤级：减灰句恰好一次");
+	has(noteText(st), "已自动追加减灰句", "§I 真图步骤级：追加减灰句有 note（验收 [5]）");
+	for (const dead of ["2", "33", "60"]) ok(st.graph[dead] === undefined, `§I 真图步骤级：作者提示词链 ${dead} 被摘`);
+}
+
+/* 绑定侧（验收 [7]）：真名也得进 kind==="outpaint" 的中文输入名规则。 */
+{
+	const bindReal = structuredClone(REAL);
+	bindReal["5"].inputs["将边缩放到"] = 2560; // 真图里它是连线（scanInputs 不收连线），这里改成 widget 才测得到绑定
+	const realBindings = autoBind(bindReal, "outpaint");
+	ok(realBindings.some((b) => b.input === "最大输出长边" && b.ph === "max_side"), "§I 真图：49.最大输出长边 绑到 max_side（可视化画板优先吃这个值）");
+	delete bindReal["49"].inputs["最大输出长边"];
+	const noCap = autoBind(structuredClone(bindReal), "outpaint");
+	ok(noCap.some((b) => b.node === "5" && b.input === "将边缩放到" && b.ph === "max_side"), "§I F1：真名「将边缩放到」也在绑定表里（旧实现只有错名那条，真图上永远绑不上）");
+	ok(realBindings.some((b) => b.node === "49" && b.input === "左" && b.ph === "pad_left"), "§I 真图：中文四边也绑成 pad_*（走既有占位符通道，没有第二套注入）");
+}
+
+/* ------------------------------- §J 变体口径 / 长边钳制 / 吸附语义 / 死字段（t7 F3/F5/F6/F8） */
+const VISUAL_BOARD = { id: "49", class: "孤海外补画板可视化", variant: "visual" };
+const DIRECTION_BOARD = { id: "49", class: "孤海外补画板按方向", variant: "direction" };
+const CORE_BOARD = { id: "2", class: "ImagePadForOutpaint", variant: "core-pad" };
+{
+	// F3/X1 第一条修法（pixels 不吸画布）：pads 不是 8 的倍数也不动四边，守恒 原图+四边==画布。
+	const g = resolveOutpaintGeometry({ margins: { left: 101, right: 50, top: 20, bottom: 30 }, snap: 5, sourceWidth: 1000, sourceHeight: 800, board: VISUAL_BOARD, encoderClass: "TextEncodeQwenImage21GH" });
+	eqJson([g.geometry.canvas.width, g.geometry.canvas.height], [1151, 850], "§J F3：pixels 模式画布 = 原图+四边，精确相加（旧实现吸成 1150×850 再把四边重算成居中）");
+	eqJson(g.geometry.padsPx, { left: 101, right: 50, top: 20, bottom: 30 }, "§J F3：用户手填的四边不被静默重分配（验收 [5]）");
+	eqJson([g.geometry.latent.width, g.geometry.latent.height], [1152, 864], "§J latent 另按 32 取整（编码器的口径，与画板产出的画布解耦）");
+	has(g.notes.join("｜"), "既不改四边也不吸画布", "§J F3：snap 在 pixels 模式的语义有点名（只经节点整除数与 latent 取整生效）");
+	ok(g.geometry.snapshot.includes("L101 R50 T20 B30"), `§J F3：快照里的四边就是最终写进 widget 的四边（实得 ${JSON.stringify(g.geometry.snapshot)}）`);
+}
+{
+	// t7 的复现用例：pads 100/100/0/0 + snap=7 曾被 nearest 吸成 1197×798（比原图高还小）→ 四边重算成 98/99/−1/−1 = 向内裁原图。
+	const g = resolveOutpaintGeometry({ margins: { left: 100, right: 100, top: 0, bottom: 0 }, snap: 7, sourceWidth: 1000, sourceHeight: 800, board: VISUAL_BOARD, encoderClass: "TextEncodeQwenImage21GH" });
+	eqJson([g.geometry.canvas.width, g.geometry.canvas.height], [1200, 800], "§J F3：画布不得小于原图+四边（验收 [2] 的逐像素守恒靠这条）");
+	eqJson(g.geometry.padsPx, { left: 100, right: 100, top: 0, bottom: 0 }, "§J F3：四边保持用户原值，没有凭空向内裁");
+	ok(g.geometry.padsPx.top >= 0 && g.geometry.padsPx.bottom >= 0, "§J F3：纵向四边不为负（不裁原图）");
+	ok(!g.notes.some((n) => /向内裁/.test(n)), "§J F3：这条路径不再产生向内裁的副作用");
+}
+{
+	// ratio / resolution 模式要吸（那是用户自己的目标框），但只准 ceil：绝不把目标框压到原图以下。
+	const g = resolveOutpaintGeometry({ mode: "ratio", ratio: "16:9", mp: 3, snap: 7, sourceWidth: 1000, sourceHeight: 800, board: VISUAL_BOARD, encoderClass: "TextEncodeQwenImage21GH" });
+	eqJson([g.geometry.canvas.width, g.geometry.canvas.height], [2310, 1316], "§J ratio 模式按 snap 吸附且只向上取整（2304×1312 → 2310×1316）");
+	ok(g.geometry.canvas.width % 7 === 0 && g.geometry.canvas.height % 7 === 0, "§J 吸附后的画布确实是 snap 的倍数");
+	has(g.notes.join("｜"), "向上吸附", "§J 吸附的 note 说清只向上（旧实现用四舍五入会吸小）");
+	eq(g.geometry.mode, "ratio", "§J 吸附不改变 mode 判定（验收 [5]）");
+}
+{
+	// F5：长边超过编码器上限，先按这一轴两条边距的相对比例吸差量；吸不动才 400 给可执行范围。
+	const big = resolveOutpaintGeometry({ margins: { left: 2000, right: 2000, top: 0, bottom: 0 }, sourceWidth: 1000, sourceHeight: 800, board: VISUAL_BOARD, encoderClass: "TextEncodeQwenImage21GH" });
+	eqJson([big.geometry.canvas.width, big.geometry.canvas.height], [4096, 800], "§J F5：超出 4096 的差量按左右边距的相对比例吸掉（5000×800 → 4096×800）");
+	eqJson([big.geometry.padsPx.left, big.geometry.padsPx.right], [1548, 1548], "§J F5：被改过的四边如实进 geometry");
+	has(big.notes.join("｜"), "四边", "§J F5：note 点名重算后的四边（用户能看见自己的像素被改了）");
+	ok(big.geometry.snapshot.includes("L1548 R1548"), `§J F5：快照与 note 一致（实得 ${JSON.stringify(big.geometry.snapshot)}）`);
+	let err = null;
+	try {
+		resolveOutpaintGeometry({ margins: { left: 3000, right: 3000, top: 0, bottom: 0 }, sourceWidth: 6000, sourceHeight: 4000, board: VISUAL_BOARD, encoderClass: "TextEncodeQwenImage21GH" });
+	} catch (error) {
+		err = error;
+	}
+	ok(err instanceof OutpaintParamError, "§J F5：原图本身就已经超上限 + 边距吸不动 → 可执行错误（不是只留一条 note 让 latent 与画布裂开）");
+	has(err?.message, "4096", "§J F5：错误给出上限");
+	has(err?.message, "scale 降到 ≤", "§J F5：错误给可执行的 scale 范围（原图长边得先缩到编码器上限以内）");
+	has(err?.message, "边距之和降到 ≤", "§J F5：错误同时给可执行的边距范围");
+}
+{
+	// F5：最大输出长边是画板节点的档位，只抬高不压低，且按它自己的 step128 / INT 上限 8192 对齐。
+	const capGraph = goohaiGraph();
+	capGraph["49"].inputs["最大输出长边"] = 1024;
+	const capGeo = resolveOutpaintGeometry({ margins: { left: 100, right: 100, top: 0, bottom: 0 }, sourceWidth: 1000, sourceHeight: 800, board: VISUAL_BOARD }).geometry;
+	const capPlan = planOutpaintGraph(capGraph, detectOutpaintKit(capGraph), capGeo, { keepKit: true, padColor: "#808080" });
+	eq(capGraph["49"].inputs["最大输出长边"], 1280, "§J F5：作者档位不够时才抬，抬到按 128 对齐的值（画布 1200 → 1280；节点自身 INT 0..8192 step128）");
+	has(capPlan.notes.join("｜"), "最大输出长边", "§J F5：抬档位留 note（点名作者原值与目标画框）");
+}
+{
+	// F6：四边的合法窗口是节点属性，不能只按 ±3000 一把尺。
+	let dirErr = null;
+	try {
+		resolveOutpaintGeometry({ margins: { left: -200, right: -200, top: 0, bottom: 0 }, sourceWidth: 1000, sourceHeight: 800, board: DIRECTION_BOARD });
+	} catch (error) {
+		dirErr = error;
+	}
+	ok(dirErr instanceof OutpaintKitError, "§J F6：按方向（0..3000）不接受向内裁 → 可执行错误，不是静默写个 0");
+	has(dirErr?.message, "0..3000", "§J F6：错误点名这个节点的取值范围");
+	has(dirErr?.message, "孤海外补画板按方向", "§J F6：错误点名是哪类节点");
+	has(dirErr?.message, "可视化", "§J F6：错误指出去哪条工作流能向内裁");
+	let coreErr = null;
+	try {
+		resolveOutpaintGeometry({ margins: { left: -5, right: 10, top: 0, bottom: 0 }, sourceWidth: 100, sourceHeight: 100, board: CORE_BOARD });
+	} catch (error) {
+		coreErr = error;
+	}
+	ok(coreErr instanceof OutpaintKitError && coreErr.message.includes("ImagePadForOutpaint"), "§J F6：core-pad 的负 padding 也会被点名（节点自己夹 0 是静默的，插件不跟它一起静默）");
+	const floor = resolveOutpaintGeometry({ margins: { left: -950, right: 0, top: 0, bottom: 0 }, sourceWidth: 1000, sourceHeight: 800, board: VISUAL_BOARD });
+	eq(floor.geometry.padsPx.left, -900, "§J F6：可视化画板的向内裁按每轴 10% 保底夹住（节点 _limit_crops，recon B1:14-25）");
+	has(floor.notes.join("｜"), "-900", "§J F6：被夹的值进 note");
+	eq(floor.geometry.canvas.width, 100, "§J F6：夹完之后仍然 原图+四边==画布");
+}
+{
+	// F8：卡片九种比例之外的比值不再是恒真的死字段，供 UI 与回执用。
+	eq(parseOutpaintRatio("9:16").listed, true, "§J F8：白名单内的比例 listed=true");
+	eq(parseOutpaintRatio("1.7777778").listed, false, "§J F8：白名单外的数值比值 listed=false（旧实现写死 includes(\"1:1\") 恒真）");
+	const off = resolveOutpaintGeometry({ mode: "ratio", ratio: "3:4", mp: 1, sourceWidth: 1000, sourceHeight: 800, board: VISUAL_BOARD });
+	eq(off.geometry.ratioListed, false, "§J F8：geometry 里透出 ratioListed（3:4 是节点支持但卡片没列的比例）");
+	has(off.notes.join("｜"), "不在卡片的九个白名单比例", "§J F8：不在白名单时 note 说清（不是拒绝，是告知）");
+	off.notes.length > 0 && ok(true, "§J F8：note 非空");
+}
+{
+	// 画布与 latent 的差超过编码器的 cover-crop 容差（64px）就不再补灰边 → 硬冲突，报错。
+	let cropErr = null;
+	try {
+		resolveOutpaintGeometry({ limits: { roundTo: 256 }, margins: { left: 100, right: 0, top: 0, bottom: 0 }, sourceWidth: 1000, sourceHeight: 800, board: VISUAL_BOARD, encoderClass: "TextEncodeQwenImage21GH" });
+	} catch (error) {
+		cropErr = error;
+	}
+	ok(cropErr instanceof OutpaintParamError, "§J F5：画布↔latent 的差超过 64px 容差时报错（那条路径会放弃灰区补白改走整图缩放）");
+	has(cropErr?.message, "cover-crop", "§J F5：错误文案点名冲突原因");
+}
+
+/* ---------------------------------------------------------------- §K t30 验收④：无损 JSON 出口 / preview 预览载荷 / 工具文案与两条入口
+ * 真机那条报错是 ToolOutputError INVALID_TOOL_OUTPUT / "value is not lossless JSON"（用户只说了
+ * 「把这张图往下扩一点」）。泄漏点：geometry 里那个 undefined 的 count ——
+ * lib/outpaint.js:377 readNumber（缺席即 undefined）→ 旧 :518 `out.count = count;` →
+ * lib/runtime.js:2188 `result.outpaintGeometry = outpaint.geometry` 交给宿主。修分两层，各有一组断言，
+ * 少任何一层都能红：
+ *   ① 源头：count 缺席就**不塞这个键**（它是「输入窗口值」1–4，实际生效抽数走 lib/runtime.js 的
+ *      resolveDrawCount 阶梯：显式 count → 条目 settings.count → 全局 outpaintCount，两者语义不同）；
+ *   ② 出口：lib/runtime.js 把 result 交给宿主前过一遍 makeJsonSafe（copy-on-write：干净就原样返回，
+ *      产物带里已发布的记录不换引用；真有洞才产副本）。
+ */
+/** 深扫一个值，返回每个「JSON 表示不出来的洞」的路径（宿主判 INVALID_TOOL_OUTPUT 数的就是这些）。
+ *  只有**祖先链上**再次出现才算循环：geometry.canvas 与 targetCanvas、payload.ratios 与模块常量
+ *  OUTPAINT_RATIO_TOKENS 这类「同一对象被引用两次」在 JSON 往返里只是被复制两份，不是洞。 */
+const kHoles = (value, path = "", ancestors = new Set()) => {
+	if (typeof value === "number") return Number.isFinite(value) ? [] : [`${path}(NaN/Infinity)`];
+	if (typeof value === "function" || typeof value === "symbol" || typeof value === "bigint") return [`${path}(${typeof value})`];
+	if (typeof value !== "object" || value === null) return [];
+	if (ancestors.has(value)) return [`${path}(circular)`];
+	ancestors.add(value);
+	const found = [];
+	if (Array.isArray(value)) {
+		for (let i = 0; i < value.length; i += 1) found.push(...kHoles(value[i], `${path}[${i}]`, ancestors));
+	} else {
+		// (纯对象分支在下面；数组也要入栈，否则 arr[0]=arr 这种环会把扫描器递归爆掉)
+		for (const key of Object.keys(value)) {
+			if (value[key] === undefined) {
+				found.push(`${path}.${key}(undefined)`);
+				continue;
+			}
+			found.push(...kHoles(value[key], `${path}.${key}`, ancestors));
+		}
+	}
+	ancestors.delete(value);
+	return found;
+};
+/** 按「键集」比的深等：值为 undefined 的键算一个差异（JSON.stringify 会把它悄悄丢掉，所以纯字符串比对抓不到）。 */
+const kDeepEqual = (a, b) => {
+	if (Object.is(a, b)) return true;
+	if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+	if (Array.isArray(a) !== Array.isArray(b)) return false;
+	const ka = Object.keys(a);
+	const kb = Object.keys(b);
+	if (ka.length !== kb.length) return false;
+	for (const key of ka) {
+		if (!Object.prototype.hasOwnProperty.call(b, key)) return false;
+		if (!kDeepEqual(a[key], b[key])) return false;
+	}
+	return true;
+};
+/** 验收④ 的核心断言：JSON 往返前后**深度相等**且全程无洞（往返单独比是抓不到 undefined 键的）。 */
+const kLossless = (value, what) => {
+	const holes = kHoles(value);
+	checks += 1;
+	if (holes.length > 0) {
+		failed += 1;
+		console.error(`FAIL: ${what} —— 不是无损 JSON，洞：${holes.slice(0, 6).join(", ")}`);
+		return;
+	}
+	checks += 1;
+	if (!kDeepEqual(value, JSON.parse(JSON.stringify(value)))) {
+		failed += 1;
+		console.error(`FAIL: ${what} —— JSON 往返前后深度不相等`);
+	}
+};
+
+/* K0 负对照：探测器本身能抓到那个泄漏键（这条红不了，后面所有「无洞」断言都是空的） */
+const kLeakProbe = { mode: "pixels", count: undefined, canvas: { width: 100, height: 100 } };
+eq(kHoles(kLeakProbe).length, 1, "§K 负对照：kHoles 能在 count:undefined 上抓到恰好一个洞");
+eq(kHoles(kLeakProbe)[0], ".count(undefined)", "§K 负对照点名的正是真机那个泄漏键");
+checks += 1;
+if (kDeepEqual(kLeakProbe, JSON.parse(JSON.stringify(kLeakProbe)))) {
+	failed += 1;
+	console.error("FAIL: §K 负对照：键集深等必须把 undefined 值键判成差异（否则 §C 那类断言抓不到回归）");
+}
+
+/* K1 makeJsonSafe 的语义表（出口那条兜底网） */
+const kClean = { a: 1, b: { c: "x" }, d: [1, 2] };
+ok(makeJsonSafe(kClean) === kClean, "§K makeJsonSafe 干净输入必须返回**同一个引用**（已发布的产物记录不能被换成副本）");
+const kUndef = makeJsonSafe({ a: 1, count: undefined, nested: { keep: 1, drop: undefined } });
+ok(!("count" in kUndef), "§K 值为 undefined 的键整键丢掉（真机那个泄漏的形状）");
+ok(!("drop" in kUndef.nested), "§K 嵌套层的 undefined 键也丢掉");
+eq(kUndef.nested.keep, 1, "§K 同层干净的键不能顺手删");
+eqJson(makeJsonSafe({ list: [1, undefined, 3] }).list, [1, null, 3], "§K 数组里的 undefined → null（长度是语义，不能缩）");
+eq(makeJsonSafe({ n: Number.NaN }).n, null, "§K NaN → null");
+eq(makeJsonSafe({ n: Number.POSITIVE_INFINITY }).n, null, "§K +Infinity → null");
+eq(makeJsonSafe({ n: Number.NEGATIVE_INFINITY }).n, null, "§K -Infinity → null");
+const kCirc = { a: 1 };
+kCirc.self = kCirc;
+eq(makeJsonSafe(kCirc).self, "[Circular]", "§K 循环引用 → \"[Circular]\"（否则 JSON.stringify 直接 throw）");
+/* 反向钉：共享引用**不是**循环。误判会把一份干净数据改成 "[Circular]"，比原来那个洞更糟。 */
+const kShared = { left: 10, right: 10, top: 0, bottom: 0 };
+const kSharedSafe = makeJsonSafe({ a: kShared, b: kShared, list: [kShared, kShared] });
+ok(!JSON.stringify(kSharedSafe).includes("[Circular]"), "§K 同一对象被引用两处不算循环（geometry.canvas/targetCanvas、payload.ratios/模块常量都是这种形状）");
+ok(kSharedSafe.a === kShared && kSharedSafe.list[1] === kShared, "§K 干净且共享的引用不重建（引用同一性要保住）");
+const kArrCycle = [1];
+kArrCycle.push(kArrCycle);
+ok(JSON.stringify(makeJsonSafe(kArrCycle)).includes("[Circular]"), "§K 经数组绕回来的真循环也要认出来（否则递归爆栈）");
+eq(kHoles({ a: kShared, b: kShared }).length, 0, "§K kHoles 同样不把共享引用报成洞（否则 K2 那五条会假红）");
+class KThing { constructor() { this.v = 1; this.ghost = undefined; } }
+const kThing = new KThing();
+ok(makeJsonSafe({ t: kThing }).t === kThing, "§K 非纯对象（类实例）原样穿过，不拆平不重建");
+const kDate = new Date(0);
+ok(makeJsonSafe({ d: kDate }).d === kDate, "§K Date 不被重建");
+const kFnSym = makeJsonSafe({ f: () => 1, s: Symbol("x"), keep: 2 });
+ok(!("f" in kFnSym) && !("s" in kFnSym) && kFnSym.keep === 2, "§K 函数/symbol 值的键丢掉，其它留");
+eq(makeJsonSafe([undefined, 1])[0], null, "§K 顶层数组里的 undefined → null");
+
+/* K2 五种输入形状的 geometry 全部无损（真机那次泄漏就在这五种里冒过一次）+ 缺席的 count 不塞键 */
+for (const [label, raw] of [
+	["legacy 四边标量", { left: 100, right: 50, top: 20, bottom: 30, sourceWidth: 1000, sourceHeight: 800 }],
+	["margins + scale", { margins: { left: 0, right: 0, top: 0, bottom: 200 }, scale: 1.5, sourceWidth: 1000, sourceHeight: 800 }],
+	["targetRatio + mp", { ratio: "16:9", mp: 3, sourceWidth: 1000, sourceHeight: 800 }],
+	["resolution 目标分辨率", { width: 1536, height: 864, sourceWidth: 1000, sourceHeight: 800, snap: 8 }],
+	["pixels + scale + snap", { mode: "pixels", left: 64, right: 64, top: 32, bottom: 32, scale: 2, snap: 8, sourceWidth: 1000, sourceHeight: 800 }],
+]) {
+	const kGeom = resolveOutpaintGeometry(raw).geometry;
+	kLossless(kGeom, `§K ${label} 的 geometry 是无损 JSON`);
+	ok(!("count" in kGeom), `§K ${label}：没传 count 就不该有 count 键（旧实现在这里塞 undefined）`);
+}
+
+/* K3 count 的三态语义（窗口值 ≠ 生效抽数；回执和载荷都靠这三态说话） */
+eq(resolveOutpaintGeometry({ left: 10, right: 10, top: 0, bottom: 0, sourceWidth: 1000, sourceHeight: 800, count: 3 }).geometry.count, 3, "§K 传了 count → geometry 存的是**窗口值**原样，不是 resolveDrawCount 的结果");
+ok(!("effectiveCount" in resolveOutpaintGeometry({ left: 10, right: 10, top: 0, bottom: 0, sourceWidth: 1000, sourceHeight: 800 }).geometry), "§K 内核不算生效抽数（那条阶梯在 lib/runtime.js 只有一份）");
+badParam(() => resolveOutpaintGeometry({ left: 10, right: 10, top: 0, bottom: 0, sourceWidth: 1000, sourceHeight: 800, count: 0 }), "count", "1–4", "§K 严格路：count=0 低于窗口 → 中文 400 点名字段与范围");
+const kLenient = resolveOutpaintGeometryLenient({ left: 10, right: 10, top: 0, bottom: 0, sourceWidth: 1000, sourceHeight: 800, count: 0 });
+ok(!("count" in kLenient.geometry), "§K lenient 工具路：坏 count 被丢掉而不是塞成 undefined");
+ok(kLenient.notes.some((n) => n.includes("工具路已丢弃非法参数") && n.includes("count")), `§K lenient 路必须在 notes 里点名丢掉的键（实得 ${JSON.stringify(kLenient.notes)}）`);
+kLossless(kLenient.geometry, "§K lenient 路的 geometry 同样无损");
+
+/* K4 预览载荷：与卡片 GET board 同构、无洞、不带任何跑图痕迹；effectiveCount 只回显调用方算好的阶梯值 */
+const kBoard = outpaintBoardPayload({ graph: REAL, entryName: "Qwen+2.1+无痕扩图", source: { name: "C:/pics/cat.png", width: 1000, height: 800 }, raw: { mode: "ratio", ratio: "16:9", mp: 2 } });
+kLossless(kBoard, "§K 卡片载荷（outpaintBoardPayload）本身无损（预览载荷从它同构扩出来，泄漏会一起继承）");
+ok(kBoard.geometry !== null && kBoard.geometry.mode === "ratio", "§K 扁平 raw 能被内核吃下（嵌一层 params 就会退化成算不出/400）");
+const kPreview = outpaintPreviewPayload({ graph: REAL, entryName: "Qwen+2.1+无痕扩图", source: { name: "C:/pics/cat.png", width: 1000, height: 800 }, raw: { mode: "ratio", ratio: "16:9", mp: 2 }, effectiveCount: 2 });
+kLossless(kPreview, "§K 预览载荷（comfy_outpaint preview:true 要返回的东西）无损");
+eq(kPreview.preview, true, "§K 预览载荷带 preview:true");
+eq(kPreview.effectiveCount, 2, "§K effectiveCount 原样回显调用方从 resolveDrawCount 拿到的生效抽数");
+has(kPreview.countMeaning, "条目 settings.count > 全局 outpaintCount", "§K 载荷必须写清 count 的语义（模型不能把缺 count 读成不抽图）");
+has(kPreview.guide, "没有提交工作流、没有生成文件、没有 runId", "§K 载荷的中文指引要点名这次什么都没跑");
+has(kPreview.guide, "把这份载荷原样呈现给用户", "§K 载荷的中文指引要教模型把表交给用户");
+has(JSON.stringify(kPreview.kit), "孤海外补画板", "§K 预览载荷含 kit（外补链识别结果，与卡片同一份）");
+eq(kPreview.grayClause, GRAY_CLAUSE, "§K 预览载荷含减灰句常量");
+eqJson(kPreview.limits.count, [1, 4], "§K limits.count 就是可传窗口（载荷里第三处语义锚点）");
+ok(!("runId" in kPreview) && !("files" in kPreview) && !("sessionId" in kPreview), "§K 预览载荷不含 runId/files/sessionId（它不是一次提交）");
+/* effectiveCount 的三种输入（整数 / 非整数 / 字符串）：只有真整数才回显，其余标 null（未知就标未知）。
+   raw/source 给全 —— 载荷里的 geometry 那条换算本身要求能算得出，否则这里先撞上参数错。 */
+const kProbeRaw = { mode: "pixels", left: 10, right: 10, top: 0, bottom: 0 };
+const kProbeSource = { name: null, width: 1000, height: 800 };
+eq(outpaintPreviewPayload({ graph: REAL, entryName: "x", source: kProbeSource, raw: kProbeRaw }).effectiveCount, null, "§K 没给 effectiveCount → null（不猜抽数）");
+eq(outpaintPreviewPayload({ graph: REAL, entryName: "x", source: kProbeSource, raw: kProbeRaw, effectiveCount: 2.5 }).effectiveCount, null, "§K 非整数的 effectiveCount → null");
+eq(outpaintPreviewPayload({ graph: REAL, entryName: "x", source: kProbeSource, raw: kProbeRaw, effectiveCount: "3" }).effectiveCount, null, "§K 字符串 effectiveCount → null");
+kLossless(outpaintPreviewPayload({ graph: REAL, entryName: "x", source: kProbeSource, raw: kProbeRaw }), "§K 空 effectiveCount 的预览载荷同样无损（count 缺席不能被塞成 undefined）");
+
+/* K5 preview 绝不走 run body（卡片那条路会把未知字段直接 400，工具路同样不送） */
+has(validateOutpaintRunBody({ sessionId: "s-1", cwd: "C:\\work", workflow: "w", image: "C:\\a.png", preview: true }).error, "未知字段：preview", "§K preview 不在 OUTPAINT_RUN_FIELDS 白名单里 → run body 会拒（工具路必须不带它）");
+ok(OUTPAINT_RUN_FIELDS.includes("translated") && OUTPAINT_RUN_FIELDS.includes("strict"), "§K translated/strict 本来就在白名单里（工具直传不需要新增字段，也不新开通道）");
+
+/* K6 index.js 那条工具：参数、文案、两条入口都在、preview 不进 run params */
+const kIdx = readFileSync(new URL("../index.js", import.meta.url), "utf8");
+/* 工具块从它自己的预览那条切起（preview 早退调的就是紧贴工具块上方那条 outpaintPreviewCall，
+   两条属于同一个工具，切在工具名上会把 helper 漏出去）。 */
+const kHelperAt = kIdx.indexOf("const outpaintPreviewCall");
+const kToolAt = kIdx.indexOf('name: "comfy_outpaint",');
+ok(kHelperAt > -1 && kToolAt > -1 && kHelperAt < kToolAt, "§K index.js 里预览 helper 与 comfy_outpaint 工具块相邻（同一工具的早退路径，不是别处的复用）");
+const kBlock = kIdx.slice(kHelperAt, kIdx.indexOf('name: "comfy_video",'));
+ok(kBlock.length > 1500, "§K 能切出 comfy_outpaint 的工具块（下面每条断言都靠它）");
+/* §K 这三条的字面量在 t40 里换了形状，原因写清楚（不是把断言改松，是宿主契约要求的写法变了）：
+   宿主按声明 schema 在工具执行**之前**验参，`type:"boolean"` 会把 `preview:"True"` 直接打死在宿主
+   （用户验收⑦ 的 ToolArgsError）。现在三个开关声明成 exact-one oneOf（dsh-tools 不允许 type 与
+   oneOf 同写，也不允许 enum 做 oneOf 的兄弟键），语义归一在 lib/outpaint.js:outpaintFlag。 */
+eq((kBlock.match(/oneOf: \[\{ type: "boolean" \}, \{ type: "string", enum: OUTPAINT_FLAG_STRING_WORDS \}\]/g) ?? []).length, 3, "§K+t40 preview/translated/strict 三个开关都声明成「布尔 + 八个白名单字符串」的 oneOf（宿主 exact-one，type 不能与 oneOf 同写）");
+ok(!kBlock.includes('preview: { type: "boolean"'), "§K+t40 旧的纯布尔声明已消失（那条正是把 preview:\"True\" 打死在宿主的形状）");
+has(kBlock, 'keepKit: { type: "boolean"', "§K+t40 keepKit 仍是纯布尔：它缺省是 true，归一成 false 会静默摘掉 GH_CropRestore 守恒，不能顺手容错");
+has(kBlock, "if (previewFlag.value === true) return outpaintPreviewCall(args, exec, previewFlag);", "§K+t40 execute 里 preview 早退在 runComfyUI 之前，且用的是归一后的开关（字符串写法也能预览）");
+has(kBlock, "runComfyUI(ctx, config, {", "§K 跑图那条调用点没被早退删掉（两条入口都得还在）");
+has(kBlock, 'checkStepLimit("steps", args.steps, "comfyMaxSteps")', "§K steps 上限仍在工具块里（早退没绕过它）");
+has(kBlock, 'checkStepLimit("cfg", args.cfg, "comfyMaxCfg")', "§K cfg 上限仍在工具块里");
+const kRunParams = kBlock.slice(kBlock.indexOf("params: {"), kBlock.indexOf("sessionCwd:"));
+ok(kRunParams.length > 100, "§K 能切出 comfy_outpaint 的 run params 片段");
+ok(!kRunParams.includes("preview"), "§K preview 不出现在 run params 里（否则卡片/工具两条路的白名单纪律就不一致）");
+has(kBlock, 'for (const key of ["mode", "left", "right", "top", "bottom", "margins", "padsPx", "ratios", "ratio", "mp", "width", "height", "scale", "snap"])', "§K+t40 preview 的 raw 是扁平键表（内核只认扁平 raw；translated 已从这张表里挪出，因为它要先过 outpaintFlag 归一，字符串混进 raw 会被内核判成坏键）");
+has(kBlock, "if (args.translated !== undefined) raw.translated = trFlag.value;", "§K+t40 预览 raw 里的 translated 是归一后的布尔（工具参数写 \"True\" 也能落对）");
+has(kBlock, "translated: trFlag.value,", "§K+t40 translated 现在能从工具直传（卡片表单本来就有这个开关），且送进内核的是归一后的布尔");
+has(kBlock, "strict: stFlag.value,", "§K+t40 strict 现在能从工具直传（认不出画板链时硬失败，不静默退 0.8.x），同样送归一后的布尔");
+has(kBlock, "outpaintPreviewPayload(", "§K 预览载荷用的是 lib/outpaint.js 那份与卡片同构的口径（不另写一份表）");
+has(kBlock, "stFlag.value && payload.kit?.detected !== true", "§K+t40 strict:true 的预览也硬失败（与 lib/runtime.js:3652 跑图那条同一个 kitMissingError 口径，不给一张跑不了的表；字符串 \"True\" 同样触发）");
+has(kBlock, "resolveOutpaintEntry(wfStore,", "§K+t40 工具路的工作流挑法也走 lib/routes/outpaint.js 那份（board/run/工具三条入口同一个 ★ 口径，不漂出第二套文案）");
+has(kBlock, "rankOutpaintEntries(wfStore)", "§K+t40 缺条目名单也用同一颗排序函数（kitMissingError 点名的可用条目与 ★ 同源）");
+has(kBlock, "kitMissingError(entryName,", "§K 预览的硬错就是内核那条点名节点类与可用条目的中文错，不在 index.js 另写一份文案");
+has(kBlock, 'resolveDrawCount(config, "outpaint", args.count, entry)', "§K effectiveCount 复用既有抽数阶梯（不新增第二套口径）");
+has(kBlock, "Sizing discipline", "§K 描述里有尺寸纪律那段");
+has(kBlock, "do NOT invent numbers", "§K 描述明确不许自己猜尺寸数字");
+has(kBlock, "`preview: true` first", "§K 描述：模糊尺寸先 preview");
+has(kBlock, "skip preview and pass those parameters directly", "§K 描述：目标明确就直接传参跑图");
+has(kBlock, "still work unchanged", "§K 描述：legacy left/right/top/bottom 仍然原样可用");
+has(kBlock, "does NOT steer this Qwen-2.1-GH outpaint chain", "§K 描述：不承诺 negative 能改变这条链的结果");
+has(kBlock, "never means「不抽图」", "§K 描述写清缺 count ≠ 不抽图");
+has(kIdx, "value.previewOnly === true", "§K drawSummary 给预览一条自己的头（不套 Saved:/已交付 模板）");
+has(kIdx, 'if (tool.name === "comfy_outpaint" && outpaintFlag(args?.preview).value === true) return run(args, exec);', "§K+t40 预览调用不落进「最后一次可重抽调用」快照（重抽不会重放预览表），判的也是归一后的开关 —— 否则 preview:\"True\" 会先被记成可重抽的一次，再在工具里预览");
+has(kIdx, "retryStore.noteLastCall(exec", "§K 快照那条字面量还在原处（verify-retry-route:374 钉的就是它）");
+eq((kIdx.match(/picture quality/g) ?? []).length, 2, "§K 扩图描述没有引入 \"picture quality\"（视频自评那两条钉不变）");
+
+/* K7 回执渲染：预览那条不许声称有产物，生成那条一个字没动 */
+const kPreviewReceipt = drawSummary({ previewOnly: true, kind: "outpaint", workflow: "Qwen+2.1+无痕扩图", files: [], attachments: [], notes: ["NOTE-A"], summary: "SUMMARY-HEAD" });
+has(kPreviewReceipt, "SUMMARY-HEAD", "§K 预览回执用预览自己的头");
+has(kPreviewReceipt, "NOTE-A", "§K 预览回执带 notes");
+ok(!kPreviewReceipt.includes("产物已由插件自动交付"), "§K 预览回执不许说「产物已自动交付」（这次调用没有产物）");
+ok(!kPreviewReceipt.includes("Saved:"), "§K 预览回执不许出现 Saved:（没有文件可列）");
+const kGenReceipt = drawSummary({ kind: "outpaint", workflow: "§K-不存在的条目", files: ["C:\\out\\a.png"], attachments: [], failures: [], draws: 1, attempts: 1 });
+has(kGenReceipt, "Saved: C:\\out\\a.png", "§K 生成类回执的 Saved: 行没被动（画廊契约的快照断言照旧）");
+has(kGenReceipt, "产物已由插件自动交付进对话", "§K 生成类回执的交付句仍然在");
+ok(!kGenReceipt.includes("previewOnly"), "§K 生成类回执里不出现预览标志");
+
+/* K8 出口兜底网的位置（lib/runtime.js）：只挂一处、挂在聚合 note 之后、且用的是内核那份净化规则。
+   挂在 note 之后很关键 —— 挂早了会把还没写进去的 previewNote / outpaintGeometry 当"干净"放过。 */
+const kRT = readFileSync(new URL("../lib/runtime.js", import.meta.url), "utf8");
+eq((kRT.match(/result = makeJsonSafe\(result\);/g) ?? []).length, 1, "§K 兜底网在 lib/runtime.js 只挂一处（两条工具路共用同一个出口，不在别处再包一层）");
+const kInnerAt = kRT.indexOf("async function runComfyUIInner(");
+const kInner = kRT.slice(kInnerAt, kRT.indexOf("\n}\n", kInnerAt));
+ok(kInner.indexOf("result = makeJsonSafe(result);") > kInner.indexOf("const previewDrop = aggregatePreviewDrops(outcomes);"), "§K 兜底网排在聚合 note 之后（真机上 note 与 outpaintGeometry 一定带得到）");
+ok(/import \{[^}]*\bmakeJsonSafe\b[^}]*\} from "\.\/outpaint\.js";/.test(kRT), "§K runtime 用的是 lib/outpaint.js 那份净化规则（不在 runtime 里再写一套，两处口径会漂）");
+
+/* ══ §L（t40 验收⑦）：preview 写法容错 + workflow 缺省 ★ + 原图取图路由 ══
+ * 三件事都是「用户验收⑦ 现场翻车」的根因：模型传 preview:"True" 死在宿主 schema 之前；
+ * 省略 workflow 被 board 报成 400「缺少 workflow」，预览表成了一张空表；卡片拿不到原图 URL
+ * （浏览器加载不了 file://，而 /comfyui/assets/raw 只肯发插件自己资产根里的文件）。
+ * 全离线：不起 HTTP、不碰 store/、tmp/、sessions/；临时文件只落在 os.tmpdir() 的一个 mkdtemp 目录里，
+ * 用完 rmSync 掉（仓库 tmp/ 保持空）。 */
+
+/* L1 布尔写法归一（语义只在 lib/outpaint.js 一份，工具路与卡片路共用） */
+/* t45（T42-N1）：这里以前钉的是「枚举 = 那八个写法」，可归一词表里还有 yes/on/no/off，模型看到的描述
+   又写着 yes/on —— 三份词表各写各的，结果描述承诺的 yes/on 会被宿主挡在门外（正是用户报的那类翻车）。
+   现在枚举由归一词表派生（lib/outpaint.js 的 flagSpellings），钉法换成两条能反向失败的：
+   ① 旧的八个写法仍在（已发布的放行窗口不许缩小）；② 枚举恰等于归一词表的大小写闭包。
+   谁再手写第二份词表，下面这条必红。 */
+const lCaseClosure = [...OUTPAINT_FLAG_TRUE_WORDS, ...OUTPAINT_FLAG_FALSE_WORDS].flatMap((word) => (/^[a-z]+$/.test(word) ? [word, `${word[0].toUpperCase()}${word.slice(1)}`, word.toUpperCase()] : [word]));
+eqJson(OUTPAINT_FLAG_STRING_WORDS, lCaseClosure, "§L+§M 枚举就是归一词表的大小写闭包（不再手写第二份）：描述 / oneOf 枚举 / 归一三处不可能再漂移");
+for (const legacy of ["true", "True", "TRUE", "1", "false", "False", "FALSE", "0"]) {
+	ok(OUTPAINT_FLAG_STRING_WORDS.includes(legacy), `§M 旧写法「${legacy}」还在放行窗口里（已发布的拼写不许收回，否则用户上一次那么写会突然被宿主挡）`);
+}
+eqJson([...new Set(OUTPAINT_FLAG_STRING_WORDS.map((word) => word.toLowerCase()))], [...OUTPAINT_FLAG_TRUE_WORDS, ...OUTPAINT_FLAG_FALSE_WORDS], "§M 枚举忽略大小写后正好等于那两张归一词表：没有「只被宿主放行却不参与归一」的词，也没有「归一认得却被宿主挡」的词");
+eqJson([OUTPAINT_FLAG_TRUE_WORDS, OUTPAINT_FLAG_FALSE_WORDS], [["true", "1", "yes", "on"], ["false", "0", "no", "off"]], "§L 归一用的真假词表（卡片 query 那条路现在也 import 这两张表，两条入口不各写一套）");
+for (const word of OUTPAINT_FLAG_STRING_WORDS) {
+	const flag = outpaintFlag(word, "preview");
+	/* t45：判「该归一成 true」的依据改成那张真值词表本身（旧版写死 ["true","1"]，
+	   补进 yes/on 之后那条硬编码就会把真值词误判成 false，等于测试自己写了第四份词表）。 */
+	const want = OUTPAINT_FLAG_TRUE_WORDS.includes(word.toLowerCase());
+	ok(flag.known, `§L enum 里的「${word}」是插件认得的写法（不该留 known:false）`);
+	eq(flag.value, want, `§L enum 里的「${word}」归一成 ${want}（大小写与 1/0 都算）`);
+}
+eq(outpaintFlag(true, "preview").value, true, "§L 布尔 true 原样");
+eq(outpaintFlag(false, "preview").value, false, "§L 布尔 false 原样（不是「缺席」）");
+eq(outpaintFlag(true, "preview").note, null, "§L 正规布尔写法不留 note（否则每次预览都多一行噪音）");
+for (const absent of [undefined, null, ""]) {
+	const flag = outpaintFlag(absent, "preview");
+	eqJson([flag.value, flag.known, flag.note], [false, true, null], `§L 缺席（${absent === undefined ? "undefined" : JSON.stringify(absent)}）按未提供：false、不算错、不留 note`);
+}
+eq(outpaintFlag(" True ", "preview").value, true, "§L 带空格也认（模型常把值写成 \" True \"）");
+has(outpaintFlag("True", "preview").note, "已按 true 处理", "§L 字符串成真要留一条 note：回执里看得见「这次是字符串写法」");
+has(outpaintFlag("True", "preview").note, "请写布尔 true", "§L note 顺手教模型下次写布尔（描述之外第二次提醒）");
+has(outpaintFlag("no", "preview").note, "已按 false 处理", "§L 字符串假值也留 note（用户说「不要预览」时回执能对上）");
+for (const junk of ["也许", "ture", "是", "yes but", "maybe"]) {
+	const flag = outpaintFlag(junk, "strict");
+	eq(flag.value, false, `§L 不认识的「${junk}」按 false：宁可少做一件事，也不把用户没说的开关打开`);
+	eq(flag.known, false, `§L 「${junk}」标 known:false（调用方可以另给一条硬错）`);
+	has(flag.note, "只认 true/false", `§L 「${junk}」的 note 点名允许写法`);
+	has(flag.note, "没有替你猜", `§L note 明说没有猜（这是 t7 之后一贯的口径）`);
+	has(flag.note, "strict", "§L note 带上字段名，三条开关不会混");
+}
+
+/* L2 workflow 省略 = 目录 ★（board / run / 工具三条入口共用同一颗解析函数） */
+const lEntries = [
+	{ name: "Z-第二", kind: "outpaint", order: 20, tags: [] },
+	{ name: "A-第一", kind: "outpaint", order: 10, tags: [] },
+	{ name: "B-同序", kind: "outpaint", order: 10, tags: [] },
+	{ name: "图片条目", kind: "image", order: 1, tags: [] },
+];
+const lStore = { list: () => lEntries, get: (name) => lEntries.find((e) => e.name === name) ?? null };
+eqJson(rankOutpaintEntries(lStore).map((c) => `${c.order}:${c.name}`), ["10:A-第一", "10:B-同序", "20:Z-第二"], "§L ★ 口径＝order 升序、同 order 按名字（candidatesFor 不排序，这颗 ★ 必须自己排；与目录/comfy_inspect 同一条规则）");
+const lDef = resolveOutpaintEntry(lStore, undefined);
+eq(lDef.error, null, "§L 省略 workflow 不报错（旧行为是 400/throw，正是把正常调用打死的那道闸）");
+eq(lDef.name, "A-第一", "§L 缺省挑的是 order 最小的那条");
+eq(lDef.defaulted, true, "§L 缺省挑的要如实标 defaulted:true（载荷/回执里模型和卡片都看得见）");
+has(lDef.note, "按目录顺序取第一条", "§L 缺省挑法在中文 note 里说清（不是悄悄替用户决定）");
+has(lDef.note, "本机当前有 3 条", "§L note 数得出有几条 outpaint 条目");
+has(lDef.note, "要换别的条目请显式传 workflow=", "§L note 教模型怎么换条目");
+eq(resolveOutpaintEntry(lStore, "").name, "A-第一", "§L 空串等同省略（卡片那条路以前会拼成「undefined」并把名字带进 404）");
+eq(resolveOutpaintEntry(lStore, "   ").defaulted, true, "§L 全空格也等同省略");
+const lExp = resolveOutpaintEntry(lStore, "Z-第二");
+eqJson([lExp.name, lExp.defaulted, lExp.note, lExp.error], ["Z-第二", false, null, null], "§L 显式名字就用显式的，defaulted:false（不是缺省挑的）");
+eq(lExp.entry.name, "Z-第二", "§L 解析顺带把 entry 交出来（抽数阶梯 effectiveCount 要用它，不回头再查一遍）");
+const lMiss = resolveOutpaintEntry(lStore, "没这条");
+eq(lMiss.errorCode, 404, "§L 显式名字查不到 → 404（不是 500，也不是悄悄挑一条）");
+has(lMiss.error, "没这条", "§L 404 里点名收到的名字");
+has(lMiss.error, "当前可用的扩图条目：A-第一 / B-同序 / Z-第二", "§L 404 把可用条目列全（模型下一步就能传对名字）");
+const lWrongKind = resolveOutpaintEntry(lStore, "图片条目");
+eq(lWrongKind.errorCode, 400, "§L 显式指着一条非 outpaint 条目 → 400（不替用户换 kind）");
+has(lWrongKind.error, "是 image 类型", "§L 400 点名实际 kind（不替用户换 kind）");
+const lNoStore = resolveOutpaintEntry({ list: () => [{ name: "i", kind: "image", order: 1 }], get: () => null }, "");
+eq(lNoStore.errorCode, 404, "§L 本机没有 outpaint 条目 → 404");
+has(lNoStore.error, "本机没有 kind=outpaint 的工作流，请先导入", "§L 缺条目时的文案点名「请先导入」并说清导入什么");
+ok(!lNoStore.error.includes("缺少 workflow"), "§L 这条文案里不再出现「缺少 workflow」（契约明写不许再出现）");
+eq(OUTPAINT_RUN_FIELDS.includes("workflow"), true, "§L workflow 仍在 run body 白名单里（只是从必填变成可选）");
+const lQuery = outpaintBoardQueryToRaw(new URLSearchParams("workflow=A&image=C%3A%5Ca.png&sessionId=s-1&cwd=C%3A%5Cwork&mode=pixels&left=10"));
+eq(lQuery.error, null, "§L sessionId / cwd 进了 board query 白名单（拼原图取图 URL 要用它们）");
+ok(!("sessionId" in lQuery.raw) && !("cwd" in lQuery.raw) && !("image" in lQuery.raw), "§L sessionId/cwd/image 绝不混进 raw（raw 里的野键会让严格内核直接 400）");
+ok(OUTPAINT_BOARD_QUERY_FIELDS.includes("sessionId") && OUTPAINT_BOARD_QUERY_FIELDS.includes("cwd"), "§L 白名单里确实加了这两个键（拼错的字段照样会被点名）");
+has(outpaintBoardQueryToRaw(new URLSearchParams("anchor=center")).error, "未知的查询字段", "§L 没有发明 anchor 旋钮：契约文本里那个 anchor 服务端不存在，传上来照样被点名");
+
+/* L3 原图取图 URL 与守卫（卡片要能显示用户磁盘上的原图） */
+eq(outpaintSourceUrl({}), null, "§L 没有 image 就不拼 URL（载荷里 source.url=null，卡片留占位，不白屏）");
+eq(outpaintSourceUrl({ image: "   " }), null, "§L 空串不拼 URL");
+eq(outpaintSourceUrl({ image: "pics/a.png" }), null, "§L 相对路径不拼 URL（也不替用户 resolve 成猜出来的绝对路径）");
+eqJson([...OUTPAINT_SOURCE_MIME_BY_EXT.keys()], [".jpg", ".jpeg", ".png", ".webp", ".gif"], "§L 取图只放行这五种位图");
+ok(!OUTPAINT_SOURCE_MIME_BY_EXT.has(".bmp"), "§L BMP 故意不在表里（浏览器内联不了，卡片挂上去就是一块碎图）");
+eq(OUTPAINT_SOURCE_MAX_BYTES, 32 * 1024 * 1024, "§L 预览取图上限 32 MiB（够 4K 位图；再大只是把预览表卡住）");
+const lTmp = mkdtempSync(joinPath(tmpdir(), "dsh-outpaint-L-"));
+try {
+	const lPng = joinPath(lTmp, "原图预览.png");
+	writeFileSync(lPng, Buffer.from("89504e470d0a1a0a", "hex"));
+	const lAbsPng = resolvePath(lPng);
+	const lUrl = outpaintSourceUrl({ image: lPng, sessionId: "s-1", cwd: lTmp });
+	ok(lUrl.startsWith(`${OUTPAINT_SOURCE_ROUTE_PATH}?`), "§L source.url 就是那条新路由，不是 /comfyui/assets/raw（那条只认插件自己资产根里的文件，桌面原图进不去）");
+	const lQ = new URL(lUrl, "http://127.0.0.1/").searchParams;
+	eq(lQ.get("image"), lAbsPng, "§L 中文文件名经 URL 编码后原样解回来（用户桌面图常常是中文名）");
+	/* t49（T46-N2 + 队长约束①）：签名的绑定从「只有路径」改成「路径 + 字节数 + mtimeMs」。
+	   所以下面每一次验签都要把当前 stat 交进去 —— 少交一个 stat 参数会直接 throw（见 §N 那条），
+	   不可能悄悄退回旧那份弱签名。 */
+	const lStat = statSync(lPng);
+	ok(outpaintSourceVerify(lQ.get("image"), lStat, lQ.get("sig")), "§L 载荷里的 URL 自带本次进程签名，验得过");
+	ok(!outpaintSourceVerify(lQ.get("image"), lStat, "0000000000000000"), "§L 伪造签名验不过");
+	ok(!outpaintSourceVerify(`${lAbsPng}x`, lStat, lQ.get("sig")), "§L 路径改一个字符签名就废（签名覆盖的首先是路径）");
+	eq(outpaintSourceSign(lAbsPng, lStat).length, 16, "§L 签名是 16 位 hex（够短能挂在 URL 上，够长不能猜）");
+	eq(outpaintSourceSign(lAbsPng, lStat), outpaintSourceSign(lAbsPng, lStat), "§L 文件没动时签名稳定（卡片每次刷新不会换 URL，能命中浏览器缓存）");
+	ok(!outpaintSourceVerify(lAbsPng, { size: lStat.size + 1, mtimeMs: lStat.mtimeMs }, lQ.get("sig")), "§N 字节数变了 → 票作废（同名换一张大图不能再拿旧票进门）");
+	ok(!outpaintSourceVerify(lAbsPng, { size: lStat.size, mtimeMs: lStat.mtimeMs + 1000 }, lQ.get("sig")), "§N mtimeMs 变了 → 票作废（同尺寸换内容也拦）");
+	let lWeakSign = "没抛";
+	try {
+		outpaintSourceSign(lAbsPng, { size: 1 });
+	} catch (error) {
+		lWeakSign = String(error?.message ?? error);
+	}
+	has(lWeakSign, "能力票必须绑字节数与修改时间", "§N 缺 mtimeMs 时不许静默铸一张只签路径的弱票：throw，不降级");
+	eq(lQ.get("sessionId"), "s-1", "§L 合法 sessionId 挂在 URL 上（放开插件自己那份会话资产根）");
+	eq(lQ.get("cwd"), lTmp, "§L cwd 挂在 URL 上（浏览器发 <img> 时只有 query）");
+	ok(!outpaintSourceUrl({ image: lPng, sessionId: "a/b" }).includes("sessionId="), "§L 非法 sessionId 不进 URL（validSessionId 那道闸，防路径片段混进根）");
+	/* 安全钉（契约之外的收紧，必须写进回执）：请求方自己填的 cwd 不能当根。 */
+	ok(!outpaintSourceRoots({ cwd: lTmp, signed: false }).includes(resolvePath(lTmp)), "§L 签名不对时 query 里的 cwd 不算根：否则任何本地页面用一个 <img> 就能读本机任意图片");
+	ok(outpaintSourceRoots({ cwd: lTmp, signed: true }).includes(resolvePath(lTmp)), "§L 只有插件签过名的 URL 才承认会话工作区这个根");
+	const lBare = outpaintSourceRoots({});
+	ok(lBare.includes(OUTPAINT_ATTACHMENTS_ROOT), "§L 什么都没给时至少还有宿主附件目录（托盘附件常在那儿）");
+	/* t45（T42-N2）：旧版这里钉的是「什么都没给 → 顺带允许进程 cwd」，复审实测那样能 200 读到
+	   插件被拉起时所在目录下的 png。那条兜底已删：插件进程所在目录不是对用户承诺的工作区。
+	   下面三条是成对的反证（旧实现上第一条会放行、第三条文案也对不上）。 */
+	ok(!lBare.includes(resolvePath(process.cwd())), "§M 兜底根里没有进程 cwd：无 sig、无 cwd、无 sessionId 时不再把插件自己的进程工作目录当可读根");
+	eq(outpaintSourceGuard({ image: joinPath(process.cwd(), "index.png") }).errorCode, 400, "§M 对照：真实落在进程 cwd 下的路径，未签名又不带 sessionId → 400（旧实现在这条上是放行）");
+	has(outpaintSourceGuard({ image: joinPath(process.cwd(), "index.png") }).error, "宿主附件目录", "§M 拒绝文案念出真正允许的根（附件目录 / 插件资产根），不承诺进程 cwd");
+	ok(!outpaintSourceGuard({ image: joinPath(process.cwd(), "index.png") }).error.includes("进程工作目录"), "§M 文案不再声称进程工作目录是允许根（上面那条 400 就是它的反证）");
+	ok(!lBare.includes(lTmp), "§L 什么都没给时临时目录不在根内（下面那条未签名拒绝就是靠这条）");
+	const lSess = outpaintSourceRoots({ sessionId: "s-1" });
+	ok(lSess.includes(joinPath(TMP_ROOT, "s-1")) && lSess.includes(joinPath(SESSIONS_ROOT, "s-1")) && lSess.includes(joinPath(PREVIEW_ROOT, "s-1")), "§L 合法 sessionId 放开插件自己的 tmp/sessions/preview 三份根（客户端生成的画板图落在那儿）");
+	eq(outpaintSourceGuard({}).errorCode, 400, "§L image 空 → 400");
+	has(outpaintSourceGuard({}).error, "image 不能为空", "§L 空 image 的中文文案点名 image");
+	eq(outpaintSourceGuard({ image: "rel.png", roots: [lTmp] }).errorCode, 400, "§L 相对路径 → 400");
+	has(outpaintSourceGuard({ image: "rel.png", roots: [lTmp] }).error, "必须是绝对路径", "§L 相对路径的文案点名绝对路径要求");
+	writeFileSync(joinPath(lTmp, "笔记.txt"), "x");
+	const lTxt = outpaintSourceGuard({ image: joinPath(lTmp, "笔记.txt"), roots: [lTmp] });
+	eq(lTxt.errorCode, 400, "§L 非图片扩展名 → 400");
+	has(lTxt.error, ".jpg/.jpeg/.png/.webp/.gif", "§L 扩展名拒绝把允许清单念出来");
+	const lOut = outpaintSourceGuard({ image: joinPath(process.cwd(), "index.png"), roots: [lTmp] });
+	eq(lOut.errorCode, 400, "§L 根外的图 → 400（越界先拒，连文件在不在都不问）");
+	has(lOut.error, "原图不在允许的范围里", "§L 越界文案点名「范围」");
+	has(lOut.error, "插件不承认请求方自己填的 cwd", "§L 未签名越界的文案直接说明那条安全规则");
+	const lGone = outpaintSourceGuard({ image: joinPath(lTmp, "没有这张.png"), roots: [lTmp] });
+	eq(lGone.errorCode, 404, "§L 根内但不在盘上 → 404（与越界的 400 分开，卡片才分得清「挪图」还是「路径写错」）");
+	has(lGone.error, "原图不在盘上", "§L 404 文案说清不替用户复制改名");
+	mkdirSync(joinPath(lTmp, "假目录.png"));
+	const lDir = outpaintSourceGuard({ image: joinPath(lTmp, "假目录.png"), roots: [lTmp] });
+	eqJson([lDir.errorCode, lDir.error.includes("不是普通文件")], [400, true], "§L 目录（哪怕名字像图片）→ 400，绝不当文件发出去");
+	const lBig = joinPath(lTmp, "超大.png");
+	writeFileSync(lBig, Buffer.alloc(1));
+	truncateSync(lBig, OUTPAINT_SOURCE_MAX_BYTES + 1);
+	const lBigG = outpaintSourceGuard({ image: lBig, roots: [lTmp] });
+	eq(lBigG.errorCode, 400, "§L 超过 32 MiB → 400（不为了预览把整张大图灌进浏览器）");
+	has(lBigG.error, "超过预览取图上限", "§L 超限文案点名上限");
+	has(lBigG.error, "跑图时插件仍然按原图路径读", "§L 超限文案说明跑图不受影响（只是这张表看不清）");
+	const lOk = outpaintSourceGuard({ image: lPng, roots: [lTmp], sig: outpaintSourceSign(lAbsPng, statSync(lPng)) });
+	eq(lOk.error, null, "§L 根内 + 白名单扩展名 + 普通文件 + 没超限 → 放行");
+	eqJson([lOk.abs, lOk.mime, lOk.signed], [lAbsPng, "image/png", true], "§L 放行时交出 abs / mime / signed（handler 直接喂 streamFileResponse，不再自己判）");
+	ok(lOk.size > 0, "§L 放行时带 size（卡片可以先估体积）");
+	const lUnsigned = outpaintSourceGuard({ image: lPng, roots: [lTmp] });
+	eqJson([lUnsigned.error, lUnsigned.signed], [null, false], "§L 根内的图没签名也放行：签名只决定 query 里的 cwd 算不算根，不给根内文件另加一道签名闸");
+	/* Windows 8.3 短名（TMP 常是 ADMINI~1）不能把根内的图误判成越界 —— 闸门两边都比规范化路径。 */
+	const lShort = /^.{0,6}~\d/.test(lTmp) ? lTmp : lTmp;
+	eq(outpaintSourceGuard({ image: joinPath(lShort, "原图预览.png"), roots: [lTmp] }).error, null, "§L 同一条路径反复判都放行（规范化覆盖 8.3 短名/junction/大小写这类误判）");
+	/* t49（T46-N2）铸这一侧的资格检查：读不出来的图**不铸 URL**（不抛、不 500）。
+	   旧版只判 isAbsolute 就签名，桌面/缺失/超限/BMP 都会铸出一条注定 400 的 URL ——
+	   卡片只看「url 非空」就把占位换成 <img>，用户看到的就是破图。 */
+	eq(outpaintSourceUrl({ image: joinPath(lTmp, "没有这张.png"), cwd: lTmp }), null, "§N 不在盘上的图不铸 URL（卡片落「原图」占位，不是一张碎图）");
+	eq(outpaintSourceUrl({ image: joinPath(lTmp, "笔记.txt"), cwd: lTmp }), null, "§N 白名单外扩展名不铸 URL");
+	eq(outpaintSourceUrl({ image: lBig, cwd: lTmp }), null, "§N 超过 32 MiB 的图不铸 URL（跑图仍按原路径读，只有这张预览表不挂图）");
+	eq(outpaintSourceUrl({ image: joinPath(lTmp, "假目录.png"), cwd: lTmp }), null, "§N 目录不铸 URL");
+	/* 结构性不变量（队长约束②「签得出 ⇒ 一定取得到」的正面形状）：铸出来的 URL 喂回 guard 必须放行。
+	   两条用例都故意选**不在任何默认根里**的路径（os.tmpdir() 与进程 cwd 都不是根，t45 起）——
+	   也就是 t46 实测的桌面形状：以前这种图铸得出 URL、读回来 400，卡片就是一张破图。
+	   第二条用仓库自己那张 UI 图（不是白名单外、也不用往用户目录里塞探针文件）：它在插件根之外，
+	   形状跟「桌面上的一张原图」等价。真图丢了这条会当场红，不会静默跳过。 */
+	const lRepoShot = joinPath(process.cwd(), "hourglass_button.png");
+	ok(existsSync(lRepoShot), "§N 前置：仓库根下 hourglass_button.png 还在（这条不变量拿它当「根外真图」的样本，别换成不存在的文件名）");
+	for (const [lCase, lFile] of [["临时目录里的图（不在任何默认根内）", joinPath(lTmp, "原图预览.png")], ["仓库根下那张真图（桌面形状，同样不在根内）", lRepoShot]]) {
+		const lMinted = outpaintSourceUrl({ image: lFile });
+		ok(typeof lMinted === "string", `§N ${lCase}：能读的图就一定铸得出 URL`);
+		const lMintQ = new URL(lMinted, "http://127.0.0.1/").searchParams;
+		const lBack = outpaintSourceGuard({ image: lMintQ.get("image"), sig: lMintQ.get("sig") });
+		eq(lBack.error, null, `§N ${lCase}：同一条 URL 喂回 guard 必须放行（旧版这条会 400 —— 就是 t46 实测的破图）`);
+		eq(lBack.signed, true, `§N ${lCase}：放行是靠能力票，不是靠根（这条路径本来不在任何根里）`);
+	}
+} finally {
+	rmSync(lTmp, { recursive: true, force: true });
+}
+
+/* L4 载荷只增不减：workflowDefaulted / source.url 是加进去的，旧字段一个没动 */
+const lPayload = outpaintBoardPayload({
+	graph: REAL,
+	entryName: "Qwen+2.1+无痕扩图",
+	source: { name: "C:/pics/cat.png", width: 1000, height: 800 },
+	raw: { mode: "ratio", ratio: "16:9", mp: 2 },
+	workflowDefaulted: true,
+	sourceUrl: "/comfyui/outpaint/source?image=C%3A%5Cpics%5Ccat.png&sig=abc123",
+});
+eq(lPayload.workflowDefaulted, true, "§L 载荷回填 workflowDefaulted（卡片/模型据此知道这次是缺省挑的条目）");
+eq(lPayload.source.url, "/comfyui/outpaint/source?image=C%3A%5Cpics%5Ccat.png&sig=abc123", "§L 载荷的 source.url 原样带出那条取图 URL（URL 知识只住在路由里，载荷只放结果）");
+eqJson([lPayload.source.name, lPayload.source.width, lPayload.source.height], ["C:/pics/cat.png", 1000, 800], "§L source 原有三键语义没动（只多了 url）");
+eq(lPayload.workflow, "Qwen+2.1+无痕扩图", "§L 条目名回填仍在（缺省与显式两条路都回）");
+kLossless(lPayload, "§L 加了两个键的 board 载荷仍然无损 JSON（url/defaulted 不许是 undefined）");
+const lPayloadBare = outpaintBoardPayload({ graph: REAL, entryName: "x", source: kProbeSource, raw: kProbeRaw });
+eqJson([lPayloadBare.workflowDefaulted, lPayloadBare.source.url], [false, null], "§L 不传这两个键时缺省 false / null（卡片按 null 留「原图」占位，不会白屏）");
+kLossless(lPayloadBare, "§L 缺省形态同样无损");
+const lPrev2 = outpaintPreviewPayload({ graph: REAL, entryName: "x", source: kProbeSource, raw: kProbeRaw, effectiveCount: 2, workflowDefaulted: true, sourceUrl: "/comfyui/outpaint/source?image=x&sig=y" });
+eqJson([lPrev2.preview, lPrev2.workflowDefaulted, lPrev2.source.url, lPrev2.effectiveCount], [true, true, "/comfyui/outpaint/source?image=x&sig=y", 2], "§L preview 载荷把同两个键转出去（工具路与卡片路一份口径，不各拼一份）");
+ok(!("runId" in lPrev2) && !("files" in lPrev2), "§L 预览载荷仍然没有 runId/files（加键不等于变成一次提交）");
+kLossless(lPrev2, "§L preview 载荷无损");
+
+/* L5 index.js 那条工具：形状、早退、缺省挑法、描述（宿主契约 + 模型看得见的文案） */
+eq((kBlock.match(/outpaintFlag/g) ?? []).length >= 4, true, "§L 工具块里开关归一至少出现四处（参数守卫、execute、预览 helper 的三个开关）");
+has(kBlock, "const previewFlag = outpaintFlag(args.preview, \"preview\");", "§L execute 第一件事就是归一（早退与跑图共用同一个结果，不会两条路判得不一样）");
+has(kBlock, "flagNotes.length > 0", "§L 不认识的写法会攒成 note");
+has(kBlock, "result.notes = [", "§L 那些 note 合并进生成回执（模型下次能看见自己写错了什么）");
+has(kBlock, "workflowDefaulted: defaulted,", "§L 预览返回值与载荷都回填 defaulted（两处都用同一个变量，不会漂）");
+has(kBlock, "sourceUrl: outpaintSourceUrl(", "§L 预览载荷的 source.url 由路由那份拼（0.9.0 t5 起两条路都带 sessionId：工具路取 sessionIdOf(exec)，卡片路由取 body.sessionId；两者都再带上会话 cwd）");
+has(kBlock, "按 ★ 缺省挑的", "§L 预览回执的头一行也标出这是缺省挑的条目");
+has(kBlock, "NOT the string", "§L 描述明写不要传字符串 \"True\"（用户验收⑦ 的第一现场）");
+has(kBlock, "`workflow` is OPTIONAL here", "§L 描述明写 workflow 可以省略");
+has(kBlock, "Typical call for a vague sizing request", "§L 描述给了一条「模糊尺寸」的示例调用（不写 workflow、不猜数字）");
+has(kBlock, "尾巴往下延长一点", "§L 示例里的提示词是含糊说法（示范的就是这种请求要 preview）");
+has(kBlock, "preview: true})", "§L 示例调用真的把 preview 写成布尔");
+has(kBlock, "workflowDefaulted: true", "§L 描述告诉模型载荷会回填这两键");
+has(kBlock, "source.url", "§L 描述要求把 source.url 渲染成原图预览（不许嘴上说展示了图）");
+has(kBlock, "...WORKFLOW_PARAM", "§L workflow 参数仍是共享常量的展开（追加段只加描述，不改共享口径）");
+
+/* L6 路由那三条注册与取图响应的形状（源码级钉，起 HTTP 的份归真机卡） */
+const lRT = readFileSync(new URL("../lib/routes/outpaint.js", import.meta.url), "utf8");
+eq((lRT.match(/webServer\.register\(/g) ?? []).length, 3, "§L 扩图路由现在注册三条：board / run / source（多出来的这条就是原图取图，卡片不用改 fetch 也能挂 <img>）");
+eq((lRT.match(/kind: "exact"/g) ?? []).length, 3, "§L 三条都是精确路由（不给通配留口子）");
+has(lRT, "path: OUTPAINT_SOURCE_ROUTE_PATH", "§L 第三条注册的就是取图路由");
+eq((lRT.match(/streamFileResponse\(res,/g) ?? []).length, 1, "§L 响应体只走 lib/http.js 那条 streamFileResponse（全仓唯一允许把盘上文件变成响应体的地方，verify-stream-safety 钉的就是它）");
+ok(!lRT.includes("createReadStream"), "§L 路由里绝不自己 createReadStream（绕过那条闸就等于绕过它的错误处理）");
+has(lRT, "\"cache-control\": \"private, max-age=60\"", "§L 取图响应带 private, max-age=60（本地原图不进共享缓存，也不必每次刷新重读盘）");
+has(lRT, "\"x-content-type-options\": \"nosniff\"", "§L 取图响应带 nosniff");
+has(lRT, "resolveOutpaintEntry(wfStore, wanted)", "§L board 用那颗共享解析（缺省 ★）");
+has(lRT, "resolveOutpaintEntry(wfStore, body.workflow)", "§L run 也用同一颗（卡片以前省略 workflow 会拿到 404「工作流「undefined」…」）");
+has(lRT, "workflowDefaulted: picked.defaulted", "§L board 载荷回填 defaulted");
+has(lRT, "workflowDefaulted: pickedRun.defaulted", "§L run 回执回填 defaulted");
+has(lRT, "sourceUrl: outpaintSourceUrl(", "§L board 载荷带 source.url");
+has(lRT, "picked.note", "§L 缺省挑法的中文 note 进载荷 notes");
+has(lRT, "canonDirPath", "§L 越界判断比的是规范化路径（8.3 短名 / junction / 大小写都不该把根内的图误判成根外）");
+has(lRT, "detectOutpaintKit(preGraph)", "§L run 预检用 detectOutpaintKit");
+has(lRT, "detectOutpaintKit,", "§L 关键修复：detectOutpaintKit 在 import 清单里（旧代码没 import 它 → 预检抛 ReferenceError → POST /comfyui/outpaint/run 一律 500「扩图参数换算失败：detectOutpaintKit is not defined」，卡片的扩图按钮从来没通过）");
+ok(!/=\s*String\(body\.workflow\)\.trim\(\)/.test(lRT), "§L 不再有 `workflowName = String(body.workflow).trim()`（省略时会把「undefined」当条目名去查，404 文案里就带着那个字面量）；注释里提到旧写法是允许的，所以这里只校赋值形态");
+has(lRT, "const workflowName = pickedRun.name;", "§L run 用的条目名是解析出来的那个（label 与回执都跟着它，不会一个缺省一个「undefined」）");
+
+/* ══ §M（t45，来自 t42 复审的两条 low）：flag 词表三处必须同源 + 取图路由的读盘面/响应头 ══
+ * N1 的翻车形状：lib/outpaint.js 的归一词表（true/1/yes/on）、index.js 的 oneOf enum（只有八个大小写
+ * 拼写）、模型看到的描述（写着 yes/on）—— 三份各写各的，结果描述承诺的词被宿主挡在门外，用户看到一句
+ * INVALID_ARGS。现在只有一份源（OUTPAINT_FLAG_TRUE_WORDS/FALSE_WORDS）：enum 由 flagSpellings 派生，
+ * 描述里那两段枚举由 OUTPAINT_FLAG_WORDS_HINT 拼。所以这里不钉「文案里有某个词」，而是把三处枚举
+ * **反解出来做集合对账**：任何一处偷改词表都必红。
+ * N2：取图路由原先有一条兜底根 = 插件自己的进程工作目录（复审实测：无 sig、无 cwd、无 sessionId 也能
+ * 200 读到那底下的 png）。那条已删；顺带补 cross-origin-resource-policy: same-origin（nosniff 只管类型
+ * 嗅探，挡不住别的端口的页面 cross-origin 嵌 <img> 借这条路由读本地原图）。 */
+
+/* M1 flag 三处同源：描述里的两段枚举 == 内核词表 == 宿主放行的 enum（反解，不是逐字钉文案） */
+const mSpellMatch = OUTPAINT_FLAG_WORDS_HINT.match(/表外的拼写一律不收）：(.+?)。内核归一时才大小写不敏感：/);
+ok(mSpellMatch !== null, "§M 模型可见那句提示里的拼写枚举能反解（钉集合才有意义，逐字钉文案只会把措辞钉死）");
+eqJson(mSpellMatch[1].split(" / "), [...OUTPAINT_FLAG_STRING_WORDS], "§M 描述列举的拼写集合 == 宿主 oneOf 放行的 enum：模型照描述写就一定过得了宿主（t42 N1 的核心）");
+const mNormMatch = OUTPAINT_FLAG_WORDS_HINT.match(/真值词 (.+?)、假值词 (.+?)，/);
+ok(mNormMatch !== null, "§M 那句提示里的真/假值词枚举能反解");
+eqJson(mNormMatch[1].split("/"), [...OUTPAINT_FLAG_TRUE_WORDS], "§M 描述列举的真值词 == 内核归一用的真值词表（描述不许再多承诺一个词）");
+eqJson(mNormMatch[2].split("/"), [...OUTPAINT_FLAG_FALSE_WORDS], "§M 描述列举的假值词 == 内核归一用的假值词表");
+for (const word of mNormMatch[1].split("/")) {
+	eq(outpaintFlag(word, "preview").value, true, `§M 描述说「${word}」记真，内核真的记真（三处对账收口在语义，不只是字面一致）`);
+}
+for (const word of mNormMatch[2].split("/")) {
+	eq(outpaintFlag(word, "preview").value, false, `§M 描述说「${word}」记假，内核真的记假`);
+}
+has(kBlock, "${OUTPAINT_FLAG_WORDS_HINT}", "§M preview 描述里那段清单是插值来的（词表只住在 lib/outpaint.js，改一处三处跟着变）");
+has(kIdx, "OUTPAINT_FLAG_WORDS_HINT,", "§M index.js 真的 import 了那份文案常量（不 import 就插不进描述）");
+ok(!kBlock.includes("字符串只有"), "§M 旧的自相矛盾句「字符串只有 true/1/yes/on」已删（它承诺的词 enum 不收，模型照描述写就死在宿主）");
+eq((kBlock.match(/enum: OUTPAINT_FLAG_STRING_WORDS/g) ?? []).length, 3, "§M preview/translated/strict 三个开关共用同一份 enum 常量（不各写一份拼写清单）");
+ok(!/enum: \[[^\]]*"[Tt]rue"/.test(kBlock), "§M 工具块里没有内联的拼写清单（那就是第四份词表，漂移的起点）");
+eq((kIdx.match(/写法与 preview 那个开关完全相同/g) ?? []).length, 2, "§M translated/strict 各指回 preview 那一份说明，不再各列一份词表（恰好两处）");
+has(kIdx, "keepKit: { type: \"boolean\"", "§M keepKit 仍是纯布尔：它缺省 true，若也走归一，缺席会被归成 false = 静默改掉守恒语义");
+/* T46-N1（t49）：「宿主只收精确拼写」与「内核归一时大小写不敏感」是两层，必须分开讲、顺序不能倒。
+   上一版一句话把两层揉成「大小写不敏感归一」，模型据此写 yEs —— 那条死在宿主验参那一步；
+   而内核其实认得它：文案比实现更乐观，是最难查的一类矛盾。这里钉的是「分两层 + 顺序 + 反证」。 */
+ok(!OUTPAINT_FLAG_WORDS_HINT.includes("大小写不敏感归一"), "§M 旧的融合措辞「大小写不敏感归一」必须消失（与新规并存也算失败：两层又混回去了）");
+ok(OUTPAINT_FLAG_WORDS_HINT.indexOf("精确拼写") < OUTPAINT_FLAG_WORDS_HINT.indexOf("大小写不敏感"), "§M 顺序钉：先讲宿主收的精确拼写，再讲内核归一才大小写不敏感（反过来读就成了「大小写随便写」）");
+ok(!OUTPAINT_FLAG_STRING_WORDS.includes("yEs"), "§M 反证一半：yEs 不在 enum 里 —— 照旧文案写它，宿主那一步就 INVALID_ARGS");
+eq(outpaintFlag("yEs", "preview").value, true, "§M 反证另一半：内核真的认 yEs（大小写不敏感归一）—— 正因为认，文案才必须把两层分开讲");
+ok(!kIdx.includes("大小写不敏感归一"), "§M index.js 的工具描述里不再出现那句融合措辞");
+eq((kIdx.match(/拼写本身大小写敏感/g) ?? []).length, 2, "§M translated/strict 两处都补上了「拼写本身大小写敏感」这一层（恰好两处，不多不少）");
+
+/* M2 卡片 query 那条路吃同一份词表（放宽的是拼写，不认的词仍然当场 400） */
+has(lRT, "OUTPAINT_FLAG_TRUE_WORDS.includes(word)", "§M query 的布尔解析用的是内核那张真值词表（旧版路由自己写了一份 Set，三条入口各一份就是 N1 的根）");
+has(lRT, "OUTPAINT_FLAG_FALSE_WORDS.includes(word)", "§M 假值词同理");
+ok(!/const (TRUE|FALSE)_WORDS = new Set/.test(lRT), "§M 路由里那两份私有 Set 已删（词表只有一份）");
+has(lRT, "真值词 ${OUTPAINT_FLAG_TRUE_WORDS.join(\"/\")}", "§M query 的 400 文案把词表现场念出来（拒了还要告诉卡片该写什么）");
+const mQueryOk = outpaintBoardQueryToRaw(new URLSearchParams("strict=True&translated=YES"));
+eqJson([mQueryOk.error, mQueryOk.raw.strict, mQueryOk.raw.translated], [null, true, true], "§M 卡片写 True/YES 现在也能过 query 那条路（输入已 trim+toLowerCase，放宽的只是拼写）");
+const mQueryBad = outpaintBoardQueryToRaw(new URLSearchParams("strict=可能"));
+has(mQueryBad.error, "只认 true/false", "§M 但处置不变：query 里不认的词当场 400 —— 卡片拼错要吵一声，不能像工具路那样静默按 false 跑图");
+has(mQueryBad.error, "true/1/yes/on", "§M 那条 400 里带着真值词表（卡片不用猜该写什么）");
+
+/* M3 取图路由的读盘面：兜底的进程 cwd 根已删（源码级 + 行为级都在 L3 反证过，这里钉源码） */
+ok(!/push\(process\.cwd\(\)\)/.test(lRT), "§M 根清单里不再 push(process.cwd())：插件被拉起时所在目录不是对用户承诺的工作区（run handler 把 body.cwd 缺省成 process.cwd() 是另一件事，那不是读盘闸）");
+has(lRT, "t45（T42-N2）", "§M 源码里写明了为什么删（复审给的实跑证据要能在代码里找到落点）");
+has(lRT, "\"cross-origin-resource-policy\": \"same-origin\"", "§M 取图响应带 CORP same-origin：卡片与宿主 webview 同源够用，别的端口的页面不能借 <img> 跨源读本地原图");
+
+/* M4 真跑一次 HTTP：响应头不是源码里的字符串，浏览器那一侧真收到才算（L6 只有源码级钉） */
+const mPngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+const mDir = mkdtempSync(joinPath(tmpdir(), "dsh-outpaint-M-"));
+try {
+	const mImg = joinPath(mDir, "预览原图.png");
+	writeFileSync(mImg, Buffer.from(mPngBase64, "base64"));
+	const mHandlers = new Map();
+	registerOutpaintRoutes(
+		{ effect: (fn) => fn() },
+		{ register: (entry) => mHandlers.set(entry.path, entry.handler) },
+		{
+			wfStore: { list: () => [], get: () => null, graphOf: () => null },
+			// §M 只验取图，跑到执行口就是探针写错了（不许真的去连 ComfyUI）
+			runOutpaint: async () => {
+				throw new Error("§M 取图探针不该走到执行口");
+			},
+			log: { warn: () => {}, info: () => {}, error: () => {} },
+		},
+	);
+	eq(mHandlers.has(OUTPAINT_SOURCE_ROUTE_PATH), true, "§M 取图路由真的注册上了（三条精确路由之一）");
+	const mServer = createServer((req, res) => {
+		const mPath = new URL(req.url, "http://127.0.0.1").pathname;
+		const mHandler = mHandlers.get(mPath);
+		if (mHandler === undefined) {
+			res.statusCode = 404;
+			res.end("no route");
+			return;
+		}
+		// 观测都在外面断言（套件里在 handler 里 throw 会把整个进程挂住）
+		Promise.resolve(mHandler(req, res)).catch(() => {
+			try {
+				res.statusCode = 500;
+				res.end("probe error");
+			} catch {}
+		});
+	});
+	await new Promise((mListen) => mServer.listen(0, "127.0.0.1", mListen));
+	const mBase = `http://127.0.0.1:${mServer.address().port}`;
+	const mSignedUrl = outpaintSourceUrl({ image: mImg, cwd: mDir });
+	const mHit = await fetch(`${mBase}${mSignedUrl}`);
+	eq(mHit.status, 200, "§M 载荷自己签过名的那条 URL 取得到图（cwd 只在这条路上算根）");
+	eq(mHit.headers.get("content-type"), "image/png", "§M 响应 content-type 真的按扩展名给（浏览器才会渲染）");
+	eq(mHit.headers.get("cache-control"), "private, max-age=60", "§M 响应头真的挂在路上（不是只在源码里）");
+	eq(mHit.headers.get("x-content-type-options"), "nosniff", "§M nosniff 实测在响应里");
+	eq(mHit.headers.get("cross-origin-resource-policy"), "same-origin", "§M CORP 实测在响应里（t42 N2 要的就是这条）");
+	const mStripped = await fetch(`${mBase}${mSignedUrl.replace(/&sig=[0-9a-f]{16}/, "")}`);
+	eq(mStripped.status, 400, "§M 把签名摘掉，同一张图立刻读不到：签名只买「query 里的 cwd 算不算根」这一件事");
+	const mForged = await fetch(`${mBase}${OUTPAINT_SOURCE_ROUTE_PATH}?image=${encodeURIComponent(mImg)}&cwd=${encodeURIComponent(mDir)}`);
+	eq(mForged.status, 400, "§M 请求方自己填的 cwd 不算根：否则任何本地页面用一个 <img> 就能读本机任意图片");
+	const mBmp = joinPath(mDir, "另一张.bmp");
+	writeFileSync(mBmp, Buffer.from(mPngBase64, "base64"));
+	/* t49（t46 N2）：白名单外的扩展名连 URL 都不该铸 —— 旧版铸出来一条注定 400 的 URL，
+	   卡片只看「url 非空」就把占位换成 <img>，用户看到的就是破图。 */
+	eq(outpaintSourceUrl({ image: mBmp, cwd: mDir }), null, "§N 白名单外扩展名不铸 URL（读不出来的图不给卡片一张碎图）");
+	const mBmpHit = await fetch(`${mBase}${OUTPAINT_SOURCE_ROUTE_PATH}?image=${encodeURIComponent(mBmp)}`);
+	eq(mBmpHit.status, 400, "§M 手工拼一条 BMP 请求仍然当场 400：扩展名检查排在签名之前，签名不能通融（浏览器内联不了 BMP）");
+	has(mBmpHit.headers.get("content-type") ?? "", "application/json", "§M 被拒时回的是中文 JSON 说明，不是半张图（卡片能直接把话说给用户）");
+	mServer.closeAllConnections();
+	await new Promise((mClose) => mServer.close(mClose));
+} finally {
+	rmSync(mDir, { recursive: true, force: true });
+}
+
+/* ══ §N（t49，来自 t46 复审 N2）：board 铸出来的那条 URL 必须真能被读回 ══
+ * 翻车形状（t46 实测）：桌面原图 → board 铸出一条**签名有效**的 URL（旧版只判 isAbsolute）→
+ * 卡片只看「url 非空」就把占位换成 <img> → GET 回来 400「原图不在允许的范围里」→ 用户看到的
+ * 是一张破图。修法走「能力票」（队长 m02835 拍板）：sig 绑「规范化绝对路径 + size + mtimeMs」，
+ * 插件刚铸过票的那条确切路径直接放行、不看根；根判定一字未改（不把桌面/任意盘符加进根清单）。
+ * 四条成对断言（铸→200 / 摘 sig→400 / 别张图的 sig 套用→400 / 无签名时根内 200 根外 400）
+ * 加一条防替换反证（签完换同名文件必须作废），都是队长点名的口径。 */
+const nDir = mkdtempSync(joinPath(tmpdir(), "dsh-outpaint-N-"));
+try {
+	const nDesk = joinPath(nDir, "桌面原图.png"); // 桌面形状：一张真实 png，且**不在任何根内**（t45 起 tmp 也不是根）
+	writeFileSync(nDesk, Buffer.from(mPngBase64, "base64"));
+	const nOther = joinPath(nDir, "另一张图.png");
+	writeFileSync(nOther, Buffer.from(mPngBase64, "base64"));
+	const nHandlers = new Map();
+	registerOutpaintRoutes(
+		{ effect: (fn) => fn() },
+		{ register: (entry) => nHandlers.set(entry.path, entry.handler) },
+		{
+			wfStore: { list: () => [], get: () => null, graphOf: () => null },
+			runOutpaint: async () => {
+				throw new Error("§N 取图探针不该走到执行口");
+			},
+			log: { warn: () => {}, info: () => {}, error: () => {} },
+		},
+	);
+	const nServer = createServer((req, res) => {
+		const nPath = new URL(req.url, "http://127.0.0.1").pathname;
+		const nHandler = nHandlers.get(nPath);
+		if (nHandler === undefined) {
+			res.statusCode = 404;
+			res.end("no route");
+			return;
+		}
+		Promise.resolve(nHandler(req, res)).catch(() => {
+			try {
+				res.statusCode = 500;
+				res.end("probe error");
+			} catch {}
+		});
+	});
+	await new Promise((nListen) => nServer.listen(0, "127.0.0.1", nListen));
+	const nBase = `http://127.0.0.1:${nServer.address().port}`;
+	// ① 成对断言：铸得出 ⇒ 读得回。URL 里既没有 cwd 也没有 sessionId —— 桌面原图本来就该这样读。
+	const nUrl = outpaintSourceUrl({ image: nDesk });
+	ok(typeof nUrl === "string", "§N 桌面形状的路径（不在任何根内）现在铸得出 URL");
+	ok(!new URL(nUrl, "http://127.0.0.1").searchParams.has("cwd") && !new URL(nUrl, "http://127.0.0.1").searchParams.has("sessionId"), "§N 这条票不需要往 URL 上挂 cwd/sessionId —— 桌面路径挂上也落不进任何根（t46 复审就是这么点出的）");
+	const nHit = await fetch(`${nBase}${nUrl}`);
+	eq(nHit.status, 200, "§N 成对断言①：board 铸出来的那条 URL 喂回 GET 必须 200（旧版这条 400 = 卡片上的破图，t46 N2 的实测）");
+	eq(nHit.headers.get("content-type"), "image/png", "§N 200 时 content-type 仍然是 image/png（能力票没有把响应头改成 octet-stream）");
+	eq((await fetch(`${nBase}${nUrl}`)).headers.get("cross-origin-resource-policy"), "same-origin", "§N 走票的那条响应同样带 CORP（放行路径不豁免响应头）");
+	// ② 摘掉 sig → 400：票不是「把桌面加进根」，只是覆盖这一条路径。
+	const nStripped = await fetch(`${nBase}${nUrl.replace(/&sig=[0-9a-f]{16}/, "")}`);
+	eq(nStripped.status, 400, "§N 成对断言②：把 sig 摘掉同一张图立刻 400 —— 放行靠的是票，不是根清单被放宽");
+	const nStrippedBody = await nStripped.text();
+	has(nStrippedBody, "插件不承认请求方自己填的 cwd", "§N 摘签名那条 400 回的是中文说明（卡片可以把话说给用户，而不是留一张碎图）");
+	ok(nStrippedBody.includes("宿主附件目录") || nStrippedBody.includes("tmp/sessions"), "§N 那条 400 里把可读范围念出来（用户能据此决定把原图放哪）");
+	// ③ 另一张图的 sig 套过来 → 400（防重放/防借票）
+	const nSig = new URL(nUrl, "http://127.0.0.1").searchParams.get("sig");
+	eq(typeof nSig, "string", "§N 票里确实带 sig（长度 16 的 hex，见 §L）");
+	const nReplay = await fetch(`${nBase}${OUTPAINT_SOURCE_ROUTE_PATH}?image=${encodeURIComponent(nOther)}&sig=${nSig}`);
+	eq(nReplay.status, 400, "§N 成对断言③：A 图的签名套到 B 图上读不到 —— 签名覆盖的首先是那条确切路径");
+	// ①b 卡片实际形状（验收①的字面口径：sessionId + cwd + 绝对路径 → URL 非空 → 原样 GET 200）。
+	const nCardUrl = outpaintSourceUrl({ image: nDesk, sessionId: "probe-session-uuid", cwd: nDir });
+	ok(typeof nCardUrl === "string", "§N 验收①：board 那种「sessionId + cwd + 绝对路径」的形状照样铸得出 URL（t49 之前这条也一样铸，但读回来 400）");
+	eq(new URL(nCardUrl, "http://127.0.0.1").searchParams.get("cwd"), nDir, "§N 验收①：载荷把 cwd 带回在 URL 上，卡片原样透传就能读，不需要自己拼（自己拼会把 sig 弄丢）");
+	eq((await fetch(`${nBase}${nCardUrl}`)).status, 200, "§N 验收①：卡片那条 URL 原样 GET 回来 200 image/png —— 桌面/工作区原图的预览表从此有图");
+	// ④a 的 HTTP 级版本：本机 store 里有现成会话图就拿它验「无签名 + 会话根内 → 200」，
+	// 绝不往用户的 sessions/ 里塞探针文件（崩在半路会留下东西，那些根不是我的临时目录）。
+	let nRealShot = null;
+	let nRealId = null;
+	try {
+		for (const id of readdirSync(SESSIONS_ROOT)) {
+			const imgDir = joinPath(SESSIONS_ROOT, id, "image");
+			if (!existsSync(imgDir)) continue;
+			const hit = readdirSync(imgDir).find((f) => /\.(png|jpe?g|webp|gif)$/i.test(f));
+			if (hit) {
+				nRealId = id;
+				nRealShot = joinPath(imgDir, hit);
+				break;
+			}
+		}
+	} catch {
+		// store 还没建起来（全新机器）：这条走下面的 roots 清单钉，不算失败。
+	}
+	if (nRealShot !== null) {
+		eq((await fetch(`${nBase}${OUTPAINT_SOURCE_ROUTE_PATH}?image=${encodeURIComponent(nRealShot)}&sessionId=${nRealId}`)).status, 200, `§N 验收①「插件根内来源」：真实会话存储里的图（${nRealId}）不带 sig 也照样 200 —— 根判定这条通道一字未改`);
+	} else {
+		eqJson(outpaintSourceRoots({ sessionId: "probe-session-uuid" }), [joinPath(TMP_ROOT, "probe-session-uuid"), joinPath(SESSIONS_ROOT, "probe-session-uuid"), joinPath(PREVIEW_ROOT, "probe-session-uuid"), OUTPAINT_ATTACHMENTS_ROOT], "§N 验收①「插件根内来源」：本机没有现成会话图可验，退而钉根清单就是这四类（tmp/sessions/preview + 附件目录），一条不多一条不少");
+	}
+	// ④ 无签名时根判定一字未改：根外仍然 400（根内 200 那一半在下面 guard 层钉，理由见注释）
+	const nSession = await fetch(`${nBase}${OUTPAINT_SOURCE_ROUTE_PATH}?image=${encodeURIComponent(nDesk)}&sessionId=dsh-outpaint-N-probe`);
+	eq(nSession.status, 400, "§N 成对断言④b：无签名、带 sessionId，根外的图仍然 400 —— 桌面/任意目录没被塞进根清单");
+	/* ④a 的另一半（根内无签名 → 放行）钉在 guard 层：往插件真实的 sessions/preview 根里塞一张探针图，
+	   会在用户的 tmp/sessions 里留下需要别人清理的东西（崩在半路就留下了），所以这里用注入 roots 的
+	   等价形状：同一条判定函数，roots 换成临时目录。回执里按这个层级差如实写明。 */
+	eq(outpaintSourceGuard({ image: nDesk, roots: [nDir] }).error, null, "§N 成对断言④a：无签名但落在给定根内 → 放行（根判定这条路径本身没被 t49 改动）");
+	eq(outpaintSourceGuard({ image: nDesk, roots: [nDir] }).signed, false, "§N ④a 那条放行不是靠签名（signed=false：证明根判定与票判定是两条独立通道）");
+	// 防替换：签完之后同名换一张（字节数变了）→ 旧票必须作废；重新铸一张又能读。
+	writeFileSync(nDesk, Buffer.concat([readFileSync(nDesk), Buffer.from("xx")]));
+	const nStale = await fetch(`${nBase}${nUrl}`);
+	eq(nStale.status, 400, "§N 防替换：同名换过内容（size/mtimeMs 变了）之后旧票作废 —— 否则 32 MiB 上限与扩展名白名单都能被「签完再换」绕过");
+	const nRemint = await fetch(`${nBase}${outpaintSourceUrl({ image: nDesk })}`);
+	eq(nRemint.status, 200, "§N 防替换的另一半：重新铸一张票又能读（作废不是把这条路径永久关死）");
+	has(lRT, "!signed &&", "§N 源码钉：票放行的路径跳过根/符号链接复检 —— 票绑的是 size+mtimeMs，残余风险写在 routes 上方注释里（同名同尺寸同 mtime 换文件 + 符号链接重指向），不许悄悄藏");
+	nServer.closeAllConnections();
+	await new Promise((nClose) => nServer.close(nClose));
+} finally {
+	rmSync(nDir, { recursive: true, force: true });
+}
+
+/* ══ §O（t14，t12 交接③）：卡片首帧走 lenient、run 路仍严格 —— 钉在 HTTP 层，不留在探针里 ══
+ * t12 用一次性探针验过「首帧 400→200 / run 仍 400 / 超大图仍 400 / 坏值不吞」，但那套验证没沉淀成断言：
+ * 谁把 lib/routes/outpaint.js 里那行 `lenient: true` 摘掉，卡片首帧就退回一张读不到 limits/kit/padRule 的降级
+ * 应答（只在运行时暴露）；反过来谁在 run 侧放宽，t13 刚收窄掉的「预览看着能跑、直跑必 400」也会静默回来。
+ * 所以照 §M/§N 的样板真起 server + fetch：wfStore 用内存桩，执行口桩一碰就记红（绝不去连 ComfyUI）。 */
+const oDir = mkdtempSync(joinPath(tmpdir(), "dsh-outpaint-O-"));
+try {
+	const oImg = joinPath(oDir, "首帧原图.png");
+	writeFileSync(oImg, Buffer.from(mPngBase64, "base64")); // 1×1 PNG：文件头量出来的尺寸是真的，长边远小于编码器上限
+	const oHandlers = new Map();
+	let oRunTouched = false;
+	registerOutpaintRoutes(
+		{ effect: (fn) => fn() },
+		{ register: (entry) => oHandlers.set(entry.path, entry.handler) },
+		{
+			// 目录里只放一条 kind=outpaint 条目：workflow 省略时 resolveOutpaintEntry 必然挑它（★ 口径，与卡片首帧一致）
+			wfStore: {
+				list: () => [{ name: "probe-outpaint-O", kind: "outpaint", order: 1, tags: [] }],
+				get: (name) => (name === "probe-outpaint-O" ? { name, kind: "outpaint", order: 1, tags: [] } : null),
+				graphOf: () => ({}),
+			},
+			runOutpaint: async () => {
+				oRunTouched = true;
+				throw new Error("§O 路由探针不许真的去连 ComfyUI（run 路必须在预检那一步就 400）");
+			},
+			log: { warn: () => {}, info: () => {}, error: () => {} },
+		},
+	);
+	ok(oHandlers.has(OUTPAINT_BOARD_ROUTE_PATH) && oHandlers.has(OUTPAINT_RUN_ROUTE_PATH), "§O board 与 run 两条路由真的注册上了（这条回归钉要钉的就是这两条）");
+	const oServer = createServer((req, res) => {
+		const oPath = new URL(req.url, "http://127.0.0.1").pathname;
+		const oHandler = oHandlers.get(oPath);
+		if (oHandler === undefined) {
+			res.statusCode = 404;
+			res.end("no route");
+			return;
+		}
+		// 观测都在外面断言（在 handler 里 throw 会把整个进程挂住，处理法与 §M 一致）
+		Promise.resolve(oHandler(req, res)).catch(() => {
+			try {
+				res.statusCode = 500;
+				res.end("probe error");
+			} catch {}
+		});
+	});
+	await new Promise((oListen) => oServer.listen(0, "127.0.0.1", oListen));
+	const oBase = `http://127.0.0.1:${oServer.address().port}`;
+	const oImgQ = `image=${encodeURIComponent(oImg)}&sessionId=o-probe&cwd=${encodeURIComponent(oDir)}`;
+	/* ① 卡片首帧那个形状：query 里只有 image / sessionId / cwd（+ 卡片自己报的原图尺寸），
+	   outpaintBoardQueryToRaw 明确把这几个键排除在 raw 之外 ⇒ raw={}。这条钉的就是 t12 修的那件事。 */
+	const oFirst = await fetch(`${oBase}${OUTPAINT_BOARD_ROUTE_PATH}?${oImgQ}&sourceWidth=2048&sourceHeight=2048`);
+	const oFirstBody = await oFirst.json().catch(() => null);
+	eq(oFirst.status, 200, "§O ①：首帧空 raw 必须 200（把路由里那行 lenient:true 摘掉，这条当场变红 —— 卡片退回 status:\"error\"，kit/limits/padRule 全空）");
+	eq(oFirstBody?.geometry?.mode, "pixels", "§O ①：缺省几何落在 pixels 档（没有任何比例或目标宽高可依，不该猜成 ratio/resolution）");
+	eqJson(oFirstBody?.geometry?.padsPx ?? {}, { left: 0, right: 0, top: 0, bottom: 0 }, "§O ①：缺省几何是四边全 0 的占位表，不是某个「建议参数」");
+	eqJson(oFirstBody?.geometry?.canvas ?? {}, { width: 2048, height: 2048 }, "§O ①：四边 0 ⇒ 画布等于原图，插件不替用户偷偷扩");
+	for (const oKey of ["kit", "limits", "padRule", "ratios", "notes", "source", "grayClause"]) {
+		ok(oFirstBody !== null && oKey in oFirstBody, `§O ①：应答体里有 ${oKey}（旧版那条降级应答缺的正是这些字段，t12 修的就是这件事）`);
+	}
+	eq(oFirstBody?.kit?.detected, false, "§O ①：graph={} 认不出外补链 → kit.detected=false（字段在、值是诚实的 false，不是整个字段缺席）");
+	eq(oFirstBody?.limits?.maxSide, OUTPAINT_LIMITS.maxSide, "§O ①：limits 带的是内核那份真上限（卡片要靠它画可扩范围，不能在测试里另拼一份数）");
+	ok(Array.isArray(oFirstBody?.notes) && oFirstBody.notes.length > 0, "§O ①：notes 非空 —— 缺省几何必须说出来，不能让全 0 看着像用户填的");
+	has((oFirstBody?.notes ?? []).join("；"), "空表占位", "§O ①：那条 note 明说这是空表占位、不是建议参数（否则模型与卡片都会把全 0 读成「该这么扩」）");
+	/* ② run 路同样的空参数必须仍然 400：宽松只准长在预览侧（t2 的注入点 + t13 收窄的边界）。 */
+	const oRun = await fetch(`${oBase}${OUTPAINT_RUN_ROUTE_PATH}`, {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({ sessionId: "o-probe", cwd: oDir, image: oImg, prompt: "占位提示词", sourceWidth: 2048, sourceHeight: 2048 }),
+	});
+	const oRunText = await oRun.text();
+	eq(oRun.status, 400, "§O ②：run 路与首帧同样的空参数必须仍然 400（预览放宽、直跑不放宽才是 t2/t13 定的那条边界）");
+	has(oRunText, "margins", "§O ②：那条 400 点名 margins（run 路要求显式四边）");
+	has(oRunText, "需要四边边距", "§O ②：run 的缺参文案是内核那句中文，不是通用的 bad request（模型据此才知道该补什么）");
+	eq(oRunTouched, false, "§O ②：run 在预检那一步就拦住，没走到执行口（这条同时保证回归不会真去连 ComfyUI）");
+	/* ③ 超大原图：原图本身不可用，不许 lenient 兜成一份缺 geometry 的降级应答（队长裁定，t12 交接）。 */
+	const oBig = await fetch(`${oBase}${OUTPAINT_BOARD_ROUTE_PATH}?${oImgQ}&sourceWidth=5000&sourceHeight=4000`);
+	const oBigText = await oBig.text();
+	eq(oBig.status, 400, "§O ③：原图长边本身超编码器上限 → 首帧也 400（兜成降级应答等于把「这图太大」推到 run 路再炸一次）");
+	has(oBigText, "长边超过", "§O ③：400 点名的是「长边超过」这条原图事实，不是缺四边那句（缺参文案会把用户指错方向）");
+	has(oBigText, String(OUTPAINT_LIMITS.maxSide), "§O ③：那句里带着编码器上限的数字（用户据此才知道要降 scale 或先降分辨率）");
+	/* ④ 坏值在路由层不被吞，且文案与严格内核一字不差：基准是**同一份 raw** 现算出来的那句。
+	   基准必须走 outpaintBoardQueryToRaw 而不是手写对象 —— query 是字符串通道，路由喂给内核的
+	   left 是 "99999"（:128 原样带上，类型归一在内核里做），内核回显「收到 …」时带的是那份类型；
+	   手写 {left:99999} 会让基准多一次类型转换，「一字不差」就成了假失败（t14 首跑就是这么红过一次）。 */
+	for (const [oLabel, oQs] of [["ratio=abc", "ratio=abc"], ["left=99999", "left=99999"], ["mode=nonsense", "mode=nonsense"]]) {
+		const oConv = outpaintBoardQueryToRaw(new URLSearchParams(oQs));
+		eq(oConv.error, null, `§O ④ ${oLabel}：这条 query 能过 query→raw（基准用的就是路由那同一个函数，不是另拼一份）`);
+		let oKernelMsg = null;
+		try {
+			resolveOutpaintGeometry({ ...oConv.raw, sourceWidth: 2048, sourceHeight: 2048 });
+		} catch (error) {
+			oKernelMsg = error instanceof OutpaintParamError ? error.message : `抛的不是 OutpaintParamError：${error instanceof Error ? error.message : String(error)}`;
+		}
+		ok(oKernelMsg !== null, `§O ④ 基准：严格内核对 ${oLabel} 当场抛（路由该回的就是这一句）`);
+		const oHit = await fetch(`${oBase}${OUTPAINT_BOARD_ROUTE_PATH}?${oImgQ}&sourceWidth=2048&sourceHeight=2048&${oQs}`);
+		const oHitBody = await oHit.json().catch(() => null);
+		eq(oHit.status, 400, `§O ④：${oLabel} 在 board 路由层必须 400（t13 已把载荷层那条 catch 删掉；谁加回「兜进 notes」这条就红）`);
+		eq(oHitBody?.error, oKernelMsg, `§O ④：${oLabel} 的路由 400 与严格内核一字不差（同一份 raw 现算的基准，不是抄来的字符串）`);
+	}
+	oServer.closeAllConnections();
+	await new Promise((oClose) => oServer.close(oClose));
+} finally {
+	rmSync(oDir, { recursive: true, force: true });
+}
+
+console.log(`verify-outpaint-params: ${checks} 项检查，失败 ${failed} 项`);
+process.exit(failed > 0 ? 1 : 0);

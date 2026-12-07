@@ -136,6 +136,19 @@ const zhLine = (name, tool, param) => `PASSTHROUGH(entry ${ZH_TPL_PIECES[0]}${na
 ok(ZH_TPL_P3[1].includes("do not translate"), "切片自证:逐条目行含「不得翻译」措辞(从源码切出)");
 ok(ZH_HEADER.includes("zh-passthrough") && ZH_HEADER.includes("entry-level switch"), "切片自证:zh header 是条目级开关的说明(源码原文)");
 
+/* 0.9.0 工具描述审查 · 缺陷 7(t11) 的口径钉:KIND_TOOL_NAME 的值是**直接印给模型的工具名**,三处共用同一段
+   插值 —— 技能段 `- <tool>（kind=…）`、目录段 kind 头 `- <tool> (kind=…):`、zh 段 `via <tool>`。上面 :131
+   那条切片自证钉的就是 zh 模板里 ${KIND_TOOL_NAME[kind] ?? comfy_* (${kind})} 这段源码原文,
+   所以 zh 段**不是**一套独立的历史行格式:它跟目录段复用同一张表,表改了它跟着改,不存在「zh 保留旧名」的口径。
+   tts 原来印的是 0.5.0(m02190)就删掉的 `comfy_tts`,而宿主清单里 tts 这一 kind 放出的是只读表单工具
+   `comfy_tts_form` ⇒ 模型照目录行/zh 行点名点不到工具,与 comfy_inspect 的可见性说法互相矛盾。这里钉三条:
+   表里没有已删除的名字、tts 的值是真名、每个值都能在 index.js 的注册表里找到 `name: "<tool>",`。
+   同一口径的墓碑断言在 tests/verify-tts-form.mjs:560 与 tests/verify-rebuilt-a-limits.mjs:204(钉的是注册名,
+   与本段互补:那边说「comfy_tts 没被注册」,这边说「映射不许指向它」)。 */
+eq(KIND_TOOL_NAME.tts, "comfy_tts_form", "KIND_TOOL_NAME.tts 是真实工具名 comfy_tts_form(缺陷 7)");
+eq(Object.values(KIND_TOOL_NAME).includes("comfy_tts"), false, "KIND_TOOL_NAME 里没有任何已删除的 comfy_tts");
+for (const [kind, tool] of Object.entries(KIND_TOOL_NAME)) ok(IDX_SRC.includes(`name: "${tool}",`), `KIND_TOOL_NAME.${kind} = ${tool} 在 index.js 里确有注册`);
+
 // note 文本形态
 const NOTE_PRE = sliceInner(IDX_SRC, "return ` zh-passthrough: entry \"", "\"=on", "note 前段模板");
 eq(NOTE_PRE, "${workflowName}", "切片自证:note 只插值条目名一次(其余是源码散文)");
@@ -249,21 +262,21 @@ eqJson(body.map((l) => l.match(/entry "([^"]+)" via (\w+)/).slice(1)), [
 	["alpha", "comfy_generate"],
 	["editbase", "comfy_edit"],
 	["clipmove", "comfy_video"],
-	["sayhi", "comfy_tts"],
-], "逐条目行点名条目 + 该 kind 的工具;map 的 false 行压住 legacy true(gamma 不出);0.8.1 需求 2.2：没有 map 行的 beta/aime1 也不再被 legacy image 旗标点亮(条目表权威);kind 行序是参数表顺序(video 在 tts 前,与目录段的 WORKFLOW_KINDS 顺序相反)");
+	["sayhi", "comfy_tts_form"],
+], "逐条目行点名条目 + 该 kind 的工具(这一格自 0.9.0 缺陷 7 起 tts = comfy_tts_form);map 的 false 行压住 legacy true(gamma 不出);0.8.1 需求 2.2：没有 map 行的 beta/aime1 也不再被 legacy image 旗标点亮(条目表权威);kind 行序是参数表顺序(video 在 tts 前,与目录段的 WORKFLOW_KINDS 顺序相反)");
 ok(body.every((l) => { const m = l.match(/^PASSTHROUGH\(entry "([^"]+)" via (\w+)\)/); const p = l.match(/ as the (\w+) parameter/); return m !== null && p !== null && l === zhLine(m[1], m[2], p[1]); }), true, "zh 段每一行都能被源码模板切片逐字复现(条目名/工具/参数三处插值取自该行自身)");
 eq(body.filter((l) => l.includes("gamma")).length, 0, "map 里 false 的条目不出行(条目级开关,不是 kind 级)");
 eq(body.filter((l) => l.includes('entry "alpha"')).length, 1, "同一条目只出一行(不会因为 map 缺行而重复)");
 eq(body.filter((l) => l.includes('entry "beta"')).length, 0, "0.8.1 需求 2.2：map 里没有 beta 行 ⇒ 整条不出行，legacy imagePassthroughZh=true 不再抬（真机两个 minimax 条目就是这个形状）");
 eq(body.filter((l) => l.includes('entry "aime1"')).length, 0, "0.8.1 需求 2.2：同上，aime1 也没有 map 行 ⇒ 不出行");
 ok(body.includes(zhLine("alpha", "comfy_generate", "prompt")), "image 条目整行逐字对齐源码模板切片(param=prompt)");
-ok(body.at(-1) === zhLine("sayhi", "comfy_tts", "text"), "tts 条目整行逐字对齐源码模板切片(param=text,不是 prompt)");
+ok(body.at(-1) === zhLine("sayhi", "comfy_tts_form", "text"), "tts 条目整行逐字对齐源码模板切片(param=text,不是 prompt;via 后面必须是真实工具名 comfy_tts_form —— 缺陷 7)");
 eqJson(body.map((l) => l.match(/as the (\w+) parameter/)[1]), ["prompt", "prompt", "prompt", "text"], "只有 tts 用 text 参数,其余 kind 用 prompt");
 // 目录段行序 vs zh 段 kind 序:两处顺序不同是源码事实,钉住以免日后被「顺手统一」改坏
 const catTtsIdx = workflowsCatalogSection(wfStore, {}).split("\n").findIndex((r) => r.includes("(kind=tts)"));
 const catVideoIdx = workflowsCatalogSection(wfStore, {}).split("\n").findIndex((r) => r.includes("(kind=video)"));
 ok(catTtsIdx < catVideoIdx, "目录段 kind 顺序里 tts 在 video 前(WORKFLOW_KINDS)");
-ok(body.findIndex((l) => l.includes("comfy_video")) < body.findIndex((l) => l.includes("comfy_tts")), "zh 段 kind 顺序里 video 在 tts 前(PASSTHROUGH_PARAM_BY_KIND)——两处顺序不同是既有语义");
+ok(body.findIndex((l) => l.includes("comfy_video")) < body.findIndex((l) => l.includes("comfy_tts_form")), "zh 段 kind 顺序里 video 在 tts 前(PASSTHROUGH_PARAM_BY_KIND)——两处顺序不同是既有语义;needle 写全名 comfy_tts_form,免得旧名 comfy_tts 当子串蒙混过关");
 // 全关 → 整段空(连 header 都不出)
 const offDir = freshDir("comfyui-idx-off-");
 writeFileSync(join(offDir, "settings.json"), JSON.stringify({ passthroughZh: { alpha: false, beta: false, editbase: false, clipmove: false, sayhi: false } }), "utf8");

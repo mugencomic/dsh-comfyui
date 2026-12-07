@@ -512,9 +512,10 @@ for (const kind of ["image", "outpaint", "tts"]) {
 
 {
 	eq(IDX_SRC.includes("const extras = [pickNote, aspectNote, drawn, failed, previewNote,"), true, "extras 前缀段序不变（pickNote…previewNote，本任务没挪）");
-	eq(IDX_SRC.includes("previewNote, editNote, note, delivery, passthroughZhNote("), true, "段序钉：previewNote → editNote → note → delivery → zh");
-	eq((IDX_SRC.match(/editNote,(?! note)/g) ?? []).length, 0, "editNote 之后紧跟的只有 note（没有第三个匿名槽位混进来）");
-	eq((IDX_SRC.match(/previewNote, [a-zA-Z]+, note, delivery,/g) ?? []).length, 1, "previewNote 与 note 之间恰好一个槽位（散文区没因 T10 变宽）");
+	eq(IDX_SRC.includes("previewNote, editNote, outpaintFactNote(value), note, delivery, passthroughZhNote("), true, "段序钉：previewNote → editNote → outpaintFactNote → note → delivery → zh");
+	eq((IDX_SRC.match(/editNote,(?! outpaintFactNote\(value\),)/g) ?? []).length, 0, "editNote 之后紧跟的只有 C1 的 outpaintFactNote（没有匿名槽位混进来）");
+	eq((IDX_SRC.match(/previewNote, [a-zA-Z]+, note, delivery,/g) ?? []).length, 0, "previewNote 与 note 之间不再是单个裸标识符（已插 outpaintFactNote 调用）");
+	eq((IDX_SRC.match(/previewNote, editNote, outpaintFactNote\(value\), note, delivery,/g) ?? []).length, 1, "previewNote 与 note 之间恰好两个固定槽位（散文区没因 C1 变宽更多）");
 	eq((IDX_SRC.match(/editNote,/g) ?? []).length, 1, "extras 里 editNote 只出现一次（没有第二处注入）");
 	eq(countOf(IDX_SRC, "const editNote = editRetryNote(value.kind);"), 1, "editNote 只在 drawSummary 里算一次（每轮一次，多抽也只一次）");
 }

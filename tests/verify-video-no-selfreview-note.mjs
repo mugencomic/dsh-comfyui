@@ -292,7 +292,7 @@ eq(countOf(IDX_SRC, "export function editRetryNote"), 1, "kind 门只有 editRet
 eq(countOf(IDX_SRC, "editRetryNote(value.kind)"), 1, "drawSummary 里只调用一次 kind 门（多抽也只出现一次）");
 eq(countOf(IDX_SRC, 'kind === "video" ? VIDEO_SELFREVIEW_NOTE'), 1, "video 判定只写一次（别的模块不得再判 video 拼文案）");
 eq(countOf(IDX_SRC, 'kind === "edit" ? EDIT_RETRY_NOTE'), 1, "同一 kind 门里的 edit 分支仍只有一处（两条纪律共用一个槽位）");
-includes(IDX_SRC, "previewNote, editNote, note, delivery,", "extras 段序钉死：previewNote → editNote → note → delivery（视频纪律没有新开槽位）");
+includes(IDX_SRC, "previewNote, editNote, outpaintFactNote(value), note, delivery,", "extras 段序钉死：previewNote → editNote → C1 的 outpaintFactNote → note → delivery（视频纪律没有新开槽位）");
 eq(countOf(IDX_SRC, "const editNote = editRetryNote(value.kind);"), 1, "editNote 只在 drawSummary 里算一次（kind 分派就是这唯一一处）");
 eq(countOf(IDX_SRC, "const extras = [pickNote, aspectNote, drawn, failed, previewNote, editNote,"), 1, "extras 的 0.5.0 前缀段序未动");
 

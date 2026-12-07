@@ -186,6 +186,16 @@ ok(cardCode.includes('entry.badges') && cardCode.includes("entry.twoPass") && ca
 ok(cardCode.includes('"二采"') && cardCode.includes('"latent保存"'), "沿用现有「二采」「latent保存」徽标文案");
 ok(cardCode.includes("KIND_LABELS[entry.kind]"), "卡面右上区带 kind 标签");
 ok(cardCode.includes("tags.slice(0, 3)") && cardCode.includes("`+${tags.length - 3}`"), "标签 chips 最多 3 枚 ＋ \"+n\"");
+/* 0.9.0 需求①：卡面名称字号 13→26（恰好×2），badges（二采/latent保存）与 kind chip 从名字
+   同一行挪到名字下一行（独立一行 div）；2:1 卡面与右侧 38% 留白不破版（上面 padding 原文未动）。 */
+ok(/fontSize: "26px"/.test(cardCode) && !cardCode.includes('fontSize: "13px"'), "0.9.0 需求①：卡面名称字号 13→26（恰好×2），13px 在卡面绝迹");
+ok(/key: "name", style: \{ color: CARD_INK, fontWeight: 600, fontSize: "26px"/.test(cardCode), "0.9.0 需求①：26px 落在 name span（颜色/字重/省略等其余不变）");
+ok(cardCode.includes('lineHeight: "30px"'), "0.9.0 需求①：26px 名字带 30px 行高（2:1 卡内不破版）");
+{
+	// 名字那一行内只剩 name span：stripComments 后，名字行与其后 badges 行分属两个兄弟 div
+	const flat = cardCode.replace(/\s+/g, " ");
+	ok(/entry\.name\), \), h\( "div", \{ style: \{ display: "flex", alignItems: "center", gap: "4px", minWidth: 0, overflow: "hidden" \} \}, \.\.\.badges\.map/.test(flat), "0.9.0 需求①：badges/kind chip 在名字【下一行】的独立 div 里（名字行内只剩 name）");
+}
 ok(source.includes('gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))", gap: "12px"'), "网格 repeat(auto-fill, minmax(240px, 1fr)) ＋ gap 12");
 
 /* 需求 4：拖拽排序的挂载形状；↑/↓ 与 moveEntry 必须绝迹

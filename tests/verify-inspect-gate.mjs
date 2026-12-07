@@ -222,7 +222,20 @@ eqJson(noSections.sections.map((s) => s.name), [...COMFY_CATALOGUE_SECTIONS], "�
 /* ---------------- 6) comfy_inspect 的返回 = 唯一信息入口（含绝对 skillPath 与透传声明） ---------------- */
 const payload = inspectWorkflows(realStore, {}, { settingsStore: realSettings });
 eq(payload.count, storedRows.length, "inspect 的条目数 = 本机 store 的条目数（全量、不裁剪）");
-eqJson(Object.keys(payload.autoDefaults).sort(), ["edit", "image", "tts", "video"], "inspect 带 autoDefaults：每个 kind 的 ★ 默认条目名都在返回里");
+/* t39：autoDefaults 期望不再写死四类。lib/inspect.js:82-85 的口径是「按 WORKFLOW_KINDS 逐 kind 问
+ * candidatesFor(store, kind)，该 kind 在 store 里有条目才入表」——所以正确期望 = store 里真实出现过的
+ * kind 集合。用户 store 现有 kind=outpaint 条目（"Qwen-2.1" → workflows/outpaint/Qwen-2.1.json），
+ * 多出 "outpaint" 是 0.9.0 的正确行为，不是服务端回归。这里从同一份 realStore 推导期望：
+ * 有该 kind 条目 ⇒ 必须在 autoDefaults 里；没有 ⇒ 必须不在（两个方向都可失败）。 */
+const expectedKinds = [...new Set(storedRows.map((row) => row.kind).filter((k) => typeof k === "string" && k !== ""))].sort();
+const gotKinds = Object.keys(payload.autoDefaults).sort();
+eqJson(gotKinds, expectedKinds, "inspect 带 autoDefaults：kind 集合 = store 里真实出现过的 kind（有该 kind 条目才入表；t39 起 store 含 outpaint 也合法）");
+ok(expectedKinds.length > 0, "store 非空 ⇒ autoDefaults 至少有一个 kind（空表才是空对象）");
+/* 每个 kind 的 ★ 默认条目名都要在返回里，且与 candidatesFor 的 order 首位一致 */
+for (const kindOfQuery of expectedKinds) {
+	const candidates = candidatesFor(realStore, kindOfQuery);
+	ok(candidates.length > 0 && payload.autoDefaults[kindOfQuery] === candidates[0].name, `${kindOfQuery} 的 ★ 默认 = candidatesFor 首位 ${candidates[0]?.name}（order 最小者）`);
+}
 for (const m of storedRows.filter((row) => row.skill)) {
 	const row = payload.entries.find((e) => e.name === m.name);
 	eq(row?.skillPath, join(realStore.dir, m.skill), `${m.name} 的 inspect 行带绝对 skillPath`);

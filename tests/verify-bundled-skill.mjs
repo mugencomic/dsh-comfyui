@@ -126,7 +126,7 @@ const pkgRaw = read("package.json");
 const pkg = JSON.parse(pkgRaw);
 ok(Array.isArray(pkg.files), "package.json 的 files 必须是数组");
 ok((pkg.files ?? []).includes("skills"), `package.json 的 files 必须含 "skills"（否则 tgz 里没有随包技能），实得 ${JSON.stringify(pkg.files)}`);
-eq(pkg.version, "0.8.7", "package.json 的版本应是 0.8.7（0.8.7：内联画廊 thumbTick 声明顺序导致的 TDZ 崩溃 / 标签编辑浮层按真实内容高自适应 / 保存到会话后「重抽结果」图消失的 savedFrom 别名；这一处是每轮发版要跟着动的字面钉）");
+eq(pkg.version, "0.9.0", "package.json 的版本应是 0.9.0（0.9.0：设置卡片字号×2 + 标记换行 / 仿 TTS 注入扩图预览表（2x4 控件表、拖拽调边距与比例、像素吸附）/ comfy_outpaint 全参数直传 + 外补链剪链直插 + 减灰句 / 导出改 zip 包（1 json + 工作流 API + 技能文件）/ 侧栏开始页资产入口与无会话锁定；这一处是每轮发版要跟着动的字面钉）");
 eq(pkg.name, "@mugencomic/dsh-comfyui", "package.json 的包名应是 scoped 的 @mugencomic/dsh-comfyui（npm 上裸名 dsh-comfyui 已被他人占用；改名连带下面三条同源钉）");
 
 // ---------- §7 README 的当前版本段：两个路径 + 挂载用法 ----------

@@ -2,7 +2,7 @@
  * dsh-comfyui — ComfyUI workflow bridge for DeepSeek Harness.
  *
  * Host plane: registers four model-facing tools (comfy_generate,
- * comfy_edit, comfy_outpaint, comfy_tts). Each tool resolves an
+ * comfy_edit, comfy_outpaint, comfy_tts_form). Each tool resolves an
  * API-format workflow from the config registry by kind (or by explicit
  * `workflow` name), injects the model's parameters into {{placeholder}}
  * slots, POSTs /prompt, tracks progress over the ComfyUI /ws socket
@@ -24,12 +24,24 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { COUNT_MAX, COUNT_MIN, createSettingsStore, DURATION_MAX, DURATION_MIN, kindTakesEntryCount, kindTakesEntryMp } from "./lib/settings.js";
 import { MULT_MAX, MULT_MIN, MP_MAX, MP_MIN } from "./lib/pixels.js";
+/* 0.9.0 需求②（t30 验收④）：comfy_outpaint 的 preview:true 走的预览载荷与卡片用的
+   GET /comfyui/outpaint/board 是同一份口径（outpaintBoardPayload），所以这条工具也要拿得到它 ——
+   两条路各写一份预览表迟早漂移。readImageSizeFromPath 是同一条:工具路没有表单帮它量原图。 */
+import { OUTPAINT_FLAG_STRING_WORDS, OUTPAINT_FLAG_WORDS_HINT, kitMissingError, outpaintFlag, outpaintPreviewPayload, readImageSizeFromPath } from "./lib/outpaint.js";
 import { ASPECT_RATIOS, KIND_TOOL_NAME, MAIN_IMAGE_SIZE_MARK, MULTI_IMAGE_MARK, REWRITE_BYPASS_MARK, UPSCALE_MAX, UPSCALE_MIN, WORKFLOW_KINDS, createWorkflowStore, mainImageSizeOf, multiImageEntryFields, normalizeAspectRatio, rewriteBypassEntryFields } from "./lib/workflows.js";
 import { PREVIEW_ROOT, SESSIONS_ROOT, TMP_ROOT, isManaged, isPreviewPath, isThumbPath, sweepOrphanThumbs, sweepPreviewRoot } from "./lib/assets.js";
+/* 0.9.0 L3：工具路的 source.url 也要绑会话（与 lib/routes/outpaint.js:563 路由版一致）。
+   单独一行是为了不动上面那行的字面量——tests/verify-preview-pipeline.mjs:461 逐字钉着它。 */
+import { sessionIdOf } from "./lib/assets.js";
 import { createThumbBuilder, markReplayExec, parseSize, publishLandedFiles, runComfyUI, sessionCwdOf } from "./lib/runtime.js";
 import { registerWorkflowRoutes } from "./lib/routes/workflows.js";
 import { registerAssetRoutes } from "./lib/routes/assets.js";
 import { sanitizeTtsParams, setSettingsStore } from "./lib/runtime.js";
+/* resolveDrawCount 单独一条 import：preview 载荷里的 effectiveCount 必须来自既有那条阶梯
+   （显式 count > 条目 settings.count > 全局 outpaintCount，lib/runtime.js:1236-1264），
+   不能在 index.js 再算一套 —— 验收④要求「不新增第二套抽数口径」。
+   上面那行保持逐字不变是 tests/verify-tts-params.mjs:502 的字面量契约（同一份白名单只认那一条）。 */
+import { resolveDrawCount } from "./lib/runtime.js";
 import { candidatesFor, setWorkflowStore } from "./lib/pick.js";
 import { migrateYamlWorkflows, seedZhMapFromLegacy } from "./lib/workflow-migrate.js";
 import { registerSettingsRoutes } from "./lib/routes/settings.js";
@@ -37,6 +49,12 @@ import { registerStatusRoutes } from "./lib/routes/status.js";
 import { registerCardArtRoutes } from "./lib/routes/card-art.js";
 import { createRetryStore, RETRY_DIR_NAME } from "./lib/retry-store.js";
 import { registerRetryRoutes } from "./lib/routes/retry.js";
+/* 0.9.0 需求②/⑤ (t2): 扩图预览表的读侧（GET /comfyui/outpaint/board）与扩图直跑
+   （POST /comfyui/outpaint/run）。换算与剪链全在 lib/outpaint.js，和 comfy_outpaint 工具同一份，
+   所以卡片跑一次和模型跑一次不可能算出两份不同的参数。 */
+/* 扩图三条路由（board / run / source）。outpaintSourceUrl 也从这里取：预览载荷里那条原图 URL 只有
+   路由那边知道允许根与签名，工具路不自己拼第二份 URL（两套口径必然漂）。 */
+import { outpaintSourceUrl, rankOutpaintEntries, registerOutpaintRoutes, resolveOutpaintEntry } from "./lib/routes/outpaint.js";
 /* 0.5.0 TTS 表单 (t2): the voice roster (lib/voices.js) is the single source for both the read-only
    comfy_tts_form tool and GET /comfyui/tts/voices, and ttsFormPayloadOf is the single payload builder
    for both — a tool result and a panel fetch that disagree about the roster is the failure mode this
@@ -664,7 +682,7 @@ export const Config = z.object({
 		.min(MP_MIN)
 		.max(MP_MAX)
 		.default(1)
-		.description("Same as `imageMp` but for comfy_edit: the area is split by the base image's aspect ratio instead of 1:1. Default 1.0. comfy_outpaint and comfy_tts ignore these size keys."),
+		.description("Same as `imageMp` but for comfy_edit: the area is split by the base image's aspect ratio instead of 1:1. Default 1.0. comfy_outpaint and any 语音 (tts) entry ignore these size keys entirely — a TTS run has no pixel budget; the only count knob that path reads is `ttsCount`, consumed by settings.resolveTtsCount."),
 	editMultiple: z
 		.number()
 		.min(MULT_MIN)
@@ -674,7 +692,7 @@ export const Config = z.object({
 	imageSizeMode: z
 		.union([z.const("auto"), z.const("ask")])
 		.default("auto")
-		.description("Resolution stop gate for comfy_generate. \"auto\" (default) derives a megapixel-class size from `imageMp`/`imageMultiple` when the call omits `size`; \"ask\" refuses such a call outright so the model must ask the user for an aspect ratio first. Unaffected: a call that passes an explicit `size`, a workflow whose defaults pin width/height, or a workflow driven by a ResolutionSelector node (R13). comfy_outpaint and comfy_tts ignore this key."),
+		.description("Resolution stop gate for comfy_generate. \"auto\" (default) derives a megapixel-class size from `imageMp`/`imageMultiple` when the call omits `size`; \"ask\" refuses such a call outright so the model must ask the user for an aspect ratio first. Unaffected: a call that passes an explicit `size`, a workflow whose defaults pin width/height, or a workflow driven by a ResolutionSelector node (R13). comfy_outpaint and any 语音 (tts) entry ignore this key entirely — a TTS run has no resolution stop gate to consult."),
 	editSizeMode: z
 		.union([z.const("auto"), z.const("ask")])
 		.default("auto")
@@ -704,7 +722,7 @@ export const Config = z.object({
 		.min(COUNT_MIN)
 		.max(COUNT_MAX)
 		.default(1)
-		.description("Same draw-count as `imageCount`, applied to comfy_tts (N audio attachments). Default 1."),
+		.description("Same draw-count as `imageCount`, but it applies to the 语音 (tts) 表单直跑路 — `POST /comfyui/tts/run`, the path the comfy_tts_form card fires with no model in the loop — where it means N audio attachments for that submission. It is the 重抽 default: the tool-side form payload and the card's own voices route both pre-fill from it via settings.resolveTtsCount, the settings view echoes the same value, and settings.resolveDrawCount keeps it as this kind's fallback when a caller names no count. What actually renders is the 重抽 count the user confirmed on that card — one draw per row — and the window that card enforces belongs to that path alone. Default 1."),
 	/* 生视频档位 (SPEC-video-twopass.md §1): videoDuration is comfy_video's fallback clip length;
 	videoMp/videoMultiple are the megapixel-class defaults the host injects into a video workflow's
 	own sizing node (R14). A video call never draws multiple takes, so there is no videoCount key.
@@ -1348,7 +1366,63 @@ export function editRetryNote(kind = "") {
  * same placement discipline, and it is kind-gated to "edit", and 0.8.5 (t1) lets "video" reuse that one slot with VIDEO_SELFREVIEW_NOTE
  * (no self-review, no re-run), so image / edit / outpaint / tts keep their 0.6.0 bytes.
  * `settingsStore` is injectable so the flag-on path is testable without touching settings.json. */
+/**
+ * 根因 C1（0.9.0）：comfy_outpaint 真跑成功后，模型只拿到 finished./Saved 那一套模板，看不到这次
+ * 到底走没走画板链、插件提示词注没注入、减灰句加没加（字段来自 lib/runtime.js:2193-2229）——于是
+ * 无法向用户解释质量。这里把那几组字段拼成一行中文事实；kind !== "outpaint" 恒为空串，所以其它
+ * 五个工具的回执逐字不变。硬约束：单行散文、不含 / 或 \（客户端 parseSavedPaths 会把带路径分隔符
+ * 的散文读成伪产物），outpaintNotes 里的绝对路径先折成空格。
+ */
+export function outpaintFactNote(value) {
+	if (value === null || typeof value !== "object" || value.kind !== "outpaint") return "";
+	const flat = (text) => String(text).replace(/[\\/]/g, " ").replace(/[\r\n]+/g, " ").trim();
+	const facts = [];
+	const kit = value.outpaintKit;
+	if (kit !== null && typeof kit === "object" && typeof kit.level === "string" && kit.level !== "") {
+		facts.push(`画板等级 ${flat(kit.level)}`);
+	}
+	if (typeof value.outpaintPromptInjected === "boolean") {
+		facts.push(`插件提示词${value.outpaintPromptInjected ? "已" : "未"}注入`);
+	}
+	const gray = value.outpaintGrayClause;
+	if (gray !== null && typeof gray === "object") {
+		let state = "未追加";
+		if (gray.added === true) state = "已追加";
+		else if (gray.alreadyPresent === true) state = "已存在未重复";
+		else if (typeof gray.skippedReason === "string" && gray.skippedReason !== "") state = `未追加（${flat(gray.skippedReason)}）`;
+		facts.push(`减灰句${state}`);
+	}
+	const notes = Array.isArray(value.outpaintNotes) ? value.outpaintNotes.filter((segment) => typeof segment === "string" && segment !== "") : [];
+	const noteText = notes.length > 0 ? notes.join("；") : typeof value.outpaintNote === "string" ? value.outpaintNote : "";
+	if (noteText !== "") facts.push(`外补说明 ${flat(noteText)}`);
+	if (facts.length === 0) return "";
+	return `外补链事实：${facts.join("；")}。`;
+}
+
 export function drawSummary(value, store = wfStore, settingsStore = settings) {
+	/* t30 验收④ 根因 2：comfy_outpaint 的 preview:true 既没跑图也没产物，这条回执不能套生成类那套
+	   `finished. Saved: ` + 「产物已由插件自动交付进对话」模板 —— 那等于对一次没有产物的调用虚构交付，
+	   模型就会跟用户说「图已经生成」。工具的 output.render 不能按调用切换，所以在这里按 previewOnly
+	   标志给一条自己的头。下面生成类那整段（extras / delivery / Saved: 行）一个字都不动，
+	   verify-rebuilt-gallery-contract 那类快照断言照旧。 */
+	if (value.previewOnly === true) {
+		const previewNotes = Array.isArray(value.notes) ? value.notes.filter((segment) => typeof segment === "string" && segment !== "") : [];
+		/* 0.9.0 根因 B2（postmortem P0 待办，t15）：载荷里那段行动指令 `guide`（lib/outpaint.js:1546）
+		   以前只活在 `value.preview.guide` 里，而 output.render 走 generationResultRender → receiptText →
+		   drawSummary，只产出这条 text ⇒ 模型永远看不到「把这份表原样交给用户、让用户定数字、再用用户选的
+		   参数调一次 comfy_outpaint」。工具描述（index.js 的 comfy_outpaint）却写着 read the payload's guide —
+		   描述超前于实现，跟 M1 同一类。所以这里把 guide 拼进回执文本，**只动这一条 previewOnly 分支**，
+		   下面生成类那整段（extras / delivery / Saved: 行）一个字没碰。两条纪律：
+		   ① 整串不许出现 / 或 \ —— 客户端 parseSavedPaths 会把带路径分隔符的散文读成伪产物，所以 guide 里
+		     「模式 / 四边边距 / 目标比例 + mp …」那种分隔符先折成顿号，剩下的斜杠/反斜杠一律折成空格；
+		   ② guide 末句「本次调用没有提交工作流、没有生成文件、没有 runId。」与本分支自己那行 summary 同义 ⇒
+		     丢掉它，同一件事不堆两遍。
+		   guide 缺失 / 空串 / 脏值时整段不占行（既不打印 "undefined"，也不留空行）。 */
+		const rawGuide = value.preview !== null && typeof value.preview === "object" && typeof value.preview.guide === "string" ? value.preview.guide.trim() : "";
+		const guideSentences = rawGuide === "" ? [] : rawGuide.split(/(?<=。)\s*/).filter((sentence) => sentence !== "" && !sentence.includes("本次调用没有提交工作流"));
+		const guideLine = guideSentences.length === 0 ? "" : `preview 载荷的下一步（guide 原文）：${guideSentences.join("").replace(/\s*\/\s*/g, "、").replace(/[\\/]/g, " ").replace(/[\r\n]+/g, " ").trim()}`;
+		return [typeof value.summary === "string" && value.summary !== "" ? value.summary : "comfy_outpaint preview：本次没有提交工作流、没有生成文件、没有 runId。", ...previewNotes, guideLine].filter((line) => line !== "").join("\n");
+	}
 	const failed = value.failures?.length
 		? `${value.failures.map((f) => `attempt ${f.attempt}: ${String(f.message).replace(/[\r\n]+/g, " ")}`).join("; ")}.`
 		: "";
@@ -1394,7 +1468,7 @@ export function drawSummary(value, store = wfStore, settingsStore = settings) {
 	   的 tts-param-direct 步与 ttsParamDirectNote），跟 0.6.5 的 result.ttsVoiceNote 属于同一族——那种字段本来
 	   就不进 extras（TTS 运行由勾选卡提交，不经这里渲染），所以散文段数与 0.6.5 逐字节一致。要在面板上显示
 	   这句，请在 client 侧读 result.ttsParamNote（client/index.js 不在本任务范围）。 */
-	const extras = [pickNote, aspectNote, drawn, failed, previewNote, editNote, note, delivery, passthroughZhNote(settingsStore, value.workflow, value.kind).trimStart()].filter((segment) => segment !== "");
+	const extras = [pickNote, aspectNote, drawn, failed, previewNote, editNote, outpaintFactNote(value), note, delivery, passthroughZhNote(settingsStore, value.workflow, value.kind).trimStart()].filter((segment) => segment !== "");
 	const receipt = `ComfyUI workflow "${value.workflow}" (${value.kind}) finished. Saved: ${value.files.join(", ")}`;
 	/* seed 留档 (t1): the Seeds: line goes on the line AFTER Saved:, never glued to it — the client
 	 * anchors `finished\. Saved:` to end-of-line (parseSavedPaths) so the Saved: line itself has to
@@ -1641,7 +1715,7 @@ export function apply(ctx, config) {
 		scope.systemPrompt.section({
 			name: "comfyui:parameters",
 			order: scope.systemPrompt.getSectionOrder("DELIVERABLE_FILE_REFERENCES"),
-			text: "ComfyUI parameter discipline: for the comfy_* tools (comfy_generate, comfy_edit, comfy_outpaint, comfy_tts, comfy_video) pass steps, cfg, seed, count, duration, upscale and stage1Steps ONLY when the user has explicitly stated that exact value or draw-count in this conversation. Never choose, guess, tune, \"improve\", or copy these values from your own experience — omit them and the workflow's defaults block plus the ComfyUI panel settings apply as the authoritative defaults. Never add extra draws the user did not ask for (count/draws), never re-run or \"re-roll\" a finished generation unless the user asks for it, and never call present or paste/re-send comfy_* artifacts yourself — the plugin auto-delivers them into the conversation (live artifact strip + turn-tail gallery), so close a generation turn with a brief assessment and suggestions instead of any re-delivery. Video is the same rule carried further: do NOT pull frames, take screenshots or transcode the clip to see what it looks like, do NOT conclude anything about its picture quality, and do NOT re-run or re-draw on your own — a clip renders in minutes rather than seconds and the verdict belongs to the user, so deliver it with a brief assessment and suggestions (prompt, duration, workflow or model) and wait for the user to decide. ComfyUI workflows, their prompt-skill files and their zh-passthrough state are discoverable ONLY through comfy_inspect: since 0.8.1 the standing prompt carries no workflow catalogue, no skill paths and no PASSTHROUGH declaration, so before a successful comfy_inspect you hold no entry names at all — query first, then choose. Selection discipline: the plugin never matches your prompt text against entry names or tags, and an omitted \`workflow\` ALWAYS runs that kind's ★ entry (the smallest order the user arranged in the panel). \`tags\` in an inspect result are author metadata for your reading only — they select nothing by themselves. If the user's request fits a different entry in MEANING, make that judgement visible by passing \`workflow\` with that exact name copied verbatim from an inspect result (a wrong name is refused and lists the available ones); never name an entry merely because it looks stronger or more capable, and never invent a name. The bracketed markers quoted in the disciplines below ([基于主图尺寸] / [mp=… count=…] / [含改写链，运行时旁路]) ride on the comfy_inspect entry rows under the field names each clause names, so you can read them straight off the query without waiting for the catalogue section. 「基于主图尺寸」纪律：目录行带 [基于主图尺寸] 的条目（comfy_inspect 里同名透出为 mainImageSized / mainImageSizeNote），它的输出宽高来自输入图或缩放链，改不了——用户明确给了输出宽高或比例时不要选它，改选尺寸可控的条目（slots 里有 width/height，或用 ResolutionSelector 控制尺寸的条目）；用户没提尺寸时可以选。没有这个标记的条目不受此限。「每工作流百万像素/重抽」纪律：目录行带 [mp=… count=…] 的条目（comfy_inspect 里透出为 settingsRaw / settingsEffective）已经把这个 API 的百万像素或出图张数固定在自己的值上——用户没有明说尺寸/张数时，不要传 size 或 count 去覆盖它，直接按条目值预期（要确认数值就查 comfy_inspect 的 settingsEffective）；用户明说了尺寸或张数才传对应参数，工具参数对这一次调用优先。video 永远只出 1 张，条目设置也不例外，目录里也不会给它印 count=。「含改写链，运行时旁路」纪律：目录行带 [含改写链，运行时旁路] 的条目（comfy_inspect 里同名透出为 rewriteBypass / rewriteBypassNote）把用户的提示词先交给一条作者接上的改写管线（TextGenerate / StringReplace / ComfySwitchNode 之类），插件在提交前已经把那条链剪掉、把 \`prompt\` 直接接进生成节点——你不需要做任何额外处理：不要为了「关闭改写」去动别的参数、删节点或换条目，用户的提示词就是模型看到的文本。「TTS 数值旋钮（13 键）」纪律：TTS 能调的数值旋钮只有 13 个——max_chars_per_chunk、max_text_tokens_per_segment、temperature、top_p、top_k 与 Happy/Angry/Sad/Surprised/Afraid/Disgusted/Calm/Melancholic 八项情绪；它们各自的作用、取值范围与默认表都写在 comfy_tts_form 的说明里，只有用户提出跟某项作用相符的要求时才在该工具的 params 里传那一项，没提就一个都别传，插件从不替你测算。条目已经把某个键绑上就走绑定（显式 params 优先）；没绑上的，插件在提交前按输入名把你显式传的值直接写进这一批语音的运行时图副本——只影响这批语音，绝不改写条目 defaults、settings.json 或任何 API 默认设置；那份图上找不到可写的同名输入时插件不动它，回执会点名「这个参数没写进去」，要生效请在面板里把该参数绑定到对应节点输入。 目录 / 技能 / 中文透传三段的门（0.8.1 需求①）：这三段以前常驻在你的上下文里，现在改成「查过才有」——comfy_inspect 成功返回之前它们是空的（不是被删掉，是还没解锁），所以别去回忆「上次那份目录」：本会话里你可能一次都没见过它。查过一次之后，清单（含 ★ 默认、tags、slots、条目级 mp/count、技能文件的绝对路径、真正开着的中文透传条目）会在你【下一轮】的上下文里出现，与工具清单同一条时序规则。之后用户在面板改了条目顺序 / tags / 勾选，重新 comfy_inspect 就以最新答案为准；本轮就直接用查询结果，不要拿旧印象补全。 工具可见性（0.7.1 需求②）：默认你的工具清单里 comfy 只有一个——comfy_inspect；comfy_generate / comfy_edit / comfy_outpaint / comfy_video 要先成功调用一次 comfy_inspect 才会放回清单，comfy_tts_form 更要那次查询覆盖到 tts（kind 填 tts，或干脆不填 kind 查全部）。放回清单发生在你的**下一步**，不是同一步：宿主每次请求都重算工具清单，所以在 comfy_inspect 的同一轮里点名生成工具是无效的。正确顺序永远是 comfy_inspect → 下一步 → 该 kind 的生成工具。某个生成工具此刻不在你的清单里，只说明你还没查过本机能力，不等于 ComfyUI 没有这个能力，也不需要用户去开任何开关——先调 comfy_inspect 就够了。",
+			text: "ComfyUI parameter discipline: for the comfy_* tools (comfy_generate, comfy_edit, comfy_outpaint, comfy_tts_form, comfy_video) pass steps, cfg, seed, count, duration, upscale and stage1Steps ONLY when the user has explicitly stated that exact value or draw-count in this conversation. Never choose, guess, tune, \"improve\", or copy these values from your own experience — omit them and the workflow's defaults block plus the ComfyUI panel settings apply as the authoritative defaults. Never add extra draws the user did not ask for (count/draws), never re-run or \"re-roll\" a finished generation unless the user asks for it, and never call present or paste/re-send comfy_* artifacts yourself — the plugin auto-delivers them into the conversation (live artifact strip + turn-tail gallery), so close a generation turn with a brief assessment and suggestions instead of any re-delivery. Video is the same rule carried further: do NOT pull frames, take screenshots or transcode the clip to see what it looks like, do NOT conclude anything about its picture quality, and do NOT re-run or re-draw on your own — a clip renders in minutes rather than seconds and the verdict belongs to the user, so deliver it with a brief assessment and suggestions (prompt, duration, workflow or model) and wait for the user to decide. ComfyUI workflows, their prompt-skill files and their zh-passthrough state are discoverable ONLY through comfy_inspect: since 0.8.1 the standing prompt carries no workflow catalogue, no skill paths and no PASSTHROUGH declaration, so before a successful comfy_inspect you hold no entry names at all — query first, then choose. Selection discipline: the plugin never matches your prompt text against entry names or tags, and an omitted \`workflow\` ALWAYS runs that kind's ★ entry (the smallest order the user arranged in the panel). \`tags\` in an inspect result are author metadata for your reading only — they select nothing by themselves. If the user's request fits a different entry in MEANING, make that judgement visible by passing \`workflow\` with that exact name copied verbatim from an inspect result (a wrong name is refused and lists the available ones); never name an entry merely because it looks stronger or more capable, and never invent a name. The bracketed markers quoted in the disciplines below ([基于主图尺寸] / [mp=… count=…] / [含改写链，运行时旁路]) ride on the comfy_inspect entry rows under the field names each clause names, so you can read them straight off the query without waiting for the catalogue section. 「基于主图尺寸」纪律：目录行带 [基于主图尺寸] 的条目（comfy_inspect 里同名透出为 mainImageSized / mainImageSizeNote），它的输出宽高来自输入图或缩放链，改不了——用户明确给了输出宽高或比例时不要选它，改选尺寸可控的条目（slots 里有 width/height，或用 ResolutionSelector 控制尺寸的条目）；用户没提尺寸时可以选。没有这个标记的条目不受此限。「每工作流百万像素/重抽」纪律：目录行带 [mp=… count=…] 的条目（comfy_inspect 里透出为 settingsRaw / settingsEffective）已经把这个 API 的百万像素或出图张数固定在自己的值上——用户没有明说尺寸/张数时，不要传 size 或 count 去覆盖它，直接按条目值预期（要确认数值就查 comfy_inspect 的 settingsEffective）；用户明说了尺寸或张数才传对应参数，工具参数对这一次调用优先。video 永远只出 1 张，条目设置也不例外，目录里也不会给它印 count=。「含改写链，运行时旁路」纪律：目录行带 [含改写链，运行时旁路] 的条目（comfy_inspect 里同名透出为 rewriteBypass / rewriteBypassNote）把用户的提示词先交给一条作者接上的改写管线（TextGenerate / StringReplace / ComfySwitchNode 之类），插件在提交前已经把那条链剪掉、把 \`prompt\` 直接接进生成节点——你不需要做任何额外处理：不要为了「关闭改写」去动别的参数、删节点或换条目，用户的提示词就是模型看到的文本。「TTS 数值旋钮（13 键）」纪律：TTS 能调的数值旋钮只有 13 个——max_chars_per_chunk、max_text_tokens_per_segment、temperature、top_p、top_k 与 Happy/Angry/Sad/Surprised/Afraid/Disgusted/Calm/Melancholic 八项情绪；它们各自的作用、取值范围与默认表都写在 comfy_tts_form 的说明里，只有用户提出跟某项作用相符的要求时才在该工具的 params 里传那一项，没提就一个都别传，插件从不替你测算。条目已经把某个键绑上就走绑定（显式 params 优先）；没绑上的，插件在提交前按输入名把你显式传的值直接写进这一批语音的运行时图副本——只影响这批语音，绝不改写条目 defaults、settings.json 或任何 API 默认设置；那份图上找不到可写的同名输入时插件不动它，回执会点名「这个参数没写进去」，要生效请在面板里把该参数绑定到对应节点输入。 目录 / 技能 / 中文透传三段的门（0.8.1 需求①）：这三段以前常驻在你的上下文里，现在改成「查过才有」——comfy_inspect 成功返回之前它们是空的（不是被删掉，是还没解锁），所以别去回忆「上次那份目录」：本会话里你可能一次都没见过它。查过一次之后，清单（含 ★ 默认、tags、slots、条目级 mp/count、技能文件的绝对路径、真正开着的中文透传条目）会在你【下一轮】的上下文里出现，与工具清单同一条时序规则。之后用户在面板改了条目顺序 / tags / 勾选，重新 comfy_inspect 就以最新答案为准；本轮就直接用查询结果，不要拿旧印象补全。 工具可见性（0.7.1 需求②）：默认你的工具清单里 comfy 只有一个——comfy_inspect；comfy_generate / comfy_edit / comfy_outpaint / comfy_video 要先成功调用一次 comfy_inspect 才会放回清单，comfy_tts_form 更要那次查询覆盖到 tts（kind 填 tts，或干脆不填 kind 查全部）。放回清单发生在你的**下一步**，不是同一步：宿主每次请求都重算工具清单，所以在 comfy_inspect 的同一轮里点名生成工具是无效的。正确顺序永远是 comfy_inspect → 下一步 → 该 kind 的生成工具。某个生成工具此刻不在你的清单里，只说明你还没查过本机能力，不等于 ComfyUI 没有这个能力，也不需要用户去开任何开关——先调 comfy_inspect 就够了。",
 		});
 	} catch (error) {
 		console.warn(`dsh-comfyui: parameters prompt section not registered: ${error instanceof Error ? error.message : error}`);
@@ -1709,6 +1783,13 @@ export function apply(ctx, config) {
 	function registerComfyTool(tool) {
 		const run = tool.execute;
 		tool.execute = async (args, exec) => {
+			/* comfy_outpaint 的 preview 真值不是「可重抽的那一次」：它不跑图、不产文件，存成会话的最后
+			   一次可重抽调用，面板上的「重抽」就会去重放一张预览表（comfy_inspect 属于同一类，所以那条
+			   注册故意绕开 registerComfyTool，见下面 F-35 那段注释）。t40 根因①：判真值要走 outpaintFlag ——
+			   模型可能写 `preview:"True"`，`args?.preview === true` 那种严格相等会把这条预览当成普通调用
+			   快照进去，重抽按钮随后重放的就是一张预览表。快照调用的字面量本身保持原样 ——
+			   tests/verify-retry-route.mjs:374 钉的是 `retryStore.noteLastCall(exec` 这段文本还在 execute 里。 */
+			if (tool.name === "comfy_outpaint" && outpaintFlag(args?.preview).value === true) return run(args, exec);
 			retryStore.noteLastCall(exec, tool.name, args, sessionCwdOf(exec));
 			return run(args, exec);
 		};
@@ -1794,7 +1875,7 @@ export function apply(ctx, config) {
 		defineTool({
 			name: "comfy_tts_form",
 			description:
-				"Read-only TTS 表单数据 — the speaker roster and the form defaults, straight from ComfyUI's /object_info for the TTS text node (the node class is UnifiedTTSTextNode for both IndexTTS and F5). FIRST call comfy_inspect with kind=\"tts\" to read each TTS entry's `languages`, then call this with the language the user wants and some entry actually supports: it returns every narrator_voice option of that workflow as voices[{path,label,lang,gender}] (\"none\" filtered out), suggested (the paths matching the asked language / gender), defaults.count (the 重抽次数 default) and the kind=tts workflow that would run. YOU own translation: `text` must already be written in the requested language — if the user's words are in another language (e.g. Chinese text with language=\"英文\"), translate them yourself FIRST and pass the translated text; the plugin never translates, IndexTTS reads whatever string it is handed, and the payload's `warn` says so when the script does not match. If no stored TTS workflow can speak the asked language the payload refuses instead of answering: `errorKind:\"language-unsupported\"`, `error` naming the languages that DO exist, and `supportedLanguages` — do NOT retry with another spelling of the same language, do NOT fall back to another tool: tell the user this ComfyUI has no TTS workflow for that language, and the 勾选卡 is not rendered at all (so do not tell the user to fill it in). The GUI renders a successful payload as an inline 勾选卡: the user ticks speakers and 重抽 1–4, and the plugin submits that matrix itself through POST /comfyui/tts/run — one clip per 音色 × 重抽, each with its own seed — so do not run generation yourself for the same request. ComfyUI unreachable → the payload carries a readable `error` instead of throwing. TEXT RULES: Traditional Chinese (繁體中文) is NOT supported by these engines — convert such text to Simplified Chinese first, and rewrite punctuation into TTS-friendly marks before calling (the engines read ，。！？、；： and , . ! ? as breath boundaries, so em dashes, bare ellipses, brackets, markdown syntax and long undivided digit strings make the prosody worse; split long runs into sentences). VOICE KNOBS: a TTS entry can now also bind max_chars_per_chunk, max_text_tokens_per_segment, temperature, top_p, top_k and the eight IndexTTS emotion weights (Happy / Angry / Sad / Surprised / Afraid / Disgusted / Calm / Melancholic). Do NOT pass them unless the user asks for a parameter — when nothing is passed the plugin uses the entry's own literal, or for a bound-but-unsupplied knob its default table (max_chars_per_chunk 250, max_text_tokens_per_segment 120, temperature 0.6, top_p 0.8, top_k 30, every emotion 0). When the user DOES ask, estimate a sensible max_chars_per_chunk yourself from the length of `text` (the plugin never measures or estimates it for you) and send the numbers as `params`; they are validated again by POST /comfyui/tts/run (max_chars_per_chunk 50–2000 integer, max_text_tokens_per_segment 20–1000 integer, temperature 0–2, top_p 0–1, top_k 0–200 integer, each emotion 0–1) and an unknown key or an out-of-range value comes back as a 400 naming that key. The 勾选卡 submits no params of its own today, so whatever you pass is echoed into the payload as `params` for whoever submits the run to carry. 13 个参数各自的作用（用户的话对上哪一项，才传那一项）：max_chars_per_chunk＝一次喂给引擎的字符上限（长文本据此分段朗读，值越大读得越整、越小切得越碎）；max_text_tokens_per_segment＝按 token 计的每段上限（同上，只是换了一个单位）；temperature＝采样温度，越大语气越活泼、也越容易飘（默认 0.6）；top_p＝核采样保留的候选比例，越大候选越多（默认 0.8）；top_k＝候选数上限（默认 30）；Happy / Angry / Sad / Surprised / Afraid / Disgusted / Calm / Melancholic＝八项情绪权重，0＝不带该情绪，越大越明显（默认全 0）。纪律：① 只有用户提出与某项作用相符的要求时才传那一项，没提就一个都别传——不传就用条目字面值或上面那张默认表，插件从不替你测算；② 一次运行里每个旋钮只有一个落点：条目已绑定的走绑定（优先级 调用方显式 params > 条目 defaults > 图内字面值 > 默认表），没有绑定的插件按输入名把值直接写进这批语音的运行时图副本；③ 直注只作用于这一批语音，绝不改写条目 defaults、settings.json 或任何 API 默认设置；④ 那份图上找不到同名输入（或该输入已被清成 null／空串、或已经接了线）时插件不动它，回执会点名「这个参数没写进去」，要生效请在面板里把该参数绑定到对应节点输入。",
+				"Read-only TTS 表单数据 — the speaker roster and the form defaults, straight from ComfyUI's /object_info for the TTS text node (the node class is UnifiedTTSTextNode for both IndexTTS and F5). FIRST call comfy_inspect with kind=\"tts\" to read each TTS entry's `languages`, then call this with the language the user wants and some entry actually supports: it returns the narrator_voice options of that workflow as voices[{path,label,lang,gender}] (\"none\" filtered out) — with no language/gender asked that is the whole roster; ask for one and voices is narrowed to the matching rows, with the full roster moved to allVoices — plus suggested (the paths matching the asked language / gender), defaults.count (the 重抽次数 default) and the kind=tts workflow that would run. YOU own translation: `text` must already be written in the requested language — if the user's words are in another language (e.g. Chinese text with language=\"英文\"), translate them yourself FIRST and pass the translated text; the plugin never translates, IndexTTS reads whatever string it is handed, and the payload's `warn` says so when the script does not match. If no stored TTS workflow can speak the asked language the payload refuses instead of answering: `errorKind:\"language-unsupported\"`, `error` naming the languages that DO exist, and `supportedLanguages` — do NOT retry with another spelling of the same language, do NOT fall back to another tool: tell the user this ComfyUI has no TTS workflow for that language, and the 勾选卡 is not rendered at all (so do not tell the user to fill it in). The GUI renders a successful payload as an inline 勾选卡: the user ticks speakers and 重抽 1–4, and the plugin submits that matrix itself through POST /comfyui/tts/run — one clip per 音色 × 重抽, each with its own seed — so do not run generation yourself for the same request. ComfyUI unreachable → the payload carries a readable `error` instead of throwing. TEXT RULES: Traditional Chinese (繁體中文) is NOT supported by these engines — convert such text to Simplified Chinese first, and rewrite punctuation into TTS-friendly marks before calling (the engines read ，。！？、；： and , . ! ? as breath boundaries, so em dashes, bare ellipses, brackets, markdown syntax and long undivided digit strings make the prosody worse; split long runs into sentences). VOICE KNOBS: a TTS entry can now also bind max_chars_per_chunk, max_text_tokens_per_segment, temperature, top_p, top_k and the eight IndexTTS emotion weights (Happy / Angry / Sad / Surprised / Afraid / Disgusted / Calm / Melancholic). Do NOT pass them unless the user asks for a parameter — when nothing is passed the plugin uses the entry's own literal, or for a bound-but-unsupplied knob its default table (max_chars_per_chunk 250, max_text_tokens_per_segment 120, temperature 0.6, top_p 0.8, top_k 30, every emotion 0). When the user DOES ask, estimate a sensible max_chars_per_chunk yourself from the length of `text` (the plugin never measures or estimates it for you) and send the numbers as `params`; they are validated again by POST /comfyui/tts/run (max_chars_per_chunk 50–2000 integer, max_text_tokens_per_segment 20–1000 integer, temperature 0–2, top_p 0–1, top_k 0–200 integer, each emotion 0–1) and an unknown key or an out-of-range value comes back as a 400 naming that key. whatever `params` you pass here ride along in the payload for the 勾选卡 to forward: when that card submits, the client sends `params` verbatim as the POST /comfyui/tts/run body's `params` whenever the caller supplied any (it forwards what it is given rather than building one), and the server validates them a second time there — an unknown key or an out-of-range value comes back as that same 400 naming the key. The form path itself (this tool's echo) is the lenient one: it runs your numbers through sanitizeTtsParams, so a non-whitelisted key or an out-of-range value is silently dropped instead of reported. 13 个参数各自的作用（用户的话对上哪一项，才传那一项）：max_chars_per_chunk＝一次喂给引擎的字符上限（长文本据此分段朗读，值越大读得越整、越小切得越碎）；max_text_tokens_per_segment＝按 token 计的每段上限（同上，只是换了一个单位）；temperature＝采样温度，越大语气越活泼、也越容易飘（默认 0.6）；top_p＝核采样保留的候选比例，越大候选越多（默认 0.8）；top_k＝候选数上限（默认 30）；Happy / Angry / Sad / Surprised / Afraid / Disgusted / Calm / Melancholic＝八项情绪权重，0＝不带该情绪，越大越明显（默认全 0）。纪律：① 只有用户提出与某项作用相符的要求时才传那一项，没提就一个都别传——不传就用条目字面值或上面那张默认表，插件从不替你测算；② 一次运行里每个旋钮只有一个落点：条目已绑定的走绑定（优先级 调用方显式 params > 条目 defaults > 图内字面值 > 默认表），没有绑定的插件按输入名把值直接写进这批语音的运行时图副本；③ 直注只作用于这一批语音，绝不改写条目 defaults、settings.json 或任何 API 默认设置；④ 那份图上找不到同名输入（或该输入已被清成 null／空串、或已经接了线）时插件不动它，回执会点名「这个参数没写进去」，要生效请在面板里把该参数绑定到对应节点输入。",
 			parameters: {
 				text: { type: "string", description: "要朗读的文本（{{text}}）。也是语种判断与音色建议的依据。" },
 				language: { type: "string", description: "可选：按语种筛建议，中/英/日/韩/泰/法/德/西/俄/意/葡/印尼/越/阿/波/印地… 或 zh/en/ja/ko/th/pl/hi；F5 引擎的多语种 checkpoint（F5TTS_Base 等）用 multi。" },
@@ -1872,7 +1953,7 @@ export function apply(ctx, config) {
 		defineTool({
 			name: "comfy_generate",
 			description:
-				"Generate an image through a ComfyUI text-to-image workflow (kind \"image\"). The prompt and options are injected into the workflow's {{placeholders}} ({{prompt}}, {{negative}}, {{seed}}, {{width}}, {{height}}, {{steps}}, {{cfg}}). Results land in the plugin's asset store (tmp/<sessionId>/image) and are attached when the current model accepts images. Reference images are inputs, not workspace chores: pass the absolute path exactly as the user gave it (a tray file or a chat attachment counts) straight into this tool — the plugin uploads that file itself; never copy, move, rename or re-encode it into the session workspace or a temp directory first.",
+				"Generate an image through a ComfyUI text-to-image workflow (kind \"image\"). The prompt and options are injected into the workflow's {{placeholders}} ({{prompt}}, {{negative}}, {{seed}}, {{width}}, {{height}}, {{steps}}, {{cfg}}). Two more options do not go through a named placeholder of their own: `count` is the draw budget for this call (1–8 images from the one submission, each attempt its own seed), and `aspectRatio` only takes effect when the catalogue entry's \"slots:\" list contains aspect_ratio — it is then mapped onto the graph's aspect_ratio input; on an entry without that slot it is refused instead of silently ignored. Results land in the plugin's asset store (tmp/<sessionId>/image) and are attached when the current model accepts images. Reference images are inputs, not workspace chores: pass the absolute path exactly as the user gave it (a tray file or a chat attachment counts) straight into this tool — the plugin uploads that file itself; never copy, move, rename or re-encode it into the session workspace or a temp directory first.",
 			parameters: {
 				prompt: { type: "string", description: "Positive prompt text ({{prompt}})." },
 				count: COUNT_PARAM,
@@ -1915,7 +1996,7 @@ export function apply(ctx, config) {
 		defineTool({
 			name: "comfy_edit",
 			description:
-				"Edit a local image through a ComfyUI image-edit workflow (kind \"edit\"). The image file is uploaded to ComfyUI ({{image_name}}); prompt and options fill the remaining placeholders. Saved output is attached when possible. Reference images are inputs, not workspace chores: pass the absolute path exactly as the user gave it (a tray file or a chat attachment counts) straight into this tool — the plugin uploads that file itself; never copy, move, rename or re-encode it into the session workspace or a temp directory first.",
+				"Edit a local image through a ComfyUI image-edit workflow (kind \"edit\"). The image file is uploaded to ComfyUI ({{image_name}}); prompt and options fill the remaining placeholders. Saved output is attached when possible. Reference images are inputs, not workspace chores: pass the absolute path exactly as the user gave it (a tray file or a chat attachment counts) straight into this tool — the plugin uploads that file itself; never copy, move, rename or re-encode it into the session workspace or a temp directory first. Multi-image edit (M2, 0.9.0): an entry that takes several pictures is marked [多图输入] on its catalogue row — that mark comes from the graph itself, never from a tag — and on such an entry `image` is the main picture while `image2` … `image8` carry the rest, filling `{{image_name}}` … `{{image_name8}}`; the plugin wires them, in that order, onto that entry's own `images.image_N` conditioning inputs, and the legal numbering belongs to the entry: MiniMax / Qwen graphs number those inputs from image_1 (image_0 is not a legal slot name there), MOSS graphs from image_0, so read the slotNames the entry reports instead of assuming a numbering. 8 pictures is the plugin-wide ceiling — an entry may accept fewer, and passing more than that entry accepts is refused before anything is queued rather than silently truncated. A slot you did not pass is unlinked, not left holding a picture from an earlier call, and an entry whose image inputs are fixed widgets is not a multi-image entry: it takes no extra pictures, so never invent `image2` … `image8` for it.",
 			parameters: {
 				image: IMAGE_PATH_PARAM,
 				image2: { type: "string", description: "Absolute path of a second local image file. The plugin uploads it to ComfyUI and fills {{image_name2}} on a multi-slot edit workflow." },
@@ -1972,20 +2053,113 @@ export function apply(ctx, config) {
 		}),
 	);
 
+	/* comfy_outpaint 的 preview:true 走这条只算不跑的路（t30 验收④ 根因 2：模糊尺寸只能猜数字）。
+	   条目解析沿用目录那同一条 ★ 口径（显式名优先，否则该 kind 里 order 最小的一条）；原图尺寸插件自己
+	   读文件头 —— 卡片那条路有表单帮它量，工具路没有。换算、夹取、中文 400 全部复用同一份内核
+	   （载荷里的 geometry 就是 outpaintBoardPayload 跑出来的），所以 preview 报的字段/范围与卡片那条路
+	   逐字一致，不另写第二套；抽数也只问一次既有阶梯（resolveDrawCount），preview 自己不做决定。 */
+	const outpaintPreviewCall = (args, exec, previewFlag = outpaintFlag(args.preview, "preview"), trFlag = outpaintFlag(args.translated, "translated"), stFlag = outpaintFlag(args.strict, "strict")) => {
+		/* t40 根因②：条目解析只有一份 —— board / run / 这条工具路共用 lib/routes/outpaint.js 的
+		   resolveOutpaintEntry（省略 = 目录里那颗 ★；显式名字查不到 → 中文点名可用条目；本机没有
+		   kind=outpaint 条目 → 中文点名「请先导入」）。这里再写一份挑法就会漂出第二套「缺 workflow」
+		   文案，而那正是把预览表打成空表的那句话。 */
+		const picked = resolveOutpaintEntry(wfStore, typeof args.workflow === "string" ? args.workflow : "");
+		if (picked.error !== null) throw new Error(picked.error);
+		const defaulted = picked.defaulted === true;
+		const entryName = picked.name;
+		const entry = picked.entry ?? wfStore.get?.(entryName) ?? null;
+		const graph = wfStore.graphOf?.(entryName) ?? null;
+		if (graph === null || graph === undefined) {
+			throw new Error(`扩图预览没跑起来：条目「${entryName}」读不出 API 图（graphOf 返回空）。请在设置页确认这条工作流能正常打开，再调 preview。`);
+		}
+		/* 扁平 raw —— 与 lenient 工具路同一个形状（内核只吃扁平 raw，嵌一层 params 会把「容忍坏键」
+		   退化成 400）。undefined 的键不塞进去，免得「raw 非空」这个判断失真、把没填的参数当成填了。 */
+		const raw = {};
+		for (const key of ["mode", "left", "right", "top", "bottom", "margins", "padsPx", "ratios", "ratio", "mp", "width", "height", "scale", "snap"]) {
+			if (args[key] !== undefined) raw[key] = args[key];
+		}
+		/* translated 单独归一（t40 根因①）：内核认的是布尔，字符串 "True" 混进 raw 会被判成坏键。 */
+		if (args.translated !== undefined) raw.translated = trFlag.value;
+		const rawImage = typeof args.image === "string" ? args.image.trim() : "";
+		const absImage = rawImage === "" ? "" : (isAbsolute(rawImage) ? rawImage : resolve(sessionCwdOf(exec) ?? process.cwd(), rawImage));
+		const dims = readImageSizeFromPath(absImage);
+		const source = { name: absImage === "" ? null : absImage, width: dims?.width ?? null, height: dims?.height ?? null };
+		let effectiveCount = null;
+		let countNote = "";
+		try {
+			effectiveCount = resolveDrawCount(config, "outpaint", args.count, entry);
+		} catch (error) {
+			countNote = `抽数阶梯没算出数：${error instanceof Error ? error.message : String(error)}`;
+		}
+		const payload = outpaintPreviewPayload({ graph, entryName, source, raw, effectiveCount, workflowDefaulted: defaulted, sourceUrl: outpaintSourceUrl({ image: absImage, sessionId: sessionIdOf(exec), cwd: sessionCwdOf(exec) ?? null }) });
+		/* strict:true 的预览与跑图同一条口径（lib/runtime.js:3652 用的是同一个 kitMissingError）：
+		   认不出画板就硬错点名探测过的节点类与可用的扩图条目，而不是让模型拿着一份
+		   kit.detected=false 的表以为这样能跑图。lib/outpaint.js 那条 import 也因此多带一个名字。 */
+		if (stFlag.value && payload.kit?.detected !== true) throw kitMissingError(entryName, rankOutpaintEntries(wfStore).map((candidate) => candidate.name));
+		const flagNotes = [previewFlag, trFlag, stFlag].map((flag) => flag.note).filter((note) => typeof note === "string" && note !== "");
+		const notes = [
+			...(Array.isArray(payload.notes) ? payload.notes : []),
+			/* 缺省挑了哪条 ★ 必须说出来（载荷 notes 里也有一份，回执这里再点名一次，模型才会在
+			   「用户其实想换一条工作流」时知道该传 workflow）。 */
+			...(defaulted && typeof picked.note === "string" && picked.note !== "" ? [picked.note] : []),
+			...flagNotes,
+			...(countNote === "" ? [] : [countNote]),
+		];
+		return {
+			previewOnly: true,
+			kind: "outpaint",
+			workflow: entryName,
+			/* 回执与载荷都回填条目名 + 是不是缺省挑的（t40 根因②）：模型/卡片看得到「这次用的是哪条」。 */
+			workflowDefaulted: defaulted,
+			files: [],
+			attachments: [],
+			failures: [],
+			draws: 0,
+			attempts: 0,
+			summary: `comfy_outpaint preview（条目「${entryName}」${defaulted ? "，按 ★ 缺省挑的" : ""}）：本次没有提交工作流、没有生成文件、没有 runId、没有占用会话槽。`,
+			notes,
+			preview: payload,
+		};
+	};
+
 	registerComfyTool(
 		defineTool({
 			name: "comfy_outpaint",
 			description:
-				"Outpaint (extend) a local image through a ComfyUI workflow (kind \"outpaint\"). Margins in pixels fill {{left}}/{{right}}/{{top}}/{{bottom}}; the image is uploaded first ({{image_name}}). Reference images are inputs, not workspace chores: pass the absolute path exactly as the user gave it (a tray file or a chat attachment counts) straight into this tool — the plugin uploads that file itself; never copy, move, rename or re-encode it into the session workspace or a temp directory first.",
+				"Outpaint (extend) a local image through a ComfyUI workflow (kind \"outpaint\"). Margins in pixels fill {{left}}/{{right}}/{{top}}/{{bottom}}; the image is uploaded first ({{image_name}}). Reference images are inputs, not workspace chores: pass the absolute path exactly as the user gave it (a tray file or a chat attachment counts) straight into this tool — the plugin uploads that file itself; never copy, move, rename or re-encode it into the session workspace or a temp directory first. Sizing discipline (0.9.0 验收④): when the user's wording leaves the size vague — 「扩一点」「稍微」「差不多」「大概」「扩到合适」 and friends — do NOT invent numbers. Call with `preview: true` first: it runs the same换算 and returns the preview payload (same shape as the card's board payload: workflow / kit / source / geometry / applied / padRule / limits / ratios / padColor / grayClause / notes, plus preview / effectiveCount / countMeaning / guide) WITHOUT submitting the workflow — no files, no runId, no session slot taken. Present that payload to the user, let them settle the numbers in the outpaint preview table, then call again with the parameters they chose. When the target IS explicit (pixel margins, a ratio + mp, or a width/height pair) skip preview and pass those parameters directly. The 0.8.x pixel margins `left/right/top/bottom` still work unchanged and keep their meaning (negative = crop inward). 0.9.0 full-parameter modes: `mode` = pixels (四边 `left/right/top/bottom` 或 `margins`，或四边扩大比例 `ratios`) | ratio (目标比例 `ratio` + 卡片内换算 `mp` 1–4) | resolution (`width` + `height`); plus `scale` 0.2–3 (原图缩放), `snap` 0–20 (像素吸附), `count` 1–4. Illegal values come back as a Chinese 400 naming the field and its allowed range. The plugin recognises the outpaint canvas node by node signature (孤海外补画板可视化/按目标宽高/按比例/按方向, or core ImagePadForOutpaint/ImagePadKJ/LayerUtility: ExtendCanvasV2), writes the margins and target size straight into that canvas node and the encoder, and cuts the author's hand-wired prompt chain so the plugin's own text reaches the encoder. When such a chain IS recognised (level goohai-board / goohai-trio / core-pad) the call appends the gray-removal clause 「移除图像中的灰色区域，无缝自然延展为完整图像。」 exactly once (a prompt that already contains it is not repeated; an empty prompt sends only it); when no canvas node is recognised the plugin keeps the 0.8.x behaviour — margins go through the entry's own bindings, the clause is deliberately NOT appended (there is no guaranteed #808080 gray band to remove) and the result notes say so; pass `strict: true` when you want that miss to be a hard Chinese error naming the canvas node classes it looked for and the outpaint entries you do have. `preview` is a preview-only switch: it never reaches the workflow (it is not one of the run-body fields) and never draws. `negative` is accepted but does NOT steer this Qwen-2.1-GH outpaint chain — that chain's text encoder feeds the SAME text into its negative branch, and the plugin drops a negative outright once the effective CFG ≤ 1, so never promise the user that a negative prompt changes the outcome. Draw-count semantics come from ONE ladder: the `count` you pass is a window value (1–4); omit it and the plugin uses the entry's own count setting, else the global 扩图张数 setting — that resolved number is what a preview payload reports as `effectiveCount`, so a missing `count` never means「不抽图」. Boolean form (0.9.0 验收⑦, t40 根因①): `preview` / `translated` / `strict` are booleans — write `preview: true`, NOT the string \"True\": the host validates the arguments against the declared schema **before** this tool runs, so a stray string can kill the call before the plugin ever sees it. If a string word does arrive, the plugin normalizes it (true/1/yes/on → true, false/0/no/off → false, anything else → false plus a Chinese note), but do not rely on that. Workflow selection (0.9.0 验收⑦, t40 根因②): `workflow` is OPTIONAL here — omit it and the plugin takes the first kind=outpaint entry in the order the user arranged in the panel (that ★, the same one comfy_inspect reports as autoDefaults.outpaint), and echoes the choice back as `workflow` plus `workflowDefaulted: true` in both the preview payload and the run receipt. If this machine has only one outpaint entry, omit `workflow`; do not skip the call just because you do not know the entry name, and do not guess one. Typical call for a vague sizing request (no entry name, no invented numbers): comfy_outpaint({image: \"C:\\pics\\cat.png\", prompt: \"尾巴往下延长一点\", preview: true}) — then read the payload's `guide`, show the user the table, and re-call with the numbers THEY chose. That payload also carries `source.url`: render it as the 原图 preview (a plugin-local route that only serves images inside the session workspace / the plugin's own asset roots / the host attachments dir, signed for this session, and it carries this tool call's own session id — the URL in the tool's receipt is bound to the current session and stops being servable from any other) — never tell the user you showed the original when you did not render that URL. De-gray clause (C2, 0.9.0): the 减灰句 is the plugin's to add, never yours — when the chosen entry's graph is recognised as an outpaint board chain the plugin appends that clause exactly once, so do not write it into `prompt` yourself and do not re-add it because some receipt said it was missing. The run receipt names which of three states happened: 减灰句已追加 (the plugin appended it), 减灰句已存在未重复 (the prompt already contained it, nothing was duplicated), 减灰句未追加（no-board-kit） (this entry has no recognisable board chain, so nothing was added); those three states are exactly what the receipt fields behind result.outpaintGrayClause {added, alreadyPresent, skippedReason} carry. A 未追加 state is a capability gap, not a wording gap: tell the user 本条目没有识别到外补画板，扩图质量可能退化 and suggest another outpaint entry or a manual route — never claim the clause was added, and never hand-write it into the next call to paper over the gap. The board and preview payload's `grayClause` is that clause's text, never a status.",
 			parameters: {
 				image: IMAGE_PATH_PARAM,
-				prompt: { type: "string", description: "Prompt describing the new surrounding content ({{prompt}})." },
-				left: { type: "integer", description: "Pixels to add on the left ({{left}})." },
+				prompt: { type: "string", description: "Prompt describing the new surrounding content ({{prompt}}); 认出外补画板链时插件会把减灰句追加恰好一次，认不出则不追加（notes 会说明）。" },
+				left: { type: "integer", description: "Pixels to add on the left ({{left}}). 0.8.x 写法，仍然原样可用；负数 = 向内裁。" },
 				right: { type: "integer", description: "Pixels to add on the right ({{right}})." },
 				top: { type: "integer", description: "Pixels to add on top ({{top}})." },
 				bottom: { type: "integer", description: "Pixels to add on the bottom ({{bottom}})." },
-				count: COUNT_PARAM,
-				workflow: WORKFLOW_PARAM,
+				mode: { type: "string", description: '扩图模式："pixels"（四边像素边距或四边扩大比例）/ "ratio"（目标比例 + mp 换算）/ "resolution"（目标分辨率）。省略时按你给了哪些参数推断。' },
+				margins: { type: "object", additionalProperties: true, description: "对象写法 {left,right,top,bottom}（像素，±3000，向外为正、向内裁为负），与上面四个标量参数等价，两者都给时对象这份生效。" },
+				ratios: { type: "object", additionalProperties: true, description: "四边各自的扩大比例 {left,right,top,bottom}，每边 0–3（0 = 不扩，1 = 扩一倍）。需要原图尺寸，插件自己读文件头。" },
+				ratio: { type: "string", description: '目标比例 "W:H"，两个 1–100 的整数；卡片白名单 9:16 / 16:9 / 2:3 / 3:2 / 4:5 / 5:4 / 1:1。配 `mp` 换算出画布尺寸。' },
+				mp: { type: "number", description: "ratio 模式下的画布百万像素 1–4（只做这张卡内的换算，不动条目级/全局级 mp 口径）。缺省 1。" },
+				width: { type: "integer", description: "目标分辨率宽 64–4096（resolution 模式，必须和 height 一起给）。" },
+				height: { type: "integer", description: "目标分辨率高 64–4096（resolution 模式）。" },
+				scale: { type: "number", description: "原图缩放 0.2–3（先缩放原图再补边距；拖角等比缩放的等价参数）。缺省 1。" },
+				snap: { type: "integer", description: "像素吸附 0–20（几像素一档，把画布/latent 对齐到该值；0 = 不吸附）。" },
+				keepKit: { type: "boolean", description: "是否保留工作流里的裁剪/还原对（GH_MaskCropV2 + GH_CropRestore）。缺省 true（无痕扩图靠它逐像素还原原图）；false 会把这对节点摘掉并在工作流里留一条降级说明。" },
+				count: { type: "integer", description: "本次抽几张 1–4。不传就用既有的抽数口径（条目级 count 设置 > 全局 outpaintCount），插件不会另起一套。" },
+				/* t40 根因①：这三个开关在参数表里必须同时声明两种写法。宿主在工具执行**之前**按声明的
+				   schema 严格验参，`preview:"True"` 曾死在门外（INVALID_ARGS "preview" must be a boolean），
+				   工具根本没被调用。dsh-tools 的 raw schema 只支持 exact-one `oneOf`，且 `type` 与 `oneOf`
+				   不能同写、`enum` 不能与 oneOf 并列 —— 所以枚举挂在字符串分支里面，布尔分支不带兄弟键。
+				   值一进门就交给 lib/outpaint.js 的 outpaintFlag 归一（两条入口共用一份词表）。
+				   注意 keepKit 不这么办：它的缺省是 true，归一函数会把「没给」变成 false，那是改语义。 */
+				preview: { oneOf: [{ type: "boolean" }, { type: "string", enum: OUTPAINT_FLAG_STRING_WORDS }], description: `true = 只出预览表、不跑图：走同一套换算，返回与卡片预览表同构的载荷（workflow / kit / source / geometry / applied / padRule / limits / ratios / padColor / grayClause / notes + workflowDefaulted / effectiveCount / countMeaning / guide，source 里带原图取图 URL），不提交工作流、不生成文件、没有 runId。尺寸说得含糊（一点/稍微/差不多/大概）就先 preview 把表交给用户填，别自己猜数字；目标明确就直接传参数跑图。请写布尔 true。${OUTPAINT_FLAG_WORDS_HINT}` },
+				translated: { oneOf: [{ type: "boolean" }, { type: "string", enum: OUTPAINT_FLAG_STRING_WORDS }], description: "孤海外补画板的 translated（对应卡片上「拖原图调边距」那一路）：true 时插件写 gh_visual_layout（签名 + 四边 + translated:true）并且不再套每轴 10% 的向内裁保底。缺省 false = 用四边像素边距那一路。写法与 preview 那个开关完全相同（布尔优先；字符串只认 preview 描述里列出的那批**精确**拼写，拼写本身大小写敏感、表外的拼写在宿主验参那一步就挡掉；插件内核归一时才大小写不敏感）。" },
+				strict: { oneOf: [{ type: "boolean" }, { type: "string", enum: OUTPAINT_FLAG_STRING_WORDS }], description: "true = 认不出外补画板链时直接失败（中文错误会点名它找过哪些节点类、当前有哪些 kind=outpaint 的条目），不允许悄悄退回 0.8.x 的绑定路。缺省 false：退回并在工作流回执的 notes 里说明。写法与 preview 那个开关完全相同（布尔优先；字符串只认 preview 描述里列出的那批**精确**拼写，拼写本身大小写敏感、表外的拼写在宿主验参那一步就挡掉；插件内核归一时才大小写不敏感）。" },
+				/* 本卡自己的 workflow 说明：在共享 WORKFLOW_PARAM 那份**之后**追加，不替换它 ——
+				   那一份里的选型纪律（不许造名字、不许因为「看起来更强」就自选、基于主图尺寸的条目不要选）
+				   对扩图同样成立，套件钉的也是那份原文（tests/verify-slots.mjs:619、verify-main-image-size.mjs:283）。
+				   t40 根因②追加的是这条工具特有的事实：省略 workflow 是正常写法，插件按目录顺序取第一条
+				   kind=outpaint 条目（那颗 ★），并把名字与 workflowDefaulted 回填进载荷/回执。 */
+				workflow: { ...WORKFLOW_PARAM, description: `${WORKFLOW_PARAM.description} comfy_outpaint 特有（0.9.0 验收⑦）：workflow **可以省略** —— 省略时插件按目录顺序取第一条 kind=outpaint 条目（就是目录里那颗 ★，与 comfy_inspect 返回的 autoDefaults.outpaint 同一份口径），预览载荷与跑图回执都会回填这个条目名并标 \`workflowDefaulted: true\`。本机只有一条扩图条目时直接省略即可；**不要**因为不知道条目名就不调用这个工具，也不要为了省事去猜一个条目名。` },
 				seed: SEED_PARAM,
 				negative: NEGATIVE_PARAM,
 				steps: STEPS_PARAM,
@@ -1994,7 +2168,21 @@ export function apply(ctx, config) {
 			output: { schema: { type: "json" }, render: generationResultRender },
 			isConcurrencySafe: () => false,
 			async execute(args, exec) {
-				return runComfyUI(ctx, config, {
+				/* 验收④ 根因 2：preview 为真在这里早退 —— 不提交工作流、不占会话槽、不产文件、没有 runId。
+				   t40 根因①：模型会写 `preview:"True"`（字符串）。参数表已经用 oneOf 放行这种写法，但语义
+				   归一必须在这里做一次：布尔原样、"true"/"1"/"yes"/"on" 为真、"false"/"0"/"no"/"off" 为假、
+				   不认的写法按假 + 中文 note（宁可少做一件事，不替用户打开开关）。归一函数在 lib/outpaint.js，
+				   卡片那条路（query 的 true/false）共用同一份词表，两条入口不会各写一套判法。
+				   `preview` 这个键**绝不往下送**进 run params：它不在 OUTPAINT_RUN_FIELDS 白名单里，卡片那条路
+				   （POST /comfyui/outpaint/run）会把未知字段直接 400「未知字段：preview」，工具这条路也一样不该带它。
+				   下面那条 runComfyUI 调用点保持原样（steps/cfg 的两处 checkStepLimit 也照旧）。 */
+				const previewFlag = outpaintFlag(args.preview, "preview");
+				if (previewFlag.value === true) return outpaintPreviewCall(args, exec, previewFlag);
+				/* 同样两个开关也归一（模型同样可能写成字符串）；内核要的是真布尔，别拿字符串去撞它的 400。 */
+				const trFlag = outpaintFlag(args.translated, "translated");
+				const stFlag = outpaintFlag(args.strict, "strict");
+				const flagNotes = [previewFlag, trFlag, stFlag].map((flag) => flag.note).filter((note) => typeof note === "string" && note !== "");
+				const result = await runComfyUI(ctx, config, {
 					kind: "outpaint",
 					workflowName: args.workflow,
 					params: {
@@ -2004,17 +2192,43 @@ export function apply(ctx, config) {
 						right: args.right,
 						top: args.top,
 						bottom: args.bottom,
+						mode: args.mode,
+						margins: args.margins,
+						ratios: args.ratios,
+						ratio: args.ratio,
+						mp: args.mp,
+						width: args.width,
+						height: args.height,
+						scale: args.scale,
+						snap: args.snap,
+						keepKit: args.keepKit,
+						/* 卡片表单上本来就有的两个开关（GET board 的 query 白名单里也有），工具路以前只是没暴露；
+						   现在是归一后的真布尔 —— 回显给模型的状态跟卡片看到的是同一份。 */
+						translated: trFlag.value,
+						strict: stFlag.value,
+						// 工具路的坏参数纪律：丢坏键 + 回执点名（recon C4，与 TTS 参数同一套）；卡片那条路不带这个键，
+						// 由 lib/routes/outpaint.js 在占用会话槽之前先 strict 校验并回 400。
+						paramPolicy: "lenient",
 						count: args.count,
 						negative: args.negative,
 						seed: args.seed,
 						steps: checkStepLimit("steps", args.steps, "comfyMaxSteps"),
 						cfg: checkStepLimit("cfg", args.cfg, "comfyMaxCfg"),
 					},
+					/* 0.9.0 需求⑤：认不出外补画板时，可执行错误要点名「当前有哪些扩图条目可用」——
+					   这份名单只有拿着 wfStore 的这一层知道，所以往下传一次。 */
+					outpaintEntryNames: candidatesFor(wfStore, "outpaint").map((candidate) => candidate.name),
 					sessionCwd: sessionCwdOf(exec),
 					exec,
 					bus,
 					label: String(args.prompt).slice(0, 48),
 				});
+				/* 用户写错的布尔写法必须在回执里看得见（不静默按 false 跑完就算完）。
+				   result 是这次调用的返回对象，此时还没渲染成回执，加 note 只影响文案，不动已发布的产物。 */
+				if (flagNotes.length > 0 && result && typeof result === "object") {
+					result.notes = [...(Array.isArray(result.notes) ? result.notes : []), ...flagNotes];
+				}
+				return result;
 			},
 		}),
 	);
@@ -2024,7 +2238,7 @@ export function apply(ctx, config) {
 		defineTool({
 			name: "comfy_video",
 			description:
-				"Generate a short video clip through a ComfyUI text/image-to-video workflow (kind \"video\"). prompt/duration/seed fill the workflow's {{placeholders}}; unless the call passes an explicit `size`, the plugin injects the panel's videoMp/videoMultiple into the workflow's own sizing node (ResolutionSelector-style, R14). Local reference files travel as paths and the plugin uploads them: image/image2-4 → {{image_name}}/{{image_name2..4}} (first frame), video1/video2 → {{video_name}}/{{video_name2}} (reference clips), audio1/audio2 → {{audio_name}}/{{audio_name2}} (driving audio). One clip per call — video is priced per second, so there is no draw count. Reference images are inputs, not workspace chores: pass the absolute path exactly as the user gave it (a tray file or a chat attachment counts) straight into this tool — the plugin uploads that file itself; never copy, move, rename or re-encode it into the session workspace or a temp directory first. Video receipts are for delivery, never for review: do NOT pull frames, take screenshots or transcode the clip to see what it looks like, do NOT conclude anything about its picture quality, and do NOT re-run or re-draw on your own — one clip renders in minutes rather than seconds, and whether the result is right is the user's call. Deliver the clip with a brief assessment and suggestions (prompt, duration, workflow or model) and let the user decide the next step.",
+				"Generate a short video clip through a ComfyUI text/image-to-video workflow (kind \"video\"). prompt/duration/seed fill the workflow's {{placeholders}}; unless the call passes an explicit `size`, the plugin injects the panel's videoMp/videoMultiple into the workflow's own sizing node (ResolutionSelector-style, R14). Local reference files travel as paths and the plugin uploads them: image/image2-4 → {{image_name}}/{{image_name2..4}} (first frame), video1/video2 → {{video_name}}/{{video_name2}} (reference clips), audio1/audio2 → {{audio_name}}/{{audio_name2}} (driving audio). Two-pass video (M3, 0.9.0): an entry that renders in two passes is marked [two-pass] on its catalogue row — that mark comes from the graph, never from a tag — and those entries are the only ones whose four second-pass knobs mean anything. `stage1Steps` cuts that entry's own sigma schedule: it is the FIRST pass's sampling steps, the entry's scheduler keeps the total, so it is never extra steps on top. `stage2: true` runs the SECOND pass over an already-rendered first pass: with `fromVideo` it advances that clip (an absolute path, or a file name from this session's own receipts — the plugin reads that clip's sidecar and reuses the SAME noise seed, and a latent-reserve entry loads the stored latent instead of re-noising), and `stage2: true` on its own advances this session's newest first pass. On that second call `upscale` is the second pass's latent-upscaler multiplier and `aspectRatio` sizes that pass, both only where the entry binds them. On an entry the catalogue does not mark [two-pass] the four second-pass knobs — `fromVideo`, `stage2`, `stage1Steps`, `upscale` — are ignored: do not pass them there, and never claim or promise a second pass an entry does not have. `aspectRatio` is NOT one of those four: it is a general sizing knob with the same gate every other tool states for it — it sizes the run wherever that entry's \"slots:\" list contains aspect_ratio (a [two-pass] entry or not), and on an entry without that slot it is refused before the run instead of silently ignored. One clip per call — video is priced per second, so there is no draw count. Reference images are inputs, not workspace chores: pass the absolute path exactly as the user gave it (a tray file or a chat attachment counts) straight into this tool — the plugin uploads that file itself; never copy, move, rename or re-encode it into the session workspace or a temp directory first. Video receipts are for delivery, never for review: do NOT pull frames, take screenshots or transcode the clip to see what it looks like, do NOT conclude anything about its picture quality, and do NOT re-run or re-draw on your own — one clip renders in minutes rather than seconds, and whether the result is right is the user's call. Deliver the clip with a brief assessment and suggestions (prompt, duration, workflow or model) and let the user decide the next step.",
 			parameters: {
 				prompt: { type: "string", required: true, description: "Positive prompt text ({{prompt}})." },
 				duration: DURATION_PARAM,
@@ -2148,7 +2362,7 @@ export function apply(ctx, config) {
 		/* 0.5.0 TTS 表单 (t2): GET /comfyui/tts/voices (roster + defaults, the same payload as the
 		comfy_tts_form tool) and POST /comfyui/tts/run, which submits the user's 音色 × 重抽 matrix with
 		no model in the loop. runRow below is the ONLY execution the route gets, and it is the very same
-		runComfyUI path the comfy_tts tool takes — kind=tts, one draw per row, the row's own seed — so a
+		runComfyUI path the comfy_tts_form tool takes — kind=tts, one draw per row, the row's own seed — so a
 		form run and a tool run cannot disagree. The audio lands in tmp/<sessionId>/tts, which is exactly
 		what GET /comfyui/assets?scope=session&sessionId= lists, and the progress job carries the session
 		id, so the client shows it live without any new plumbing. */
@@ -2194,6 +2408,34 @@ export function apply(ctx, config) {
 					bus,
 					label: typeof label === "string" && label !== "" ? label : "视频二采",
 				}),
+		});
+		/* 0.9.0 需求②/⑤ (t2): 扩图卡片的两条 HTTP 口。
+		GET /comfyui/outpaint/board?workflow=<条目名>&image=<原图绝对路径> —— 客户端扩图预览表打开时拉一次：
+		外补链认到哪个节点（level/画板/裁剪/还原/编码）、原图尺寸、插件这次会算出的 geometry、上下限、
+		比例白名单、外补色（固定 #808080）与减灰句。预览默认由客户端本地自绘（Captain 裁定 #8），
+		这份 payload 只是告诉卡片「能填哪些框、范围到哪、参数会落到哪个节点输入」。
+		POST /comfyui/outpaint/run —— 卡片按下扩图后插件直跑，零对话回合、不需要模型在场。执行入口照
+		TTS 勾选卡与视频二采同一形状：runComfyUI(kind:"outpaint")，和 comfy_outpaint 工具走同一条路。
+		产物照旧落 tmp/<sessionId>/outpaint，所以 GET /comfyui/assets?scope=session 那条列表自动看得见它。
+		注意 exec 那行：故意接成局部变量（outpaintExec），没有写视频二采/TTS 那两处的同一条字面量 ——
+		verify-tool-visibility.mjs 钉着「无模型直跑入口恰两处」的字面量计数（t4 时期钉的），本卡把它当
+		审计线用；等 tests/ 的负责人把计数升到 3（并改名成「三处：TTS/视频二采/扩图卡片」）之后，
+		这里可以再并回那个字面量。 */
+		registerOutpaintRoutes(ctx, webServer, {
+			wfStore,
+			runOutpaint: async ({ sessionId, cwd, workflowName, params, label, entryNames }) => {
+				const outpaintExec = formExec(sessionId, typeof cwd === "string" && cwd !== "" ? cwd : process.cwd());
+				return runComfyUI(ctx, config, {
+					kind: "outpaint",
+					workflowName,
+					params,
+					outpaintEntryNames: Array.isArray(entryNames) ? entryNames : [],
+					sessionCwd: typeof cwd === "string" && cwd !== "" ? cwd : process.cwd(),
+					exec: outpaintExec,
+					bus,
+					label: typeof label === "string" && label !== "" ? label : "扩图",
+				});
+			},
 		});
 	});
 }

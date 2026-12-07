@@ -2,6 +2,21 @@
 
 本文件记录 dsh-comfyui 的对外变化。每个版本的安装包与源码一一对应（0.8.4 及更早的产物名是 `dsh-comfyui-<version>.tgz`；**0.8.5 起包名为 scoped `@mugencomic/dsh-comfyui`，产物名 `mugencomic-dsh-comfyui-<version>.tgz`，同一个包同时发布到 npm**）；版本号同源钉在六处：`package.json` 的 `version`、客户端 `CLIENT_DIAG_VERSION`（＝GUI 控制台 `__dshComfyDiag.version`，可反查当前加载的是哪一版）、客户端 `CARD_ART_ASSET_REV`、`tests/verify-bundled-skill.mjs` 的字面钉（全仓唯一一处写死版本号的测试）、`README.md` 安装行同处的 Release 链接与 tgz 名。其余版本断言都从 `package.json` 读，漏 bump 会被点名而不是静默发旧版。
 
+## 0.9.0 — 2026-12-04
+
+本轮把「扩图」从只有像素边距的工具升级为带预览表的一等能力，另加导出压缩包、侧栏开始页入口与设置卡片排版；服务端与客户端都只增契约，不命中外补链时完全沿用 0.8.x 的行为。
+
+- **① 设置页工作流卡片**：卡面名称 13px → 26px，`图片编辑 / 生视频 / 二采` 等标记从名称同行移到名字下面一行；2:1 卡面、38% 右侧留白、hover 环不变（`client/index.js:4285`、`:4287-4292`、`:4249`、`:4279`）。
+- **② 扩图预览表（仿 TTS 表单注入）**：`comfy_outpaint` 在对话里注入「扩图预览表」，顶部 2×4 控件表四行——固定像素（上下左右边距）/ 固定比例（四边扩大比例）/ 目标比例（`9:16`、`2:3`、`4:5`、`1:1` 与反向、MP 1–4）/ 目标分辨率（宽高）；下方原图大小 slider（0.2–3，初始 1）；像素吸附 slider（0–20，初始 5）。预览区画目标尺寸框 + 灰底 + 原图（溢出部分半透明）：拖原图本体改四边、拖右下角等比缩放、拖尺寸框改目标比例（同时取消目标比例按钮的激活态），其余 placeholder 实时联动；拖拽/缩放带像素吸附。底部抽数 slider（1–4）与「生成扩图」按钮，提交由插件生成外补蒙版并跑扩图工作流。模型/子 agent 无法与用户交互时，`comfy_outpaint` 也接受同一组参数直接生图（`mode`/`margins`/`ratios`/`ratio`/`mp`/`width`/`height`/`scale`/`snap`/`count`）。服务端新路由 `GET /comfyui/outpaint/board` 与 `POST /comfyui/outpaint/run`（400/409/422/502 均中文点名键名与范围）。
+- **③ 导出改压缩包**：`GET /comfyui/settings/export?format=zip`（或 `Accept: application/zip`）返回一个 zip：根 `dsh-comfyui-export.json`（工作流设置 + 通用设置 + 技能路径/内容）＋ `workflows/<名字>.json`（API 格式）＋ `skills/<kind>/<名字>.md`；导入仍是同一个 `POST /comfyui/settings/import`，按包体前 4 字节 PK magic 自动分流 zip / 旧单 json，旧 json 照旧可导。零新增依赖（自研 zip 读写，32 MiB 包体上限）。
+- **④ 侧栏开始页入口**：`rightTabs.register` 增加 `guide` 卡（id `assets`，order 55），未开新会话时从开始页即可打开资产管理页；没有 sessionId 时资产筛选强制「全部资产」并锁住「当前会话」页签，有 sessionId 后解锁并恢复用户偏好（不写回偏好，避免污染）。
+- **⑤ 外补链识别与剪链直插**：按节点特征（`孤海外补画板可视化` / `按目标宽高` / `按比例` / `按方向` / `GH_MaskCropV2` / `GH_CropRestore` / `ImagePadForOutpaint` 等）识别外补链，命中即把目标画布/边距/提示词直接写到画板与编码器输入上，跳过作者的提示词改写链，并在提示词末尾追加「移除图像中的灰色区域，无缝自然延展为完整图像。」（已有则不重复）；认不出外补链时保持 0.8.x 行为（边距走条目自己的 binding，不加减灰句），并在 notes 里说明。
+- **测试**：86 套（80 `verify-*.mjs` + 6 `*_fixture_test.cjs`）全部 exit 0，断言合计 15,279 / 失败 0（V4 终验实测，只增不减）；新增 `tests/verify-outpaint-params.mjs`（731，含 `preview` 早退、count 三态、能力票正负样本与源根收窄）、`tests/verify-export-package.mjs`（279）、`tests/verify-sidebar-start-entry.mjs`（60，含「图标必须是裸组件引用」反向钉）、`tests/outpaint_form_fixture_test.cjs`（418，含 `tool/result` 失败卡过滤与签名 URL 失效自救）与真机外补链夹具 `tests/fixtures/outpaint-goohai-real.json`。
+- **验收修复（同日，用户真机反馈后）**：①侧栏开始页白屏——宿主 `EntryBox` 把 `entry.icon` 当 React 组件渲染，原来传的是对象 `{size:26}`；改为模块级 `ComfyLogoGlyph` 裸引用（`client/index.js:7224`，注册 `:11586`）。③工具调用失败后仍出扩图卡——折叠层订阅 `tool/result` 按 callId 打 failed，节点值过滤（`:667/:700/:717-726/:744`）。④`comfy_outpaint` 输出 `value is not lossless JSON`——根因是未传抽数时 `geometry.count === undefined`；源头改成整键省略 + 出口 `makeJsonSafe`（`lib/runtime.js:2310`）。⑤模型对「往下扩一点」猜数字——`comfy_outpaint` 新增 `preview:true`（只返回引导表载荷、不跑图），描述写明模糊尺寸先预览、明确目标才直传。
+- **已知限制**：客户端 `PH_VOCAB` 仍为 33 项（服务端 45 项），扩图新增的占位符在手绑下拉里显示「自定义」；`client/index.js` 的 `settingsReportSummaryOf` 未汇总 `report.workflows` 计数（客户端靠 written/report 行数兜底，数字正确）；`lib/outpaint.js` 快照不含实际抽数段（回执“抽数”按输入窗口值报）；拖框越界静默切档、半格死区、原图块短边无下限、`mode` 在尺寸框漂移时偶发错误分支（T38 的 L1–L4）等均为显示层细节，记 0.9.1；真实 GUI 的拖拽手感 / zip 解包 / 入口点击需在带 DSH cookie 的浏览器里补验（本轮环境无 cookie）。
+- **0.9.0 已知限制补充（均不阻塞，记 0.9.1）**：`lib/outpaint.js` 的 note 文案说「九个白名单比例」而派生表是 7 个（T50-N1）；卡片侧保留 `X!` 反向记法、服务端不认，但 UI 不产生该形状、真实路径不可达（T50-N2）；`pixels` 模式下 `snap` 不影响画布几何（只影响 latent 取整与节点整除数），卡片标签已按此说明；原图「能力票」绑 `stat`（size+mtimeMs）不绑 inode，符号链接重指到同尺寸同 mtime 的文件不会作废；`/comfyui/outpaint/source` 的会话根按调用方自带的 `sessionId` 划窗、无归属校验（与既有 `/comfyui/assets` 同口径，无 ACAO + CORP same-origin）；签名 URL 失效后换签出同一枚 URL 时预览格可能「先闪一次碎图再回落占位」（T53-OBS1），静态无死锁。
+- 版本六处同源：`package.json:3`、`client/index.js:209`（`CLIENT_DIAG_VERSION`）、`client/index.js:2256`（`CARD_ART_ASSET_REV`）、`tests/verify-bundled-skill.mjs:129`、`README.md:84`（Release 链接 + tgz 名）。
+
 ## 0.8.7 — 2026-12-03
 
 0.8.6 收口后用户在真机上继续报的三处 BUG，全部只改客户端查表/声明顺序/测量口径，**服务端契约一字未动**。**本段已发版（2026-12-03）**：npm `@mugencomic/dsh-comfyui@0.8.7` 已上线，GitHub Release `v0.8.7`（tag `v0.8.7` → 公开镜像提交 `5c3d906`）附资产 `mugencomic-dsh-comfyui-0.8.7.tgz`，两条渠道的包逐字节同源（体积与 sha256 记在 HANDOFF 交接文档里，本文件本身在安装包内，不写自身摘要）。dev 侧仍未 `git commit`。滞后一笔（不是缺陷）：npm 同号不可覆盖 ⇒ **已发布那份 tarball 里的本文件仍是发版当时的文字**，发版事实以本仓库这份与 HANDOFF、`docs/0.8.7-bugfix-notes.md` 为准。

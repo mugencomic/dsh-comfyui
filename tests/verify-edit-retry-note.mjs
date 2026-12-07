@@ -302,7 +302,7 @@ eq(countOf(IDX_SRC, EDIT_RETRY_NOTE), 1, "整段措辞在 index.js 里只出现�
 eq(countOf(IDX_SRC, "export function editRetryNote"), 1, "kind 门只有 editRetryNote 一处定义");
 eq(countOf(IDX_SRC, "editRetryNote(value.kind)"), 1, "drawSummary 里只调用一次 kind 门（不在两处各拼各的）");
 eq(countOf(IDX_SRC, 'kind === "edit" ? EDIT_RETRY_NOTE'), 1, "kind 判定只写一次（别的模块不得再判 edit 拼文案）");
-includes(IDX_SRC, "previewNote, editNote, note, delivery,", "extras 段序钉死：声明在 previewNote 之后、note/delivery 之前（契约钉的落点）");
+includes(IDX_SRC, "previewNote, editNote, outpaintFactNote(value), note, delivery,", "extras 段序钉死：声明在 previewNote 之后、C1 的 outpaintFactNote 与 note/delivery 之前（契约钉的落点）");
 eq(countOf(IDX_SRC, "const extras = [pickNote, aspectNote, drawn, failed, previewNote, editNote,"), 1, "extras 的 0.5.0 前缀段序（pickNote,aspectNote,drawn,failed）未动，只在 previewNote 后插入 editNote");
 includes(IDX_SRC, "T9 (t22) adds one more tail: the edit-retry declaration", "GALLERY CONTRACT 文档点名这条新尾巴（后来人能看到散文区的完整清单）");
 includes(IDX_SRC, 'const previewNote = typeof value.previewNote === "string" ? value.previewNote : "";', "t14 的 previewNote 取法未改（本任务只在其后插一段）");

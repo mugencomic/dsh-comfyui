@@ -487,7 +487,9 @@ const IMAGE_SIDE_KEYS = ["image", "width", "height", "negative", "left", "right"
 	ok(descSlice.includes("Do NOT pass them unless the user asks for a parameter"), "说明④：只在用户提出参数要求时才传");
 	ok(descSlice.includes("max_chars_per_chunk 250, max_text_tokens_per_segment 120, temperature 0.6, top_p 0.8, top_k 30, every emotion 0"), "…不传就用条目字面值或默认表，并把默认表数值写说明里（模型不必猜）");
 	ok(descSlice.includes("comes back as a 400 naming that key"), "…说明带上「未知键/越界会 400 并点名键名」");
-	ok(descSlice.includes("The 勾选卡 submits no params of its own today"), "…说明如实交代勾选卡自己不传 params（不承诺没实现的事）");
+	ok(!descSlice.includes("The 勾选卡 submits no params of its own today"), "…M1（0.9.0）：勾选卡「自己不传 params」的旧说法已删除（它会把调用方给的 params 原样转发）");
+	ok(descSlice.includes("when that card submits, the client sends `params` verbatim as the POST /comfyui/tts/run body's `params` whenever the caller supplied any"), "…说明如实交代勾选卡会把调用方给的 params 原样转发（有就转，不承诺没实现的事）");
+	ok(descSlice.includes("The form path itself (this tool's echo) is the lenient one"), "…同段交代表单路（本工具回显）会用 sanitizeTtsParams 静默丢弃坏键，与 run 路的 400 点名对照");
 	for (const key of ALL_KEYS) ok(descSlice.includes(key), `说明里点名了 ${key}（可绑定面要能被模型看见）`);
 
 	ok(idx.includes('params: { type: "object", additionalProperties: true, description: "可选：只在用户明确要求调参数时传'), "comfy_tts_form 多了 params 入参（模型估的值有地方放）");

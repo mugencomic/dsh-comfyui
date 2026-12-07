@@ -369,7 +369,10 @@ ok(descSlice.includes("the plugin never measures or estimates it for you"), "同
 ok(descSlice.includes("Do NOT pass them unless the user asks for a parameter"), "同上：纪律「没提就别传」仍在");
 ok(descSlice.includes("max_chars_per_chunk 250, max_text_tokens_per_segment 120, temperature 0.6, top_p 0.8, top_k 30, every emotion 0"), "同上：默认表原句仍在（英文）");
 ok(descSlice.includes("comes back as a 400 naming that key"), "同上：坏键会被 400 点名的原句仍在");
-ok(descSlice.includes("The 勾选卡 submits no params of its own today"), "同上：勾选卡今天自己不传 params 的原句仍在");
+ok(!descSlice.includes("The 勾选卡 submits no params of its own today"), "M1（0.9.0）：勾选卡「自己不传 params、只当容器」的旧说法已删除，不得回潮");
+	ok(descSlice.includes("when that card submits, the client sends `params` verbatim as the POST /comfyui/tts/run body's `params` whenever the caller supplied any"), "M1（0.9.0）：新说法如实交代勾选卡会把调用方给的 params 原样转发（有就转，不是无条件构造）");
+	ok(descSlice.includes("The form path itself (this tool's echo) is the lenient one"), "M1（0.9.0）：同段补了表单路（comfy_tts_form 回显）会经 sanitizeTtsParams 静默丢弃坏键的说法");
+	ok(descSlice.includes("a non-whitelisted key or an out-of-range value is silently dropped instead of reported"), "M1（0.9.0）：静默丢弃的语义写清了（与 run 路的 400 点名形成对照）");
 const glossAt = descSlice.indexOf("13 个参数各自的作用");
 ok(glossAt > 0, "comfy_tts_form 描述里新增了一段「13 个参数各自的作用」");
 const gloss = glossAt > 0 ? descSlice.slice(glossAt) : "";
@@ -390,7 +393,7 @@ ok(idxSrc.includes("result.ttsParamDirect / ttsParamDirectSkipped / ttsParamNote
 ok(idxSrc.includes("client/index.js 不在本任务范围"), "注释写明显示那一跳属 client（elite 的文件），本腿刻意不做");
 ok(idxSrc.includes("client/index.js 不在本任务范围"), "代码注释里写明可见面缺口的边界（面板显示属另一条腿，别悄悄越界）");
 const extrasLine = sliceInner(idxSrc, "const extras = [pickNote, aspectNote,", "];", "drawSummary 的 extras 段");
-ok(extrasLine.startsWith("const extras = [pickNote, aspectNote, drawn, failed, previewNote, editNote, note, delivery, passthroughZhNote"), "extras 段的槽位与顺序逐字与 0.6.5 一致（非 TTS 与无直注的回执字节不变）");
+ok(extrasLine.startsWith("const extras = [pickNote, aspectNote, drawn, failed, previewNote, editNote, outpaintFactNote(value), note, delivery, passthroughZhNote"), "extras 段的槽位与顺序逐字与 0.9.0 C1 之后的形态一致（非 TTS 与无直注的回执字节不变；outpaintFactNote 对非 outpaint 恒空串）");
 ok(!extrasLine.includes("ttsParamNote") && !extrasLine.includes("ttsParamDirect"), "extras 段里没有 TTS 直注说明：TTS 不经 drawSummary 渲染（勾选卡提交），加进去只会把 0.6.5 的槽位数钉挤红");
 
 /* ---------- §8 闸门没被绕过：越界与未知键仍然点名，直注不成为后门 ---------- */

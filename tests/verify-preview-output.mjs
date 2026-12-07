@@ -35,7 +35,7 @@ const twopassSrc = readFileSync(new URL("../lib/twopass.js", import.meta.url), "
    t14 的贯通断言再加三件：聚合求和 + 唯一措辞 + 顺手计数（T2-A/T2-B），以及 index.js 的回执与片段
    （drawSummary / 目录段 / comfy_inspect 渲染行都 import 真实现，不手抄字符串）。 */
 const { collectOutputs, countOutputs, countRawOutputs, previewNodeIdsFromGraph, previewDropNote, aggregatePreviewDrops, rawOutputsCountOf } = await import("../lib/runtime.js");
-const { drawSummary, workflowsCatalogSection, entrySettingsMarkFragment } = await import("../index.js");
+const { drawSummary, outpaintFactNote, workflowsCatalogSection, entrySettingsMarkFragment } = await import("../index.js");
 const { inspectWorkflows } = await import("../lib/inspect.js");
 const { createWorkflowStore, MAIN_IMAGE_SIZE_MARK } = await import("../lib/workflows.js");
 checks += 1;
@@ -434,14 +434,90 @@ ok(runtimeSrc.includes("successSeen && entry?.outputs !== undefined)) return ent
 	includes(indexSrc, 'const previewNote = typeof value.previewNote === "string" ? value.previewNote : "";', "drawSummary 只接受字符串 previewNote（自证：脏值不进回执）");
 	includes(indexSrc, "const extras = [pickNote, aspectNote, drawn, failed, previewNote,", "说明排在 tally/失败段之后（段序钉的前半，与 verify-rebuilt-gallery-contract:323 的前缀钉不冲突）");
 	/* 0.6.1 T22（T9）在同一条 extras 里、previewNote 与 note 之间插了 editNote（comfy_edit 的
-	   「不要同轮重试」声明）。段序钉随代码合法搬家而搬家——搬家后仍然完整盯住「说明在 tally 之后、
-	   交付纪律与 zh note 之前」这条不变量，并额外要求两者之间只允许 editNote 一个槽位（不许再塞第二个）。 */
-	includes(indexSrc, "previewNote, editNote, note, delivery, passthroughZhNote(", "说明落在 tally 之后、交付纪律与 zh note 之前；previewNote 与 note 之间只有 t22 的 editNote 一个槽位（无第二份散文）");
-	eq((indexSrc.match(/previewNote, [a-zA-Z]+, note, delivery,/g) ?? []).length, 1, "previewNote→note 之间的槽位数固定为 1（日后再加散文段必须同时更新这里，不能静默插队）");
+	   「不要同轮重试」声明）；0.9.0 C1 又在它后面插了 outpaintFactNote（根因 C1 的回执可见性）。
+	   段序钉随代码合法搬家而搬家——搬家后仍然完整盯住「说明在 tally 之后、交付纪律与 zh note 之前」
+	   这条不变量，并要求两者之间只允许这两个固定槽位（不许再塞第三个）。 */
+	includes(indexSrc, "previewNote, editNote, outpaintFactNote(value), note, delivery, passthroughZhNote(", "说明落在 tally 之后、交付纪律与 zh note 之前；previewNote 与 note 之间只有 t22 的 editNote 与 0.9.0 C1 的 outpaintFactNote 两个固定槽位（无第二份散文）");
+	eq((indexSrc.match(/previewNote, editNote, outpaintFactNote\(value\), note, delivery,/g) ?? []).length, 1, "previewNote→note 之间的槽位固定为 editNote + outpaintFactNote 两个有序段（日后再加散文段必须同时更新这里，不能静默插队）");
 	eq((indexSrc.match(/value\.previewNote/g) ?? []).length, 2, "index.js 只在 typeof 判定 + 读取里碰 value.previewNote 两次（同一行），别处不再读第二次（不会既进 Saved: 又进散文）");
 	eq((indexSrc.match(/previewNote, /g) ?? []).length, 1, "extras 段里 previewNote 只占一个槽位（只有一处落位）");
 	includes(indexSrc, "const receipt = `ComfyUI workflow \"${value.workflow}\" (${value.kind}) finished. Saved: ${value.files.join(\", \")}`;", "Saved: 行模板原样（未追加任何后缀）");
 	includes(indexSrc, "return extras.length === 0 ? head : `${head}\\n${extras.join(\" \")}`;", "散文段一律另起一行（head 之后拼接），说明不会与 Saved:/Seeds: 粘在同一行");
+}
+
+/* ── 14b. 0.9.0 C1（根因 C1）：outpaint 真跑回执要让模型看见画板等级 / 注入 / 灰句三态 / notes ──
+   真源是 lib/runtime.js:2193-2229 铸的 result.outpaintKit.level / outpaintPromptInjected /
+   outpaintGrayClause{added,alreadyPresent,skippedReason} / outpaintNotes —— 这里用真 drawSummary 钉住
+   「它们进模型可见文本」，同时钉住三条硬约束：不进 Saved: 行、散文里不含路径分隔符（客户端
+   parseSavedPaths 会把带分隔符的散文读成伪产物）、非 outpaint 的 kind 回执逐字节不变。 */
+{
+	const base = {
+		workflow: "op-no-skill",
+		kind: "outpaint",
+		files: ["C:/out/o.png"],
+		fileSeeds: [11],
+		attempts: 1,
+		draws: 1,
+		failures: [],
+		attachments: [],
+	};
+	const withFacts = {
+		...base,
+		outpaintKit: { detected: true, level: "goohai-board" },
+		outpaintPromptInjected: true,
+		outpaintGrayClause: { added: true, alreadyPresent: false, skippedReason: null, clause: "…" },
+		outpaintNotes: ["画板链 3 个节点已识别", "绝对路径 C:\\refs\\a.png 不进散文"],
+	};
+	const text = drawSummary(withFacts);
+	includes(text, "外补链事实：", "outpaint 回执里出现 C1 事实段");
+	includes(text, "画板等级 goohai-board", "…画板等级来自 result.outpaintKit.level（模型能看见走了哪条板）");
+	includes(text, "插件提示词已注入", "…插件提示词注入与否来自 result.outpaintPromptInjected");
+	includes(text, "减灰句已追加", "…灰句三态之「已追加」来自 result.outpaintGrayClause.added");
+	includes(text, "外补说明", "…result.outpaintNotes 原文进了回执");
+	includes(text, "画板链 3 个节点已识别", "…notes 原文逐字出现（不是转述）");
+	const opLines = text.split("\n");
+	includes(opLines[0], "finished. Saved: C:/out/o.png", "Saved: 行仍原样，C1 事实只在散文行");
+	eq(opLines[0].includes("外补链事实"), false, "C1 事实绝不进 Saved: 行（客户端按这行取产物路径）");
+	eq(/[\\/]/.test(outpaintFactNote(withFacts)), false, "C1 散文段里没有 / 或 \\（否则 parseSavedPaths 会读成伪产物）");
+	includes(outpaintFactNote(withFacts), "C: refs a.png", "…notes 里的绝对路径被折成空格后仍可读");
+
+	/* 灰句三态的另一两支：已存在未重复 / 未追加（认不出画板）。 */
+	includes(
+		outpaintFactNote({ kind: "outpaint", outpaintGrayClause: { added: false, alreadyPresent: true, skippedReason: null } }),
+		"减灰句已存在未重复",
+		"alreadyPresent=true ⇒ 「已存在未重复」",
+	);
+	includes(
+		outpaintFactNote({ kind: "outpaint", outpaintGrayClause: { added: false, alreadyPresent: false, skippedReason: "no-board-kit" } }),
+		"减灰句未追加（no-board-kit）",
+		"skippedReason=no-board-kit ⇒ 如实报「未追加」并点出原因",
+	);
+	includes(
+		outpaintFactNote({ kind: "outpaint", outpaintPromptInjected: false }),
+		"插件提示词未注入",
+		"promptInjected=false ⇒ 「未注入」",
+	);
+
+	/* 字段缺失 / 脏值：回执逐字节回到改造前的形态（不凭空造事实）。 */
+	eq(outpaintFactNote(base), "", "outpaint 但一个事实字段都没有 ⇒ 空串（回执与 0.8.5 逐字节一致）");
+	eq(drawSummary(base).includes("外补链事实"), false, "无事实字段时散文里不出现 C1 事实段（回执与 0.8.5 逐字节一致，只剩 Saved: 行 + 既有交付纪律）");
+	for (const dirty of [undefined, null, 42, "x", [], { level: 3 }]) {
+		eq(drawSummary({ ...base, outpaintKit: dirty }), drawSummary(base), `outpaintKit 是 ${JSON.stringify(dirty)} 时回执逐字节不变（脏值不打印、不占段）`);
+	}
+
+	/* 非 outpaint 的五个工具：即使结果对象上被塞了 outpaint 字段，回执也逐字节不变。 */
+	for (const kind of ["image", "edit", "video", "tts"]) {
+		const plain = { ...base, kind, workflow: `plain-${kind}` };
+		const polluted = {
+			...plain,
+			outpaintKit: { detected: true, level: "goohai-board" },
+			outpaintPromptInjected: true,
+			outpaintGrayClause: { added: true, alreadyPresent: false, skippedReason: null },
+			outpaintNotes: ["不该出现在这里的 note"],
+		};
+		eq(outpaintFactNote(polluted), "", `${kind}：outpaintFactNote 恒空串（kind 门在函数里）`);
+		eq(drawSummary(polluted), drawSummary(plain), `${kind} 回执逐字节不变（C1 只对 outpaint 生效）`);
+	}
 }
 
 /* ── 15. OBS-C：comfy_inspect 渲染行与目录段共用同一个 [mp=… count=…] 片段 ── */
