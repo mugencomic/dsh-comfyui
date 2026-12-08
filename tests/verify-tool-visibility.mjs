@@ -21,11 +21,38 @@
    手法沿用本目录既有套件：静态源码断言 + 把真实工厂 import 进来用假 agent 驱动行为
    （`await import("../index.js")` 在离线测试里安全，见 verify-preview-output.mjs）。
    真机上还剩两件事测不了（只能靠日志看）：插件能不能收到 agent/created（收到会打一行
-   「已订阅 agent/created」），以及中途调 disposer 是不是下一步生效。 */
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { COMFY_GENERATION_TOOLS, COMFY_TTS_FORM_TOOL, TOOL_VISIBILITY_DENY_REASON, createToolVisibilityGate, visibilityFallbackNotice } from "../index.js";
+   「已订阅 agent/created」），以及中途调 disposer 是不是下一步生效。
+
+   0.9.1 t20（t19 F-01）：这份套件【不能整体对 HEAD 字节跑】——本文件顶部那组 `import { … } from "../index.js"`
+   里有五个
+   导出（createVisibilityDiagnostics / VISIBILITY_DEBUG_ENV / VISIBILITY_DEBUG_FILENAME /
+   rawSettingDebugValue / visibilityDevMode）是 t12 才有的，对 HEAD 的 index.js 是【链接期】SyntaxError
+   （实测 "The requested module './headtree/index.js' does not provide an export named
+   'createVisibilityDiagnostics'"），连 §5 都进不去。所以「旧字节必红」那组对照搬到 §6：取一份 HEAD 字节的
+   独立副本，再把套件指过去（副本必须落在【仓库内】——旧 index.js 的 ./lib/ 分支要落在副本那棵树，宿主包
+   要从仓库根的 node_modules 解析）：
+     git -c core.autocrlf=false worktree add --detach .t20-scratch/headtree HEAD
+     node tests/verify-tool-visibility.mjs --legacy-dir=.t20-scratch/headtree   # 旧字节 RED + 现势 GREEN，exit 0
+     git worktree remove --force .t20-scratch/headtree; git worktree prune      # 用完必须移除
+   默认不带旗标 ⇒ 这套对照不跑（离线、不建副本、本套件零 child_process），但 §6.0 的自读钉常驻：
+   那份不实的「git stash」配方一旦被写回来就红。 */
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+	COMFY_GENERATION_TOOLS,
+	COMFY_TTS_FORM_TOOL,
+	TOOL_VISIBILITY_DENY_REASON,
+	VISIBILITY_DEBUG_ENV,
+	VISIBILITY_DEBUG_FILENAME,
+	createToolVisibilityGate,
+	createVisibilityDiagnostics,
+	rawSettingDebugValue,
+	visibilityDevMode,
+	visibilityFallbackNotice,
+} from "../index.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const IDX_SRC = readFileSync(join(ROOT, "index.js"), "utf8");
@@ -403,6 +430,363 @@ eq(countOf(IDX_SRC, 'ctx.inject(["systemPrompt"], (scope) => registerPromptSecti
 	local.releaseOnInspect(one, "");
 	eq(local.modeOf(one), "none", "放完的 agent 从账上消失");
 	eq(local.modeOf(two), "restrict", "另一个 agent 不受影响（遮罩是 agent-local，不跨会话）");
+}
+
+/* ---------------------------------------------------------------- §5 0.9.1 t12：账键漂移回归 + 引用兜底 + 落盘诊断
+
+   真机回归（用户 0.9.0 会话日志 + 队长本机 fresh session）：comfy_inspect 成功返回、目录三段已进
+   system prompt（rec25 16948 → 21631 字符），工具清单里却一个生成工具都没有，模型连着 unknown tool
+   之后放弃 —— 而插件这边一行日志都没打。根因：两侧算出来的账键不同。arm（agent/created）那一瞬间
+   agent 还没挂 session ⇒ 键退化成 agent 对象；inspect 时同一个 agent 已带 session.id ⇒ 键是
+   session:<id> ⇒ ledger.get 落空 ⇒ 两把遮罩永不撤。同一处调用的目录门有兜底（键落空就地补装并 open），
+   所以三段清单出来了、工具没出来 —— 正好对上日志里「一处调用、两种结果」。
+   5.1 就是那条回归针：旧字节（HEAD 的 index.js）在同一段时序下必红 —— released 是 []、disposer 一次
+   没调（两把遮罩还装在宿主上）、账本里那条按对象键的遮罩一路留着、modeOf 按漂移后的键查反而报 "none"
+   （=当时连日志都不知道自己在拦谁）。
+   0.9.1 t20（t19 F-01）：这里原先写的复现配方「git stash 掉 index.js 的改动再跑这份套件」【不实且有害】，
+   已删。两条实测理由：①这是多轮共享的工作树，`git stash` 会把 t2/t5 尚未提交的 index.js 改动一起卷走
+   （本队 t7 有过同类自伤先例），代价远大于收益；②照做也到不了「5.1 的第三条起连续 FAIL」——本套件
+   :29-40 那组 import（现势行号已漂到 :38-53，找 `import {` 别看行号）里 t12 才有的 createVisibilityDiagnostics，对 HEAD 字节是链接期 SyntaxError，
+   node 连模块图都建不起来，§5 一行都不会执行。可复算的配方在 §6：`git -c core.autocrlf=false worktree
+   add --detach .t20-scratch/headtree HEAD` 取一份独立副本，再 `node tests/verify-tool-visibility.mjs
+   --legacy-dir=.t20-scratch/headtree`；§6 只驱动旧树里【本来就有】的 createToolVisibilityGate（t19 已核
+   HEAD:371 返回 armAgent / forgetAgent / releaseOnInspect / gateFor / modeOf / enableGuardAll /
+   ledgerSize / agentKey，且 HEAD 的旧测试 :211 已经在用 releaseOnInspect(...).released ⇒ 两侧可同形驱动），
+   于是「旧字节 RED / 现势 GREEN」能在同一次运行里对着看，CI 与人工都按注释跑得动。用完必须
+   `git worktree remove --force .t20-scratch/headtree; git worktree prune`。 */
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/* 5.1 主回归针：arm 时无 session.id，release 时同一个 agent 已经挂上 session.id。 */
+{
+	const { gate, lines } = mkGate();
+	const { agent, state } = fakeAgent(null);
+	eq(gate.armAgent(agent), "restrict", "t12 前提：arm 时没有 session.id ⇒ 键退化成对象，两把遮罩照常装上");
+	const armKey = gate.agentKey(agent);
+	agent.session = { id: "sess-drift" };
+	const releaseKey = gate.agentKey(agent);
+	ok(typeof armKey === "object", "t12 前提：arm 侧的账键就是那个 agent 对象");
+	eq(releaseKey, "session:sess-drift", "t12 前提：宿主挂上 session 之后 release 侧算出的键变成 session:<id>");
+	ok(armKey !== releaseKey, "t12 前提：两侧键确实不相等 —— 旧代码的 ledger.get 必落空，这就是回归本体");
+	const rel = gate.releaseOnInspect(agent, "");
+	eq(rel.released, [...COMFY_GENERATION_TOOLS, COMFY_TTS_FORM_TOOL], "t12 修复：键漂移下两把照常放出（旧代码这里 released:[] ⇒ 本条必红）");
+	eq(state.disposeCalls, 2, "t12 修复：两条 disposer 各调一次，遮罩真从 agent scope 上撤了（不只是翻标志位）");
+	ok(typeof rel.via === "string" && rel.via.includes("agent 引用"), "t12：回执写明这次按 agent 引用命中（落盘诊断要能回答「这次是怎么解开的」）");
+	ok(lines.some((line) => line.includes("tool visibility released for agent") && line.includes("下一步生效")), "t12：释放日志照旧打，且键名用账上那一条（日志与账不错位）");
+	eq(gate.modeOf(agent), "none", "t12：清账删的是命中的那条旧键 ⇒ 按新键再查不会看到一条永不释放的孤儿账");
+	eq(gate.ledgerSize(), 0, "t12：账本干净（不会留一条没人能解开的遮罩）");
+}
+
+/* 5.2 引用兜底的第二条路：agent.ctx 相同（宿主递过来的 agent 句柄不保证是同一个对象）。 */
+{
+	const { gate } = mkGate();
+	const a = fakeAgent(null).agent;
+	const b = { session: { id: "sess-wrap" }, ctx: a.ctx };
+	eq(gate.armAgent(a), "restrict", "t12 前提：账记在没有 id 的 agent 对象上");
+	const first = gate.releaseOnInspect(b, "image");
+	eq(first.released, [...COMFY_GENERATION_TOOLS], "t12：release 侧换了包装对象但 ctx 同一个 ⇒ 按 ctx 引用命中生成那把");
+	ok(first.via.includes("ctx 引用"), "t12：回执区分 agent 引用与 ctx 引用（两种漂移要能分开查）");
+	eq(gate.modeOf(b), "restrict", "t12：kind=image 只放生成那把 ⇒ tts 仍关着，账还在（引用扫描下 modeOf 报得出真实模式）");
+	eq(gate.releaseOnInspect(b, "tts").released, [COMFY_TTS_FORM_TOOL], "t12：第二次 inspect（kind=tts）把 tts 那把也放掉");
+	eq(gate.ledgerSize(), 0, "t12：两把都放开 ⇒ 按既有规则清账");
+}
+
+/* 5.3 引用扫描绝不跨 agent：不同 agent、不同 ctx ⇒ 只解自己那条。 */
+{
+	const { gate } = mkGate();
+	const one = fakeAgent(null).agent;
+	const two = fakeAgent(null).agent;
+	gate.armAgent(one);
+	gate.armAgent(two);
+	one.session = { id: "sess-one" };
+	eq(gate.releaseOnInspect(one, "").released.length, 5, "t12：按引用只命中 one 那条账");
+	eq(gate.modeOf(two), "restrict", "t12：另一个 agent（不同对象、不同 ctx）不受影响 —— 跨会话解锁是明确禁止的形态");
+	eq(gate.ledgerSize(), 1, "t12：账上只剩 two 那一条");
+}
+
+/* 5.4 键函数容错（三处取到哪个用哪个）+ 漂移下的重装迁移（restrict 会 intersect，旧账必须先撤）。 */
+{
+	const { gate } = mkGate();
+	const restrictStub = () => () => {};
+	const bySessionId = { sessionId: "sess-s", ctx: { tools: { restrict: restrictStub } } };
+	const byId = { id: "sess-i", ctx: { tools: { restrict: restrictStub } } };
+	eq(gate.agentKey(bySessionId), "session:sess-s", "t12 键容错：没有 session.id 时认 agent.sessionId");
+	eq(gate.agentKey(byId), "session:sess-i", "t12 键容错：宿主注册时强制 agent.id === agent.session.id ⇒ 认 id 与认 session.id 同键");
+	ok(gate.agentKey({ session: { id: "a" }, sessionId: "b", id: "c" }) === "session:a", "t12 键容错：三处都在时优先 session.id（口径唯一，不猜）");
+	eq(gate.armAgent(bySessionId), "restrict", "t12：sessionId 形态照样记账");
+	eq(gate.releaseOnInspect({ sessionId: "sess-s", ctx: bySessionId.ctx }, "").released.length, 5, "t12：arm / release 两侧同一个容错键 ⇒ 不用引用兜底也对得上");
+	eq(gate.armAgent(byId), "restrict", "t12：agent.id 形态照样记账");
+	eq(gate.modeOf({ id: "sess-i" }), "restrict", "t12：modeOf 也走同一个容错键");
+
+	const { gate: mig, lines: migLines } = mkGate();
+	const drift = fakeAgent(null);
+	mig.armAgent(drift.agent);
+	drift.agent.session = { id: "sess-mig" };
+	eq(mig.armAgent(drift.agent), "restrict", "t12：同一个 agent 换了键二次进门（resume / clear / compaction 都会再 arm）");
+	eq(mig.ledgerSize(), 1, "t12：旧键那条账被迁走，不翻倍（两条 restrict 叠着 = 只放一把等于没放）");
+	ok(drift.state.disposeCalls >= 2, "t12：迁移先撤旧遮罩（dispose 先于重装）");
+	ok(!migLines.some((line) => line.includes("arm 迁移旧账")), "t12：迁移只写进落盘诊断，不污染 console.log（默认关 ⇒ 一个字都不多）");
+	eq(mig.releaseOnInspect(drift.agent, "").released.length, 5, "t12：迁移之后一次 inspect 仍能全放");
+}
+
+/* 5.5 开发模式判定（默认关）+ settings.json 那个键的捞法。 */
+{
+	eq(VISIBILITY_DEBUG_ENV, "DSH_COMFYUI_DEBUG", "t12 环境变量名（诊断旋钮与 DSH_COMFYUI_PRESET_* 同族：不进产图参数面板）");
+	eq(VISIBILITY_DEBUG_FILENAME, "visibility.log", "t12 落盘文件名（跨重启保留）");
+	eq(visibilityDevMode({}, {}), false, "t12：默认关 —— settings 里没有 debug、环境变量也没有");
+	eq(visibilityDevMode(undefined, {}), false, "t12：settings 缺失也不开，且不抛");
+	eq(visibilityDevMode({ debug: true }, {}), true, "t12：settings.json 里 debug=true ⇒ 开");
+	eq(visibilityDevMode({ debug: "on" }, {}), true, "t12：debug 写成字符串 on / 1 / yes / true 都算（手改文件的人写法不统一）");
+	eq(visibilityDevMode({ debug: false }, {}), false, "t12：debug=false 是明确关");
+	eq(visibilityDevMode({}, { DSH_COMFYUI_DEBUG: "yes" }), true, "t12：环境变量 DSH_COMFYUI_DEBUG=yes ⇒ 开");
+	eq(visibilityDevMode({}, { DSH_COMFYUI_DEBUG: "0" }), false, "t12：环境变量写 0 是关");
+	/* readStored() 是白名单式逐键过滤（lib/settings.js:664 起），未登记的 debug 键读不到 ⇒ 只能从原文件捞。 */
+	const sdir = mkdtempSync(join(tmpdir(), "dsh-comfyui-vis-settings-"));
+	const sfile = join(sdir, "settings.json");
+	writeFileSync(sfile, JSON.stringify({ baseUrl: "http://127.0.0.1:8188", debug: true }), "utf8");
+	eq(rawSettingDebugValue(sfile), true, "t12：rawSettingDebugValue 捞出原文件里的 debug");
+	writeFileSync(sfile, "{ not json", "utf8");
+	eq(rawSettingDebugValue(sfile), undefined, "t12：settings.json 坏了 ⇒ undefined（= 没开，不抛）");
+	eq(rawSettingDebugValue(join(sdir, "nope.json")), undefined, "t12：文件不存在 ⇒ undefined");
+	eq(rawSettingDebugValue(undefined), undefined, "t12：连路径都拿不到 ⇒ undefined");
+	rmSync(sdir, { recursive: true, force: true });
+}
+
+/* 5.6 落盘诊断本身：arm / release / miss 各一行，写明按哪个键命中；默认关 ⇒ 零磁盘动作。 */
+{
+	const off = createVisibilityDiagnostics({}, {});
+	eq(off.enabled, false, "t12：默认（未开开发模式）⇒ 诊断器不启用");
+	eq(off.path, null, "t12：不启用就没有路径（arm 日志因此不会带路径）");
+	off.line("这一行不该落到任何地方");
+	ok(true, "t12：不启用时 line() 不抛");
+	const DIAG_FN = slice("export function createVisibilityDiagnostics(", "/** 错误转文本", "诊断工厂");
+	ok(DIAG_FN.includes("tmpdir()"), "t12：默认路径落在 os.tmpdir() 下（插件两根受管根之外 ⇒ 不会污染「ComfyUI 资产」托盘）");
+	ok(!DIAG_FN.includes("TMP_ROOT"), "t12：诊断文件绝不落在插件自己的 tmp 根里（那是资产托盘扫的目录）");
+	ok(DIAG_FN.includes("if (visibilityDevMode(storedSettings, env) !== true)"), "t12：未开启时直接返回 no-op，一次磁盘动作都没有");
+
+	const dir = mkdtempSync(join(tmpdir(), "dsh-comfyui-vis-log-"));
+	const diag = createVisibilityDiagnostics({ debug: true }, {}, { dir });
+	eq(diag.enabled, true, "t12：开了开发模式 ⇒ 诊断器启用");
+	eq(diag.path, join(dir, VISIBILITY_DEBUG_FILENAME), "t12：日志文件路径（本次指到临时目录，生产默认是 os.tmpdir()/dsh-comfyui/visibility.log）");
+	ok(diag.note.includes(diag.path), "t12：note 带绝对路径");
+	const lines = [];
+	const gate = createToolVisibilityGate({ log: (message) => lines.push(message), warn: () => {}, diag: diag.line, diagNote: diag.note });
+	const armed = fakeAgent("sess-vis").agent;
+	eq(gate.armAgent(armed), "restrict", "t12：正常进门（这次两侧键相同，走的是 key 主路）");
+	ok(lines.some((line) => line.includes(diag.note)), "t12：arm 那行 console.log 带上了日志路径（用户不用猜开关到底生效没有）");
+	const ghost = fakeAgent("sess-ghost").agent;
+	eq(gate.releaseOnInspect(ghost, "").released, [], "t12：没装过遮罩的 agent ⇒ 空放（行为不变，但 miss 必须落盘）");
+	eq(gate.releaseOnInspect(armed, "").released.length, 5, "t12：正常释放两把");
+	await sleep(250);
+	const text = readFileSync(diag.path, "utf8");
+	ok(text.includes("arm key=session:sess-vis mode=restrict"), "t12：落盘里有 arm 行（带模式）");
+	ok(text.includes("release miss key=session:sess-ghost"), "t12：落盘里有 miss 行 —— 0.9.0 那次回归当时唯一的静默点就在这里");
+	ok(text.includes("按 key 找过，也按 agent / ctx 引用扫过"), "t12：miss 行写清找过哪些口径（键漂移 vs 真的没这个 agent）");
+	ok(text.includes("release key=session:sess-vis 命中=key=session:sess-vis"), "t12：release 行写明按哪个键命中");
+	eq(gate.gateFor({ name: "comfy_generate", agent: fakeAgent("sess-guard").agent }), undefined, "t12：restrict 模式下 guard 判定照旧放行（不写 deny 行）");
+	ok(readFileSync(diag.path, "utf8").split("\n").filter((line) => line !== "").length >= 3, "t12：arm / miss / release 各一行，一行一件事");
+	const written = readFileSync(diag.path, "utf8");
+	ok(written.split("\n").filter((line) => line.includes(" release ")).length === 2, "t12：一次 release 一行（miss 与命中各一），不重复刷");
+	ok(written.includes("arm ") && written.includes("release miss ") && !written.includes("gateFor deny "), "t12：guard 判定只在真拦人时落一行（restrict 模式放行不写）");
+	/* 这份日志要回答的就是「谁先谁后」，所以写必须串行：arm 那次要先懒建目录（多一个 await），
+	   不串行就会出现「release 行排在 arm 行前面」这种时间戳倒挂，读日志的人会被骗一次。 */
+	const armAt = written.indexOf(" arm key=session:sess-vis ");
+	const missAt = written.indexOf(" release miss key=session:sess-ghost");
+	const hitAt = written.indexOf(" release key=session:sess-vis ");
+	ok(armAt >= 0 && armAt < missAt && missAt < hitAt, "t12：落盘顺序 == 调用顺序（串行尾巴，不带时间戳倒挂）");
+	ok(DIAG_FN.includes("tail = tail") && DIAG_FN.includes("dirReady = null;"), "t12：写入走串行尾巴（每行等上一行），且目录没建成时不缓存失败的 promise（下一行重试）");
+	rmSync(dir, { recursive: true, force: true });
+}
+
+/* 5.7 形态钉：容错口径两处一致；工厂本身仍然不碰磁盘（诊断只是函数钩子）。 */
+{
+	eq(countOf(IDX_SRC, "sid = agent.session?.id ?? agent.sessionId ?? agent.id;"), 2, "t12：两扇门的 agentKey 同一套容错（恰好两处；各写一份不共享是既有决定）");
+	ok(GATE_FN.includes("candidate.agent === agent") && GATE_FN.includes("candidate.ctx === ctx"), "t12：release 未命中 key 时按 agent / ctx 引用扫账本");
+	ok(GATE_FN.includes("const stale = lookupEntry(agent, key)"), "t12：二次进门先按引用找到旧账（旧遮罩不撤就永远解不开）");
+	ok(GATE_FN.includes("agent: exec?.agent ?? null"), "t12：guardAll 懒建的账也存 agent / ctx 引用（否则事后按引用找不到）");
+	/* 工厂本体单独切一段（GATE_FN 那段还包含下面新加的诊断器，那里必然有 fs 调用）。 */
+	const GATE_BODY = slice("export function createToolVisibilityGate(options = {}) {", "/* ==================== 0.9.1 t12：可见性门的落盘诊断", "可见性工厂本体（不含诊断器）");
+	ok(GATE_BODY.includes("appendFile(") === false, "t12：工厂内部不写文件（诊断只是注入的函数钩子 ⇒ 这套门照旧能离线驱动）");
+	ok(GATE_BODY.includes("readFileSync(") === false && GATE_BODY.includes("mkdir(") === false, "t12：工厂内部不读文件也不建目录");
+	ok(GATE_BODY.includes('const diag = typeof options.diag === "function"'), "t12：诊断钩子默认没有 ⇒ 默认关（工厂对磁盘零依赖）");
+	ok(GATE_BODY.includes("const diagNote = typeof options.diagNote === \"string\""), "t12：arm 日志的路径尾巴也来自注入的 note，默认空串");
+	ok(GATE_BODY.includes("const ctx = ctxOf(agent)"), "t12：ctx 引用扫描的读取走 ctxOf（ctx 可能是会抛的 getter）");
+	ok(WIRING.includes("diag: visibilityDiag.line") && WIRING.includes("diagNote: visibilityDiag.note"), "t12：接线把诊断钩子交给工厂（磁盘动作只发生在诊断器里）");
+	ok(IDX_SRC.includes("rawSettingDebugValue(settings.filePath)"), "t12：settings.json 的 debug 从原文件捞（readStored 的白名单会丢掉它）");
+	ok(IDX_SRC.includes("if (visibilityDiag.enabled) console.log("), "t12：开关生效时在启动日志里点名日志文件");
+}
+
+/* ---------------------------------------------------------------- §6 0.9.1 t20：旧字节对照（t19 F-01 的可复算路径）
+
+   这套对照要回答一个此前无法自动回答的问题：§5.1 那组「旧代码必红」的断言不是空转。同一段时序、同一份
+   假 agent，喂给旧字节（HEAD 的 index.js）里的 createToolVisibilityGate 必须 RED，喂给现势必须 GREEN。
+   它只在给旗标时跑（默认运行不建副本、不碰 git、零 child_process —— 本环境的命名管道不可开，进程内跑
+   git 会被沙箱挡成 EPERM，所以 git 那两步留给外面，套件只吃路径）：
+
+     git -c core.autocrlf=false worktree add --detach .t20-scratch/headtree HEAD
+     node tests/verify-tool-visibility.mjs --legacy-dir=.t20-scratch/headtree    # 期望 exit 0：里面 RED/GREEN 成对
+     git -C .t20-scratch/headtree -c core.autocrlf=false checkout -- index.js   # 在副本上做反证探针之后，用这条还原（不带 -c 会还原成 CRLF 版）
+     git worktree remove --force .t20-scratch/headtree; git worktree prune       # 必须收尾，别留残副本
+     node tests/verify-tool-visibility.mjs --src=<一份旧 index.js 的路径>                              # 只给一个文件时只跑 §6.1 字节自证，§6.2/§6.3 会【点名跳过】
+
+   副本为什么必须在【仓库内】：旧 index.js 的 ./lib/ 分支要落在副本那棵树（那才是要测的旧环境），而宿主包
+   @deepseek-ai/* 要从仓库根的 node_modules 解析（node 沿目录往上找）。放到系统临时目录会缺依赖。
+   autocrlf=false 是必须的，而且取副本与【还原 / 重新 checkout】每一步都要带它：t20 实测不带它 checkout 出来是
+   CRLF 版（HEAD:index.js 201,345 B → 203,791 B，每行多一个 CR），§6.1 的字节自证会当场红。这个陷阱是我自己
+   踩到的，所以那枚针把「期望 sha / 实得 sha / 字节数」一起打出来——一眼能分清是换行符被重写还是 HEAD 前进了。
+   --src=<path to 一个旧 index.js> 是同一件事的低配入口（只有 index.js 一个文件时 ./lib/ 的相对 import 会
+   落回现势树 ⇒ 那种用法只够看 §6.2 的链接期探针，跑不了 §6.3 的行为对照，所以 --src 单独给时套件会点名
+   这件事，不会假装跑全了）。
+   注意：这一节会在同一进程里 import 两份 index.js（现势 + 旧树）。index.js 的顶层只定义不激活（activate
+   由宿主调），且旧那份的 settings 路径落在它自己那棵树里，互不干扰；§6 排在最后，就算有副作用也不会污染
+   前面 §1-§5 的结论。 */
+
+/* 6.0 自读钉（默认运行也跑）：不实配方不能写回来，核实过的配方不能丢。 */
+{
+	const selfSrc = readFileSync(fileURLToPath(import.meta.url), "utf8");
+	ok(/想复核[^\n]{0,20}git ?stash/.test(selfSrc) === false, "t20（F-01）：套件里不得再有「先 stash 再跑这份套件」这种指示——它会把 t2/t5 未提交的 index.js 一起卷走，而且照做也跑不到 §5");
+	ok(/复现配方「git stash 掉 index\.js 的改动再跑这份套件」【不实且有害】/.test(selfSrc), "t20（F-01）：那条不实配方必须以【点名 + 标实 + 已删】的形式留档（只删不写，下一个人还会照着旧报告写回来）");
+	ok(/git worktree add --detach/.test(selfSrc), "t20：核实过的取副本配方（git -c core.autocrlf=false worktree add --detach）写在套件里，人和 CI 都照着能跑");
+	ok(/worktree remove --force/.test(selfSrc) && /worktree prune/.test(selfSrc), "t20：配方自带收尾（不留残副本，也不留 .git/worktrees 里的悬挂登记）");
+	ok(selfSrc.includes("--legacy-dir="), "t20：旧字节对照有旗标入口（不靠口头复现）");
+	ok(selfSrc.includes("--src=") && /完整副本树/.test(selfSrc), "t20：两种旗标的分工（--legacy-dir=一棵完整副本树 / --src 只够 §6.1 字节自证）写在套件注释里，不靠事后澄清");
+	ok(selfSrc.includes("does not provide an export named"), "t20：链接期 SyntaxError 的实测文案留在套件里，后人不必重新踩一遍");
+	ok(IDX_SRC.includes("export function createVisibilityDiagnostics("), "t20：现势 index.js 确实导出那个符号 ⇒ 本套件顶部那组 import 只在 t12 之后的字节上合法（这正是不能整份对 HEAD 跑的原因）");
+}
+
+const LEGACY_DIR_FLAG = "--legacy-dir=";
+const LEGACY_SRC_FLAG = "--src=";
+/* 注释里留档的对照锚点：HEAD 4db7a0f 的 index.js 的 git blob sha1（t19 与我各自独立重算过同一枚）。
+   它不是判据（HEAD 会前进），只是让人一眼看出跑的是哪一枚字节。 */
+const HEAD_INDEX_BLOB = "63d144b87564db0e60f48b2a75637688d943471a";
+
+/* 6.1 旗标与字节自证：两侧必须是不同字节，且旧那份确实没有 t12 的导出。 */
+{
+	const dirArg = process.argv.find((item) => item.startsWith(LEGACY_DIR_FLAG));
+	const srcArg = process.argv.find((item) => item.startsWith(LEGACY_SRC_FLAG));
+	if (dirArg === undefined && srcArg === undefined) {
+		console.log("t20 旧字节对照：本次未跑（不带旗标时不建副本）。要跑：git -c core.autocrlf=false worktree add --detach .t20-scratch/headtree HEAD && node tests/verify-tool-visibility.mjs --legacy-dir=.t20-scratch/headtree");
+	} else {
+		const legacyIndex = srcArg !== undefined
+			? (isAbsolute(srcArg.slice(LEGACY_SRC_FLAG.length)) ? srcArg.slice(LEGACY_SRC_FLAG.length) : resolve(ROOT, srcArg.slice(LEGACY_SRC_FLAG.length)))
+			: join(resolve(ROOT, dirArg.slice(LEGACY_DIR_FLAG.length)), "index.js");
+		ok(existsSync(legacyIndex), `t20：旧字节入口存在（${legacyIndex}）`);
+		const gitBlobSha = (bytes) => createHash("sha1").update(Buffer.concat([Buffer.from(`blob ${bytes.length}\u0000`, "utf8"), bytes])).digest("hex");
+		const legacyBytes = readFileSync(legacyIndex);
+		const workBytes = readFileSync(join(ROOT, "index.js"));
+		const legacySha = gitBlobSha(legacyBytes);
+		const workSha = gitBlobSha(workBytes);
+		/* 0.9.1 t19 实测 HEAD 4db7a0f 的 index.js blob 就是这一枚；HEAD 一旦前进，这枚只用于人工对照，
+		   真正的判据是下面那条「旧那份没有 createVisibilityDiagnostics」——它不随 HEAD 前进而失效。 */
+		console.log(`t20 旧字节对照：legacy blob sha1=${legacySha}（${legacyBytes.length} B；注释里记的 HEAD 4db7a0f 是 ${HEAD_INDEX_BLOB} / 201,345 B）/ 现势 index.js=${workSha}（${workBytes.length} B）`);
+		ok(legacySha !== workSha, "t20：旧副本与现势 index.js 字节不同 ⇒ 这套对照不是自己对自己");
+		const legacyText = legacyBytes.toString("utf8");
+		const legacyHasDebugExport = legacyText.includes("export function createVisibilityDiagnostics(");
+		if (legacyHasDebugExport === false) {
+			ok(legacySha === HEAD_INDEX_BLOB, `t20：旧副本必须就是注释里记的那枚 HEAD 字节（期望 ${HEAD_INDEX_BLOB}，实得 ${legacySha} / ${legacyBytes.length} B）。对不上最常见的不是 HEAD 前进了，而是副本被换行符重写了一遍：取副本与还原都必须带 -c core.autocrlf=false，不带它 checkout 出来是 CRLF 版（实测 201,345 B → 203,791 B），对照的字节自证就该红——这条针 t20 当场踩过一次，不是摆设`);
+		} else {
+			console.log("t20：旧那份【有】createVisibilityDiagnostics ⇒ 这是变异副本用法（把 t12 的兜底拆掉再跑对照）：链接期探针跳过，§6.3 照跑；此时旧字节那一侧的断言【应当变红】——它不变红才说明那组断言在空转。");
+		}
+
+		/* 6.2 链接期探针（只在旧那份真的没有那个导出时跑）：把「对 HEAD 字节跑这份套件会先在链接期炸」这条
+		   事实钉住，而不是写在注释里当口头。探针文件写在旧副本目录里（用完删），只 import 旧树没有的导出。 */
+		const legacyDir = dirname(legacyIndex);
+		/* --legacy-dir 给的是【一棵完整副本树】（里面有 lib/）⇒ 旧 index.js 的 ./lib/* 在副本那侧解析；
+		   --src 只给一个文件时它自己的依赖落空 ⇒ 只能跑 §6.1 的字节自证，§6.2/§6.3 必须【点名跳过】，
+		   不能假装跑过（t19 的对照副本也是这么要求的）。 */
+		const legacyTreeComplete = existsSync(join(legacyDir, "lib"));
+		if (legacyTreeComplete === false) {
+			console.log(`t20：${legacyDir} 里没有 lib/ ⇒ 这份旧 index.js 自己的 ./lib/* 依赖落空 ⇒ §6.2 与 §6.3 跳过（--src 只给一个文件时只能到 §6.1）。要跑全套对照请把旗标换成 --legacy-dir=<一棵完整副本树>。`);
+		}
+		if (legacyHasDebugExport === false && legacyTreeComplete === true) {
+			const probePath = join(legacyDir, "dsh-t20-link-probe.mjs");
+			let linkError = null;
+			try {
+				writeFileSync(probePath, `import { createVisibilityDiagnostics } from "./${basename(legacyIndex)}";\nexport const probed = createVisibilityDiagnostics;\n`, "utf8");
+				try {
+					await import(pathToFileURL(probePath).href);
+				} catch (error) {
+					linkError = error;
+				}
+			} finally {
+				rmSync(probePath, { force: true });
+			}
+			ok(linkError !== null, "t20（F-01）：在旧字节目录里静态 import t12 才有的导出必须被拒——所以 0.9.0 那种「整份套件对 HEAD 跑」的路子根本进不到 §5");
+			ok(linkError instanceof SyntaxError, `t20：而且炸在【链接期】（SyntaxError），不是运行期：实得 ${linkError?.constructor?.name ?? "无异常"}`);
+			ok(String(linkError?.message).includes("does not provide an export named"), "t20：报错文案就是 t19 实测的那句 does not provide an export named（钉住机制，不钉住我的复述）");
+			ok(String(linkError?.message).includes("createVisibilityDiagnostics"), "t20：报错点名的正是那个导出名");
+			ok(existsSync(probePath) === false, "t20：探针文件收尾删掉（不留残）");
+		}
+
+		/* 6.3 行为对照：只驱动旧树里【本来就有】的 createToolVisibilityGate（HEAD:371 那行返回
+		   armAgent / forgetAgent / releaseOnInspect / gateFor / modeOf / enableGuardAll / ledgerSize / agentKey，
+		   旧测试 :211 已经在用 releaseOnInspect(...).released ⇒ 两侧可以同形驱动）。 */
+		let legacy = null;
+		/* §6.3 要 import 旧那份，它得能解析自己的 ./lib/* ⇒ 只有完整副本树（--legacy-dir）跑得动；
+		   单文件 --src 已在上文点名跳过，不假装跑过。 */
+		if (legacyTreeComplete === true) try {
+			legacy = await import(pathToFileURL(legacyIndex).href);
+		} catch (error) {
+			ok(false, `t20：旧副本的 index.js import 失败（多半是副本不在仓库内 ⇒ ./lib/ 或宿主包 node_modules 解析不到）：${error?.message ?? error}`);
+		}
+		if (legacy !== null) {
+			ok(typeof legacy.createToolVisibilityGate === "function", "t20：旧字节里就有 createToolVisibilityGate ⇒ 对照只需要这一个入口，不需要旧树没有的新导出");
+			eq(legacy.createVisibilityDiagnostics, undefined, "t20：旧字节的命名空间里没有 createVisibilityDiagnostics（§6.2 那条 SyntaxError 的命名空间版证据）");
+			eq([...legacy.COMFY_GENERATION_TOOLS], [...COMFY_GENERATION_TOOLS], "t20：两侧遮的是同四个名字 ⇒ 同一份假 agent 喂两边才算对照");
+
+			/* 同一段时序：arm 时没有 session.id（键退化成对象）→ 宿主挂上 session.id → 一次不带 kind 的
+			   comfy_inspect。现势靠引用兜底解开，旧字节 ledger.get 落空。 */
+			const runDriftControl = (factory) => {
+				const lines = [];
+				const gate = factory({ log: (message) => lines.push(message), warn: (message) => lines.push(`warn:${message}`) });
+				const { agent, state } = fakeAgent(null);
+				const armed = gate.armAgent(agent);
+				const armKey = gate.agentKey(agent);
+				const linesBeforeRelease = lines.length;
+				agent.session = { id: "sess-t20-drift" };
+				const rel = gate.releaseOnInspect(agent, "");
+				const snapshot = {
+					armed,
+					armKeyIsObject: typeof armKey === "object",
+					released: Array.isArray(rel?.released) ? rel.released : [],
+					via: rel?.via ?? null,
+					restrictCalls: state.restrictCalls.length,
+					disposeCalls: state.disposeCalls,
+					ledgerSize: gate.ledgerSize(),
+					modeAfterDrift: gate.modeOf(agent),
+					releaseLogLines: lines.length - linesBeforeRelease,
+				};
+				/* resume / clear / compaction 都会再 arm 一次。旧字节按漂移键找不到旧账 ⇒ 遮罩叠加、
+				   上一条 disposer 永远拿不回来（restrict 是 intersect，叠两层只解一层 = 没解）。 */
+				gate.armAgent(agent);
+				snapshot.afterSecondArm = { restrictCalls: state.restrictCalls.length, disposeCalls: state.disposeCalls, ledgerSize: gate.ledgerSize() };
+				return snapshot;
+			};
+			const red = runDriftControl(legacy.createToolVisibilityGate);
+			const green = runDriftControl(createToolVisibilityGate);
+			console.log(`t20 旧字节对照：旧字节 RED(released=${red.released.length}, disposer=${red.disposeCalls}, 账本=${red.ledgerSize}, modeOf=${red.modeAfterDrift}, 释放日志=${red.releaseLogLines} 行) / 现势 GREEN(released=${green.released.length}, disposer=${green.disposeCalls}, 账本=${green.ledgerSize}, 命中=${JSON.stringify(green.via)}, 释放日志=${green.releaseLogLines} 行)`);
+			for (const [side, snap] of [["旧字节", red], ["现势", green]]) {
+				eq(snap.armed, "restrict", `t20 ${side}：两把遮罩照常装上（restrict 主路，不是 guard 兜底）`);
+				ok(snap.armKeyIsObject, `t20 ${side}：arm 那一刻没有 session.id ⇒ 账键退化成 agent 对象（前提成立，两侧都成立才有对照可言）`);
+				eq(snap.restrictCalls, 2, `t20 ${side}：arm 只装了两次 restrict（不叠加）`);
+			}
+			eq(red.released, [], "t20 旧字节 = RED：键漂移下 releaseOnInspect 什么都没放出（=用户那次「comfy_inspect 成功但生成工具还是不出现」）");
+			eq(red.disposeCalls, 0, "t20 旧字节 = RED：disposer 一次没调 ⇒ 两把遮罩还装在假宿主上，从这一步往后永远解不开");
+			eq(red.ledgerSize, 1, "t20 旧字节 = RED：账本里那条按对象键的遮罩一路留着（孤儿账，没人再能按 session:<id> 找到它）");
+			eq(red.modeAfterDrift, "none", "t20 旧字节 = RED：按漂移后的键查 modeOf 反而报 none（失明——当年连日志都不知道自己在拦谁）");
+			eq(red.releaseLogLines, 0, "t20 旧字节 = RED：miss 分支零日志（t19 说「完全静默」就是在这一句上）");
+			eq(red.via, null, "t20 旧字节 = RED：旧字节没有 via 这个字段 ⇒ 它连自己是按哪个键命中的都报不出");
+			eq(red.afterSecondArm, { restrictCalls: 4, disposeCalls: 0, ledgerSize: 2 }, "t20 旧字节 = RED：二次 arm 只会在 intersect 上再叠一层，两条旧 disposer 永远拿不回来（这就是 t12 要在 arm 里先迁旧账的理由）");
+			ok(green.released.length === 5 && [...green.released].sort().join(",") === [...COMFY_GENERATION_TOOLS, COMFY_TTS_FORM_TOOL].sort().join(","), "t20 现势 = GREEN：一次 inspect 把五个名字全放出来");
+			ok(typeof green.via === "string" && green.via.includes("agent 引用"), "t20 现势 = GREEN：按 agent 引用命中旧账（回执可审计，不是碰巧解开）");
+			eq(green.disposeCalls, 2, "t20 现势 = GREEN：两条 disposer 各调一次，遮罩真从 agent scope 上撤了");
+			eq(green.ledgerSize, 0, "t20 现势 = GREEN：账清干净（不留一条没人能解开的遮罩）");
+			eq(green.modeAfterDrift, "none", "t20 现势 = GREEN：这里的 none 是【账已清】，与旧字节那个「失明 none」靠 disposer/账本区分（旧字节 disposer=0/账本=1，现势 2/0）");
+			ok(green.releaseLogLines >= 1, "t20 现势 = GREEN：释放这一路至少打一行日志（旧字节那一行都没有）");
+			ok(red.released.length === 0 && green.released.length === 5, "t20 核心对照：同一段时序旧字节 released:0、现势 released:5 ⇒ §5.1 那组断言不是空转（这就是 t19 F-01 要的复算路径）");
+			ok(red.disposeCalls === 0 && green.disposeCalls === 2, "t20 核心对照：旧字节遮罩永不撤、现势两条都撤 ⇒ 症状与修复各在自己那侧成立");
+		}
+	}
 }
 
 console.log(`verify-tool-visibility: ${checks} checks passed, ${fails} FAILED`);

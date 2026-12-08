@@ -46,8 +46,46 @@ const M3_NEEDLE = "Two-pass video (M3, 0.9.0)";
 ok(countOf(IDX_SRC, M3_NEEDLE) === 1, `M3 两遍视频能力句在 index.js 里恰好一处 —— 期望 1,实得 ${countOf(IDX_SRC, M3_NEEDLE)}`);
 
 // 3) C2（comfy_edit 描述里的多图上限时机句）：钉时机短语本体。
-const C2_NEEDLE = "refused before anything is queued";
+//    0.9.1 t5（backlog F-R3-2）：措辞按最小修法改成「rejected before anything is queued for
+//    execution（参考图那时可能已经上传过）」——backlog 明确要求「改措辞要同时换这里的 needle」，
+//    所以 needle 跟着换，钉法不变（仍是短语本体、仍只断恰好一处）。旧 needle `refused before anything
+//    is queued` 现在必须 0 命中：留着两种说法就等于给同一个判点两份文案。
+const C2_NEEDLE = "rejected before anything is queued for execution";
 ok(countOf(IDX_SRC, C2_NEEDLE) === 1, `C2「超限在入队前被拒」时机短语在 index.js 里恰好一处 —— 期望 1,实得 ${countOf(IDX_SRC, C2_NEEDLE)}`);
+ok(countOf(IDX_SRC, "refused before anything is queued") === 0, "C2 旧措辞不得残留（两种说法并存 = 判点漂移）");
+
+// 4) 0.9.1 t2（comfy_outpaint）：debug 步骤预览能力句。同一个钉法：只断段首标记恰好一处。
+//    这句是模型唯一的入口——没有它，模型不会知道 debug 存在、也不知道步骤图会进画廊（验收⑥）。
+const T2_DEBUG_NEEDLE = "Step-level debug (0.9.1 t2)";
+ok(countOf(IDX_SRC, T2_DEBUG_NEEDLE) === 1, `t2 扩图 debug 能力句在 index.js 里恰好一处 —— 期望 1,实得 ${countOf(IDX_SRC, T2_DEBUG_NEEDLE)}`);
+
+// 5) 0.9.1 t5（backlog OBS-8）：C2 减灰句三态没有回归针（t19/t22 两轮终验都记了这条）。
+//    三态标签的单一来源是 lib/outpaint.js 的 GRAY_CLAUSE_STATE（index.js 的回执与 lib/runtime.js 的
+//    note 都从那里取），所以这里不抄字符串，而是把那个对象读进来，断「描述里说的三态 == 代码产出的三态」：
+//    将来任何一方改标签，这里当场红。
+const OUTPAINT_LIB_SRC = readFileSync(join(ROOT, "lib", "outpaint.js"), "utf8");
+const stateBlock = OUTPAINT_LIB_SRC.slice(
+	OUTPAINT_LIB_SRC.indexOf("export const GRAY_CLAUSE_STATE = {"),
+	OUTPAINT_LIB_SRC.indexOf("export function grayClauseStateText("),
+);
+ok(stateBlock.length > 0, "GRAY_CLAUSE_STATE 在 lib/outpaint.js 里存在（三态文案的单一来源）");
+const stateLabels = [...stateBlock.matchAll(/:\s*"([^"]+)"/g)].map((m) => m[1]);
+ok(stateLabels.length === 3, `三态标签恰好三条（已追加 / 已存在未重复 / 未追加）—— 实得 ${stateLabels.length}`);
+for (const label of stateLabels) {
+	ok(countOf(IDX_SRC, `减灰句${label}`) >= 1, `描述里的三态与代码同源：index.js 必须写「减灰句${label}」`);
+}
+// 反向：描述里不许出现第三种/旧版说法（那说明有人在 index.js 里自己抄了一套标签）。
+for (const stale of ["减灰句已添加", "减灰句未添加", "减灰句重复追加", "减灰句未追加（原因："]) {
+	ok(countOf(IDX_SRC, stale) === 0, `减灰标签不得在 index.js 里另写一套（残留「${stale}」）`);
+}
+// 单一来源这件事本身也要对模型可见：prompt 参数描述点名 GRAY_CLAUSE_STATE。
+// （index.js 里这个词还会出现在代码注释里，所以钉的是「带 description: 的那一行里恰好一处」。）
+const descNamingIt = IDX_SRC.split("\n").filter((line) => line.includes("GRAY_CLAUSE_STATE") && line.includes("description:"));
+ok(descNamingIt.length === 1, `模型可见面恰好一处点名 GRAY_CLAUSE_STATE —— 实得 ${descNamingIt.length}`);
+
+// 6) 0.9.1 t5（backlog P1「comfy_outpaint 描述缺空参照出空表占位」）：这句警示本身就是判点。
+const EMPTY_PREVIEW_NEEDLE = "PLACEHOLDER table with four pads at 0";
+ok(countOf(IDX_SRC, EMPTY_PREVIEW_NEEDLE) === 1, `comfy_outpaint 的「空参照出空表占位」警示在 index.js 里恰好一处 —— 实得 ${countOf(IDX_SRC, EMPTY_PREVIEW_NEEDLE)}`);
 
 console.log(`verify-description-regression-pins: ${checks} 项检查，失败 ${failed} 项`);
 process.exit(failed > 0 ? 1 : 0);

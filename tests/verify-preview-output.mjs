@@ -268,7 +268,7 @@ ok(runtimeSrc.includes("successSeen && entry?.outputs !== undefined)) return ent
 	const throwAt = runtimeSrc.indexOf("with no image or audio outputs");
 	ok(dropBranch > 0 && throwAt > dropBranch, "零交付分支排在抛错之前：先判丢弃、再判真无输出");
 	ok(runtimeSrc.indexOf("if (countOutputs(found) === 0) {") > 0, "空结果判定用 countOutputs 汇总，不再逐通道手写");
-	ok(runtimeSrc.slice(0, dropBranch).includes("const found = collectOutputs(historyEntry, { want: wanted, graph });"), "调用点把 graph 传进收集层（过滤发生在落盘/发布之前）");
+	ok(runtimeSrc.slice(0, dropBranch).includes("const found = collectOutputs(historyEntry, { want: wanted, graph, debugNodeIds: outpaintDebugNodeIdsFromGraph(graph) });"), "调用点把 graph 传进收集层（过滤发生在落盘/发布之前）；0.9.1 t2 起同一行还传 debug 探针 id 集 —— 步骤图走单独通道，不进 images");
 }
 
 /* ── 9. 不传 graph 的旧调用方：行为逐字不变（向后兼容）────────────────────── */
@@ -315,11 +315,18 @@ ok(runtimeSrc.includes("successSeen && entry?.outputs !== undefined)) return ent
 	const runPipeline = runtimeSrc.slice(runtimeSrc.indexOf("async function submitAndTrack("), runtimeSrc.indexOf("async function saveUnique("));
 	eq((runPipeline.match(/collectOutputs\(/g) ?? []).length, 1, "正式跑图的 collectOutputs 调用点仍然只有一处（预览图那次不算进这条链，也不会把 files 变多）");
 	const publishes = (runtimeSrc.match(/publishLandedFiles\(bus, busJob\.id, files\)/g) ?? []).length;
-	eq(publishes, 4, "四处 publishLandedFiles 全部收到过滤后的 files（实时队列/画廊 total 不会虚高）");
+	/* 0.9.1 t2（验收③）：扩图 debug 的步骤图走的是**同一份** files / artifacts，所以它进画廊、进回执 Saved:、
+	   进 seed sidecar，但刻意不在自己的落地循环里再发一次 publishLandedFiles：F-33 的实时发布是给慢产图用的，
+	   四类产图各发一次就是那条纪律（tests/verify-retry-route.mjs:460 钉住调用点数），步骤图来自 history
+	   （提示词跑完后一次性到达），上面四条循环已经发过本抽产物，紧接着的 bus.finish 再带完整 files，中途再发没有增量。 */
+	eq(publishes, 4, "四处 publishLandedFiles 全部收到过滤后的 files（实时队列/画廊 total 不会虚高；0.9.1 的 debug 步骤图搭 files + bus.finish 那次发布，不新增第五处）");
 	includes(runtimeSrc, "if (!/^(VHS_VideoCombine|SaveAnimatedWEBP|SaveImage|PreviewImage)$/.test(classType)) continue;", "pruneStageOneOutputs 的 SAVE-vs-Preview 判定原样保留（一采清理是另一回事，二采保护链不动）");
 	ok(twopassSrc.includes('const PROTECTED_CLASSES = new Set(["SaveLatent", "LoadLatent", "SaveImage", "SaveAnimatedWEBP", "PreviewImage", "SaveAudio", "VHS_VideoCombine", "VAEDecode", "VAEDecodeAudio", "ShowText", "easy saveImage", "easy saveText"]);'), "lib/twopass.js 的 PROTECTED_CLASSES 原样（PreviewImage 仍在保护集合里，二采不删预览）");
 	ok(twopassSrc.includes("/^(VAEDecode|VAEDecodeAudio|SaveImage|PreviewImage)/"), "lib/twopass.js 的输出节点判定正则原样");
-	eq((runtimeSrc.match(/PREVIEW_CLASS_RE/g) ?? []).length, 2, "PREVIEW_CLASS_RE 全文件只出现 2 次：声明 + previewNodeIdsFromGraph 的唯一判定处（没有第二套判定逻辑）");
+	/* 0.9.1 t2：debug 步骤探针的回收（outpaintDebugNodeIdsFromGraph）**不引用**这条族正则——
+	   它按注入器那枚精确类名判，口径比 /^Preview/i 更紧（作者图里任意 Preview* 带上 property 也不算步骤图）。
+	   0.6.0 那条「全文件只出现两次」的钉因此不回退。 */
+	eq((runtimeSrc.match(/PREVIEW_CLASS_RE/g) ?? []).length, 2, "PREVIEW_CLASS_RE 全文件只出现 2 次（声明 + previewNodeIdsFromGraph）：唯一的族正则，0.9.1 的 debug 通道没有添第二套判定");
 	ok(runtimeSrc.includes("const PREVIEW_CLASS_RE = /^Preview/i;"), "家族判定就是 /^Preview/i：未来出现 PreviewAudio/PreviewVideo 自动挡");
 	ok(runtimeSrc.includes("previewDropped,"), "零交付结果带 previewDropped 字段（只在丢弃路径出现，正常出片的 receipt 逐字不变）");
 }
@@ -390,7 +397,11 @@ ok(runtimeSrc.includes("successSeen && entry?.outputs !== undefined)) return ent
 	eq((runtimeSrc.match(/rawCount \+= 1;/g) ?? []).length, 1, "raw 计数在 collectOutputs 里只加一次 ⇒ 一次遍历同时得到 filtered 与 raw");
 	includes(runtimeSrc, "Object.defineProperty(found, RAW_OUTPUT_COUNT, { value: rawCount, enumerable: false });", "顺手计数挂成非枚举 Symbol 属性（不是多一个通道键）");
 	includes(runtimeSrc, 'const RAW_OUTPUT_COUNT = Symbol("rawOutputCount");', "用 Symbol 而非字符串键：任何 Object.keys/entries/values 消费方都不会把它当第五个通道");
-	eq((runtimeSrc.match(/const droppedNode = previewNodeIds\.has\(String\(nodeId\)\);/g) ?? []).length, 1, "预览判定仍是唯一一处、按字符串节点号；跳过前先计数（跳过与否不影响 raw 口径）");
+	/* t2 起 collectOutputs 先把节点号转成一次 `const id = String(nodeId);`（debug 分支与预览分支共用同一个键），
+	   所以这里钉的是等价形状：预览判定仍只有一处、仍按字符串节点号，且计数在跳过之前（raw 口径不受跳过影响）。 */
+	eq((runtimeSrc.match(/const droppedNode = previewNodeIds\.has\(id\);/g) ?? []).length, 1, "预览判定仍是唯一一处、按字符串节点号（t2 起 id = String(nodeId) 与 debug 分支共用）");
+	eq((runtimeSrc.match(/const id = String\(nodeId\);/g) ?? []).length, 1, "节点号只转一次字符串，两条通道共用同一个键（不出现第二套 id 口径）");
+	ok((runtimeSrc.match(/rawCount \+= 1;[\s\S]{0,200}?if \(droppedNode\) continue;/) ?? []).length === 1, "先计数再跳过：跳过与否不改变 raw 口径（这条纪律在 t2 的改动后仍然成立）");
 	ok(!/for \(const key of wanted\)[\s\S]{0,400}?\brawCount \+= 1;[\s\S]{0,200}?collectOutputs\(/.test(runtimeSrc.slice(0, runtimeSrc.indexOf("export async function downloadView"))), "计数路径里没有再调一次 collectOutputs（不为求和重复走一遍）");
 }
 
@@ -518,6 +529,53 @@ ok(runtimeSrc.includes("successSeen && entry?.outputs !== undefined)) return ent
 		eq(outpaintFactNote(polluted), "", `${kind}：outpaintFactNote 恒空串（kind 门在函数里）`);
 		eq(drawSummary(polluted), drawSummary(plain), `${kind} 回执逐字节不变（C1 只对 outpaint 生效）`);
 	}
+}
+
+/* ── 14b. P3-d（backlog OBS-4）：preview 分支的散文折叠必须覆盖 notes，不只是 guide ──
+   0.9.0 的 previewOnly 分支里 guide 折过路径分隔符，`...previewNotes` 却是原样进散文的。
+   当时 notes 里恰好一个分隔符都没有，所以没出事（这就是 OBS-4 说的「latent」）；但这条分支的
+   notes 来源很杂（★ 缺省说明、preview/strict 旗标说明、抽数阶梯报错原文、ComfyUI 报错原文），
+   只要混进一个 C:\… 或者 a/b/c，client 的 parseSavedPaths 就会把它读成伪产物条目。修法是把
+   guide 那条折叠链抽成一个函数，notes 共用同一口径 —— 不新造第二套措辞规则。 */
+{
+	const prevBase = {
+		previewOnly: true,
+		kind: "outpaint",
+		workflow: "Qwen+2.1+无痕扩图",
+		files: [],
+		attachments: [],
+		failures: [],
+		draws: 0,
+		attempts: 0,
+		summary: "comfy_outpaint preview（条目「Qwen+2.1+无痕扩图」）：本次没有提交工作流。",
+		notes: [],
+		preview: {},
+	};
+	/* 没有分隔符的 note：逐字节不变（这是「不改与根因无关的默认语义」那条硬约束的行为钉）。 */
+	const clean = drawSummary({ ...prevBase, notes: ["按 ★ 缺省挑的条目", "四边边距都是 0：这是一张占位表，不是你选的参数"] });
+	eq(clean.split("\n")[1], "按 ★ 缺省挑的条目", "P3-d：不带分隔符的 note 逐字节原样出现在自己的行上");
+	eq(clean.split("\n")[2], "四边边距都是 0：这是一张占位表，不是你选的参数", "P3-d：多条 note 各占一行（既有排版不变）");
+	/* 带分隔符的 note：折完不留 / 与 \，中文并列折成顿号，note 内部换行折成空格。 */
+	const dirty = drawSummary({
+		...prevBase,
+		notes: ["遮罩取自 C:\\Users\\me\\board.png", "模式 pixels / ratio / resolution 任选", "第一行\n第二行仍在同一行"],
+	});
+	eq(/[\\/]/.test(dirty), false, "P3-d：preview 散文里一个 / 或 \\ 都不留（否则 parseSavedPaths 读成伪产物）");
+	eq(dirty.includes("C: Users me board.png"), true, "P3-d：反斜杠折成空格后句子仍可读（不是删掉内容）");
+	eq(dirty.includes("模式 pixels、ratio、resolution 任选"), true, "P3-d：「 a / b 」这种并列折成顿号（与 guide 原口径一致）");
+	eq(dirty.split("\n").length, 4, "P3-d：note 内部的换行折成空格 ⇒ 行数仍是 summary + 3 条 note，不多开一行");
+	eq(dirty.includes("第一行 第二行仍在同一行"), true, "P3-d：换行折成空格而不是删除（词与词之间留分隔）");
+	/* guide 的行为必须没被这次抽函数改掉（回归钉）。 */
+	const withGuide = drawSummary({
+		...prevBase,
+		preview: { guide: "把这份表原样交给用户，让他定数字。本次调用没有提交工作流、没有生成文件、没有 runId。模式 a / b 都行。" },
+	});
+	eq(withGuide.includes("模式 a、b 都行"), true, "P3-d：guide 的折叠行为与 0.9.0 相同（并列折顿号）");
+	eq(withGuide.includes("本次调用没有提交工作流、没有生成文件、没有 runId。"), false, "P3-d：guide 末句的重复句照旧丢掉（0.9.0 B2 的行为没退步）");
+	eq(/[\\/]/.test(withGuide), false, "P3-d：guide 那行也不留分隔符");
+	/* 源码钉：notes 与 guide 共用同一个函数，不是又抄一条 replace 链（口径只能有一份）。 */
+	includes(indexSrc, "...previewNotes.map(foldPreviewProse)", "P3-d：notes 走的是与 guide 同一个折叠函数");
+	eq((indexSrc.match(/replace\(\/\[\\\\\/\]\/g, " "\)/g) ?? []).length, 2, "P3-d：index.js 里「把 / 与 \\ 折成空格」这条链只有两处（preview 分支一份 + 跑图路 flat 一份），不再散第三份");
 }
 
 /* ── 15. OBS-C：comfy_inspect 渲染行与目录段共用同一个 [mp=… count=…] 片段 ── */

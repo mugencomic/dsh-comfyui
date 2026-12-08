@@ -109,6 +109,19 @@ try {
 	eq(buildArtifactSidecar({ kind: "edit", entry: { name: "e" }, graph: {}, params: {} }, {}, 1, {}).size, null, "图里也没有 ResolutionSelector → size=null（键仍在，值可空）");
 	eq(buildArtifactSidecar({ kind: "image", entry: { name: "i" }, graph: {}, params: {} }, {}, 1, { width: 640, height: 480, prompt: "  " }).prompt, null, "只有空白 prompt → null（不写空串占位）");
 
+	/* 0.9.1 t5（backlog P3「lib/runtime.js 第二张 kind→工具表」）：这张表以前是手抄的第二份 vocabulary，
+	   KIND_TOOL_NAME 改名它不跟着改（0.9.0 就漂成了 tts:"comfy_tts" vs workflows 的 comfy_tts_form）。
+	   现在改成从 KIND_TOOL_NAME 派生 + LEGACY_SIDECAR_TOOL 覆盖表 ⇒ 钉两件事：① 除 tts 外，落盘口径必须
+	   逐格等于 KIND_TOOL_NAME 的现名（以后 workflows 改名，这里立刻红，不会再静默漂）；② 落盘字段集仍是
+	   那十键 —— 本轮试过加 toolCanonical，被上面那条十键针打回（字段集是客户端 relay 的契约），所以
+	   兼容只能走读侧映射，不许用扩字段的方式绕过。 */
+	const { KIND_TOOL_NAME } = await import("../lib/workflows.js");
+	for (const kind of ["image", "edit", "outpaint", "video"]) {
+		eq(buildArtifactSidecar({ kind, entry: { name: "x" }, graph: {}, params: {} }, {}, 1, {}).tool, KIND_TOOL_NAME[kind], `sidecar.tool 的 ${kind} 口径跟 KIND_TOOL_NAME 同一份（不手抄）`);
+	}
+	eq(buildArtifactSidecar({ kind: "tts", entry: { name: "x" }, graph: {}, params: {} }, {}, 1, {}).tool, "comfy_tts", "tts 这一格是**故意**保留的历史拼写（旧归档 + 客户端标签表都认它）");
+	ok(readFileSync(new URL("../lib/runtime.js", import.meta.url), "utf8").includes("const LEGACY_SIDECAR_TOOL = { tts: \"comfy_tts\" };"), "runtime 里那张 legacy 覆盖表在位（唯一的例外口径，写在明面而不是散在表里）");
+
 	/* ---------------- 3. 写盘：只写 image/audio，失败只 warn ---------------- */
 	const runDir = mkTemp("dsh-sidecar-run-");
 	const imageA = join(runDir, "image", "a.png");

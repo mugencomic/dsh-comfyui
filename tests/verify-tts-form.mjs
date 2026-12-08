@@ -578,6 +578,25 @@ try {
 	eq(unfiltered.allVoices, undefined, "没筛掉任何东西时不带 allVoices（卡片不用出「显示全部」）");
 	eq(unfiltered.filter, null, "…filter 也是 null");
 
+	/* 0.9.1 t5（backlog F-R3-4 / OBS-1）：零命中回退全量时，回执不许把退回的全量说成命中。
+	   0.9.0 的现场是 language:"日"（清单里没有一行日语）⇒ filter.matched 报 35/35，模型照实告诉
+	   用户「找到 35 个日语音色」。backlog 的最小修法：matched 取真实命中数 + filter 里标 fallback +
+	   warn 说破。needle 用的是实现里那两句原文，将来谁把「不是命中」润色没了，这里当场红。 */
+	eq(filtered.filter.fallback, undefined, "命中不为零时不带 fallback 标记（这个键只描述回退这件事）");
+	// 前提：这份 fixture 清单里必须真有一行「法」都没有 —— 否则零命中无从发生，断言会假绿。
+	eq(normalizeVoiceRows(paths).some((row) => row.lang === "法"), false, "fixture 清单里没有法语音色（零命中场景的前提）");
+	const zeroHit = ttsFormPayloadOf({ roster: { ok: true, voices: normalizeVoiceRows(paths) }, wfStore: filledStore, text: "bonjour", language: "法", count: 1 });
+	eq(zeroHit.filter.matched, 0, "零命中：filter.matched 是真实命中数 0，不是退回全量后的行数");
+	eq(zeroHit.filter.total, paths.length, "filter.total 仍是整份清单（模型能算出「0/35」这个比例）");
+	eq(zeroHit.filter.fallback, "zero-hit", "filter.fallback 明说这张表是回退来的");
+	eq(zeroHit.voices.length, paths.length, "voices 仍然回退全量（可用音色不该消失，这一点 0.5.0 起就有）");
+	eq(zeroHit.allVoices, undefined, "回退等于没收窄 ⇒ 不出 allVoices（否则客户端会多一个假的「显示全部」）");
+	match(zeroHit.warn, /没有音色满足/, "warn 当场说破「零命中」这件事");
+	match(zeroHit.warn, /不是命中/, "warn 明说这张全量表不是命中（模型唯一的误读来源就在这里）");
+	match(zeroHit.warn, /filter\.matched=0/, "warn 把 matched=0 写进句子，回执与结构化字段不会各说一套");
+	eq(zeroHit.errorKind, undefined, "零命中不是拒绝：音色还能挑，只是语种没筛到");
+	eq(zeroHit.supported, undefined, "…也不许顺手改成 supported:false（那是另一条 OBS-2 的判点）");
+
 	eq(friendlyAudioFile("voices_examples/中-男性-嘎子哥-东北/high.wav", 2, 123, "/tmp/a/clip.flac"), "中-男性-嘎子哥-东北-high-r2-123.flac", "音频文件名体现克隆源的语种/角色/样本分支 + 第几抽 + seed");
 	eq(friendlyAudioFile("female/female_01.wav", 1, 7, "/tmp/a/x.wav"), "female-female_01-r1-7.wav", "非 voices_examples 前缀也拼得出可读名");
 	ok(routeSrc.includes("TTS_SAMPLE_ROUTE_PATH"), "样本试听路由已定义");
@@ -652,11 +671,100 @@ try {
 	const plainForm = ttsFormPayloadOf({ roster: { ok: true, voices: normalizeVoiceRows(paths) }, wfStore: filledStore, text: "你好", count: 1 });
 	eq(Object.prototype.hasOwnProperty.call(plainForm, "allVoices"), false, "allVoices is added only when it actually differs (never as undefined)");
 
+	/* 0.9.1 t5（backlog OBS-2）：别名表**认不出**的语言串（Klingonesian 之类）以前按「没筛选」放行 ——
+	   filter=null、voices=全量、回执一句都不说，模型于是把一张全量表读成「这个语种可用」。
+	   最小修法不动 resolve 的 supported（未知语种不拒绝条目选择是 0.5.0 的降级路径，
+	   tests/verify-f5-tts.mjs:249-253 钉着），而是新增 languageUnrecognized，让表单这一侧拒绝。 */
+	const kling = await resolveTtsEntryForLanguage(filledStore, base, "Klingonesian", { fetchImpl: langFetch, text: "x" });
+	eq(kling.languageUnrecognized, true, "别名表认不出的拼写 ⇒ resolve 给出 languageUnrecognized:true");
+	eq(kling.supported, true, "…但 supported 保持 true：未知语种不拒绝条目选择（0.5.0 降级路径），两件事必须分开判");
+	eq(zhEntry.languageUnrecognized, undefined, "认得出的语言（中）不带这个键（additive：调用方一律按 === true 判）");
+	eq(thEntry.languageUnrecognized, undefined, "认得出但条目不说（泰语）走的是 languageUnsupported 那条路，不是 unrecognized");
+	eq(typeof kling.all === "string" || Array.isArray(kling.all), true, "认不出时也把「可写的语种」带回来（错误要能给清单）");
+	const klingForm = ttsFormPayloadOf({
+		roster: { ok: true, voices: normalizeVoiceRows(paths) },
+		wfStore: filledStore,
+		text: "x",
+		language: "Klingonesian",
+		count: 1,
+		supportedLanguages: kling.all,
+		languageUnrecognized: kling.languageUnrecognized,
+	});
+	deepEq(klingForm.voices, [], "认不出的语言 ⇒ 不出音色表（0.9.0 这里给的是全量，模型读成命中）");
+	eq(klingForm.allVoices, undefined, "…也不给 allVoices（否则客户端还能翻出全量表当候选）");
+	eq(klingForm.supported, false, "表单这一侧明确 supported:false");
+	eq(klingForm.languageUnrecognized, true, "payload 单独说清是「拼写认不出」（与「条目不说这门语言」是两件事）");
+	eq(klingForm.errorKind, "language-unsupported", "errorKind 复用同一个值：客户端只认这一个（新增第二种取值会让卡片渲染空表且不显示拒绝原因）");
+	eq(klingForm.filter, null, "认不出的语言不产生 filter（不能给模型一个 matched=0 的假筛表）");
+	eq(klingForm.suggested.length, 0, "…也不预勾任何音色");
+	match(klingForm.error, /不在插件认得的语言别名表里/, "错误句子点名「别名表认不出」，而不是误报「没有工作流支持」");
+	match(klingForm.error, /不要再用同一个拼写重试/, "…并给出下一步（换写法，或直接问用户要哪个音色）");
+	eq(klingForm.workflowError, undefined, "语言认不出不报成「缺 kind=tts 条目」");
+	deepEq(JSON.parse(JSON.stringify(klingForm)), klingForm, "拒绝载荷也过 lossless-JSON 往返（宿主校验，m02644② 同族）");
+
+	/* 0.9.1 t21（审查 t9 的 B-1）：上面那组只给 language、不给 gender ⇒ wantedLang 与 wantedGender
+	双双为 null，filter 天生就是 null，恰好测不出这个病例。发病的是「拼写认不出 + 合法性别」：
+	wantedGender 归一化成功 ⇒ filter 活着并带 matched=N，与同一载荷里的 supported:false / voices:[] 并存。
+	受害面按 0.9.1 t22 复审 C-1 的实测口径说准：这条分支上客户端**整卡不渲染**（client/index.js 的
+	`languageRefused` 支 `return null`），那枚「已按 性别 女 筛选：匹配 N / M 个音色」徽标排在它后面、走不到；
+	假 matched 是**直穿给模型**的那份 JSON 里的数 —— 模型会照它说「有 N 个女声可用」，而表里一行音色都没有。 */
+	const genderedRefused = ttsFormPayloadOf({
+		roster: { ok: true, voices: normalizeVoiceRows(paths) },
+		wfStore: filledStore,
+		text: "x",
+		language: "Klingonesian",
+		gender: "女",
+		count: 1,
+		supportedLanguages: kling.all,
+		languageUnrecognized: kling.languageUnrecognized,
+	});
+	const genderOnly = ttsFormPayloadOf({ roster: { ok: true, voices: normalizeVoiceRows(paths) }, wfStore: filledStore, text: "你好", gender: "女", count: 1 });
+	ok(genderOnly.filter !== null && genderOnly.filter.matched > 0, "非空转对照：只给合法性别（不给语种）时 filter 正常在场且 matched>0 ⇒ 下面那个 null 是被清掉的，不是天生为空");
+	deepEq(genderedRefused.filter, null, "B-1：拼写认不出 + 合法性别 ⇒ filter 一并置空（不能留一份 matched=N 的假筛表跟 supported:false / voices:[] 并存）");
+	deepEq(genderedRefused.voices, [], "…音色表仍然是空的");
+	eq(genderedRefused.allVoices, undefined, "…也不留 allVoices 这个后门");
+	eq(genderedRefused.supported, false, "…supported:false 与 filter 的口径此刻一致");
+	eq(genderedRefused.languageUnrecognized, true, "…拒绝类型不变（与「条目不说这门语言」仍是两件事）");
+	eq(genderedRefused.suggested.length, 0, "…不预勾任何音色");
+	match(genderedRefused.error, /filter 已置空/, "错误句子直接堵住 matched 这个出口（模型侧要知道别按命中数说话）");
+	deepEq(JSON.parse(JSON.stringify(genderedRefused)), genderedRefused, "带性别的拒绝载荷也过 lossless-JSON 往返（清 filter / 删 warn 不能留下 undefined 值的键，m02644② 同族）");
+	/* 同族第二处：zero-hit 那句「voices 已退回全量音色表…请从这张表里挑一个」的前提在两个拒绝分支里
+	   都不成立 —— 分支刚把 voices 清空。用「只留男声行的 roster + gender 女」造 matches.length===0
+	   （全量 fixture 里女声有行，不收窄 roster 就测不到零命中）。 */
+	const maleOnlyRoster = { ok: true, voices: normalizeVoiceRows(paths).filter((row) => row.gender === "男") };
+	ok(maleOnlyRoster.voices.length > 0, "对照前提：fixture 里确实有男声行（下面靠它组成「女声零命中」的 roster）");
+	const zeroHitRefused = ttsFormPayloadOf({ roster: maleOnlyRoster, wfStore: filledStore, text: "x", language: "Klingonesian", gender: "女", count: 1, supportedLanguages: kling.all, languageUnrecognized: true });
+	deepEq(zeroHitRefused.filter, null, "语种认不出这侧连 filter.fallback 标记一起消失（这次根本没筛过）");
+	eq(zeroHitRefused.warn, undefined, "…warn 里那句「已退回全量音色表」必须消失（voices 是空的，那句话会把模型支使去一张不存在的表里挑音色）");
+	const zeroHitPlain = ttsFormPayloadOf({ roster: maleOnlyRoster, wfStore: filledStore, text: "你好", gender: "女", count: 1 });
+	match(zeroHitPlain.warn, /已退回全量音色表/, "非空转对照：没有被拒绝时，零命中回退那句仍然要说破（0.9.1 P1-1 / OBS-1 的口径没被改坏）");
+	match(zeroHitPlain.warn, /不是命中/, "…并且仍然明说退回的全量不是命中");
+	const refusedZeroHit = ttsFormPayloadOf({ roster: maleOnlyRoster, wfStore: filledStore, text: "你好", language: "泰语", gender: "女", count: 1, entry: null, supportedLanguages: thEntry.all, languageUnsupported: true });
+	ok(refusedZeroHit.filter !== null && refusedZeroHit.filter.matched === 0, "languageUnsupported 一侧【保留】filter：语种认得出、matched=0 是真话（清掉反而丢掉「为什么没有候选」）");
+	ok(!(typeof refusedZeroHit.warn === "string" && /已退回全量音色表/.test(refusedZeroHit.warn)), "…但同一载荷里的「退回全量音色表」那句同样必须消失（voices 已清空）");
+	eq(refusedZeroHit.warn, undefined, "…泰语这条 warn 整键消失（不是留一个空串）：本例文本只有两个字，脚本提示本来就不出，零命中那句又被摘掉 ⇒ 无话可说就该没有 warn");
+	deepEq(JSON.parse(JSON.stringify(refusedZeroHit)), refusedZeroHit, "languageUnsupported 载荷删掉 warn 后仍过 lossless-JSON 往返");
+	/* 反过来：脚本提示仍然成立的那半句必须留着（不然这条改动就把 0.9.0 m02851③ 的提示顺手弄丢了）。
+	   英文 code=en，文本给中文 ⇒ 脚本提示必出（tests/verify-tts-form.mjs 末尾那组 scriptMismatchNote
+	   钉里 en+中文 就是出提示的组合；文本必须够长 —— 「你好」两个字按「too short to judge」返回空串，
+	   见同组里 scriptMismatchNote("ok","en") === "" 那枚钉）；roster 只留男声 + gender 女 ⇒ 零命中提示也出；
+	   两句同时在场时被删掉的只能是零命中那句。 */
+	const refusedScriptKept = ttsFormPayloadOf({ roster: maleOnlyRoster, wfStore: filledStore, text: "你就像一朵白莲花", language: "英文", gender: "女", count: 1, entry: null, supportedLanguages: thEntry.all, languageUnsupported: true });
+	match(refusedScriptKept.warn, /文本看起来是中文/, "…仍然成立的脚本提示必须留下（不能整条 warn 一起删）");
+	ok(!/已退回全量音色表/.test(String(refusedScriptKept.warn)), "…同一条 warn 里那句假话被摘掉（两句话并存时只删不成立的那半句）");
+	deepEq(JSON.parse(JSON.stringify(refusedScriptKept)), refusedScriptKept, "…删半句后的载荷仍过 lossless-JSON 往返");
+
 	const idxLang = readSrc("index.js");
 	ok(idxLang.includes("attachTtsLanguages("), "comfy_inspect attaches the TTS language capability (m02125)");
 	ok(idxLang.includes("resolveTtsEntryForLanguage("), "comfy_tts_form resolves the entry by language before building the payload");
 	ok(idxLang.includes("languageUnsupported: resolved.supported === false"), "…and reports the refusal instead of a hollow form");
 	match(idxLang, /没有支持.*TTS 工作流/s, "…and the tool text tells the model what to say");
+	/* 0.9.1 t5（backlog OBS-2）：拒绝必须从 resolve 一路穿到载荷 —— 工具路与 GET /comfyui/tts/voices 两条路
+	   都要转发这个标记，缺一条就会有一条路继续把全量表说成命中。 */
+	ok(idxLang.includes("languageUnrecognized: resolved.languageUnrecognized === true"), "comfy_tts_form 把 languageUnrecognized 转发进载荷（工具路）");
+	ok(routeSrc.includes("languageUnrecognized: resolved.languageUnrecognized === true"), "…GET /comfyui/tts/voices 同样转发（卡片路）");
+	ok(idxLang.includes("zero hits falls back to the FULL roster"), "comfy_tts_form 描述交代了零命中回退（backlog OBS-3：模型必须知道退回的全量不是命中）");
+	ok(idxLang.includes("the fallback roster is NOT a match"), "…并明说退回的全量不是命中（与 warn 同口径）");
 
 	clearLanguageCache();
 	const attached = await attachTtsLanguages(inspectWorkflows(filledStore, {}, { kind: "tts" }), {

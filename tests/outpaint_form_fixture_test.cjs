@@ -65,9 +65,14 @@ ok(!outpaintRegion.includes("const submit = async () => {"), "扩图段内不含
 ok(source.includes("const submitOutpaint = async () => {"), "扩图提交函数叫 submitOutpaint");
 ok(source.includes("onClick: submitOutpaint,"), "生成按钮挂的是 submitOutpaint");
 
-/* F6：档位选择器就是每行标签格，表格外不再有第二排模式按钮 */
-ok(source.includes('"aria-pressed": draft.mode === mode ? "true" : "false"'), "modeRadio 带 aria-pressed");
-ok(source.includes('"data-outpaint-mode": mode'), "modeRadio 带 data-outpaint-mode（测试可钉四行）");
+/* F6 → 0.9.1 需求②-六（取消切档）：档位选择器不再是可点的 radio，行标签就是这一行的名字；
+   生效档由「用户改了哪一行」决定。这里同时钉三件事：标签不接操作（aria-disabled、没有 onClick）、
+   测试抓手还在（data-outpaint-mode）、生效状态换到 data-outpaint-row-active 上。 */
+ok(source.includes('"aria-disabled": "true"'), "0.9.1 行标签带 aria-disabled（辅助技术不把它当可操作控件）");
+ok(source.includes('"data-outpaint-mode": mode'), "行标签仍带 data-outpaint-mode（测试可钉四行）");
+ok(source.includes('"data-outpaint-row-active": state === "active" ? "true" : "false"'), "生效行用 data-outpaint-row-active 表达（不再靠 radio 的 aria-pressed）");
+ok(!/const modeRadio = /.test(source), "可点的 modeRadio 实现已删（0.9.1 取消切档）");
+ok(!/"aria-pressed": draft\.mode === mode/.test(source), "行标签上不再有 aria-pressed（那会把它表达成可切换的按钮）");
 ok(!/\.map\(modeButton\)/.test(source), "表格外那排重复模式按钮已删（F6）");
 ok(!source.includes('["pixels", "ratio", "targetRatio", "resolution"].map('), "没有第二处四档按钮数组（F6）");
 
@@ -77,8 +82,13 @@ eq(modeLabels.length >= 4 ? modeLabels.slice(0, 4) : modeLabels, ["固定像素"
 const rowOrder = ['"row-pixels"', '"row-ratios"', '"row-ratio"', '"row-resolution"'].map((anchor) => source.indexOf(anchor));
 ok(rowOrder.every((value, index) => value >= 0 && (index === 0 || value > rowOrder[index - 1])), "四行渲染顺序是 像素→比例→目标比例→分辨率");
 
-/* F5：非激活行只读（disabled）+ 占位符用等效值，不能是空串 */
-for (const mode of ["pixels", "ratio", "targetRatio", "resolution"]) ok(source.includes(`disabled: !activeRow("${mode}")`), `非激活档「${mode}」的输入框 disabled（F5）`);
+/* F5 → 0.9.1 需求②-六：四行同时可用。0.9.0 把非激活行的输入框 disabled 掉（F5），
+   用户想改哪一行都得先点标签切档；0.9.1 起标签不可点 ⇒ 任何一处都不许再拿 activeRow 去禁用控件。
+   占位符那一份照旧（等效值来自 outpaintEquivalentOf，见下面 F4/F5 那组）。 */
+for (const mode of ["pixels", "ratio", "targetRatio", "resolution"]) ok(!source.includes(`disabled: !activeRow("${mode}")`), `「${mode}」行不再被 disabled 锁掉（0.9.1 四行同时可用）`);
+ok(!/disabled:\s*!activeRow\(/.test(outpaintRegion), "整段扩图卡里没有任何一处用 activeRow 去禁用控件（切档取消的机器可查形式）");
+ok(source.includes("const activeRow = (mode) => draft.mode === mode;"), "activeRow 留着，但只用于文案（说清当前是哪一档在生效）");
+ok(source.includes("改这里的值就切到本档"), "每行 hint 明确说「改这里的值就切到本档」（生效档怎么来的写在界面上）");
 ok(source.includes("需原图尺寸"), "拿不到原图尺寸时占位符给可读说明，不是空占位");
 ok(source.includes("ratioExpandToPixels") && source.includes("distributePads") && source.includes("ratioCanvas"), "占位符文案点名服务端口径（F4/F5）");
 
@@ -100,7 +110,8 @@ ok(source.includes('slider(draft.scale, OUTPAINT_FORM_SCALE_MIN'), "原图大小
 ok(source.includes('slider(draft.snap, OUTPAINT_FORM_SNAP_MIN'), "像素吸附 slider 渲染");
 ok(source.includes('slider(draft.count, OUTPAINT_FORM_COUNT_MIN'), "抽数 slider 渲染");
 ok(source.includes("slider(draft.mp, OUTPAINT_FORM_MP_MIN"), "MP slider 渲染在目标比例行");
-ok(source.includes("disabled: !activeRow(\"targetRatio\")"), "MP slider 只在目标比例行可用（Captain 裁定 #1）");
+ok(!source.includes("disabled: !activeRow(\"targetRatio\")"), "MP slider 不再被禁用（0.9.1：拖它就把生效档切到目标比例行）");
+ok(source.includes("只在「目标比例」这一行生效"), "MP 的 title 仍说清它只在这一行生效（Captain 裁定 #1：不动条目级 mp）");
 
 /* F7：预览是静态图形（灰底尺寸框 + 缩放后的原图块），board 命中信息有独立一行 */
 ok(source.includes('"data-outpaint-stage": "true"'), "预览有目标尺寸框（灰底 canvas 舞台）");
@@ -131,8 +142,171 @@ ok(source.includes("rafRef.current = window.requestAnimationFrame("), "t5 move �
 ok(source.includes("if (rafRef.current) window.cancelAnimationFrame(rafRef.current);"), "t5 卸载时取消挂着的 rAF（无悬挂回调，验收 7）");
 ok(source.includes('"data-outpaint-crop": "true"'), "t5 负边距的「向内裁」读数行在渲染里（R3）");
 
+/* ---------- 1e) 0.9.1 需求②-二/四/五/① 的渲染接线静态钉 ----------
+   动态那一半（视角换算、手动吸附、ghost props、开发模式旗标）在内核对拍段末尾现势求值；
+   这一组只钉「卡片真的把这些挂上了」，纯函数算得再好、渲染里没挂也是零。 */
+// 需求②-二：深灰网格画布 + 视角层 + 三枚视角按钮 + 平移三件套。
+ok(source.includes('"data-outpaint-canvas": "true"') && source.includes("...OUTPAINT_FORM_CANVAS_STYLE") && source.includes("...gridBackground"), "0.9.1 ②-二) 预览区里那块是画布（CANVAS_STYLE + 网格 backgroundImage），不再是白底壳");
+ok(/background: OUTPAINT_FORM_CANVAS_BG,/.test(source), "0.9.1 ②-二) 画布底色取 CANVAS_BG（恒定中性深灰，不是主题别名）");
+ok(/backgroundPosition: `\$\{view\.panX\}px \$\{view\.panY\}px`/.test(source), "0.9.1 ②-二) 网格跟着平移走 ⇒ 网格与内容同一个视角，不会拖空白时网格钉死在壳上");
+ok(source.includes('onPointerDown: beginPan') && source.includes("onPointerMove: movePan") && source.includes("onPointerUp: endPan") && source.includes("onPointerCancel: endPan"), "0.9.1 ②-三) 画布空白处挂 pan 三件套（拖空白 = 平移视角）");
+ok(/const \[view, setView\] = useState\(\{ \.\.\.OUTPAINT_FORM_VIEW_RESET \}\)/.test(source), "0.9.1 ②-三) 视角自成一态（不复用 draft ⇒ 不可能混进提交 body）");
+ok(!/patch\(\{[^}]*\b(zoom|panX|panY)\b/.test(source) && !/setDraft\(\([^)]*\)[^;]*\b(zoom|panX|panY):/.test(source), "0.9.1 ②-三) 视角三值不进 draft（draft 是唯一喂给 outpaintRunBodyOf 的那张表）");
+ok(source.includes('"data-outpaint-view": "out"') && source.includes('"data-outpaint-view": "in"') && source.includes('"data-outpaint-view": "reset"'), "0.9.1 ②-三) 缩小 / 放大 / 复位三枚按钮在渲染里（不用滚轮也能缩放，验收要靠按钮）");
+ok(source.includes("onClick: () => zoomBy(-1)") && source.includes("onClick: () => zoomBy(1)") && source.includes("onClick: resetView"), "0.9.1 ②-三) 三枚按钮只挂视角动作（没有任何一处提交 / 取板调用）");
+ok(!/zoomBy[^)]*submitOutpaint|resetView[^)]*submitOutpaint/.test(source), "0.9.1 ②-三) 视角动作里没有提交的影子");
+ok(source.includes('"data-outpaint-view-readout": "true"') && source.includes("视角 ${Math.round(view.zoom * 100)}%"), "0.9.1 ②-三) 当前缩放有读数（用户看得见自己在几倍，不是隐形态态）");
+ok(source.includes('"data-outpaint-view-layer": "true"') && source.includes("...OUTPAINT_FORM_VIEW_LAYER_STYLE"), "0.9.1 ②-二) 画布里面另有一层视角层（画布是窗口，缩放/平移都发生在这一层）");
+ok(source.includes("translate(calc(-50% + ${view.panX}px), calc(-50% + ${view.panY}px))"), "0.9.1 ②-三) 复位视角 = zoom 1 + pan 0 + 50% 居中 ⇒ 内容比视口小时天然居中，不需要实测视口宽");
+ok(source.includes("fit: viewFit") && !/fit: previewFit,/.test(source), "0.9.1 ②-三) 拖拽快照的换算分母是 viewFit = fit × zoom（放大之后拖一屏仍是同一段模型位移；退回 previewFit 就等于越放大拖得越快）");
+ok(source.includes("!(viewFit > 0)"), "0.9.1 ②-三) 能不能拖的闸也看 viewFit（视角层还没算出来就不挂手势）");
+// 需求②-四：真原图进 ghost 层（与 stage 里那块同一张签名票）。
+ok(source.includes('"data-outpaint-source-ghost-img": "true"') && source.includes("outpaintSourceGhostPropsOf(board.sourceUrl, vg ? vg.ghost : null)"), "0.9.1 ②-四) ghost 层里也是真原图（同一个 sourceUrl，不另签第二张票），不再是空白块");
+ok(source.includes("const ghostImg = srcBroken ? null") && /ghostImg\s*\n?\s*\?\s*h\("img", \{ key: "source-ghost-img"/.test(source), "0.9.1 ②-四) URL 失效时 ghost 退回描边框（不显示破图图标，也不白屏）");
+// 需求②-五：尺寸框的交互覆盖层不可见，命中区 + cursor + aria-label 保留。
+ok(/const OUTPAINT_FORM_HANDLE_STYLE = \{[\s\S]*?background: "transparent"/.test(source), "0.9.1 ②-五) 尺寸框手柄的样式常量里没有可见底色（不再是 rgba(127,127,127,…) 灰条）");
+ok(!/background: dragging === `frame:\$\{edge\}`/.test(source), "0.9.1 ②-五) 渲染里不再给手柄 inline 灰底（0.9.0 那两条 0.22/0.55 的半透明方块已删）");
+ok(source.includes('"data-outpaint-frame-handle": "true"') && /"aria-label":\s*edge === "right"/.test(source), "0.9.1 ②-五) 不可见的手柄用 aria-label 说明拖的是什么");
+ok(/cursor: edge === "corner" \? "nwse-resize" : edge === "right" \? "ew-resize" : "ns-resize"/.test(source), "0.9.1 ②-五) 光标仍表达可拖方向（不可见的命中区靠光标露出来：右 / 下 / 角三种各不相同）");
+ok(source.includes('"aria-label": "按住原图拖动 = 调四边（提交仍是四边像素）"'), "0.9.1 ②-五) 原图块的命中区也有 aria-label（读屏能说出这一拖改什么）");
+// 需求②-①：说明 / notes / 视角 debug 文字默认不显示，只有开发模式下可见。
+ok(/devMode && board\.notes\.length > 0/.test(source), "0.9.1 ②-①) 服务端 notes 默认不渲染（只在开发模式下原样输出）");
+ok(source.includes('"data-outpaint-dev-hint": "true"') && /devMode\s*\n\s*\?\s*h\("div", \{ key: "hint-mode"/.test(source), "0.9.1 ②-①) 那段档位口径解释句也收进开发模式");
+ok(source.includes('"data-outpaint-view-debug": "true"') && /devMode\s*\n\s*\?\s*h\(\s*\n?\s*"span",\s*\n?\s*\{ key: "view-debug"/.test(source), "0.9.1 ②-①) 视角 debug 读数也只在开发模式下出现");
+ok(/outpaintFormDevModeOf\(args\)/.test(source), "0.9.1 ②-①) 开发模式由纯函数判（与 preview 旗标同一形状，可在夹具里现势求值）");
+// 需求②-六：手动输入吃吸附（四边 + 目标宽高），与拖拽同一口径。
+ok(/outpaintInputPadOf\(value, current\.snap, padWindow\(\), current\.pads\[key\]\)/.test(source), "0.9.1 ②-六) 四边输入 = 先按 padRule 窗口夹取、再按 snap 吸格（与拖拽同一 outpaintSnapStepOf）");
+ok(/outpaintInputSideOf\(value, current\.snap\)/.test(source), "0.9.1 ②-六) 目标宽高输入同样吸格（走 patchSide，夹取 64–4096 在 outpaintInputSideOf 内部，R1 不放松）");
+// 需求②-九（最小版）：方向标识上卡，数据源就是 preview.pads。
+ok(source.includes('"data-outpaint-direction": directionLabel'), "0.9.1 ②-九) 卡上有一行方向标识（t4 的控件表之后可以把它挂到行标签上，同一份换算）");
+ok(source.includes("· 方向 ${directionLabel || \"无\"}"), "0.9.1 ②-九) 状态行的四边读数里也带方向（用户不用自己数 L/R/T/B 哪几条非 0）");
+
+/* ---------- 1a3b) t13（t6 复审 needs_revision）：F-01 / F-02 / F-03 / F-06 的静态钉 ----------
+   这四条都是「改动没断言」那一类：t6 用变异证明摘掉它们本套网照样绿，所以这里补形式钉，
+   渲染级（verify-outpaint-card-render 的 §3 / §3d / §7）补现场钉 —— 两边都有，摘任一侧都会红。 */
+/* F-01（medium）：原图右下角那枚 scale 命中区与三条尺寸框手柄同一口径 —— 默认隐形，只在真拖它时亮一下。
+   上面那组 rgba(127,127,127,…) 的钉只覆盖三条手柄；这一枚正压在用户点名的右/下交界上，
+   所以在【样式常量】与【渲染处】两侧各钉一遍：把白底放回任一侧都红。 */
+const scaleConstStart = source.indexOf("const OUTPAINT_FORM_SCALE_HANDLE_STYLE = {");
+ok(scaleConstStart >= 0, "F-01) scale 命中区的样式常量还在锚点处（锚点漂了要先改测试，别把断言顺手删掉）");
+const scaleHandleConst = source.slice(scaleConstStart, scaleConstStart + 420);
+ok(/border: "1px solid transparent"/.test(scaleHandleConst), "F-01) 它的样式常量默认无边框（0.9.0 那圈 rgba(255,255,255,0.7) 白框已删）");
+ok(/background: "transparent"/.test(scaleHandleConst), "F-01) 它的样式常量默认无填充（0.9.0 那块 rgba(255,255,255,0.3) 半透明白底已删）");
+ok(!/rgba\(255,255,255,0\.3\)/.test(scaleHandleConst), "F-01) 常量里不再留那份 0.3 白底（反向变异：把它放回常量 ⇒ 这条红）");
+ok(/background: dragging === "scale" \? "rgba\(255,255,255,0\.55\)" : "transparent"/.test(source), "F-01) 渲染处只有真在拖 scale 时才亮，其余时刻是 transparent（与三条手柄 borderColor 那招同一时态写法）");
+ok(/borderColor: dragging === "scale" \? "rgba\(255,255,255,0\.75\)" : "transparent"/.test(source), "F-01) 描边同样只在拖的时候出现（拖哪一块只有那一块亮）");
+ok(source.includes('"data-outpaint-scale-handle": "true"') && /"aria-label": "拖原图右下角命中区 = 等比缩放原图/.test(source), "F-01) 隐形之后这一处仍靠 aria-label + cursor 说清「这里能拖、拖它改原图大小」");
+ok(/cursor: "nwse-resize"/.test(scaleHandleConst), "F-01) cursor 语义没被顺手改掉（②-二 的「拖右下角调 scale」靠的是命中区 + 光标，不是看得见）");
+/* F-02（medium）：那条 169 字的手势说明默认只留一句短的，完整口径句收进开发模式，且两态各只有一枚。 */
+ok(/devMode\s*\n\s*\?\s*h\("span", \{ key: "drag-hint", "data-outpaint-hint": "full"/.test(source), "F-02) 完整那句由 devMode 把关（摘掉这个判断 ⇒ 这一条与渲染级 §3d 那组一起红，就是 captain 要的反向变异对照）");
+ok(source.includes('"data-outpaint-hint": "short"'), "F-02) 默认那一枚是压短过的、且带可断言的标记（0.9.0 那枚无标记 ⇒ 当时根本没法断言它是否常显）");
+eq((source.match(/"data-outpaint-hint"/g) || []).length, 2, "F-02) 这一行只有长短两枚、不存在第三枚（长短并排 = 说明又铺回默认视图）");
+ok(!/key: "drag-hint", style: OUTPAINT_FORM_DRAG_STYLE \}, "拖画布空白/.test(source), "F-02) 那条无标记、常显的长句没有以原样回来（这种写法被复制回来时这里就红）");
+ok(!/key: "drag-hint", "data-outpaint-hint": "short"[^\n]*\}, "拖画布空白 = 平移视角（＋/.test(source), "F-02) 短句没被偷偷写回长句那么长（标记对了但内容又膨胀，§3 那条字数上限同时红）");
+/* F-03（low）：两种拖互不打架 —— beginDrag 必须把冒泡截住，否则同一次按下会被画布的 beginPan 再接一遍。 */
+ok(/const beginDrag = \(kind, edge\) => \(event\) => \{[\s\S]{0,400}?event\.stopPropagation\(\);/.test(source), "F-03) beginDrag 一开头就 stopPropagation（t6 变异 H 删掉这 24 字节 ⇒ 这一条与渲染级 §7 那串现场断言一起红）");
+ok(/const moveDrag = \(event\) => \{[\s\S]{0,160}?if \(!drag\) return;[\s\S]{0,120}?event\.stopPropagation\(\);/.test(source), "F-03) 拖动路径上也一样：没在拖就直接返回，截流只发生一次（不会替别的层记账）");
+ok(/const beginPan = \(event\) => \{/.test(source) && /if \(submitting \|\| !vg\) return;/.test(source), "F-03) 平移入口自己有闸（没有视角几何时点画布什么都不做，也不会误起一个拖拽）");
+/* F-06（low）：用户看得见的文案里不许出现仓库文档路径 —— GUI 里点不开一个 .md 的章节号。 */
+/* 逐行扫扩卡区域：任何一行里【引号内】出现 docs/ 就是把它写进了用户看得见的文案（注释里那些不算，
+   注释行本身没有引号包着这段路径）。整仓扫不行 —— 别处卡片的老注释（client/index.js:191 引 0.5.0 的契约文档）
+   本来就该留着，那条不在扩图卡区域内。 */
+const docInStringLines = outpaintRegion.split("\n").filter((line) => /["'`][^"'`]*docs\//.test(line));
+eq(docInStringLines.length, 0, "F-06) 扩图卡里没有任何字符串带仓库文档路径（GUI 里点不开一个 .md 的章节号）；出处只留在注释里");
+ok(!/见 docs\//.test(outpaintRegion), "F-06) 扩图卡区域内连「见 docs/」这个说法都不出现（连注释都不这么写，免得下一个人以为该指路给用户）");
+ok(!/—— 见 docs\/0\.9\.1-outpaint-recon\.md/.test(source), "F-06) 单边外扩那句提示不再以文档章节号收尾");
+ok(source.includes("把另一侧也给一点"), "F-06) 换成用户照着能做的说法（另一侧也给一点 / 改用四边都有外扩的设法）");
+ok(/docs\/0\.9\.1-outpaint-recon\.md/.test(source), "F-06) 仓库出处没丢，只是退回注释里（后来的改动人仍要找得到根因文档）");
+
 /* t15 复核 R1–R4（t5 一并收）：输入即时夹紧 / blockedReason 覆盖 workflow / 手柄与档位有 title */
-ok(source.includes("patch({ width: outpaintResIntOf(value) })") && source.includes("patch({ height: outpaintResIntOf(value) })"), "R1 目标分辨率输入即时夹 64–4096（不显示 99999 那种假数）");
+ok(source.includes('numberInput(draft.width, (value) => patchSide("width", value), "res-w"') && source.includes('numberInput(draft.height, (value) => patchSide("height", value), "res-h"'), "R1 目标分辨率输入即时夹 64–4096（不显示 99999 那种假数）· 0.9.1 需求②-六：走 patchSide ⇒ 同一个入口按「像素吸附」阈值吸格（snap=0 不吸，夹取由 outpaintInputSideOf 内部的 outpaintResIntOf 保证），并且改这里就把生效档切到目标分辨率行（真数在下面 t-view 段现算）");
+ok(source.includes('mode: OUTPAINT_FORM_ROW_MODE.resolution') && source.includes("outpaintInputSideOf(value, current.snap)"), "patchSide = 切生效档 + 夹取/吸附，一处入口（0.9.1 ②-六/②-二）");
+
+/* ---------- 1a4) 0.9.1 需求②-六/七/八/九 + 需求③：2x4 控件表与内联画廊的静态钉 ---------- */
+/* ① 取消切档：四行标签由 rowLabel 生成，顺序不变；可点 radio 已删（上面 aria-pressed / modeRadio 归零组钉过形式）。 */
+const rowLabelOrder = ['rowLabel("pixels")', 'rowLabel("ratio")', 'rowLabel("targetRatio")', 'rowLabel("resolution")'].map((anchor) => source.indexOf(anchor));
+ok(rowLabelOrder.every((value, index) => value >= 0 && (index === 0 || value > rowLabelOrder[index - 1])), "0.9.1 ②-六) 四行标签都来自 rowLabel，渲染顺序仍是 像素→比例→目标比例→分辨率");
+/* ② 四行同时可用 + 占位联动：行 → UI 档的映射只有一处；四行各自的写入都从那张表取档，
+   不各自散落字面量（散落四处就会和 wire 映射漂移）。wire 那一层仍只有 OUTPAINT_FORM_WIRE_MODE 一份。 */
+ok(/const OUTPAINT_FORM_ROW_MODE = \{ pads: "pixels", ratios: "ratio", ratio: "targetRatio", resolution: "resolution" \};/.test(source), "0.9.1 ②-六) 行 → UI 档的映射只有一处定义");
+/* t17 F-06：这一枚以前写成 source.includes(`mode: OUTPAINT_FORM_ROW_MODE.${row}`)。
+   而 "ratio" 的匹配串恰好是 "ratios" 那一行的【前缀】⇒ patchMp（百万像素滑条）那处切档写入
+   其实从没被钉住：摘掉它的 mode 字面量，三套测试当场全绿（t16 探针实测）。
+   现在改成带右边界 (?![a-z]) 的计数，四行各要求【恰好一处】：少一处 = 有人摘了切档写入，
+   多一处 = 档名散落回字面量、和那张表漂移。作用域也从全文件收成扩图卡区域。 */
+const rowModeWriteCount = {};
+for (const row of ["pads", "ratios", "ratio", "resolution"]) rowModeWriteCount[row] = (outpaintRegion.match(new RegExp(`mode: OUTPAINT_FORM_ROW_MODE\\.${row}(?![a-z])`, "g")) || []).length;
+for (const row of ["pads", "ratios", "ratio", "resolution"]) eq(rowModeWriteCount[row], 1, `0.9.1 ②-六 / t17 F-06) 「${row}」行的切档写入恰好一处，且不被相邻行前缀顶包（旧写法下 ratio 能被 ratios 顶掉）`);
+eq(rowModeWriteCount.ratio, (outpaintRegion.replace(/mode: OUTPAINT_FORM_ROW_MODE\.ratios/g, "").match(/mode: OUTPAINT_FORM_ROW_MODE\.ratio(?![a-z])/g) || []).length, "t17 F-06) 独立性证明：把 ratios 那一行整行抹掉之后，ratio 那一处仍然数得出来（不是靠两条计数互相蒙过去）");
+/* 这两枚负钉读的是【这份测试自己】的文本。t17 的变异对照实测到：拿 client 那份文本做对照的负钉
+   挡不住测试自己退步 —— 把前缀写法放回这份文件，用 source 对照的那枚照样全绿（等于空转）。
+   所以「写法本身」要由这份文件自己钉住。 */
+const selfSource = fs.readFileSync(__filename, "utf8");
+ok(selfSource.includes("(?![a-z])"), "t17 F-06) 带右边界的写法还在这份测试里（摘掉右边界 ⇒ ratio 又能被 ratios 顶包，这一条先红）");
+ok(!selfSource.includes("ok(source.includes(" + String.fromCharCode(96) + "mode: OUTPAINT_FORM_ROW_MODE."), "t17 F-06) 前缀写法不许回到这份测试里（它一回来，patchMp 的护栏就又空转了 —— 本条就是挡这次退步的）");
+/* t17 F-07：dev-hint 那句里以前印着内部任务号（「t16 起」）。用户在 GUI 里查不到 t16 是什么，
+   只会当成内部黑话；别处（三态注释、画板整除数、拖拽说明）写的都是「0.9.1 起」。
+   所以这里钉的是：扩图卡区域内【字符串字面量】里不许出现「t<数字> 起」这种工单编号，注释里怎么写随人。 */
+const taskIdInStringLines = outpaintRegion.split("\n").filter((line) => /["'`][^"'`]*\bt\d{1,2}\s*起/.test(line));
+eq(taskIdInStringLines.length, 0, "t17 F-07) 用户可见文案里不印内部任务号（GUI 里点不开一个工单；要写就写版本号）");
+ok(/吸附阈值 0 = 不吸；0\.9\.1 起/.test(outpaintRegion), "t17 F-07) 那句已改口成「0.9.1 起」，读起来是版本事实，不是工单号");
+/* t17 F-06 的静态面：MP 滑条那句「拖它就把生效档切到本行」只活在 patchMp 的字面量上，
+   字面量没钉 ⇒ 这句提示就是空头支票。这里钉文案，card-render §8c 钉行为（改档 + body 发这一档）。 */
+ok(source.includes('slider(draft.mp, OUTPAINT_FORM_MP_MIN, OUTPAINT_FORM_MP_MAX, 0.1, patchMp, "mp-slider", "百万像素"') && source.includes("拖它就把生效档切到本行"), "t17 F-06) MP 滑条走的是 patchMp，且那句「拖它就把生效档切到本行」的提示语在（行为由 card-render §8c 现算）");
+ok(source.includes("const equivalent = outpaintEquivalentOf(preview, draft)"), "0.9.1 ②-二) 联动占位的唯一来源仍是 outpaintEquivalentOf(preview, draft)，而 preview 只此一份（outpaintPreviewOf 一处）");
+eq((source.match(/outpaintEquivalentOf\(/g) || []).length, 1, "0.9.1 ②-二) 全文件只在卡片取数那一处调用 outpaintEquivalentOf(（渲染里每行各算一份等效值的写法没回来）");
+eq((source.match(/= outpaintPreviewOf\(/g) || []).length, 1, "0.9.1 ②-二) 扩图几何仍只由 outpaintPreviewOf 一份决定（占位联动靠它，不另算一套）");
+/* ③ 按钮三态：判定唯一入口 + 开局那格不算激活 + 两态差异只在填充不在描边。 */
+ok(/const outpaintButtonStateOf = \(engaged, selected\) => \(engaged === true && selected === true \? "active" : "idle"\);/.test(source), "0.9.1 ②-七) 三态唯一判定：没被用户动过 ⇒ idle；动过且被选中 ⇒ active");
+ok(source.includes('outpaintButtonStateOf(engagedOf("mode")') && source.includes('outpaintButtonStateOf(engagedOf("ratio", index)'), "0.9.1 ②-七) 行标签与比例徽标共用同一个判定入口（engagedOf 把开局那一格排除在激活之外）");
+ok(source.includes("if (initialRef.current === null)"), "0.9.1 ②-七) 开卡那一刻的档位/比例记在 initialRef ⇒ 「初始态 === 非激活态」有依据，不是靠运气");
+ok(source.includes("const touchedRef = useRef({ mode: false, ratio: false });"), "0.9.1 ②-七) 只记两族是否被用户动过（mode / ratio），不记别的");
+const radioPair = source.slice(source.indexOf("const OUTPAINT_FORM_RADIO_STYLE = {"), source.indexOf("const OUTPAINT_FORM_CELL_STYLE = {"));
+ok(radioPair.includes('border: "1px solid transparent"') && radioPair.includes("...OUTPAINT_FORM_RADIO_STYLE"), "0.9.1 ②-七) 行标签两态共用同一份透明描边（激活态靠展开继承，不另写描边）");
+eq((radioPair.match(/borderColor/g) || []).length, 0, "0.9.1 ②-七) 这一对里不再有任何 borderColor（0.9.0 开局那格的黑描边就是它）");
+eq((radioPair.match(/background:/g) || []).length, 2, "0.9.1 ②-七) 两态差异只在填充：非激活 transparent / 激活实心（全黑），别的属性一致");
+const buttonPair = source.slice(source.indexOf("const OUTPAINT_FORM_BUTTON_STYLE = {"), source.indexOf("const OUTPAINT_FORM_SLIDER_STYLE = {"));
+eq((buttonPair.match(/borderColor/g) || []).length, 0, "0.9.1 ②-七) 比例徽标这一对同样没有 borderColor 差异（描边两态一致）");
+ok(buttonPair.includes('background: "transparent"') && buttonPair.includes('background: "var(--dsw-alias-brand-primary)"') && buttonPair.includes("...OUTPAINT_FORM_BUTTON_STYLE"), "0.9.1 ②-七) 徽标激活态 = 实心填充（继承同一份描边），非激活/初始 = 透明填充");
+/* ④ 抽数行：单独一行 + 行不折行 + label 不折行 + 滑条定宽。 */
+ok(source.includes('"data-outpaint-count-row": "true"'), "0.9.1 ②-八) 抽数自己一行（带抓手）");
+ok(/const OUTPAINT_FORM_COUNT_ROW_STYLE = \{[^}]*flexWrap: "nowrap"/.test(source), "0.9.1 ②-八) 这一行 flexWrap:nowrap ⇒ 窄窗口里 label 与滑条不会再被拆到两行");
+ok(/const OUTPAINT_FORM_COUNT_LABEL_STYLE = \{[^}]*whiteSpace: "nowrap"/.test(source), "0.9.1 ②-八) 抽数 label 自身不换行");
+ok(/const OUTPAINT_FORM_COUNT_SLIDER_STYLE = \{[^}]*flex: "0 0 76px"/.test(source), "0.9.1 ②-八) 抽数滑条定宽 76px（只有 1–4 四档，弹性宽正是把 label 顶走的元凶）");
+ok(source.includes('slider(draft.count, OUTPAINT_FORM_COUNT_MIN, OUTPAINT_FORM_COUNT_MAX, 1, (value) => patch({ count: Math.round(value) }), "count-slider", "抽数", { style: OUTPAINT_FORM_COUNT_SLIDER_STYLE'), "0.9.1 ②-八) 挂上去的就是那份定宽样式，范围/步进/写回口径没变（1–4，整数）");
+ok(source.includes('"data-outpaint-count-readout": "true"'), "0.9.1 ②-八) 同一行有可读的张数读数");
+ok(source.indexOf('"scale-slider"') < source.indexOf('"data-outpaint-count-row"'), "0.9.1 ②-八) 原来那条会折行的 原图大小/像素吸附 行在前，抽数行在其后（不是把三组重新挤回一行）");
+/* ⑤ 四边标识：两行都由 EDGE_KEYS.map 生成「标识 + 输入框」四对，顺序 = wire padsPx 顺序。 */
+ok(/const OUTPAINT_FORM_EDGE_KEYS = \["left", "right", "top", "bottom"\];/.test(source), "0.9.1 ②-九) 四边顺序 = 线上 padsPx 顺序（左/右/上/下），且只有一处定义");
+eq((source.match(/const OUTPAINT_FORM_EDGE_KEYS = /g) || []).length, 1, "0.9.1 ②-九) 没有第二份四边顺序表（免得与 wire 漂移）");
+ok(source.includes('OUTPAINT_FORM_EDGE_LABELS = { left: "左", right: "右", top: "上", bottom: "下" }'), "0.9.1 ②-九) 四边中文标识按同一顺序（与画板节点 49.左/右/上/下 对齐）");
+ok(source.includes('"data-outpaint-edge": edge') && source.includes('"aria-hidden": "true"'), "0.9.1 ②-九) 边标识有抓手、且对读屏隐藏（方向由输入框自己的 aria-label 念一次，不重复）");
+for (const edge of ["left", "right", "top", "bottom"]) {
+	ok(source.includes(`"${edge}"`), `0.9.1 ②-九) EDGE 表里有 ${edge}（四边都在，不是缺一条）`);
+}
+ok(source.includes("`px-${edge}`") && source.includes("`rt-${edge}`"), "0.9.1 ②-九) 两行各自的输入 key 由边名拼出（px-left…px-bottom / rt-left…rt-bottom）：四格都在，且顺序跟着 EDGE_KEYS，不是手写四遍");
+const padControlsStart = source.indexOf("const padControls = ");
+const controlsSpanEnd = padControlsStart > 0 ? source.indexOf("const rows = [", padControlsStart) : -1;
+const controlsSpan = padControlsStart > 0 && controlsSpanEnd > padControlsStart ? source.slice(padControlsStart, controlsSpanEnd) : "";
+ok(controlsSpan.length > 100, "0.9.1 ②-九) 切出四边控件段（padControls / ratioPadControls → 本卡 rows 之前）");
+eq((controlsSpan.match(/edgeTag\(edge\)/g) || []).length, 2, "0.9.1 ②-九) 两行各由 EDGE_KEYS.map 生成四对「标识+输入」（不是手写八遍，顺序才不会与 wire 漂开）");
+eq((controlsSpan.match(/numberInput\(/g) || []).length, 2, "0.9.1 ②-九) 每行各一次 numberInput 映射 ⇒ 一共 8 个数字输入框");
+eq((controlsSpan.match(/OUTPAINT_FORM_EDGE_KEYS\.map/g) || []).length, 2, "0.9.1 ②-九) 两处映射都跟着那份 EDGE_KEYS 顺序走（wire 顺序 = 界面顺序 = 读数顺序）");
+/* ⑥⑦ 预览表下方内联画廊：数据只来自这次回执；取字节与放大都复用既有机制。 */
+const galleryRegion = outpaintRegion;
+ok(galleryRegion.includes('"data-outpaint-gallery": "true"'), "0.9.1 ③) 预览表下方有内联画廊的抓手（整段在扩图卡区域内，渲染测试能切到）");
+ok(source.includes("setGallery(outpaintGalleryStateOf(data));"), "0.9.1 ③) 提交成功那一刻就把回执喂给画廊 state ⇒ 本次产物实时进入，不等会话流、不重开卡");
+ok(source.includes("setGallery({ ...outpaintGalleryStateOf(data), error:"), "0.9.1 ③) HTTP 失败态也喂给画廊（失败态在画廊位置说人话，而不是留个空区）");
+ok(source.includes("setGallery({ files: [], debugFiles: [], error:"), "0.9.1 ③) 网络异常同样进画廊失败态（三条出口都有态）");
+ok(source.includes("assetRawSrcOf(path)"), "0.9.1 ③/⑦) 缩略图的 src 走既有 assetRawSrcOf（既有资产/签名 URL 机制，零新路由零新依赖）");
+ok(source.includes("assetLightbox(galleryOpen"), "0.9.1 ③) 点开走既有 assetLightbox（不是卡片里另起一份灯箱）");
+for (const attr of ['"data-outpaint-gallery-head"', '"data-outpaint-gallery-item"', '"data-outpaint-gallery-thumb"', '"data-outpaint-gallery-step"', '"data-outpaint-gallery-error"', '"data-outpaint-gallery-empty"', '"data-outpaint-gallery-missing"']) {
+	ok(galleryRegion.includes(attr), `0.9.1 ③) 画廊各状态的抓手都在渲染里：${attr}`);
+}
+eq((galleryRegion.match(/EventSource\(|new WebSocket|\/comfyui\/assets\?/g) || []).length, 0, "0.9.1 ③) 画廊不自建推送、不轮询、不查会话资产台账（recon §7.1：台账会把同会话历史产物混进来）");
+eq((galleryRegion.match(/OUTPAINT_FORM_BOARD_ROUTE/g) || []).length, 2, "0.9.1 ③) 画廊没有第二次取数：扩图区域内 BOARD_ROUTE 只有声明 + 那一次 GET 两处（产物不靠再拉一次台账）");
+ok(source.includes("const [gallery, setGallery] = useState(null);"), "0.9.1 ③) 画廊自成一份 state（不塞进 submitted ⇒ 提交那一刻实时上图）");
+ok(source.includes('const [galleryOpen, setGalleryOpen] = useState(null);') && source.includes("onClick: () => setGalleryOpen({ path, name, kind: \"image\" })"), "0.9.1 ③) 缩略图点开只切一个 galleryOpen（点开语义与灯箱解耦，灯箱那份是既有的）");
 ok(source.includes("const padWindow = () => {"), "R1 四边输入按 board 给的边距窗口夹紧（padWindow ← geometry.padRule）");
 /* t41-3) 这里原本是 R2 那条「blockedReason 覆盖没有 workflow」的钉法，按合同换成下面三条 grep 归零：
    服务端 t40 已经把省略的 workflow 解析成 ★ kind=outpaint 条目，卡片再拦一把就是谎报（而且它压根
@@ -146,7 +320,8 @@ for (const [label, phrase] of [
 	eq((source.split(phrase).length - 1), 0, `t41-3) 全文件 ${label} 命中 0 次（workflow 省略由服务端解析，卡片不许谎报）`);
 }
 ok(source.includes("线上 mode=${OUTPAINT_FORM_WIRE_MODE[mode]}"), "R4 四枚行 radio 的 title 点名线上 mode 值");
-ok(source.includes("先点亮「目标比例」这一行才能选比例"), "R4 非激活档的比例按钮 title 解释为什么点不动");
+ok(source.includes("点一下生效档就是目标比例"), "R4 → 0.9.1 需求②-六：比例按钮任何时候可点，title 说清点它就把生效档切到目标比例（0.9.0 那句「先点亮…才能选」已作废）");
+ok(source.includes("提交发 ratio + mp"), "比例按钮 title 仍说清线上发什么字段（R4 不丢）");
 ok(source.includes("整除数") && source.includes("64"), "卡片文案按 t16 语义解释 snap（画板整除数 + latent 取整），不再声称改画布/四边");
 
 /* F8：零外扩时按钮禁用并给原因；提交成功后切「已提交」态 */
@@ -174,7 +349,7 @@ ok(beStart > 0 && beEnd > beStart, "t41 找到了 board 取数段的两个锚点
 
 /* ---------- 1a2) t41 静态钉：真实原图 / board 取数与错误 / 缺省条目名 / preview 徽标 ---------- */
 // t41-2) 有 source.url 就渲染 <img>（URL 由服务端签名，卡片原样用），没有就留占位框。
-ok(/outpaintSourceImgPropsOf\(\s*board\.sourceUrl,\s*sourceBox,/.test(source), "t41-2) 卡片经纯函数决定要不要 <img>（不在渲染里手搓判断；t51 起第三枚参数是 onError/onLoad 接线，判断仍在纯函数里 —— 语义随签名更新，不是放宽）");
+ok(/outpaintSourceImgPropsOf\(\s*board\.sourceUrl,\s*vg \? vg\.sourceInStage : null,/.test(source), "t41-2) 卡片经纯函数决定要不要 <img>（不在渲染里手搓判断；t51 起第三枚参数是 onError/onLoad 接线，判断仍在纯函数里 —— 语义随签名更新，不是放宽。0.9.1 需求②-二：第二枚参数从 geom.source 换成 vg.sourceInStage —— 同一份几何多乘一档视角缩放，仍是纯函数算出来的框，渲染里没有手搓尺寸）");
 ok(source.includes('"data-outpaint-source-img": "true"') && source.includes('alt: "原图"') && source.includes('objectFit: "fill"') && source.includes('pointerEvents: "none"'), "t41-2) <img> 的钉：data-* 标记 + alt + 铺满 + 不吃指针（拖拽手势还在外层框上）");
 ok(source.includes('sourceImg') && source.includes('h("img", { key: "source-img", ...sourceImg })'), "t41-2) 渲染里真的挂 h(\"img\", …)");
 ok(/:\s*h\("span",\s*\{\s*style:\s*\{\s*fontSize:\s*"11px",\s*opacity:\s*0\.8\s*\}\s*\},\s*"原图"\)/.test(source), "t41-2) 没有 url 时仍留「原图」占位标注（不会白屏/破图）");
@@ -226,7 +401,7 @@ ok(source.includes('board.status === "error" || srcBroken'), "t51-3) 重试放�
 ok(boardEffectSpan.includes("setSrcBrokenMap({})"), "t51-3) 复位路径①：每次重新取数（deps 带 boardTick）先清账 ⇒ 新 board / 新签的 URL 必然从头计");
 ok(source.includes("sourceImg && !srcBroken"), "t51-1) 读取点在渲染处：坏图那格回落「原图」占位，界面不留裸破图图标");
 ok(source.includes('"data-outpaint-src-broken": "true"'), "t51-2) 说明行带 data-* 标记（可定位、可样式化），不是散在渲染里的裸串");
-ok(source.includes("const outpaintSourceImgPropsOf = (sourceUrl, box, handlers) => {") && /outpaintSourceImgPropsOf\(board\.sourceUrl, sourceBox,\s*\{/.test(source), "t51-1) props 仍由纯函数一次性交出，onError/onLoad 由卡片接线注入（纯函数不碰 state，fixture 才能现势求值）");
+ok(source.includes("const outpaintSourceImgPropsOf = (sourceUrl, box, handlers) => {") && /outpaintSourceImgPropsOf\(board\.sourceUrl, vg \? vg\.sourceInStage : null,\s*\{/.test(source), "t51-1) props 仍由纯函数一次性交出，onError/onLoad 由卡片接线注入（纯函数不碰 state，fixture 才能现势求值）");
 ok(/srcBroken\s*\n?\s*\?/.test(source) && source.includes("OUTPAINT_FORM_SRC_BROKEN_NOTE)"), "t51-1) srcBroken 为真才渲染那行说明（正常态不多嘴）");
 
 /* ---------- 1b) t31 失败过滤：工具报错时那张扩图表根本不出 ---------- */
@@ -336,6 +511,18 @@ if (start > 0 && end > start) {
 		// t5 交互层的纯函数：落点吸附、预览矩形换算、三种拖动的换算。
 		"outpaintSnapStepOf", "outpaintFitOf", "outpaintFrameGeomOf", "outpaintBodyDragOf", "outpaintScaleDragOf", "outpaintFrameDragOf",
 		"OUTPAINT_FORM_PREVIEW_MAX", "OUTPAINT_FORM_HIT_PX", "OUTPAINT_FORM_GHOST_OPACITY", "OUTPAINT_FORM_FRAME_EDGES",
+		/* 0.9.1 需求②-二/三/六/①：画布视角（zoom/pan/复位）+ 手动输入吸附 + 真原图 ghost + 开发模式的纯换算。
+		   这一段仍然必须无 DOM：视角怎么变都不许碰扩图几何，所以这些换算能在离线夹具里现势求值。 */
+		"OUTPAINT_FORM_ZOOM_MIN", "OUTPAINT_FORM_ZOOM_MAX", "OUTPAINT_FORM_ZOOM_STEP", "OUTPAINT_FORM_VIEWPORT_H",
+		"OUTPAINT_FORM_GRID_PX", "OUTPAINT_FORM_CANVAS_BG", "OUTPAINT_FORM_VIEW_RESET",
+		"outpaintZoomStepOf", "outpaintViewGeomOf", "outpaintPanClampOf", "outpaintGridBackgroundOf",
+		"outpaintInputPadOf", "outpaintInputSideOf", "outpaintDirectionOf", "outpaintDirectionCountOf",
+		"outpaintSourceGhostPropsOf", "outpaintFormDevModeOf",
+		/* 0.9.1 需求②-六/七/八/九 + 需求③：新加的行模型 / 三态 / 边标识 / 内联画廊纯换算。 */
+		"OUTPAINT_FORM_EDGE_KEYS", "OUTPAINT_FORM_EDGE_LABELS", "OUTPAINT_FORM_ROW_MODE",
+		"outpaintButtonStateOf", "outpaintEngagedOf",
+		"OUTPAINT_FORM_GALLERY_MAX", "OUTPAINT_FORM_DEBUG_SUBDIR_MARK", "OUTPAINT_FORM_DEBUG_FILE_PREFIX", "OUTPAINT_FORM_DEBUG_STEP_KEYS",
+		"outpaintGalleryFilesOf", "outpaintGalleryNameOf", "outpaintGalleryStepOf", "outpaintGalleryMissingStepsOf", "outpaintGalleryStateOf",
 		"outpaintPreviewOf", "outpaintEquivalentOf", "outpaintEquivalentRatioOf", "outpaintZeroExtensionOf",
 		"outpaintWireModeOf", "outpaintUiModeOf", "outpaintRunBodyOf", "outpaintPadsOf", "outpaintRatiosOf",
 		"outpaintRatioAspectOf",
@@ -731,6 +918,211 @@ if (api !== null) {
 	eq(api.OUTPAINT_FORM_FRAME_EDGES, ["right", "bottom", "corner"], "t5 尺寸框手柄就三枚（右 / 下 / 右下角）");
 	ok(Number(api.OUTPAINT_FORM_GHOST_OPACITY) <= 0.5, "验收 5：框外/被裁部分的不透明度 ≤0.5（用 ghost 层 + 尺寸框裁剪表达）");
 	ok(Number(api.OUTPAINT_FORM_HIT_PX) >= 16, "验收 2：手柄命中区 ≥16px");
+
+	/* ===== 0.9.1 需求②-二/三/四/六 + ① · 画布视角换算 / 手动输入吸附 / 真原图 ghost / 开发模式 =====
+	   这一段仍然只做纯换算：视角三值（zoom / panX / panY）怎么变都不许碰扩图几何，
+	   几何仍然只有 outpaintPreviewOf 一份（上面 t5 那组已经钉死）。 */
+	// 1) 放大 / 缩小：只动 zoom，两头有闸。
+	eq(api.outpaintZoomStepOf(1, 1), 1.25, "放大一档 = ×1.25（八步到顶，键盘 +/− 同一个函数）");
+	eq(api.outpaintZoomStepOf(1.25, -1), 1, "缩小一档 = ÷1.25（与放大严格互逆，复位不靠累计误差）");
+	eq(api.outpaintZoomStepOf(api.OUTPAINT_FORM_ZOOM_MAX, 1), api.OUTPAINT_FORM_ZOOM_MAX, "顶到上限不再往上（画布不会被拖成像素泥）");
+	eq(api.outpaintZoomStepOf(api.OUTPAINT_FORM_ZOOM_MIN, -1), api.OUTPAINT_FORM_ZOOM_MIN, "跌到下限不再往下（整张画布边界仍然看得见）");
+	eq(api.outpaintZoomStepOf(2, 0), 2, "方向不是数就原地不动（键盘事件里没有第三态）");
+	eq(api.outpaintZoomStepOf("nope", 1), api.OUTPAINT_FORM_ZOOM_STEP, "传进来不是数 → 当 1 起步，不 NaN");
+
+	// 2) 视角层几何：把已经按 fit 缩过的 geom 再按 zoom 放大一档；zoom=1 必须逐值恒等 geom。
+	const vg1 = api.outpaintViewGeomOf(fitGeom, 1);
+	const vg2 = api.outpaintViewGeomOf(fitGeom, 2);
+	eq(api.outpaintViewGeomOf(null, 2), null, "没有预览几何时视角层返回 null（卡片不崩）");
+	eq(vg1.stage.width, fitGeom.stage.width, "zoom=1：尺寸框宽度恒等 0.9.0 那份几何（复位视角 = 原来的画法，不是另一套新几何）");
+	eq(vg1.stage.height, fitGeom.stage.height, "zoom=1：高度同样恒等");
+	eq(vg1.sourceInStage.left, fitGeom.source.left, "zoom=1：原图块 left 恒等 geom.source（stage 坐标系里的同一块）");
+	eq(vg1.sourceInStage.top, fitGeom.source.top, "zoom=1：原图块 top 恒等");
+	eq(vg1.sourceInStage.width, fitGeom.source.width, "zoom=1：原图块宽恒等");
+	eq(vg1.sourceInStage.height, fitGeom.source.height, "zoom=1：原图块高恒等");
+	eq(vg2.stage.width, fitGeom.stage.width * 2, "放大一档：尺寸框等比放大（需求②-二「等比缩放画布内图像」）");
+	eq(vg2.stage.height, fitGeom.stage.height * 2, "…高度同一档，不成椭圆");
+	eq(vg2.sourceInStage.width, fitGeom.source.width * 2, "…原图块也跟着放大（图与框永远同一系数）");
+	eq(vg2.sourceInStage.left, fitGeom.source.left * 2, "…原图块的落位也放大，不是只把图变大");
+	eq(vg2.ghost.left, vg2.stage.left + vg2.sourceInStage.left, "ghost（frame 坐标系）与 stage 内那块是同一个矩形，只是坐标系不同");
+	eq(vg2.ghost.width, vg2.sourceInStage.width, "…两块尺寸一致（一套数字，画两处）");
+	eq(vg2.view.width, vg2.frame.width, "视角层尺寸 = frame 那块（平移钳位与居中都按它算）");
+	eq(vg2.scale, fitGeom.fit * 2, "scale = fit × zoom = 每 1 模型像素的屏幕像素 ⇒ 拖拽位移除的是它，不是 fit（否则越放大拖得越快）");
+	eq(vg2.scale / vg1.scale, 2, "缩放系数随 zoom 线性走（网格与图同步，靠的是同一个 zoom）");
+
+	// 3) 平移钳位：内容比视口小就钉回 0（配合 50% 居中），大才允许拖、且有边界。
+	eq(api.outpaintPanClampOf({ x: 999, y: -999 }, { width: 520, height: 356 }, { width: 400, height: 300 }).x, 60, "内容比视口宽 → 最多拖到 (520−400)/2 = 60px（不许把内容整块拖出视野）");
+	eq(api.outpaintPanClampOf({ x: 999, y: -999 }, { width: 520, height: 356 }, { width: 400, height: 300 }).y, -28, "…纵向钳到 (356−300)/2 = ±28px（往反方向拖也只到那一格，符号跟着拖的方向走）");
+	eq(api.outpaintPanClampOf({ x: -999, y: 999 }, { width: 520, height: 356 }, { width: 400, height: 300 }).x, -60, "另一边对称");
+	eq(api.outpaintPanClampOf({ x: 30, y: -10 }, { width: 520, height: 356 }, { width: 400, height: 300 }), { x: 30, y: -10 }, "窗口内的平移原样保留（不越钳不吸）");
+	eq(api.outpaintPanClampOf({ x: 50, y: 50 }, { width: 200, height: 150 }, { width: 400, height: 300 }), { x: 0, y: 0 }, "内容比视口小 → 平移钉 0 = 居中（复位视角不需要实测视口像素宽）");
+	eq(api.outpaintPanClampOf({ x: 30, y: 30 }, { width: 520, height: 356 }, null), { x: 0, y: 0 }, "拿不到视口实测（夹具那种假 DOM）→ 不 NaN，退化成居中");
+	eq(api.outpaintPanClampOf({ x: NaN, y: undefined }, { width: 520, height: 356 }, { width: 400, height: 300 }), { x: 0, y: 0 }, "平移值不是数 → 归 0，不写 NaNpx 进 transform");
+
+	// 4) 网格随视角缩放（需求②-二）：格距 = 基准 × zoom，深浅两套主题都靠恒定深灰底 + 半透明白线。
+	eq(api.outpaintGridBackgroundOf(1).backgroundSize, "20px 20px, 100px 100px", "zoom=1：细格 20px、粗格每 5 格一条（视口里读得出这是多大的画布）");
+	eq(api.outpaintGridBackgroundOf(2).backgroundSize, "40px 40px, 200px 200px", "放大一档格距也翻倍 ⇒ 网格与图是同一个 zoom，不脱节");
+	eq(api.outpaintGridBackgroundOf(0.1).backgroundSize, "4px 4px, 20px 20px", "缩到极小也不糊成一团灰（格距下限 4px）");
+	ok(api.outpaintGridBackgroundOf(1).backgroundImage.includes("linear-gradient"), "网格走 backgroundImage，不额外起一层 DOM");
+	ok(api.outpaintGridBackgroundOf(1).backgroundImage.includes("rgba(255,255,255,"), "网格线是半透明白 ⇒ 压在恒定深灰底上，浅色主题也仍是深灰画布（不再白底）");
+	eq(api.OUTPAINT_FORM_CANVAS_BG, "rgb(52,52,52)", "画布底色是写死的中性深灰，不是主题别名（浅色主题下的 bg 别名几乎是白的，正是需求②-二那一头）");
+	ok(Number(api.OUTPAINT_FORM_VIEWPORT_H) >= 240, "画布视口有确定高度（固定高 + overflow:hidden 才是「窗口」，超出靠平移看）");
+
+	// 5) 手动输入也吃「像素吸附」（需求②-六）：与拖拽同一个 outpaintSnapStepOf，snap=0 不吸。
+	eq(api.outpaintInputPadOf(123, 5, { min: -3000, max: 3000 }, 0), 125, "四边输入 123 + 吸附 5 → 125");
+	eq(api.outpaintInputPadOf(122, 5, { min: -3000, max: 3000 }, 0), 120, "122 → 120（就近吸）");
+	eq(api.outpaintInputPadOf(123, 0, { min: -3000, max: 3000 }, 0), 123, "snap=0 不吸附（验收 6 的后半句）");
+	eq(api.outpaintInputPadOf(-7, 5, { min: -3000, max: 3000 }, 0), -5, "向内裁的负数同样吸到格上");
+	eq(api.outpaintInputPadOf("", 5, { min: -3000, max: 3000 }, 42), 42, "输入框被清空 → 沿用自己旧值，不会一次清空就把这一边归零");
+	eq(api.outpaintInputPadOf("   ", 5, { min: -3000, max: 3000 }, 42), 42, "只留空格也算清空（Number(\"   \") === 0 是有限数，这一支只能自己挡）");
+	eq(api.outpaintInputPadOf(null, 5, { min: -3000, max: 3000 }, 42), 42, "null 同样原样不动");
+	eq(api.outpaintInputPadOf("abc", 20, { min: -3000, max: 3000 }, 42), 42, "不是数就不动（不让一个坏字符变成 0 混进提交 body）");
+	eq(api.outpaintInputPadOf(99999, 0, null, 0), 3000, "board 没给 padRule 时退 ±PAD_ABS 硬闸（R1 那条不变）");
+	eq(api.outpaintInputPadOf(-100, 0, { min: 0, max: 3000 }, 0), 0, "direction 档的窗口比 ±3000 更紧 ⇒ 夹到窗口下限（卡片不猜，服务端 422 才是真相）");
+	eq(api.outpaintInputPadOf(2999, 20, { min: -3000, max: 3000 }, 0), 3000, "吸附后落在窗口内就用格点");
+	eq(api.outpaintInputPadOf(2995, 20, { min: -3000, max: 2990 }, 0), 2980, "吸附后越窗 → 退到不超过上限的最大格点（不是夹回 2990 那种不落在格上的数）");
+	eq(api.outpaintInputSideOf(99999, 0), 4096, "目标宽/高输入仍夹 64–4096（R1 不放松）");
+	eq(api.outpaintInputSideOf(1, 0), 64, "…下限 64 同样守住");
+	eq(api.outpaintInputSideOf(1002, 5), 1000, "…并按「像素吸附」阈值吸格（1002 离 1000 更近 ⇒ 就近吸，与拖拽同一 outpaintSnapStepOf）");
+	eq(api.outpaintInputSideOf(1003, 5), 1005, "…过半才进格（1003 → 1005）");
+	eq(api.outpaintInputSideOf(1002, 5), api.outpaintSnapStepOf(1002, 5), "手动输入与拖拽落点用的是【同一个】吸附函数（两套口径就是 bug 的温床）");
+	eq(api.outpaintInputSideOf(4095, 20), 4080, "吸附越过 4096 → 退到 4080 格点（先夹后吸的意义就在这）");
+	eq(api.outpaintInputSideOf(1000, 0), 1000, "目标分辨率 snap=0 不吸");
+	// 吸附值不是「框里好看」：同一份数必须同时出现在预览与提交 body 里。
+	const snappedDraft = { ...bodyDraft, mode: "pixels", snap: 5, pads: { ...bodyDraft.pads, left: api.outpaintInputPadOf(123, 5, { min: -3000, max: 3000 }, bodyDraft.pads.left) } };
+	eq(snappedDraft.pads.left, 125, "四边输入框写回的就是吸附后的值（行读数 = 生效值）");
+	eq(api.outpaintPreviewOf(SOURCE_SIZE, snappedDraft).canvas.width, 800 + 125 + bodyDraft.pads.right, "预览画布 = 原图 + 吸附后的四边（预览不是另一套数）");
+	eq(api.outpaintRunBodyOf(target, snappedDraft, SOURCE_SIZE).padsPx.left, 125, "提交 body 的 padsPx.left = 吸附后那一格（框里/预览/body 三处同一份）");
+
+	// 6) 视角三值不进 body（需求②-二最后一句：＋/－ 与复位不发任何扩图参数）。
+	const viewBody = api.outpaintRunBodyOf(target, { ...bodyDraft, zoom: 3, panX: 120, panY: -40 }, SOURCE_SIZE);
+	ok(!["zoom", "panX", "panY", "pan", "view", "viewport"].some((key) => Object.prototype.hasOwnProperty.call(viewBody, key)), "视角键即使混进 draft 也不会进 body（outpaintRunBodyOf 只发白名单字段）");
+	eq(viewBody.padsPx, api.outpaintRunBodyOf(target, bodyDraft, SOURCE_SIZE).padsPx, "改视角不改四边（body 逐键一致）");
+	eq(viewBody.scale, api.outpaintRunBodyOf(target, bodyDraft, SOURCE_SIZE).scale, "改视角也不改原图缩放（scale 只由 t5 那个右下角手柄/slider 动）");
+
+	// 7) 方向标识的纯换算（需求②-九的数据源，卡片先在状态行/单独一行用它）。
+	eq(api.outpaintDirectionOf({ left: 0, right: 0, top: 0, bottom: 160 }), "下", "单边外扩报出方向（正是 t1 §4-R1 的发病形状：恰有一条边非 0）");
+	eq(api.outpaintDirectionCountOf({ left: 0, right: 0, top: 0, bottom: 160 }), 1, "并且数得清是一条边（卡片据此提示裁剪框会退化）");
+	eq(api.outpaintDirectionOf({ left: 120, right: 0, top: 0, bottom: 160 }), "下左", "两条边按 上/下/左/右 的固定顺序报（不随键序变）");
+	eq(api.outpaintDirectionCountOf({ left: 120, right: 0, top: 0, bottom: 160 }), 2, "两条边 ⇒ 不是那条退化形状，不额外吓用户");
+	eq(api.outpaintDirectionOf({ left: 0, right: 0, top: 0, bottom: 0 }), "", "全 0 没有方向");
+	eq(api.outpaintDirectionOf({ left: -100, right: 0, top: 0, bottom: 0 }), "", "向内裁（负数）不算方向");
+	eq(api.outpaintDirectionOf(null), "", "拿不到四边时返回空串，不报错");
+
+	// 8) 真原图（需求②-三）：ghost 层与 stage 里那块共用同一张签名票。
+	const ghostProps = api.outpaintSourceGhostPropsOf("/comfyui/outpaint/source?ticket=t9", { left: 27, top: 5, width: 219, height: 164 });
+	eq(ghostProps.src, "/comfyui/outpaint/source?ticket=t9", "ghost 里挂的是 board.sourceUrl 原样那份（服务端签名，卡片不另签第二张）");
+	eq(ghostProps["data-outpaint-source-ghost-img"], "true", "ghost 里的 <img> 有可点名的标记");
+	eq(ghostProps.alt, "原图整块", "ghost 有 alt（读屏与破图时说得清是什么）");
+	eq(ghostProps.style.width, "219px", "ghost 尺寸来自调用点给的 vg.ghost ⇒ 随视角缩放");
+	eq(ghostProps.style.pointerEvents, "none", "ghost 不抢 t5 的拖拽手势（层序在最底，但指针也不接）");
+	eq(ghostProps.style.objectFit, "fill", "ghost 里的图按框铺满（与 stage 里那块同一口径，不保持比例留白）");
+	ok(ghostProps.style.opacity === undefined, "图片自己不另设透明度：淡出仍由外层 OUTPAINT_FORM_GHOST_OPACITY（≤0.5 那条闸）统一压");
+	eq(ghostProps.onDragStart({ preventDefault() {}, stopPropagation() {} }), false, "ghost 的图也不可被 HTML5 拖走（与 t47 那轮同一处理）");
+	eq(api.outpaintSourceGhostPropsOf("", { width: 10, height: 10 }), null, "签名失败（sourceUrl 空）时不挂 <img>：留尺寸正确的占位块，不白屏不破图");
+	eq(api.outpaintSourceGhostPropsOf("/x", { width: 0, height: 10 }), null, "框尺寸不合法就不挂（不写 0px 的图）");
+
+	// 9) 开发模式旗标（需求②-①）：说明句 / notes / 视角 debug 读数默认不显示。
+	eq(api.outpaintFormDevModeOf({ debug: true }), true, "debug=true → 开发模式");
+	eq(api.outpaintFormDevModeOf({ debug: "1" }), true, "「1」也认（与 preview 旗标同一组词表 OUTPAINT_FORM_FLAG_TRUE_WORDS）");
+	eq(api.outpaintFormDevModeOf({ debug: " ON " }), true, "大小写与空白不敏感");
+	eq(api.outpaintFormDevModeOf({ debug: "off" }), false, "off 不算开发模式");
+	eq(api.outpaintFormDevModeOf({ preview: true }), false, "只有 preview 不等于开发模式（两枚旗标各管各的）");
+	eq(api.outpaintFormDevModeOf(null), false, "没有参数不报错（默认隐藏解释句）");
+
+	/* ============ 0.9.1 需求②-六/七/八/九 + 需求③：控件表与画廊的现算对拍 ============ */
+	// ③ 按钮三态：唯一判定入口的四格真值表。没被用户动过的时候，无论选没选中都必须是 idle
+	//    ⇒ 开卡那一刻没有任何一格带描边/实心（初始态 === 非激活态，合同第 3 条）。
+	eq(api.outpaintButtonStateOf(false, false), "idle", "三态①：没动过 + 未选中 ⇒ idle");
+	eq(api.outpaintButtonStateOf(false, true), "idle", "三态②：没动过 + 是当前默认那格 ⇒ 仍然 idle（开局不高亮就是这条）");
+	eq(api.outpaintButtonStateOf(true, false), "idle", "三态③：这一族被动过、但选的不是这格 ⇒ idle");
+	eq(api.outpaintButtonStateOf(true, true), "active", "三态④：动过且选中的就是这格 ⇒ active（实心那身）");
+	eq(api.outpaintEngagedOf("9:16", "9:16"), false, "三态：值还是开局那份 ⇒ 不算被动过");
+	eq(api.outpaintEngagedOf("4:5", "9:16"), true, "三态：值离开开局那份 ⇒ 算被动过");
+	// ①② 行 → 档那张表必须仍是既有四档，且线上仍只有三个词（表漂了就会被 wire 映射或 body 族别抓出来）。
+	const rowKeys = Object.keys(api.OUTPAINT_FORM_ROW_MODE);
+	eq(rowKeys, ["pads", "ratios", "ratio", "resolution"], "②-六) 四行各自对应一行模型（pads/ratios/ratio/resolution）");
+	for (const row of rowKeys) {
+		const uiMode = api.OUTPAINT_FORM_ROW_MODE[row];
+		ok(api.OUTPAINT_FORM_WIRE_MODE[uiMode] !== undefined, `②-六) ROW_MODE.${row} = ${uiMode} 是既有 UI 档位（没有发明第五档）`);
+		ok(["pixels", "ratio", "resolution"].includes(api.OUTPAINT_FORM_WIRE_MODE[uiMode]), `②-六) ${row} 行改完之后线上 mode 仍是三词之一（wire 映射只有一份）`);
+		const rowDraft = draftOf({
+			mode: uiMode,
+			pads: { left: 100, right: 50, top: 20, bottom: 30 },
+			ratios: { left: 0.25, right: 0.1, top: 0.1, bottom: 0.1 },
+			ratio: "4:5",
+			mp: 2,
+			width: 1200,
+			height: 900,
+		});
+		const rowBody = api.outpaintRunBodyOf(target, rowDraft, SOURCE_SIZE);
+		for (const key of Object.keys(rowBody)) ok(kernel.OUTPAINT_RUN_FIELDS.includes(key), `②-六) ${row} 行的 body 字段 ${key} 在内核白名单里`);
+		eq(rowBody.mode, api.OUTPAINT_FORM_WIRE_MODE[uiMode], `②-六) ${row} 行 → 线上 mode=${rowBody.mode}`);
+		if (row === "pads") {
+			eq(rowBody.padsPx, { left: 100, right: 50, top: 20, bottom: 30 }, "②-六) 固定像素行发 padsPx（语义与 0.9.0 一致）");
+			ok(rowBody.ratios === undefined && rowBody.width === undefined, "②-六) 固定像素行不带 ratios/width（别族字段不进 body）");
+		}
+		if (row === "ratios") {
+			eq(rowBody.ratios, { left: 0.25, right: 0.1, top: 0.1, bottom: 0.1 }, "②-六) 固定比例行发 ratios");
+			ok(rowBody.padsPx === undefined && rowBody.ratio === undefined, "②-六) 固定比例行不带 padsPx/ratio");
+		}
+		if (row === "ratio") {
+			eq(rowBody.ratio, "4:5", "②-六) 目标比例行发 ratio");
+			eq(rowBody.mp, 2, "②-六) 目标比例行带 mp（Captain 裁定 #1：MP 只在这一行）");
+			ok(rowBody.padsPx === undefined && rowBody.width === undefined, "②-六) 目标比例行不带 padsPx/width");
+		}
+		if (row === "resolution") {
+			eq(rowBody.width, 1200, "②-六) 目标分辨率行发 width");
+			eq(rowBody.height, 900, "②-六) 目标分辨率行发 height");
+			ok(rowBody.padsPx === undefined && rowBody.ratio === undefined, "②-六) 目标分辨率行不带 padsPx/ratio");
+		}
+	}
+	// ② 占位联动：别的行显示的占位 = 按「当前生效档」现算的等效值（outpaintEquivalentOf 那一份）。
+	// 这里现算两遍：先在固定像素档，再把生效档切到目标分辨率（就是改那两格会发生的事），
+	// 另一行的占位必须跟着变 —— 因为两份等效值都从同一份 preview 推出来，没有第二套口径。
+	const linkPx = draftOf({ mode: "pixels", pads: { left: 100, right: 100, top: 50, bottom: 50 } });
+	const linkPxPreview = api.outpaintPreviewOf(SOURCE_SIZE, linkPx, { padRule: null, limits: null });
+	const linkPxEq = api.outpaintEquivalentOf(linkPxPreview, linkPx);
+	eq(linkPxEq.canvas.width, 1000, "②-二) 固定像素档：画布 = 原图 800 + 左右各 100（目标分辨率行的占位就是这个宽）");
+	eq(linkPxEq.canvas.height, 700, "②-二) 同上一条的高（600 + 上下各 50）");
+	ok(typeof linkPxEq.ratioToken === "string" && linkPxEq.ratioToken !== "", "②-二) 固定像素档也给得出等效比例 token（目标比例那行的占位有数）");
+	const linkRes = { ...linkPx, mode: "resolution", width: 1200, height: 900 };
+	const linkResPreview = api.outpaintPreviewOf(SOURCE_SIZE, linkRes, { padRule: null, limits: null });
+	const linkResEq = api.outpaintEquivalentOf(linkResPreview, linkRes);
+	eq(linkResEq.pads.left, 200, "②-二) 切到目标分辨率 1200×900 后，固定像素行的占位当场变成 (1200−800)/2 = 200");
+	eq(linkResEq.pads.top, 150, "②-二) 上下同理 (900−600)/2 = 150");
+	eq(linkResEq.canvas.width, 1200, "②-二) 生效档自己的读数就是它自己的数（不是另一档的等效值）");
+	ok(linkPxEq.pads.left !== linkResEq.pads.left, "②-二) 两次等效值确实不同 ⇒ 「改一行、其他行的占位跟着变」不是文案，是同一份 preview 推出来的");
+	// 目标分辨率行的输入口径：夹取 + 吸附共用一个入口（snap=0 不吸）。
+	eq(api.outpaintInputSideOf(1202, 0), 1202, "②-六) snap=0 ⇒ 目标边长不吸（合同：snap=0 不吸附）");
+	eq(api.outpaintInputSideOf(1202, 5), 1200, "②-六) snap=5 ⇒ 1202 吸到最近的 1200");
+	eq(api.outpaintInputSideOf(1203, 5), 1205, "②-六) 1203 吸到 1205（与拖拽同一个 outpaintSnapStepOf）");
+	eq(api.outpaintInputSideOf(99999, 0), 4096, "②-六) 夹取仍在 64–4096 里（R1 不放松）");
+	// ⑥⑦ 内联画廊：数据只从回执清洗出来 —— 去重 / 保序 / 截断 / 步骤图归属 / 取不到的步骤 / 只有步骤图的回执。
+	eq(api.outpaintGalleryFilesOf(["a.png", "", "   ", "a.png", null, 7, " b.png "]), ["a.png", "b.png"], "⑥ 画廊清单：非字符串/空/纯空白丢掉，重复丢掉，两端空白 trim，顺序照回执");
+	eq(api.outpaintGalleryFilesOf(null), [], "⑥ 回执没有 files ⇒ 空清单（空态由渲染分支说人话，不是 undefined）");
+	eq(api.outpaintGalleryFilesOf(undefined, 3), [], "⑥ undefined 也不崩");
+	eq(api.outpaintGalleryFilesOf(Array.from({ length: 20 }, (_, i) => `f${i}.png`)).length, api.OUTPAINT_FORM_GALLERY_MAX, `⑥ 超过上限截断（上限 ${api.OUTPAINT_FORM_GALLERY_MAX}）`);
+	eq(api.outpaintGalleryFilesOf(Array.from({ length: 20 }, (_, i) => `f${i}.png`), 3).length, 3, "⑥ 可传更小的上限（窄区域/测试用）");
+	eq(api.outpaintGalleryNameOf("C:\\w\\out\\ComfyUI_00001_.png"), "ComfyUI_00001_.png", "⑥ 文件名：Windows 分隔符认得（回执是服务端 join 出来的绝对路径）");
+	eq(api.outpaintGalleryNameOf("/tmp/w/out/a.png"), "a.png", "⑥ 文件名：POSIX 分隔符也认得");
+	eq(api.outpaintGalleryNameOf(""), "", "⑥ 空路径给空名，不抛");
+	eq(api.outpaintGalleryStepOf("/tmp/sid/outpaint-debug/dshdbg-boardMask-1-x.png", []), { step: "boardMask", label: "步骤 boardMask", note: "" }, "⑦ 步骤图：清单缺席时从落盘名前缀认步骤（lib/runtime.js 的 saveOutpaintDebugImage 命名）");
+	eq(api.outpaintGalleryStepOf("C:\\w\\ComfyUI_00002_.png", []), null, "⑦ 普通产物不当步骤图（不会被标成步骤）");
+	eq(api.outpaintGalleryStepOf("/tmp/sid/outpaint-debug/mystery.png", []), { step: "", label: "步骤图", note: "" }, "⑦ 在 debug 目录里但名字认不出步骤 ⇒ 仍标「步骤图」，不硬编一个假步骤名");
+	eq(api.outpaintGalleryStepOf("/tmp/outpaint-debug/dshdbg-notastep-1-x.png", []), { step: "", label: "步骤图", note: "" }, "⑦ 前缀后面那段不在八个步骤键里 ⇒ 也不硬报（服务端加新步骤时界面不会说谎）");
+	eq(api.outpaintGalleryStepOf("/tmp/s2/x.png", [{ step: "crop", label: "③ 画板遮罩裁剪出的模型输入框", path: "/tmp/s2/x.png", note: "" }]), { step: "crop", label: "③ 画板遮罩裁剪出的模型输入框", note: "" }, "⑦ 回执给了结构化清单就用回执的中文标签（不在客户端另抄一份标签表）");
+	ok(api.OUTPAINT_FORM_DEBUG_STEP_KEYS.length === 8 && api.OUTPAINT_FORM_DEBUG_STEP_KEYS.includes("modelRef"), "⑦ 八个步骤键钉在客户端（与 lib/outpaint.js 那份对齐，漂了就红）");
+	eq(api.outpaintGalleryMissingStepsOf([{ step: "decoded", label: "⑦ 解码回像素", path: null, note: "这一步的中间图取回来失败：404" }, { step: "crop", path: "/tmp/y.png" }]), [{ step: "decoded", label: "⑦ 解码回像素", note: "这一步的中间图取回来失败：404" }], "⑥/⑦ 取回失败的步骤单独列（照实说，不画破图），有图的步骤不进这份");
+	eq(api.outpaintGalleryMissingStepsOf(null), [], "⑥ 没有 debugFiles 时缺失清单是空数组（不是 undefined）");
+	eq(api.outpaintGalleryStateOf({ files: ["a.png", "b.png"], debugFiles: [{ step: "crop", label: "L", path: "c.png" }] }), { files: ["a.png", "b.png"], debugFiles: [{ step: "crop", label: "L", path: "c.png" }], error: "" }, "⑥ 回执正常 ⇒ files/debugFiles 原样清洗进来，error 空");
+	eq(api.outpaintGalleryStateOf({ files: [], debugFiles: [{ step: "crop", label: "L", path: "c.png" }] }).files, ["c.png"], "⑦ 只有 debug 产物（跑图失败但探针已落地）时步骤图兜底进画廊 —— 合同「debug 产物存在时展示步骤图」");
+	eq(api.outpaintGalleryStateOf({}), { files: [], debugFiles: [], error: "" }, "⑥ 什么字段都没有的回执 ⇒ 三份都空、不崩（渲染分支给空态）");
+	eq(api.outpaintGalleryStateOf(null).files, [], "⑥ 回执为 null 也不崩（提交失败路径喂的就是这种）");
+	// ⑥/⑦ 加了画廊与行模型之后，提交语义一个字没多：单边外扩那份 body 仍只有四边。
+	const galleryBody = api.outpaintRunBodyOf(target, draftOf({ mode: "pixels", pads: { left: 40, right: 0, top: 0, bottom: 160 } }), SOURCE_SIZE);
+	for (const key of Object.keys(galleryBody)) ok(kernel.OUTPAINT_RUN_FIELDS.includes(key), `⑥/⑦ body 字段 ${key} 仍在内核白名单里（没夹带界面状态）`);
+	eq(galleryBody.padsPx, { left: 40, right: 0, top: 0, bottom: 160 }, "⑥/⑦ 单边外扩（recon §4-R1 的病例形状）仍按四边发，没被行模型改动");
 
 	// 没有原图尺寸时表照样渲染（预览返回 null，占位符给可读说明）
 	eq(api.outpaintPreviewOf(null, draftOf({})), null, "拿不到原图尺寸时预览返回 null（卡片不崩）");

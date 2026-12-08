@@ -28,19 +28,28 @@
  *   §O（t14，t12 交接③）：路由级 lenient 边界（HTTP 层）—— 卡片首帧 raw={} 走宽松 → 200 + 四边全 0 +
  *      kit/limits/padRule/ratios/notes 齐备；run 同样空参数仍 400 点名 margins；超大原图（5000×4000）仍 400
  *      编码器上限那句；坏值（ratio/left/mode）在 board 路由层 400 且文案与严格内核一字不差。
+ *   §P（0.9.1 t5）：backlog P3-c（padsPx 未知时 pad_* 的夹取 + note）、t8 复核 F-4（imageHasAlpha 的
+ *      true/false/null 三档）、t8 复核 F-1（debug 探针落盘提成 landOutpaintDebugProbes 后，零真产物那条
+ *      throw 之前也落一次 + 顺序针）。§P3 那段只对**本机回环**的一个假 /view 发请求，仍不连 ComfyUI。
  */
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join as joinPath, resolve as resolvePath } from "node:path";
 import { PH_VOCAB, autoBind } from "../lib/workflows.js";
-import { RUN_PREPARE_STEPS } from "../lib/runtime.js";
+import { RUN_PREPARE_STEPS, clampUnknownOutpaintPads, landOutpaintDebugProbes } from "../lib/runtime.js";
+/* 0.9.1 t5（§P）：上面两个新导入是 P3-c 的 pad 夹取与 t8 F-1 的探针落盘 —— 它们被提出 submitAndTrack
+   就是为了能在测试里单独跑（跑图那条路径要整套假 ComfyUI 才能走通）。 */
 import {
 	GRAY_CLAUSE,
 	OUTPAINT_FLAG_FALSE_WORDS,
 	OUTPAINT_FLAG_STRING_WORDS,
 	OUTPAINT_FLAG_TRUE_WORDS,
 	OUTPAINT_FLAG_WORDS_HINT,
+	/* 0.9.1 t2（R1）：单边扩图的裁剪扩展系数 —— 注入前缀与节点类要在 §I 里点名断言，
+	   所以下面那一组不写死字面量，用的是内核导出的这两个常量。 */
+	OUTPAINT_FACTOR_CLASS,
+	OUTPAINT_FACTOR_INJECT_PREFIX,
 	OUTPAINT_LIMITS,
 	OUTPAINT_RATIO_TOKENS,
 	OUTPAINT_RUN_FIELDS,
@@ -49,10 +58,14 @@ import {
 	OutpaintParamError,
 	appendGrayClause,
 	detectOutpaintKit,
+	/* 0.9.1 t5（t8 复核 F-4）：t2 R5 的原图 alpha 探针（只报不修）当时零测试，这里补上。 */
+	imageHasAlpha,
 	kitMissingError,
 	makeJsonSafe,
 	outpaintBoardPayload,
+	outpaintExpansionFactors,
 	outpaintFlag,
+	outpaintMaskBBox,
 	outpaintParamSnapshot,
 	outpaintPreviewPayload,
 	parseOutpaintRatio,
@@ -607,6 +620,63 @@ eqJson([inject.inputs.width, inject.inputs.height], [500, 400], "§I F2：缩放
 has(scaledPlanned.notes.join("｜"), "遮罩", "§I F2：scale≠1 时遮罩的对齐有点名（画板节点自己把遮罩 F.interpolate 到图像尺寸，外补画板（可视化）.py:159-160；核心 ImageScale 只有一个 IMAGE 输出，硬接进 MASK 输入是类型错）");
 has(scaledGeo.snapshot, "×0.5", "§I F2：快照里写清原图被缩到的尺寸（回执数字不虚构）");
 
+/* R1（0.9.1 t2 主修）：单边外补 —— 用户报的「原图参考很小、成品像生成后拼合」正是这条路。
+   0.9.0 把 24 的四条扩展系数钉成 1.0，于是 GH_MaskCropV2 的裁剪框 = 遮罩 bbox = 只有那条 160px 的灰带
+   （遮罩裁剪V2.py:223-249），模型唯一参考 7.image_01（←5←24[1]）就是被放大 ~7.4× 的灰带，
+   GH_CropRestore 再把它 LANCZOS 拉回羽化贴回画布 —— 拼合感字面成立。
+   现在插件自算 f_side = 1 + ceil(需要的边长 / 遮罩最短边)，并用 PrimitiveFloat 连线注入
+   （widget 上限 3.0，遮罩裁剪V2.py:17-20，写不进去）。这一组把修复钉住。 */
+{
+	const singleSrc = { mode: "pixels", padsPx: { left: 0, right: 0, top: 0, bottom: 160 }, sourceWidth: 2048, sourceHeight: 2048, scale: 0.5 };
+	const sGeo = resolveOutpaintGeometry({ ...singleSrc, board: realKit.boards[0], encoderClass: realKit.encoderClass }).geometry;
+	eqJson([sGeo.canvas.width, sGeo.canvas.height], [1024, 1184], "§I R1：单边（只有下 160）的目标画布 = 1024×1184");
+	eqJson([sGeo.latent.width, sGeo.latent.height], [1024, 1184], "§I R1：这条案例里 latent 与画布同为 32 的倍数（不需要额外对齐）");
+	const singleGraph = structuredClone(REAL);
+	const singleKit = detectOutpaintKit(singleGraph);
+	const sPlan = planOutpaintGraph(singleGraph, singleKit, sGeo, { keepKit: true, padColor: "#808080" });
+	const cf = sPlan.cropFactor;
+	ok(cf !== null && cf.mode === "pads", "§I R1：裁剪系数走「按画板四边自算」这条路（crop 的图像/遮罩都来自画板，bbox 推得出来）");
+	eqJson([cf.bboxWidth, cf.bboxHeight, cf.shortSide], [1024, 160, 160], "§I R1：插件推出的遮罩 bbox = 1024×160、最短边 160（与 GH 自己 np.where 的 bbox 同口径）");
+	eqJson(cf.factors, { top: 8, bottom: 1, left: 1, right: 1 }, "§I R1：f_top = 1 + ceil(1024/160) = 8，其余三条 1（0.9.0 在这里四条全钉 1 ⇒ 裁剪框塌成灰带）");
+	eqJson(cf.cropBox, { x: 0, y: 0, width: 1024, height: 1184 }, "§I R1：按 GH 自己的算法复算，修完的裁剪框 = 整块画布（原图整张进模型）");
+	// 独立复算一遍（不借实现里的函数），钉住「裁剪框 == 画布」这个结论本身。
+	const expand = (f) => Math.trunc(cf.shortSide * (f - 1));
+	const top = Math.max(0, cf.bbox.minY - expand(cf.factors.top));
+	const bottom = Math.min(sGeo.canvas.height - 1, cf.bbox.maxY + expand(cf.factors.bottom));
+	const leftX = Math.max(0, cf.bbox.minX - expand(cf.factors.left));
+	const rightX = Math.min(sGeo.canvas.width - 1, cf.bbox.maxX + expand(cf.factors.right));
+	eqJson([top, bottom, leftX, rightX], [0, 1183, 0, 1023], "§I R1：裁剪框四至独立复算 = 0..1183 × 0..1023（整画布）");
+	eqJson(singleGraph["24"].inputs["扩展系数上"], [`${OUTPAINT_FACTOR_INJECT_PREFIX}top`, 0], "§I R1：上边系数改成连线（widget 上限 3.0，8 只能走 PrimitiveFloat 注入）");
+	eq(singleGraph[`${OUTPAINT_FACTOR_INJECT_PREFIX}top`].class_type, OUTPAINT_FACTOR_CLASS, "§I R1：注入节点是 PrimitiveFloat（comfy_extras/nodes_primitive.py:60-75，FLOAT 输出无上限）");
+	eq(singleGraph[`${OUTPAINT_FACTOR_INJECT_PREFIX}top`].inputs.value, 8, "§I R1：注入的系数值 = 8");
+	for (const name of ["扩展系数下", "扩展系数左", "扩展系数右"]) eq(singleGraph["24"].inputs[name], 1, `§I R1：不需要扩的那条边仍写 widget 1（与 0.9.0 逐字节一致，不搞多余连线）`);
+	ok(!singleGraph["24"].inputs["扩展系数上"].includes("39") && !("39" in singleGraph), "§I R1：作者那条补偿链（39/40）仍被摘掉（t7 F4：系数不再由链上算出）");
+	const sTarget = singleKit.scaleTargetInput ?? "将边缩放到";
+	eq(singleGraph["5"].inputs[sTarget], 1184, "§I R1：缩放节点目标长边 = 画布长边 1184（原来吃 28 滑杆）");
+	eq(singleGraph["5"].inputs["整除数"], 32, "§I R1：缩放节点整除数 = 32（latent 必须 32 的倍数）");
+	// R2：crop≠canvas 时回执的 latent 是虚构值。修好后裁剪框 = 画布 ⇒ 模型出图口径与回执一致。
+	eqJson(singleGraph["7"].inputs["latent_width"], ["5", 1], "§I R1：7.latent_width 仍是连线（取自节点 5 的输出 1）");
+	ok(sPlan.written.some((row) => row.node === "7" && row.input === "latent_width" && row.skipped !== undefined && String(row.value) === "5.1"),
+		"§I R2：latent 是连线时，落点表补一行可核对的追踪（0.9.0 这里什么都不写，回执数字无从对照）");
+	/* 0.9.1 t5（t8 复核 F-3）：上面那两行追踪行现在必须带 skipped —— 这张表既有的口径就是「带 skipped 的不是
+	   改写」（writeWidget 里那两种 skipped 同理），日志按它数「直插 N 个输入」。0.9.1 初版漏了标记 ⇒ 单边案例
+	   平白多算两个直插，真机上「直插 12 个」和数得出来的改写数对不上。 */
+	const sWrites = sPlan.written.filter((row) => row.skipped === undefined);
+	ok(!sWrites.some((row) => row.input === "latent_width" || row.input === "latent_height"),
+		"§I F-3：latent 那两行追踪不算「直插的输入」（插件没写任何值）");
+	ok(sPlan.written.length > sWrites.length, `§I F-3：这条 fixture 确实含不落点的追踪行（实得 ${sPlan.written.length} 行 / ${sWrites.length} 个落点），否则上面那条断言是空的`);
+	eqJson([Math.max(cf.cropBox.width, cf.cropBox.height), cf.cropBox.width % 32, cf.cropBox.height % 32], [1184, 0, 0],
+		"§I R2：修完后模型真正出图的裁剪框口径 = 回执 latent 1024×1184（长边 1184、两边都是 32 的倍数）");
+	ok(!sPlan.notes.join("｜").includes("仍小于画布"), "§I R1：单边案例修完不再出现「裁剪框小于画布」的警告（问题被解决，不是被解释）");
+	// 单元级：bbox/系数公式本身的边界
+	eqJson(outpaintMaskBBox({ left: 0, right: 0, top: 0, bottom: 0 }, { width: 100, height: 100 }), { minX: 0, maxX: 99, minY: 0, maxY: 99 },
+		"§I R1：四边全 0 ⇒ bbox = 整图（GH 对空遮罩按全 1 处理，遮罩裁剪V2.py:211-213，插件跟这个口径）");
+	eq(outpaintMaskBBox({ left: -50, right: 0, top: 0, bottom: 0 }, { width: 100, height: 100 }), null,
+		"§I R1：向内裁的负边距推不出 bbox ⇒ 返回 null，调用方改走整画布兜底（不猜）");
+	const allSides = outpaintExpansionFactors({ left: 100, right: 100, top: 0, bottom: 160 }, { width: 1024, height: 1184 });
+	ok(Object.values(allSides.factors).every((f) => f === 1), "§I R1：对边都补时 bbox 横跨两轴 ⇒ 系数全 1（0.9.0 在这条路上本来就是对的，修复不误伤）");
+}
+
 /* F1b：输入名不存在时不再静默——留一行落点 + 一条中文 note，点名节点实际有哪些输入。 */
 const brokenName = structuredClone(REAL);
 delete brokenName["49"].inputs["外补颜色"];
@@ -913,7 +983,7 @@ ok(kBlock.length > 1500, "§K 能切出 comfy_outpaint 的工具块（下面每�
    宿主按声明 schema 在工具执行**之前**验参，`type:"boolean"` 会把 `preview:"True"` 直接打死在宿主
    （用户验收⑦ 的 ToolArgsError）。现在三个开关声明成 exact-one oneOf（dsh-tools 不允许 type 与
    oneOf 同写，也不允许 enum 做 oneOf 的兄弟键），语义归一在 lib/outpaint.js:outpaintFlag。 */
-eq((kBlock.match(/oneOf: \[\{ type: "boolean" \}, \{ type: "string", enum: OUTPAINT_FLAG_STRING_WORDS \}\]/g) ?? []).length, 3, "§K+t40 preview/translated/strict 三个开关都声明成「布尔 + 八个白名单字符串」的 oneOf（宿主 exact-one，type 不能与 oneOf 同写）");
+eq((kBlock.match(/oneOf: \[\{ type: "boolean" \}, \{ type: "string", enum: OUTPAINT_FLAG_STRING_WORDS \}\]/g) ?? []).length, 4, "§K+t40 preview/translated/strict 三个开关 + 0.9.1 t2 的 debug 都声明成「布尔 + 八个白名单字符串」的 oneOf（宿主 exact-one，type 不能与 oneOf 同写）");
 ok(!kBlock.includes('preview: { type: "boolean"'), "§K+t40 旧的纯布尔声明已消失（那条正是把 preview:\"True\" 打死在宿主的形状）");
 has(kBlock, 'keepKit: { type: "boolean"', "§K+t40 keepKit 仍是纯布尔：它缺省是 true，归一成 false 会静默摘掉 GH_CropRestore 守恒，不能顺手容错");
 has(kBlock, "if (previewFlag.value === true) return outpaintPreviewCall(args, exec, previewFlag);", "§K+t40 execute 里 preview 早退在 runComfyUI 之前，且用的是归一后的开关（字符串写法也能预览）");
@@ -1148,11 +1218,22 @@ try {
 	/* 结构性不变量（队长约束②「签得出 ⇒ 一定取得到」的正面形状）：铸出来的 URL 喂回 guard 必须放行。
 	   两条用例都故意选**不在任何默认根里**的路径（os.tmpdir() 与进程 cwd 都不是根，t45 起）——
 	   也就是 t46 实测的桌面形状：以前这种图铸得出 URL、读回来 400，卡片就是一张破图。
-	   第二条用仓库自己那张 UI 图（不是白名单外、也不用往用户目录里塞探针文件）：它在插件根之外，
-	   形状跟「桌面上的一张原图」等价。真图丢了这条会当场红，不会静默跳过。 */
-	const lRepoShot = joinPath(process.cwd(), "hourglass_button.png");
-	ok(existsSync(lRepoShot), "§N 前置：仓库根下 hourglass_button.png 还在（这条不变量拿它当「根外真图」的样本，别换成不存在的文件名）");
-	for (const [lCase, lFile] of [["临时目录里的图（不在任何默认根内）", joinPath(lTmp, "原图预览.png")], ["仓库根下那张真图（桌面形状，同样不在根内）", lRepoShot]]) {
+	   第二条用**仓库内测试夹具** tests/fixtures/hourglass-root-sample.png（0.9.1 t24：套件自带样本）。
+	   它的形状跟「桌面上的一张原图」等价，而且不变量逐条显式钉住：盘上读得到、扩展名在白名单、体积在
+	   取图上限之内、不在插件的 tmp/sessions/preview 三根之内。为什么不取仓库根那张 UI 图：它是主仓
+	   .gitignore:38 忽略的工作区产物 ⇒ 干净检出 / 公开镜像 / CI / npm 解包里根本没有，t11 §5.2 在镜像里
+	   实测这条恒红 4 项（主仓那声 832/0 是「开发工作树口径」，不是干净安装口径）。路径从套件自身位置
+	   解析（import.meta.dirname），不取 process.cwd() —— 镜像与 CI 的 cwd 未必是仓库根。 */
+	const lRepoShot = resolvePath(import.meta.dirname, "fixtures", "hourglass-root-sample.png");
+	const lShotStat = existsSync(lRepoShot) ? statSync(lRepoShot) : null;
+	const lShotInPluginRoot = [TMP_ROOT, SESSIONS_ROOT, PREVIEW_ROOT].some(
+		(root) => resolvePath(lRepoShot).replaceAll("\\", "/").startsWith(`${resolvePath(root).replaceAll("\\", "/")}/`),
+	);
+	ok(
+		lShotStat !== null && lShotStat.size > 0 && lShotStat.size < OUTPAINT_SOURCE_MAX_BYTES && lShotInPluginRoot === false,
+		`§N 前置：套件自带的样本夹具得是「盘上读得到的根外真图」（实得 size=${lShotStat === null ? "文件不存在" : lShotStat.size}，上限 ${OUTPAINT_SOURCE_MAX_BYTES}，落在插件三根之内=${lShotInPluginRoot}）；别换成假字节，也别换成插件根内的文件（那就不是 t46 那个桌面形状了）`,
+	);
+	for (const [lCase, lFile] of [["临时目录里的图（不在任何默认根内）", joinPath(lTmp, "原图预览.png")], ["仓库内夹具那张真图（桌面形状，同样不在根内）", lRepoShot]]) {
 		const lMinted = outpaintSourceUrl({ image: lFile });
 		ok(typeof lMinted === "string", `§N ${lCase}：能读的图就一定铸得出 URL`);
 		const lMintQ = new URL(lMinted, "http://127.0.0.1/").searchParams;
@@ -1251,9 +1332,9 @@ for (const word of mNormMatch[2].split("/")) {
 has(kBlock, "${OUTPAINT_FLAG_WORDS_HINT}", "§M preview 描述里那段清单是插值来的（词表只住在 lib/outpaint.js，改一处三处跟着变）");
 has(kIdx, "OUTPAINT_FLAG_WORDS_HINT,", "§M index.js 真的 import 了那份文案常量（不 import 就插不进描述）");
 ok(!kBlock.includes("字符串只有"), "§M 旧的自相矛盾句「字符串只有 true/1/yes/on」已删（它承诺的词 enum 不收，模型照描述写就死在宿主）");
-eq((kBlock.match(/enum: OUTPAINT_FLAG_STRING_WORDS/g) ?? []).length, 3, "§M preview/translated/strict 三个开关共用同一份 enum 常量（不各写一份拼写清单）");
+eq((kBlock.match(/enum: OUTPAINT_FLAG_STRING_WORDS/g) ?? []).length, 4, "§M preview/translated/strict 三个开关 + 0.9.1 t2 的 debug 共用同一份 enum 常量（不各写一份拼写清单）");
 ok(!/enum: \[[^\]]*"[Tt]rue"/.test(kBlock), "§M 工具块里没有内联的拼写清单（那就是第四份词表，漂移的起点）");
-eq((kIdx.match(/写法与 preview 那个开关完全相同/g) ?? []).length, 2, "§M translated/strict 各指回 preview 那一份说明，不再各列一份词表（恰好两处）");
+eq((kIdx.match(/写法与 preview 那个开关完全相同/g) ?? []).length, 3, "§M translated/strict/debug 三处都指回 preview 那一份说明，不再各列一份词表（恰好三处）");
 has(kIdx, "keepKit: { type: \"boolean\"", "§M keepKit 仍是纯布尔：它缺省 true，若也走归一，缺席会被归成 false = 静默改掉守恒语义");
 /* T46-N1（t49）：「宿主只收精确拼写」与「内核归一时大小写不敏感」是两层，必须分开讲、顺序不能倒。
    上一版一句话把两层揉成「大小写不敏感归一」，模型据此写 yEs —— 那条死在宿主验参那一步；
@@ -1263,7 +1344,7 @@ ok(OUTPAINT_FLAG_WORDS_HINT.indexOf("精确拼写") < OUTPAINT_FLAG_WORDS_HINT.i
 ok(!OUTPAINT_FLAG_STRING_WORDS.includes("yEs"), "§M 反证一半：yEs 不在 enum 里 —— 照旧文案写它，宿主那一步就 INVALID_ARGS");
 eq(outpaintFlag("yEs", "preview").value, true, "§M 反证另一半：内核真的认 yEs（大小写不敏感归一）—— 正因为认，文案才必须把两层分开讲");
 ok(!kIdx.includes("大小写不敏感归一"), "§M index.js 的工具描述里不再出现那句融合措辞");
-eq((kIdx.match(/拼写本身大小写敏感/g) ?? []).length, 2, "§M translated/strict 两处都补上了「拼写本身大小写敏感」这一层（恰好两处，不多不少）");
+eq((kIdx.match(/拼写本身大小写敏感/g) ?? []).length, 3, "§M translated/strict/debug 三处都补上了「拼写本身大小写敏感」这一层（恰好三处，不多不少）");
 
 /* M2 卡片 query 那条路吃同一份词表（放宽的是拼写，不认的词仍然当场 400） */
 has(lRT, "OUTPAINT_FLAG_TRUE_WORDS.includes(word)", "§M query 的布尔解析用的是内核那张真值词表（旧版路由自己写了一份 Set，三条入口各一份就是 N1 的根）");
@@ -1557,6 +1638,169 @@ try {
 	await new Promise((oClose) => oServer.close(oClose));
 } finally {
 	rmSync(oDir, { recursive: true, force: true });
+}
+
+/* ---------------------------------------------------------------- §P（0.9.1 t5：backlog P3-c/F2 + t8 复核 F-1/F-4）
+ *   §P1 P3-c（backlog F2 / OBS-2 那一族）：padsPx 算不出来（读不出原图尺寸）时，整条画板写入连夹取都不跑，
+ *        条目默认值 / 用户自己接上的 pad_* 于是原样进图，而回执说的是「四边由节点自己算」⇒ 两边口径对不上。
+ *        修法是把越界值按画板写入那**同一对边界**夹回 + 一行 note；窗口内的值一概不动。
+ *   §P2 t8 复核 F-4：t2 R5 的 imageHasAlpha（带 alpha 的 PNG 被 LoadImage 丢通道、透明区被外补色涂掉，
+ *        lib/outpaint.js:356 起）当时零测试。只认 PNG 头，非 PNG / 读不到 → null（不谎报）。
+ *   §P3 t8 复核 F-1：debug 探针落盘从 submitAndTrack 里提成 landOutpaintDebugProbes，好让「零真产物」那条
+ *        throw **之前**也能调一次（预览图自己失败的那种跑图，正是 debug 要诊断的现场，0.9.1 初版一张探针
+ *        都留不下来）。这一段要开一个**本机回环**的假 /view —— 除 §O 之外本套件第一次发 HTTP，
+ *        仍然不连 ComfyUI、不读 store/。throw 之前的顺序另用源码位置针钉（契约外套件钉不了这次改动）。
+ */
+{
+	/* §P1 P3-c：夹取只在越界时动手，边界复用 OUTPAINT_LIMITS.marginAbs（不在测试里另拼一份数）。 */
+	const pWindow = { pad_left: 5000, pad_right: "20", pad_top: -99999, pad_bottom: undefined };
+	eqJson(clampUnknownOutpaintPads(pWindow), [
+		{ key: "pad_left", from: 5000, to: OUTPAINT_LIMITS.marginAbs },
+		{ key: "pad_top", from: -99999, to: -OUTPAINT_LIMITS.marginAbs },
+	], "§P1 F2：只有越界的两条被夹回，夹回的是插件本来就承认的窗口边界（±marginAbs，与画板写入同源）");
+	eq(pWindow.pad_left, OUTPAINT_LIMITS.marginAbs, "§P1 F2：夹回后的值写回原对象（run 那一步直接拿这份 baseParams）");
+	eq(pWindow.pad_right, "20", "§P1 F2：窗口内的字符串值原样不动 —— 不顺手做类型转换，条目接什么就还是什么");
+	eq(pWindow.pad_bottom, undefined, "§P1 F2：缺失的键不补默认值（四边未知就是未知）");
+	const pClean = { pad_left: OUTPAINT_LIMITS.marginAbs, pad_right: -OUTPAINT_LIMITS.marginAbs, pad_top: "abc", pad_bottom: null };
+	const pCleanBefore = structuredClone(pClean);
+	eqJson(clampUnknownOutpaintPads(pClean), [], "§P1 F2：正好压在边界上 / 非数值 / null ⇒ 一行都不报（不是第二套校验）");
+	eqJson(pClean, pCleanBefore, "§P1 F2：上面那种输入对象一个字节都没被改");
+	eqJson(clampUnknownOutpaintPads({ pad_top: OUTPAINT_LIMITS.marginAbs + 0.7 }), [{ key: "pad_top", from: OUTPAINT_LIMITS.marginAbs + 0.7, to: OUTPAINT_LIMITS.marginAbs }], "§P1 F2：小数按 Math.trunc 取整（与画板写入那一步的 Math.trunc 同口径）");
+	eqJson(clampUnknownOutpaintPads(undefined), [], "§P1 F2：拿不到 baseParams 时返回空数组，不抛（这一路是给 run 步骤兜的，不该把整次跑图炸掉）");
+	const rtPadSrc = readFileSync(new URL("../lib/runtime.js", import.meta.url), "utf8");
+	has(rtPadSrc, "const padWindow = clampUnknownOutpaintPads(baseParams);", "§P1 F2：调用点就在 padsPx===null 那一条分支里（不是另加一处校验）");
+	has(rtPadSrc, "这次读不出原图尺寸，四边边距沿用工作流里已有的值", "§P1 F2：夹回了就必须在回执里说清这次四边不是插件算的");
+	has(rtPadSrc, "if (geometry.padsPx !== null) {", "§P1 F2：pads 已知的老路径一个字没动（那条本来就有夹取）");
+	ok(rtPadSrc.indexOf("clampUnknownOutpaintPads(baseParams)") > rtPadSrc.indexOf("if (geometry.padsPx !== null) {"),
+		"§P1 F2：新逻辑排在 padsPx 判定之后（else 分支），不是插在前面抢写");
+
+	/* §P2 F-4：PNG 手搭就够 —— imageHasAlpha 只读文件头（不校验 CRC，lib/outpaint.js:356 起），
+	   所以这里能造出真 PNG 造不出来的那几档（palette+tRNS、坏签名、截断）。 */
+	const pngP = (colorType, extraChunk = null) => {
+		const ihdr = Buffer.alloc(13);
+		ihdr.writeUInt32BE(1, 0);
+		ihdr.writeUInt32BE(1, 4);
+		ihdr[8] = 8; // bit depth
+		ihdr[9] = colorType;
+		const chunk = (type, data) => {
+			const len = Buffer.alloc(4);
+			len.writeUInt32BE(data.length, 0);
+			return Buffer.concat([len, Buffer.from(type, "latin1"), data, Buffer.alloc(4)]);
+		};
+		return Buffer.concat([
+			Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+			chunk("IHDR", ihdr),
+			...(extraChunk === null ? [] : [chunk(extraChunk, Buffer.alloc(0))]),
+			chunk("IDAT", Buffer.from([0])),
+			chunk("IEND", Buffer.alloc(0)),
+		]);
+	};
+	const pAlphaDir = mkdtempSync(joinPath(tmpdir(), "dsh-t5-alpha-"));
+	const pPng = (name, buf) => {
+		const file = joinPath(pAlphaDir, name);
+		writeFileSync(file, buf);
+		return file;
+	};
+	try {
+		eq(imageHasAlpha(pPng("rgba.png", pngP(6))), true, "§P2 F-4：colorType 6（RGBA）⇒ true（画板会把它当 RGB 用，透明区被外补色涂掉 = t2 R5）");
+		eq(imageHasAlpha(pPng("gray-a.png", pngP(4))), true, "§P2 F-4：colorType 4（灰+alpha）⇒ true");
+		eq(imageHasAlpha(pPng("pal-trns.png", pngP(3, "tRNS"))), true, "§P2 F-4：调色板 + tRNS ⇒ true（这类图没 RGBA 通道但确实有透明）");
+		eq(imageHasAlpha(pPng("pal.png", pngP(3))), false, "§P2 F-4：调色板但没 tRNS ⇒ false（不能一看到调色板就喊透明）");
+		eq(imageHasAlpha(pPng("rgb.png", pngP(2))), false, "§P2 F-4：colorType 2（RGB）⇒ false");
+		eq(imageHasAlpha(pPng("gray.png", pngP(0))), false, "§P2 F-4：colorType 0（灰度）⇒ false");
+		eq(imageHasAlpha(pPng("fake.jpg", Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(40)]))), null,
+			"§P2 F-4：JPEG ⇒ null（JPG/WEBP/GIF 的透明口径不同，不谎报成 false）");
+		eq(imageHasAlpha(pPng("tiny.png", Buffer.alloc(10))), null, "§P2 F-4：文件太短读不出 IHDR ⇒ null");
+		eq(imageHasAlpha(pPng("shifted.png", Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(8), Buffer.from("IHDR", "latin1"), Buffer.alloc(13)]))), null,
+			"§P2 F-4：签名对但 12 处不是 IHDR ⇒ null（不把没读到的东西讲成事实）");
+		eq(imageHasAlpha(joinPath(pAlphaDir, "不存在.png")), null, "§P2 F-4：文件不存在 ⇒ null（读不到就是读不到）");
+		eq(imageHasAlpha(""), null, "§P2 F-4：空路径 ⇒ null，不抛");
+		eq(imageHasAlpha(undefined), null, "§P2 F-4：非字符串 ⇒ null，不抛");
+	} finally {
+		rmSync(pAlphaDir, { recursive: true, force: true });
+	}
+
+	/* §P3 F-1：探针落盘本身（假 /view 只对本机回环开）。三张探针故意留一张取不回，钉的是
+	   「单张失败只记一行，绝不让整次扩图失败」+「带步骤名和抽数标号 ⇒ 不互相覆盖」。 */
+	const fOutRoot = mkdtempSync(joinPath(tmpdir(), "dsh-t5-probe-"));
+	const fServer = createServer((req, res) => {
+		const u = new URL(req.url ?? "/", "http://127.0.0.1");
+		if (u.pathname !== "/view" || u.searchParams.get("filename") === "missing.png") {
+			res.writeHead(404);
+			res.end();
+			return;
+		}
+		res.writeHead(200, { "content-type": "image/png" });
+		res.end(pngP(6));
+	});
+	const fBase = await new Promise((resolve, reject) => {
+		fServer.once("error", reject);
+		fServer.listen(0, "127.0.0.1", () => resolve(`http://127.0.0.1:${fServer.address().port}`));
+	});
+	try {
+		const fGraph = {
+			dsh_dbg_crop: { class_type: "PreviewImage", properties: { dshDebugStep: "crop" } },
+			dsh_dbg_cropMask_m2i: { class_type: "MaskToImage", properties: { dshDebugStep: "cropMask" } },
+			dsh_dbg_board: { class_type: "PreviewImage", properties: { dshDebugStep: "board" } },
+		};
+		const fLanded = [];
+		const fRows = await landOutpaintDebugProbes({
+			images: [
+				{ nodeId: "dsh_dbg_crop", filename: "out_00001.png", subfolder: "", type: "output" },
+				{ nodeId: "dsh_dbg_cropMask_m2i", filename: "out_00002.png", subfolder: "sub", type: "output" },
+				{ nodeId: "dsh_dbg_board", filename: "missing.png", subfolder: "", type: "output" },
+			],
+			baseUrl: fBase,
+			outDir: joinPath(fOutRoot, "outpaint"),
+			graph: fGraph,
+			busJob: { attempt: { index: 2, total: 3 } },
+			onLanded: (row) => fLanded.push(row),
+		});
+		eq(fRows.length, 3, "§P3 F-1：三张探针各留一行（包括取不回的那张 —— 回执要能列出这一步失败了）");
+		eq(fLanded.length, 2, "§P3 F-1：onLanded 只在真落成的时候调 ⇒ 正常路径不会把取不回的文件挂进 files/artifacts");
+		eq(fRows[2].path, null, "§P3 F-1：取不回的那行 path:null（不是整次失败）");
+		has(fRows[2].note ?? "", "取回来失败", "§P3 F-1：那一行带着失败原因，模型和用户都看得见是哪一步坏的");
+		const fDir = joinPath(fOutRoot, "outpaint-debug");
+		const fNames = readdirSync(fDir).sort();
+		eqJson(fNames, ["dshdbg-crop-a2-out_00001.png", "dshdbg-cropMask-a2-out_00002.png"],
+			"§P3 F-1：文件落在 outDir 同级的 outpaint-debug/，名字带步骤名 + 抽数标号（两阶段或 3 抽各跑一次不会互相覆盖）");
+		ok(fRows[0].path !== null && existsSync(fRows[0].path), "§P3 F-1：path 是真实存在的绝对路径（回执按它列「步骤 → 节点 → 文件」）");
+		eqJson([fRows[0].attempt, fRows[0].attemptTotal], [2, 3], "§P3 F-1：行里带抽数序号（多抽时能分清是哪一抽的中间图）");
+		ok(typeof fRows[0].label === "string" && fRows[0].label !== "" && fRows[0].label !== fRows[0].step,
+			`§P3 F-1：行里带的是中文步骤名而不是节点号/步骤键（回执要靠它读；实得 label=${JSON.stringify(fRows[0].label)}）`);
+		eq(fRows[1].step, "cropMask", "§P3 F-1：遮罩探针的 step 取自 properties.dshDebugStep（MaskToImage 那一跳也在表里）");
+		/* 同一批探针再落一次（两阶段各跑一次的等价情形）：saveUnique 兜住，不覆盖上一张。 */
+		const fAgain = await landOutpaintDebugProbes({
+			images: [{ nodeId: "dsh_dbg_crop", filename: "out_00001.png", subfolder: "", type: "output" }],
+			baseUrl: fBase,
+			outDir: joinPath(fOutRoot, "outpaint"),
+			graph: fGraph,
+			busJob: { attempt: { index: 2, total: 3 } },
+		});
+		ok(fAgain[0].path !== null && fAgain[0].path !== fRows[0].path, "§P3 F-1：同名再落一次走 saveUnique 换名，不覆盖上一张（count>1 / 双卡不互相覆盖）");
+		eq(readdirSync(fDir).length, 3, "§P3 F-1：目录里三张，前两张还在");
+		/* 没有探针时不建目录：零产物那条分支每次都会调这个函数，空跑不该留一个空目录。 */
+		const fEmpty = await landOutpaintDebugProbes({ images: [], baseUrl: fBase, outDir: joinPath(fOutRoot, "second", "outpaint"), graph: {} });
+		eqJson(fEmpty, [], "§P3 F-1：没有探针时返回空数组");
+		eq(existsSync(joinPath(fOutRoot, "second")), false, "§P3 F-1：空跑不建目录（throw 之前那次调用因此是零成本的）");
+	} finally {
+		fServer.closeAllConnections();
+		await new Promise((close) => fServer.close(close));
+		rmSync(fOutRoot, { recursive: true, force: true });
+	}
+	/* 顺序针（契约内套件的唯一覆盖）：零真产物那条分支里，探针落盘排在 throw **之前**；
+	   契约外那套件（verify-outpaint-debug.mjs:321）钉的是正常路径那段 debug 排在零交付判定之后 ——
+	   两条合起来才是完整顺序：先收集 → 零交付判定 → 探针落盘 → throw。 */
+	const rtProbeSrc = readFileSync(new URL("../lib/runtime.js", import.meta.url), "utf8");
+	const rtZeroAt = rtProbeSrc.indexOf("if (countOutputs(found) === 0) {");
+	const rtThrowAt = rtProbeSrc.indexOf("with no image or audio outputs", rtZeroAt);
+	const rtLandAt = rtProbeSrc.indexOf("landOutpaintDebugProbes({ images: outpaintDebugImagesOf(found)", rtZeroAt);
+	ok(rtZeroAt > 0 && rtThrowAt > 0, "§P3 F-1：零交付判定与那句 throw 都在源码里（上面几处锚点没飘）");
+	ok(rtLandAt > rtZeroAt && rtLandAt < rtThrowAt,
+		"§P3 F-1：零真产物时探针先落盘再 throw —— 那种「预览图自己失败」的现场正是 debug 要看的，0.9.1 初版在这里一张都不留");
+	has(rtProbeSrc, "export async function landOutpaintDebugProbes(", "§P3 F-1：落盘是导出函数（两处都调得到，也才单测得了）");
+	ok(rtProbeSrc.split("landOutpaintDebugProbes({").length - 1 >= 2,
+		"§P3 F-1：至少两处调用点（正常路径 + 零产物路径），只留一处就等于把 F-1 再犯一遍");
 }
 
 console.log(`verify-outpaint-params: ${checks} 项检查，失败 ${failed} 项`);

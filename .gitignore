@@ -1,39 +1,21 @@
-# 运行时暂存与用户资产（tmp 每次插件加载被清空，不入库）
-tmp/
-sessions/
-comfyui-outputs/
-
-# 发布物与历史包
-*.tgz
-
-# 依赖（link 安装 vendored，由 pnpm 管理）
+# 依赖（发布包已内置依赖，源码安装时由 pnpm 生成）
 node_modules/
 
-# 直跑重抽的按会话快照（含会话 id、cwd 与 prompt 摘要，运行期数据，不入库也不入包）
-store/retry/
+# 运行时数据（插件包目录下的资产与存储，不入库）
+store/
+sessions/
+tmp/
+preview/
+comfyui-outputs/
 
-# 备份/临时
+# 本地配置与备份
+settings.json
 *.bak
 *.bak-*
 *.orig
 _dbg-*
 
-# AgentTeams 运行态（插件调度元数据，不属于产品内容）
-.agent-teams/
-
-# 本地凭据/密钥：绝不入库（npm 发布令牌、GitHub 拉取令牌等）
-npm_key.txt
-github_pull_key_read&write.txt
-*_key*.txt
-*.pem
-.env
-.env.*
-
-# 本地 npm 缓存与临时导出副本
-.npm-cache/
-github-export/
-
-# 工作区试验产物（非产品资源，不入包）
-spacefighter_*.png
-hourglass_button.png
-hourglass_button.svg
+# 系统垃圾
+.DS_Store
+Thumbs.db
+desktop.ini
