@@ -16,6 +16,8 @@
 - **0.9.0 段的两个计数是「当时的冻结口径」**：0.9.0 收口段的 86 套 / 断言 15,279，与发布记录里的 89 套 / 15,474，只分别对应各自那棵树；两份 0.9.0 终验报告的哈希已冻结、不回改 ⇒ 引用测试规模请以现势 **91 套**为准。
 - **发版前要注意 / 已知残留**：①**`github-export/` 公开镜像本轮已按现树搬完字节（未 commit）**：146 项复制 = 新增 27 / 覆盖 19 / 已相同 100，零 git 操作，镜像 `git status` 现在 36 条（23 M + 13 未跟踪），其 HEAD 仍是 0.8.7 那次 `2c03e32` ⇒ 发版只剩在镜像仓库里 commit + 打 `v0.9.1` tag + 发 Release；镜像目录内 91 套复跑 = **90 绿 / 1 红**，唯一红是 `tests/verify-outpaint-params.mjs` §N 的 4 项，根因 = 该套件拿仓库根的 `hourglass_button.png` 当样本而该文件在主仓 `.gitignore:38` 里 ⇒ 干净检出恒红，记 0.9.2 待办；②README 的 `v0.9.1` 安装行是**发版前置钉**，tag 未打之前那条链接是空链（已在 README 里注明）；③宿主里已加载的插件仍是本轮之前的内存字节 ⇒ 工具通道要与磁盘字节一致需要**重启宿主一次**；④九项 UX 的 12 张 GUI 截图未截（本轮 GUI 需要 token，用户裁定跳过），已改列为「用户收工后手工真机验收项」，清单在 `docs/0.9.1-verify.md` §C-1；⑤「真跑一遍 `submitAndTrack`」的端到端套件仍未做（假 ComfyUI 的 HTTP 桩配方写在台账里）；⑥`lib/runtime.js` 的 `trackPrompt` 直接读 `opts.signal.aborted`、无缺省值 ⇒ 不带 `signal` 的直接调用会 `TypeError`（真机走不到，工具路永远带 `exec.signal`），记 0.9.2 待办。
 
+- **发布记录（2026-12-08，发版后回填）**：npm `@mugencomic/dsh-comfyui@0.9.1` 已发布（142 文件 / unpacked 3,194,440 B / shasum `ca1b393b…`；回读 tarball sha256 `9ca0ba73…`）；GitHub Release `v0.9.1`（release id `473540979`；tag → 镜像提交 `ed4f1ff`，资产 id `849865801`）与资产 `mugencomic-dsh-comfyui-0.9.1.tgz`（1,167,089 B / sha256 `9ca0ba73…`）已上线，与 npm tarball **逐字节同源**。镜像仓库在干净检出下复跑 91 套：SUITES=91 / FAILED=0。上一条 ① 是发版前的历史状态（当轮确实未 commit）；发版时已在 `github-export` 提交 `ed4f1ff` 并打 `v0.9.1`。
+
 ## 0.9.0 — 2026-12-04
 
 本轮把「扩图」从只有像素边距的工具升级为带预览表的一等能力，另加导出压缩包、侧栏开始页入口与设置卡片排版；服务端与客户端都只增契约，不命中外补链时完全沿用 0.8.x 的行为。
