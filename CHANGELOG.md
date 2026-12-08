@@ -1,6 +1,6 @@
 # Changelog
 
-本文件记录 dsh-comfyui 的对外变化。每个版本的安装包与源码一一对应（0.8.4 及更早的产物名是 `dsh-comfyui-<version>.tgz`；**0.8.5 起包名为 scoped `@mugencomic/dsh-comfyui`，产物名 `mugencomic-dsh-comfyui-<version>.tgz`，同一个包同时发布到 npm**）；版本号同源钉在六处：`package.json` 的 `version`、客户端 `CLIENT_DIAG_VERSION`（＝GUI 控制台 `__dshComfyDiag.version`，可反查当前加载的是哪一版）、客户端 `CARD_ART_ASSET_REV`、`tests/verify-bundled-skill.mjs` 的字面钉（全仓唯一一处写死版本号的测试）、`README.md` 安装行同处的 Release 链接与 tgz 名。其余版本断言都从 `package.json` 读，漏 bump 会被点名而不是静默发旧版。
+本文件是**开发版变更日志，只留本地仓库**（可写内部实现、字节、测试数字与专项报告）。**对外发布只用 [`CHANGELOG-user.md`](CHANGELOG-user.md)**：GitHub Release 正文与 npm 页面引用它，只写用户能感知的修复 / 改进 / 新增，不写测试结果、产物 sha、内部通道与 debug 细节。每个版本的安装包与源码一一对应（0.8.4 及更早的产物名是 `dsh-comfyui-<version>.tgz`；**0.8.5 起包名为 scoped `@mugencomic/dsh-comfyui`，产物名 `mugencomic-dsh-comfyui-<version>.tgz`，同一个包同时发布到 npm**）；版本号同源钉在六处：`package.json` 的 `version`、客户端 `CLIENT_DIAG_VERSION`（＝GUI 控制台 `__dshComfyDiag.version`，可反查当前加载的是哪一版）、客户端 `CARD_ART_ASSET_REV`、`tests/verify-bundled-skill.mjs` 的字面钉（全仓唯一一处写死版本号的测试）、`README.md` 安装行同处的 Release 链接与 tgz 名。其余版本断言都从 `package.json` 读，漏 bump 会被点名而不是静默发旧版。
 
 ## 0.9.1 — 2026-12-08（下面所有数字都是工作区现字节实测；发布记录以 HANDOFF 的「0.9.1 收口」段为准）
 
