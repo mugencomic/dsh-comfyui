@@ -26,6 +26,9 @@ import {
 } from "../lib/http.js";
 import { TMP_ROOT, ASSET_MIME_BY_EXT, isManaged } from "../lib/assets.js";
 import { registerAssetRoutes } from "../lib/routes/assets.js";
+// 0.9.2 T2（backlog 0.9.2 待办⑪）：§9 直接调 trackPrompt 的窄路径，验证 signal 缺省不再炸。
+// lib/runtime.js 是纯模块（26 个套件已经这样 import 它），离线、无副作用。
+import { trackPrompt, DEFAULT_PROMPT_TIMEOUT_MS, trackPromptTimeoutMs } from "../lib/runtime.js";
 
 /* ---------- 0. 断言台 ---------- */
 let assertions = 0;
@@ -611,7 +614,124 @@ function readFileSyncExists(p) {
 	}
 }
 
-/* ---------- 9. 收尾 ---------- */
+/* ---------- 9. trackPrompt 的 signal 与 timeoutMs 都是可选项（0.9.2 T2 的⑪ + t3 的⑪b / backlog 0.9.2 待办⑪） ----------
+ * HANDOFF-comfyui-plugin.md 记的「已知 low」：lib/runtime.js 的 trackPrompt 无条件读 `signal.aborted`。
+ * opts.signal 缺省时那一行就是
+ *   TypeError: Cannot read properties of undefined (reading 'aborted')
+ * 而且炸点在 WS 已经建好之后（:419 new WebSocket 之后），所以调用方会先付一条 WS 再崩。
+ * 工具路永远带 exec.signal ⇒ 真机走不到；但任何不经 exec 的窄调用方（测试、未来的内部复用）一调就炸。
+ * 修法只补缺省语义：signal 缺省 = 没有取消源（不装监听、这条腿永不 reject），
+ * 传了 signal 时取消判法逐字不变。本节两面夹：静态钉写法 + 真调 trackPrompt 的窄路径。
+ * 0.9.2 t3 补齐另一半（⑪b）：timeoutMs 缺省时 `Date.now() + undefined = NaN`，`while (Date.now() < NaN)`
+ * 一进门就是 false ⇒ 任何不传 timeoutMs 的调用都在第一 tick 抛「within undefined ms」——「没给超时」被实现成
+ * 「立刻超时」，跟「没给 signal = 不取消」正相反。现在缺省 120s，deadline 永远是真数；显式值（含 0）原样生效。
+ * 离线：假 WebSocket（lib/runtime.js:419 用的是全局 WebSocket）；(b) 那三例把全局 fetch 也换成假应答
+ * （轮询腿只碰 /history/，不碰外网）；(a) 的 timeoutMs=0 在 while 条件就短路，一次 fetch 都不发；
+ * 带 signal 的两例只往 127.0.0.1 的死端口发一次连接，取消腿必先落定。
+ */
+{
+	const RUNTIME_CODE = SCAN.get("lib/runtime.js");
+	ok(RUNTIME_CODE !== undefined, "切片自证:lib/runtime.js 在静态遍历里（§9 的静态钉不是空转）");
+	ok(!/[^A-Za-z_$.]signal\.aborted/.test(RUNTIME_CODE), "⑪ lib/runtime.js 真代码里不再有无兜底的 signal.aborted（缺省 signal 就是 TypeError）");
+	eq(countOf(RUNTIME_CODE, "const abortSignal = signal ?? null;"), 1, "⑪ 兜底写法恰好一处（两处 = 两套取消语义）");
+	eq(countOf(RUNTIME_CODE, "if (abortSignal === null) return;"), 1, "⑪ 无 signal ⇒ 这条 Promise 不装监听（race 少一条腿，其余判法不变）");
+	ok(/export async function trackPrompt\([\s\S]{0,220}?\{ signal, timeoutMs, onAbort \} = \{\}\)/.test(RUNTIME_CODE), "⑪ 第七参数带 = {} 兜底：连 options 对象都能不传");
+	/* 0.9.2 ⑪b（t3）：timeoutMs 也有缺省了。老写法 `const deadline = Date.now() + timeoutMs` 在不给
+	   timeoutMs 时是 NaN ⇒ while 条件一进门就是 false ⇒ 当场抛「job did not finish within undefined ms」。
+	   那等于把「没给超时」实现成「立刻超时」，与「没给 signal = 不取消」正好相反：窄调用方不传 options 就永远跑不完。
+	   0.9.2 起缺省 120s（DEFAULT_PROMPT_TIMEOUT_MS），deadline 永远是真数；显式给的值原样生效（含 0），
+	   读不出来的（负数 / NaN / null / 乱串）回落缺省。下面两面夹：写法静态钉 + 真调动态钉。 */
+	eq(countOf(RUNTIME_CODE, "const waitMs = trackPromptTimeoutMs(timeoutMs);"), 1, "⑪b timeoutMs 先过一次归一（只此一处；两处 = 两套超时语义）");
+	eq(countOf(RUNTIME_CODE, "const deadline = Date.now() + waitMs;"), 1, "⑪b 截止判点吃的是归一后的 waitMs（不是裸 timeoutMs —— 裸值缺省时就是那个 NaN）");
+	eq(countOf(RUNTIME_CODE, "Date.now() + timeoutMs"), 0, "⑪b 不再有 `Date.now() + timeoutMs`：NaN 那条路焊死在写法上，不是靠在调用方记得传数");
+	ok(/throw new Error\(`ComfyUI job did not finish within \$\{waitMs\} ms`\);/.test(RUNTIME_CODE), "⑪b 超时文案报的是归一后那个数（回执里不会再出现「within undefined ms」这种没法追的话）");
+	eq(DEFAULT_PROMPT_TIMEOUT_MS, 120_000, "⑪b 缺省超时 120s 量级（扩图 / 视频这类长 job 的 ws 与 history 都在分钟量级，30s 只是本地小图的量级）");
+	eq(trackPromptTimeoutMs(undefined), DEFAULT_PROMPT_TIMEOUT_MS, "⑪b 不给 timeoutMs ⇒ 落到缺省（老代码这里算出 NaN，while 一次都不进）");
+	eq(trackPromptTimeoutMs(null), DEFAULT_PROMPT_TIMEOUT_MS, "⑪b null 也走缺省（读不出来的值不该变成 0 或 NaN）");
+	eq(trackPromptTimeoutMs("abc"), DEFAULT_PROMPT_TIMEOUT_MS, "⑪b 乱串走缺省，不抛出、也不当场超时");
+	eq(trackPromptTimeoutMs(-5), DEFAULT_PROMPT_TIMEOUT_MS, "⑪b 负数走缺省（负 deadline 等于立刻超时，那是把「没给超时」写成另一件事）");
+	eq(trackPromptTimeoutMs(NaN), DEFAULT_PROMPT_TIMEOUT_MS, "⑪b 显式 NaN 也走缺省（NaN 比较全是 false，留着它就等于留了条永远跑不完的腿）");
+	eq(trackPromptTimeoutMs(0), 0, "⑪b 显式 0 原样保留（下面 (a) 那条 within 0 ms 就是靠它：缺省不能把显式值吞掉）");
+	eq(trackPromptTimeoutMs(250), 250, "⑪b 显式正数原样生效（缺省只填「没给」这一格）");
+
+	const closedSockets = [];
+	class FakeSocket {
+		constructor(url) { this.url = url; }
+		addEventListener() { /* 永不产生消息：本节只测取消与截止两条腿 */ }
+		close() { closedSockets.push(this.url); }
+	}
+	const realWebSocket = globalThis.WebSocket;
+	globalThis.WebSocket = FakeSocket;
+	try {
+		const bus = { update: () => { throw new Error("bus 不该被碰到：假 WebSocket 不会发消息进来"); } };
+		const DEAD_BASE = "http://127.0.0.1:1";
+		// a) 带 options 但不带 signal：应判「未取消」，由截止判点收尾，且绝不是 TypeError。
+		const noSignal = await trackPrompt(DEAD_BASE, "p-t2-a", "c-t2-a", { 1: { class_type: "KSampler" } }, bus, "job-t2-a", { timeoutMs: 0 }).then(() => null, (e) => e);
+		ok(noSignal instanceof Error, "⑪ 不带 signal：调用以错误收尾（不是卡死、更不是崩溃）");
+		ok(!(noSignal instanceof TypeError), `⑪ 不带 signal 不再抛 TypeError —— 实得 ${noSignal?.name}: ${noSignal?.message}`);
+		eq(noSignal?.message, "ComfyUI job did not finish within 0 ms", "⑪ 无 signal 视为未取消：走到的是截止判点，不是取消判点");
+		// b) 连 options 都不传（走 = {} 兜底）：0.9.2 ⑪b 之后既不取消、也不再「立刻超时」—— 真的去轮询，跑完正常返回。
+		//    老这里钉的是 "ComfyUI job did not finish within undefined ms"：那是把 NaN 截止当期望行为钉死了，
+		//    正是这条钉让「没给超时 = 一进门就超时」在 0.9.1 里看起来像正常语义（契约 amend 明确要求换成新语义）。
+		const realFetch = globalThis.fetch;
+		let historyPolls = 0;
+		globalThis.fetch = async (url) => {
+			const want = String(url);
+			if (want.includes("/history/")) {
+				historyPolls += 1;
+				const done = want.includes("p-t2-b") || want.includes("p-t2-nan");
+				return {
+					ok: true,
+					status: 200,
+					async text() {
+						if (!done) return "{}";
+						const id = want.includes("p-t2-b") ? "p-t2-b" : "p-t2-nan";
+						return JSON.stringify({ [id]: { status: { status_str: "success", completed: true }, outputs: { images: [] } } });
+					},
+				};
+			}
+			return { ok: true, status: 200, async text() { return "{}"; } };
+		};
+		try {
+			const noOpts = await trackPrompt(DEAD_BASE, "p-t2-b", "c-t2-b", {}, bus, "job-t2-b").then((value) => value, (error) => error);
+			ok(!(noOpts instanceof Error), `⑪b 完全不传 options：正常返回，不再以错误收尾 —— 实得 ${noOpts instanceof Error ? `${noOpts.name}: ${noOpts.message}` : "history entry"}`);
+			eq(noOpts?.status?.completed, true, "⑪b 没 signal、没 timeoutMs 也能跑完：轮询到 history 里 completed:true 就把 entry 交回去（老写法在第一个 tick 就抛 within undefined ms）");
+			ok(historyPolls >= 1, `⑪b 缺省超时下真的发生了 history 轮询（一次都没轮询 = deadline 又是 NaN）—— 实得 ${historyPolls} 次`);
+			// b2) 显式 NaN 不再等于「立刻超时」：走缺省，因此照样能跑完（这条钉的是 NaN 那半格）。
+			const nanOpts = await trackPrompt(DEAD_BASE, "p-t2-nan", "c-t2-nan", {}, bus, "job-t2-nan", { timeoutMs: Number("abc") }).then((value) => value, (error) => error);
+			ok(!(nanOpts instanceof Error), `⑪b timeoutMs 传成 NaN：走缺省而不是当场超时 —— 实得 ${nanOpts instanceof Error ? `${nanOpts.name}: ${nanOpts.message}` : "history entry"}`);
+			eq(nanOpts?.status?.completed, true, "⑪b NaN → 缺省 120s ⇒ 这条腿真的在等结果（NaN 参与比较全是 false，老写法等于永不进循环）");
+			// b3) 缺省之下也会截止：永远不 completed 的 history + 显式小超时，文案报的是那个显式数。
+			const slowStarted = Date.now();
+			const neverDone = await trackPrompt(DEAD_BASE, "p-t2-never", "c-t2-never", {}, bus, "job-t2-never", { timeoutMs: 300 }).then((value) => value, (error) => error);
+			eq(neverDone?.message, "ComfyUI job did not finish within 300 ms", "⑪b 截止仍然会到：job 没跑完就按显式 timeoutMs 收尾，文案里是那个真数");
+			ok(Date.now() - slowStarted >= 300, "⑪b 截止是真等到的（不是 NaN 那种一进门就假收尾）");
+		} finally {
+			globalThis.fetch = realFetch;
+		}
+		// c) 传了 signal 且进来就已 abort：取消判法逐字不变（修法不顺手加行为）。
+		const acDone = new AbortController();
+		acDone.abort();
+		let earlyOnAbortCalls = 0;
+		const abortedFirst = await trackPrompt(DEAD_BASE, "p-t2-c", "c-t2-c", {}, bus, "job-t2-c", { signal: acDone.signal, timeoutMs: 5000, onAbort: () => { earlyOnAbortCalls += 1; } }).then(() => null, (e) => e);
+		eq(abortedFirst?.message, "aborted", "⑪ 已 abort 的 signal：仍然 reject \"aborted\"（传了 signal 时判法没变）");
+		eq(earlyOnAbortCalls, 0, "⑪ 「进来就已 abort」这条既有分支不调 onAbort（与 0.9.1 行为逐字一致）");
+		// d) 跑起来之后才 abort：取消腿先落定，onAbort 恰好一次（{ once: true } 仍在位）。
+		const ac = new AbortController();
+		let onAbortCalls = 0;
+		const latePromise = trackPrompt(DEAD_BASE, "p-t2-d", "c-t2-d", {}, bus, "job-t2-d", { signal: ac.signal, timeoutMs: 5000, onAbort: () => { onAbortCalls += 1; } }).then(() => null, (e) => e);
+		ac.abort(); // 同步：race 两条腿此刻已经搭好，取消腿在 I/O 之前落定
+		const lateError = await latePromise;
+		eq(lateError?.message, "aborted", "⑪ 中途 abort：仍是 \"aborted\"，与 0.9.1 一致");
+		eq(onAbortCalls, 1, "⑪ onAbort 恰好一次（once 语义未回归）");
+		ok(closedSockets.length >= 2, `⑪ 取消/截止两条路都走 finally 里的 finishWs()，WS 不外泄 —— 实得关过 ${closedSockets.length} 条`);
+		ok(closedSockets.every((u) => u.startsWith("ws://127.0.0.1:1/ws?clientId=")), "⑪ 关掉的就是本次建的那条 /ws（URL 拼接未回归）");
+	} finally {
+		globalThis.WebSocket = realWebSocket;
+	}
+}
+
+/* ---------- 10. 收尾 ---------- */
 for (const dir of scratchDirs) rmSync(dir, { recursive: true, force: true });
 rmSync(join(TMP_ROOT, "verify-stream-safety"), { recursive: true, force: true });
 rmSync(join(TMP_ROOT, "verify-sweep-none"), { recursive: true, force: true });

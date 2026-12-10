@@ -377,7 +377,13 @@ section("3. 分支二：preview=true + 四边像素 + board 回填 → preview �
 	ok(styleOk(flagStyle), `旗标行的 style 里没有 undefined（spread 的确实是真常量）：${JSON.stringify(flagStyle)}`);
 	for (const key of ["color", "fontSize", "lineHeight"]) ok(flagStyle && flagStyle[key] !== undefined, `旗标行 style 里有 ${key}（修复没把排版抹平）`);
 	eq(flagStyle ? flagStyle.color : undefined, "var(--dsw-alias-label-secondary)", "旗标行最终 color 就是调用点那个字面量（spread 之后再覆盖，仍是 secondary）");
-	ok(textOf(second).includes("preview=true"), "旗标行那句文案里点了 preview=true");
+	/* 0.9.3 t17 C（队长 m01702 + 截图红圈）改钉，旧→新：
+	   旧钉：textOf(flag).includes("preview=true") —— 可见文案里点了 preview=true。
+	   新钉：可见文案只剩最小提示「预览 · 确认参数后按「生成扩图」出图」（队长点名唯一保留句），
+	   preview=true 这句【没丢】，挪进同一行的 title（悬停/读屏仍在）。这是产品需求变化，不是放宽：
+	   信息位置从可见文本变到可访问属性，两处都钉住才算没丢。 */
+	ok(textOf(second).includes("预览 · 确认参数后按「生成扩图」出图"), "t17 C 旗标行的可见文案就是那句最小提示（不写就没人知道这张表不出图）");
+	ok(String(flag[0].props.title || "").includes("preview=true"), "t17 C preview=true 的机制说明挪进 title，没从界面上消失（读屏/悬停仍读得到）");
 	ok(textOf(second).includes("flux-outpaint"), "标题右侧显示 board 解析出的条目名");
 	eq(withAttr(second, "data-outpaint-frame").length, 1, "预览框（frame = stage ∪ source 外接框）渲出来了 ⇒ geom 非空");
 	eq(withAttr(second, "data-outpaint-stage").length, 1, "stage 层在（画布那一片）");
@@ -467,7 +473,7 @@ section("3. 分支二：preview=true + 四边像素 + board 回填 → preview �
 	const hintText = textOf(hintNodes[0] ?? null);
 	ok(hintText.length > 0 && hintText.length <= 80, `F-02) 这一句确实压到一句（原句 169 字，现 ${hintText.length} 字）：${hintText}`);
 	for (const key of ["调四边", "缩放", "改尺寸", "平移视角"]) ok(hintText.includes(key), `F-02) 短句仍说得出四种手势各改什么（缺「${key}」就是漏了一条）`);
-	for (const phrase of ["命中区在光标变成", "这些手柄不可见", "等比缩放原图大小（同步", "落点按「像素吸附」阈值对齐"]) {
+	for (const phrase of ["命中区在光标变成", "这些手柄不可见", "等比缩放原图大小（同步", "落点按「像素吸附」阈值贴边归零（四边比阈值还小就当贴在原图边上归 0，其余保留你拖到的整数，0.9.3 ⑩）"]) {
 		ok(!textOf(second).includes(phrase), `F-02) 长句的独有措辞默认 ×0：${phrase}（证明默认态不是把长句改个头，而是整句收进开发模式）`);
 	}
 	const kit = withAttr(second, "data-outpaint-kit");
@@ -645,7 +651,7 @@ section("3d. 开发模式：debug=true 时那些说明文字原样回来，且�
 	ok(devExplainText.includes("0.9.1 起"), "t17 F-07) 版本口径统一写「0.9.1 起」（与卡片其它处一致）");
 	eq(/t\d{1,2}\s*起/.test(textOf(dev.second)), false, "t17 F-07) 整张卡（开发模式）的可见文案里没有任何任务号字样");
 	eq(/t\d{1,2}\s*起/.test(textOf(plain.second)), false, "t17 F-07) 默认视图同样没有");
-	for (const phrase of ["命中区在光标变成", "这些手柄不可见", "等比缩放原图大小（同步", "落点按「像素吸附」阈值对齐"]) {
+	for (const phrase of ["命中区在光标变成", "这些手柄不可见", "等比缩放原图大小（同步", "落点按「像素吸附」阈值贴边归零（四边比阈值还小就当贴在原图边上归 0，其余保留你拖到的整数，0.9.3 ⑩）"]) {
 		ok(devHintText.includes(phrase), `F-02) 长句里那句在开发模式下原样在：${phrase}（默认态收起 ≠ 文案被删）`);
 	}
 	ok(!textOf(plain.second).includes("命中区在光标变成"), "F-02) 对照组：同一份 payload、不带 debug ⇒ 长句措辞仍然 ×0（开关确实只管说不说）");
@@ -723,6 +729,12 @@ section("7. 视角动作：＋/－/复位 只改视角（图与网格一起缩�
 	eq(geoText(reset), baseGeo, "②-三) 复位视角同样不改任何扩图读数");
 	// 4) 拖画布空白 = 平移视角
 	const fakeCanvas = { clientWidth: 100, clientHeight: 100, setPointerCapture: () => {}, releasePointerCapture: () => {} };
+	/* 0.9.2 ③：beginPan 现在把「量视口 + 捕获指针」都钉在视口元素上（canvasRef.current），
+	   因为拖内容区也走同一条平移路 —— 那时候事件目标是原图块，拿它当视口去钳位就是错的。
+	   这套桩没有真实挂载，所以从渲染树里把 ref 接到假视口上（ref 对象是 useRef 的槽位，跨趟渲染同一个）。 */
+	const canvasVNode = withAttr(reset, "data-outpaint-canvas")[0];
+	ok(canvasVNode && canvasVNode.props && canvasVNode.props.ref, "0.9.2 ③ 前置：画布元素挂了 ref ⇒ 平移的钳位/捕获有确定的视口元素");
+	canvasVNode.props.ref.current = fakeCanvas;
 	const panEvent = (x, y) => ({ clientX: x, clientY: y, pointerId: 7, currentTarget: fakeCanvas, stopPropagation: () => {}, preventDefault: () => {} });
 	withAttr(reset, "data-outpaint-canvas")[0].props.onPointerDown(panEvent(200, 200));
 	const panDown = pass();
@@ -778,7 +790,17 @@ section("7. 视角动作：＋/－/复位 只改视角（图与网格一起缩�
 	await new Promise((resolve) => setTimeout(resolve, 0));
 	controlPass();
 	eq(control.postCalls.length, 1, "F-04 对照组：它也只发一个 run 请求");
-	eq(JSON.stringify(viewBody), JSON.stringify(control.postCalls[0].body), "F-04) 动过视角的实例与没动视角的实例，提交的 body 逐键逐值一致 ⇒ 视角三值既没直接进 body，也没绕道改到任何模型字段");
+	/* 0.9.3 ⑦：body 里多了一个轮次键 cardRun（t2 白名单收的，^[A-Za-z0-9_-]{8,64}$）。
+	   F-04 的原话【照旧成立】：视角三值既不直接进 body、也不绕道改模型字段 —— 所以这里把轮次键摘掉再逐键对拍，
+	   同时把轮次键本身钉住：形状合法 + 两次提交各一份（t2 的 F-B11/B12：复用 callId 会把两张卡并成一轮）。 */
+	const stripRun = (body) => {
+		const rest = { ...body };
+		delete rest.cardRun;
+		return rest;
+	};
+	eq(JSON.stringify(stripRun(viewBody)), JSON.stringify(stripRun(control.postCalls[0].body)), "F-04) 动过视角的实例与没动视角的实例，除【轮次键 cardRun】外 body 逐键逐值一致 ⇒ 视角三值既没直接进 body，也没绕道改到任何模型字段");
+	ok(/^[A-Za-z0-9_-]{8,64}$/.test(String(viewBody.cardRun)), `0.9.3 ⑦) 提交体带 cardRun，且是 t2 那条形状（实得「${viewBody.cardRun}」）`);
+	ok(String(viewBody.cardRun) !== String(control.postCalls[0].body.cardRun), "0.9.3 ⑦) 两次提交的 cardRun 互不相同 ⇒ 卡内两轮不会被并成一轮");
 	eq(JSON.stringify(viewBody.padsPx), JSON.stringify(FULL_ARGS.padsPx), `F-04) 四边像素原样是卡上带进来的那份（${JSON.stringify(viewBody.padsPx)}）`);
 	for (const key of ["scale", "snap", "count", "mode"]) ok(key in viewBody, `F-04) body 里 ${key} 仍在（视角动作没把既有字段挤掉）`);
 	eq(instance.harness.fetchCalls.length, 1, "F-04) 提交走的是 jsonPostStatus，没有多出第二个取数通道（board 仍只有那一次）");
@@ -822,32 +844,114 @@ section("7. 视角动作：＋/－/复位 只改视角（图与网格一起缩�
 		}
 		return false;
 	};
+	/* ---------- 8) 0.9.3 ②/#3 改写后的 F-03：按住原图块 = 改四边（视角不动），平移只走深灰空白 ----------
+	   这条链路三段历史：0.9.1 有 body 拖（但会把档位从 targetRatio 翻成 pixels）；0.9.2 队长裁定 #3
+	   整条摘掉、内容区改走平移（真机③「拖空白无效」那次）；0.9.3 真机② 用户明确要求加回来，
+	   语义钉成【同时改四边】：每轴总量守恒、负 pad 保留符号、zoom/pan/锁住的 fit 一个值都不动，
+	   并且【不改 draft.mode】（目标比例 / 目标分辨率档退回平移，见新夹具）。
+	   0.9.2 那三条按在原图块上的读数因此全部反过来钉：画布光标不再变 grabbing、视图不再平移、
+	   四边【必须】变（但画布尺寸守恒）。事件依旧由 chainTo/bubble 按渲染树层序模拟（这套桩没有 DOM）。 */
 	const bodyChain = chainTo(recentered, "data-outpaint-source-box");
-	ok(bodyChain.length >= 3, `F-03 前置：从原图块往外数得出 ${bodyChain.length} 层（原图块 → 目标框 → 视角层 → 画布）⇒ 冒泡按这一串依次送`);
-	ok(bodyChain.some((node) => "data-outpaint-canvas" in (node.props ?? {})), "F-03 前置：这一串最外一层就是画布（beginPan 挂在那层，接住了就会平移）");
+	ok(bodyChain.length >= 3, `③ 前置：从原图块往外数得出 ${bodyChain.length} 层（原图块 → 目标框 → 视角层 → 画布）⇒ 冒泡按这一串依次送`);
+	ok(bodyChain.some((node) => "data-outpaint-canvas" in (node.props ?? {})), "③ 前置：这一串最外一层就是画布（平移的钳位/捕获挂在那层）");
+	eq(withAttr(recentered, "data-outpaint-source-drag").map((node) => node.props["data-outpaint-source-drag"]).join(","), "body", "0.9.3 ② 前置：固定像素档里原图块那一层在【按下那一刻】走 body 拖（改四边），不是平移");
 	const geoBeforeBodyDrag = geoText(recentered);
+	const padVals = (tree) => ["左", "右", "上", "下"].map((k) => px(String(nodes(tree).find((node) => node.tag === "input" && node.props["aria-label"] === `${k}扩像素`).props.value))).join(",");
+	const canvasOfText = (tree) => (/目标画布 [^·|]+ · latent [^·|]+/.exec(textOf(tree)) || [""])[0].trim();
+	const padBeforeBodyDrag = padVals(recentered);
 	const downEvent = bubEvent(300, 300);
-	eq(bubble(bodyChain, "onPointerDown", downEvent), true, "F-03) 原图块那次按下在途中被截住，事件到不了画布那层");
+	eq(bubble(bodyChain, "onPointerDown", downEvent), true, "②) 原图块那次按下在内容层被截住（beginDrag 里 stopPropagation 仍在，不会一层送两遍）");
 	const bodyDown = pass();
-	eq(styleOf(bodyDown, "data-outpaint-canvas").cursor, "grab", "F-03) 按在原图块上时画布光标不变 grabbing ⇒ beginPan 没接到这次按下（摘掉 stopPropagation 这一条立刻红）");
+	eq(styleOf(bodyDown, "data-outpaint-canvas").cursor, "grab", "0.9.3 ②) 按在原图块上【不再】走平移 ⇒ 画布光标保持 grab（0.9.2 这里是 grabbing，那一版把内容区当平移层）");
+	eq(withAttr(bodyDown, "data-outpaint-source-box").length, 1, "0.9.3 ②) 原图块自己的光标同时跟着变（下面那条读它的 style.cursor）");
+	eq(styleOf(bodyDown, "data-outpaint-source-box").cursor, "grabbing", "0.9.3 ②) 手型在内容块上变 grabbing ⇒ 用户一眼知道这一拖会改四边，而不是把画面拖走");
 	const movedEvent = bubEvent(420, 300);
-	eq(bubble(bodyChain, "onPointerMove", movedEvent), true, "F-03) 拖动过程中每一次 move 同样只被内容那层接住");
+	eq(bubble(bodyChain, "onPointerMove", movedEvent), true, "②) 每一次 move 同样只被内容层接住一次（不会既平移又改四边）");
 	const bodyMoved = pass();
-	eq(styleOf(bodyMoved, "data-outpaint-canvas").backgroundPosition, "0px 0px", "F-03) 横拖原图 120px ⇒ 画布 backgroundPosition 仍是 0px 0px（平移那位没记账：两种拖各管各的）");
-	/* 这套 React 桩的 requestAnimationFrame 只发号不回调 ⇒ 中途帧只记 dx/dy、不写模型，
-	   模型落在 endDrag 那一帧（真浏览器同理：rAF 合并中途帧，落地的也是抬手那一帧）。这条先钉住，
-	   免得下面的「中途帧没改读数」被误读成拖拽没生效。 */
-	eq(geoText(bodyMoved), geoBeforeBodyDrag, "F-03 前置：中途帧确实还没改模型（rAF 桩不回调 ⇒ 落地看抬手那一帧）");
-	const upEvent = bubEvent(420, 300);
-	eq(bubble(bodyChain, "onPointerUp", upEvent), true, "F-03) 抬手也被内容层截住（endDrag 之后模型才落地）");
+	const panPair = (tree) => {
+		const bg = String(styleOf(tree, "data-outpaint-canvas").backgroundPosition);
+		const m = String(styleOf(tree, "data-outpaint-view-layer").transform).match(/calc\(-50% \+ (-?[0-9.]+)px\), calc\(-50% \+ (-?[0-9.]+)px\)/u);
+		return { bg, tf: m ? `${m[1]}px ${m[2]}px` : "?" };
+	};
+	const movedPan = panPair(bodyMoved);
+	eq(movedPan.bg, "0px 0px", `0.9.3 ②) 在原图块上横拖 120px ⇒ 视角【一点没动】（backgroundPosition=${movedPan.bg}；0.9.2 这里跟着平移 120px，正是真机②「我要改边距它却把画面拖走」的表现）`);
+	eq(movedPan.tf, "0px 0px", "0.9.3 ②) 视角层 transform 也没有位移 ⇒ 这一拖只写四边，zoom/pan 两个通道都没被碰");
+	const bodyUpEvent = bubEvent(420, 300);
+	eq(bubble(bodyChain, "onPointerUp", bodyUpEvent), true, "0.9.3 ②) 抬手也被内容层截住（endDrag 只跑一次，不会既在内容层又在画布层清一遍状态）");
 	const bodyUp = pass();
-	eq(styleOf(bodyUp, "data-outpaint-canvas").backgroundPosition, "0px 0px", "F-03) 抬手之后视图仍然没有平移（拖内容的整个生命周期都没漏给画布那边）");
-	ok(geoText(bodyUp) !== geoBeforeBodyDrag, `F-03) 同一次拖动确实改了扩图读数，不是两边都没动：「${geoBeforeBodyDrag}」→「${geoText(bodyUp)}」`);
+	eq(styleOf(bodyUp, "data-outpaint-canvas").cursor, "grab", "0.9.3 ②) 抬手光标仍是 grab（body 拖生命周期干净：dragRef 与 dragging 都放手了）");
+	/* 这一拖到底改到了什么：四边【必须】变，但每轴的总和不变 ⇒ 画布/latent 读数逐值不变
+	   （outpaintBodyDragOf 的守恒式，T1 §2 C7a-c；摘掉守恒 ⇒ 这里红）。 */
+	ok(padVals(bodyUp) !== padBeforeBodyDrag, `0.9.3 ②) 按住原图块横拖真的改了四边：「${padBeforeBodyDrag}」→「${padVals(bodyUp)}」（0.9.2 这条链路整条不存在，四边一动不动）`);
+	eq(canvasOfText(bodyUp), canvasOfText(recentered), `0.9.3 ②) 但画布与 latent 读数逐值不变（拖动量在左右两边之间转移，不放大目标）：「${canvasOfText(bodyUp)}」`);
+	const padPairSum = (tree, a, b) => px(String(nodes(tree).find((node) => node.tag === "input" && node.props["aria-label"] === `${a}扩像素`).props.value)) + px(String(nodes(tree).find((node) => node.tag === "input" && node.props["aria-label"] === `${b}扩像素`).props.value));
+	eq(padPairSum(bodyUp, "左", "右"), padPairSum(recentered, "左", "右"), "0.9.3 ②) 左右两边之和守恒（每轴总量不变 ⇒ 目标宽度不动）");
+	eq(padPairSum(bodyUp, "上", "下"), padPairSum(recentered, "上", "下"), "0.9.3 ②) 上下两边之和守恒（横向拖动不该碰另一条轴）");
+	eq(withAttr(bodyUp, "data-outpaint-source-drag").map((node) => node.props["data-outpaint-source-drag"]).join(","), "body", "0.9.3 ②) 拖完也没有把档位翻走：这一层仍按固定像素档的 body 拖对待（0.9.1 那种「顺手切到 pixels」不再发生）");
+	eq(instance.postCalls.length, 1, "0.9.2 ③) 这一串拖动没有偷偷再发 run 请求（上面 F-04 那一次仍是唯一一次）");
+	/* 手柄命中优先：这套桩没有 DOM，不会靠层叠自己决定谁先收到事件，那就把【顺序】钉死——
+	   原图块必须渲染在六枚尺寸框边手柄与原图右下角缩放柄【之前】，
+	   于是同一落点上后渲染的手柄在上层、先吃掉 pointerdown（T1 §2 C9 的现场结论）。 */
+	{
+		const flat = nodes(bodyUp);
+		const idxOf = (attr) => flat.findIndex((node) => node.props && attr in node.props);
+		const srcIdx = idxOf("data-outpaint-source-box");
+		const scaleIdx = idxOf("data-outpaint-scale-handle");
+		const edgeIdxs = flat.filter((node) => node.props && "data-outpaint-frame-edge" in node.props).map((node) => flat.indexOf(node));
+		ok(srcIdx >= 0 && scaleIdx > srcIdx && edgeIdxs.length === 6 && edgeIdxs.every((i) => i > srcIdx), `0.9.3 ②) 手柄在原图块【之后】渲染（原图块 #${srcIdx} · 六枚边手柄 #${edgeIdxs.join("#")} · 缩放柄 #${scaleIdx}）⇒ 同一落点上手柄先吃 pointerdown（优先级按 DOM 顺序，不靠 z-index 猜）`);
+	}
+	/* 反方向：右边手柄拖一把 ⇒ 只改几何，视图不平移。这一条以前是「拖原图本体改四边」，
+	   新语义下改尺寸的入口只有六条边/角手柄，所以入口本身必须在现场被跑一遍。 */
+	withAttr(bodyUp, "data-outpaint-view").find((node) => node.props["data-outpaint-view"] === "reset").props.onClick();
+	const recentered2 = pass();
+	eq(styleOf(recentered2, "data-outpaint-canvas").backgroundPosition, "0px 0px", "0.9.2 ⑥ 前置：复位把平移归零 ⇒ 下面手柄那一拖才有「视图不许动」的基准");
+	const chainWhere = (tree, predicate) => {
+		let found = null;
+		const walk = (node, ancestors) => {
+			if (found || !node) return;
+			if (Array.isArray(node)) {
+				for (const child of node) walk(child, ancestors);
+				return;
+			}
+			const here = node.tag ? ancestors.concat([node]) : ancestors;
+			if (node.props && predicate(node)) {
+				found = here.slice().reverse();
+				return;
+			}
+			if (node.children) for (const child of node.children) walk(child, here);
+		};
+		walk(tree, []);
+		return found ?? [];
+	};
+	const rightChain = chainWhere(recentered2, (node) => node.props && node.props["data-outpaint-frame-edge"] === "right");
+	ok(rightChain.length >= 3, `0.9.2 ⑥ 前置：右边手柄在渲染树里有自己的层（数得出 ${rightChain.length} 层）`);
+	eq(withAttr(recentered2, "data-outpaint-frame-edge").map((node) => node.props["data-outpaint-frame-edge"]).join(","), ["left", "top", "right", "bottom", "corner", "cornerTL"].join(","), "0.9.2 ⑥) 六条边/角手柄都挂在卡上（左 / 上 / 右 / 下 / 右下角 / 左上角 —— 0.9.1 只有右、下、右下角三枚，左边距不对就只能去输入框改）");
+	const geoBeforeHandle = geoText(recentered2);
+	eq(bubble(rightChain, "onPointerDown", bubEvent(600, 300, 13)), true, "0.9.2 ⑥) 按在右边手柄上也被截住（六枚同一口径，不会漏给画布去平移）");
+	const handleChainMove = chainWhere(pass(), (node) => node.props && node.props["data-outpaint-frame-edge"] === "right");
+	eq(bubble(handleChainMove, "onPointerMove", bubEvent(700, 300, 13)), true, "0.9.2 ⑥) 手柄拖动过程中的 move 也只被手柄那层接住");
+	const handleMoved = pass();
+	eq(styleOf(handleMoved, "data-outpaint-canvas").backgroundPosition, "0px 0px", "0.9.2 ⑥) 拖手柄没有把视图带跑（两路互不串：这一拖只改尺寸）");
+	const handleUpChain = chainWhere(handleMoved, (node) => node.props && node.props["data-outpaint-frame-edge"] === "right");
+	eq(bubble(handleUpChain, "onPointerUp", bubEvent(700, 300, 13)), true, "0.9.2 ⑥) 抬手同样被手柄层截住");
+	const handleUp = pass();
+	ok(geoText(handleUp) !== geoBeforeHandle, `0.9.2 ⑥) 拖右边手柄确实改了目标画布/四边（改尺寸的入口在手柄上）：「${geoBeforeHandle}」→「${geoText(handleUp)}」`);
+	/* 0.9.3 ② 之后同一张卡的 pads 在这节里已经被上面那一拖改过（不再是开局那份 128/128/64/64），
+	   所以「只拖一条边」这句要按【相对基准】来钉：这一拖之前抓一份四边，之后只有 right 变，
+	   对面（left）与另两条轴（top/bottom）逐值不动。0.9.2 那版写死 L128 是拿开局读数当基准的。 */
+	const padsBeforeHandle = padVals(recentered2);
+	const padsAfterHandle = padVals(handleUp);
+	ok(padsBeforeHandle !== padsAfterHandle, `0.9.3 ⑥) 手柄那一拖确实改到了四边：「${padsBeforeHandle}」→「${padsAfterHandle}」`);
+	const padAt = (vals, i) => Number(String(vals).split(",")[i]);
+	eq(padAt(padsAfterHandle, 0), padAt(padsBeforeHandle, 0), "0.9.3 ⑥) 拖右边 ⇒ 对面（左）不动（0.9.2 这条基准是开局 128；现在基准是这一拖之前的读数，结论不变）");
+	eq(padAt(padsAfterHandle, 2), padAt(padsBeforeHandle, 2), "0.9.3 ⑥) 拖右边 ⇒ 上边不动");
+	eq(padAt(padsAfterHandle, 3), padAt(padsBeforeHandle, 3), "0.9.3 ⑥) 拖右边 ⇒ 下边不动");
+	ok(padAt(padsAfterHandle, 1) !== padAt(padsBeforeHandle, 1), "0.9.3 ⑥) 只有被拖那一条（右）变了");
 	/* F-01 的时态钉：默认 invisible（§3 钉默认态），拖时才亮，抬手再回去。 */
-	eq(styleOf(bodyUp, "data-outpaint-scale-handle").background, "transparent", "F-01 时态：没在拖 scale 时它是 transparent（§3 钉了默认态，这里钉「拖完回到默认态」）");
-	const scaleChain = chainTo(bodyUp, "data-outpaint-scale-handle");
+	eq(styleOf(handleUp, "data-outpaint-scale-handle").background, "transparent", "F-01 时态：没在拖 scale 时它是 transparent（§3 钉了默认态，这里钉「拖完回到默认态」）");
+	const scaleChain = chainTo(handleUp, "data-outpaint-scale-handle");
 	ok(scaleChain.some((node) => "data-outpaint-canvas" in (node.props ?? {})), "F-01) scale 命中区也在画布那一串里面（它跟着视角走：style 的 left/top 出自 vg.ghost）");
-	eq(bubble(scaleChain, "onPointerDown", bubEvent(500, 500, 12)), true, "F-01/F-03) 按在 scale 命中区上同样不外泄给画布（四种命中区同一口径）");
+	eq(bubble(scaleChain, "onPointerDown", bubEvent(500, 500, 12)), true, "F-01/③) 按在 scale 命中区上同样不外泄给画布（六枚手柄 + scale 同一口径）");
 	const scaleDown = pass();
 	eq(styleOf(scaleDown, "data-outpaint-scale-handle").background, "rgba(255,255,255,0.55)", "F-01) 真在拖 scale 时才临时亮起来（不可见 ≠ 没有反馈：命中区/光标/aria-label 见 §3）");
 	eq(styleOf(scaleDown, "data-outpaint-scale-handle").borderColor, "rgba(255,255,255,0.75)", "F-01) 描边同样只在拖的时候出现（与三条尺寸框手柄同一时态写法）");
@@ -932,7 +1036,10 @@ section("6. 全文件 OUTPAINT_FORM_* 对账：被引用但未定义必须为 0"
 	eq(undefinedRefs.join(", "), "", "没有任何一个 OUTPAINT_FORM_* 是「被引用但未定义」（0.9.0 根因 A 的机器可查版，红一次就抓一次）");
 	eq((CLIENT_SRC.match(/const OUTPAINT_FORM_NOTE_STYLE\s*=/g) || []).length, 1, "NOTE_STYLE 的定义恰好一处");
 	eq((CLIENT_SRC.match(/\.\.\.OUTPAINT_FORM_NOTE_STYLE/g) || []).length, 1, "NOTE_STYLE 的 spread 恰好一处（就是 preview 旗标那一行）");
-	ok(/"data-outpaint-preview-flag":\s*"true",\s*style:\s*\{\s*\.\.\.OUTPAINT_FORM_NOTE_STYLE/.test(CLIENT_SRC), "那一处 spread 确实挂在 preview 旗标行上（引用与用途没被挪走）");
+	/* t17 C 改钉（旧→新）：旧正则要求旗标行紧跟 style，现在 title 夹在中间（preview=true 那段挪进 title）。
+	   改成正则允许属性之间隔着 title —— 这条钉的原意是「那处 style spread 挂在旗标行上、引用与用途没被挪走」，
+	   与中间有没有 title 无关；这是产品文案位置变化，不是放宽（spread 与常量的对应关系一字未松）。 */
+	ok(/"data-outpaint-preview-flag":\s*"true",[\s\S]{0,600}?style:\s*\{\s*\.\.\.OUTPAINT_FORM_NOTE_STYLE/.test(CLIENT_SRC), "那一处 spread 确实挂在 preview 旗标行上（引用与用途没被挪走；t17 C 之后 title 夹在中间）");
 	/* 0.9.0 那两枚「定义了但一次都没挂上」的死常量（recon §7.3 / backlog P3）在 0.9.1 里清了账：
 	   画布壳那枚直接改建成 OUTPAINT_FORM_CANVAS_STYLE（同名变体只会再多一枚死的），
 	   另一枚挂到了视角工具行上。所以从这一版起【不允许再有任何 OUTPAINT_FORM_* 是零引用的】——
@@ -1007,8 +1114,12 @@ section("8. 控件表：行标签不是控件、四行同时可用、三态只�
 	   全卡只有 outpaintPreviewOf 一份几何，所以这里不让测试自己算第二遍口径，只钉「跟着变」+ 一个可核算的数。 */
 	const leftInput = nodes(second).find((node) => node.tag === "input" && node.props["aria-label"] === "左扩像素");
 	const resW = nodes(second).find((node) => node.tag === "input" && node.props["aria-label"] === "目标宽");
-	const rtLeft = nodes(second).find((node) => node.tag === "input" && node.props["aria-label"] === "左扩比例");
+	/* 0.9.2 ⑦：固定比例行改成百分比口径，label 上写明了 %（两行同口径不同单位的毛病就这么拆的）。
+	   查找这里用 startsWith，免得 0.9.1 的旧名一出现就找不到人、把后面一整串联动断言炸成 TypeError。 */
+	const ratioLabelOf = (node) => String(node.props["aria-label"] ?? "");
+	const rtLeft = nodes(second).find((node) => node.tag === "input" && ratioLabelOf(node).startsWith("左扩比例"));
 	ok(Boolean(leftInput && resW && rtLeft), "三行各取一个输入框做联动对照（左扩像素 / 目标宽 / 左扩比例）");
+	eq(ratioLabelOf(rtLeft), "左扩比例 %", "0.9.2 ⑦) 固定比例行的 aria-label 上直接带 % ⇒ 两行不再看着同口径、其实一个像素一个倍数");
 	const canvasBefore = (/目标画布 [^·]+ · latent [^·]+/.exec(textOf(second)) || [""])[0];
 	const resPlaceholderBefore = resW ? String(resW.props.placeholder) : "";
 	const rtPlaceholderBefore = rtLeft ? String(rtLeft.props.placeholder) : "";
@@ -1018,25 +1129,37 @@ section("8. 控件表：行标签不是控件、四行同时可用、三态只�
 	const third = instance.harness.pass(cardRoot(instance.api));
 	const canvasAfter = (/目标画布 [^·]+ · latent [^·]+/.exec(textOf(third)) || [""])[0];
 	const resPlaceholderAfter = String(nodes(third).find((node) => node.tag === "input" && node.props["aria-label"] === "目标宽").props.placeholder);
-	const rtPlaceholderAfter = String(nodes(third).find((node) => node.tag === "input" && node.props["aria-label"] === "左扩比例").props.placeholder);
+	const rtPlaceholderAfter = String(nodes(third).find((node) => node.tag === "input" && String(node.props["aria-label"] ?? "").startsWith("左扩比例")).props.placeholder);
 	ok(canvasAfter !== canvasBefore, `改一个数，画布/latent 读数当场变：「${canvasBefore}」→「${canvasAfter}」`);
-	// 原图 1024×768，左 300 经 snap=16 吸到 304，右仍是 128 ⇒ 画布宽 1024 + 304 + 128 = 1456。
-	ok(canvasAfter.includes("1456"), "画布宽就是 1024 + 吸附后左 304 + 右 128 = 1456（吸附口径没变：吸的是四边，不是画布）");
-	eq(resPlaceholderAfter, "1456", "目标分辨率行的占位跟着变成 1456（不是它自己那档的旧值）");
+	// 原图 1024×768，左键入 300：0.9.3 ⑩ 起【不再】把像素吸到能整除 snap=16 的格上（那是 0.9.2 吞输入的一半病根），
+	// 提交时机只做「贴边归零 + 取整」⇒ 300 原样留下，右仍 128 ⇒ 画布宽 1024 + 300 + 128 = 1452。
+	ok(canvasAfter.includes("1452"), "0.9.3 ⑩) 画布宽就是 1024 + 300 + 128 = 1452（键入的 300 不被折到 snap=16 的格点：0.9.2 这里是 304/1456）");
+	eq(resPlaceholderAfter, "1452", "0.9.3 ⑩) 目标分辨率行的占位跟着变成 1452（联动照旧，只是四边不再被吸附折过）");
 	ok(rtPlaceholderAfter !== rtPlaceholderBefore, `固定比例行的占位也跟着变：「${rtPlaceholderBefore}」→「${rtPlaceholderAfter}」`);
-	eq(String(nodes(third).find((node) => node.tag === "input" && node.props["aria-label"] === "左扩像素").props.value), "304", "回到固定像素行看输入框本身：显示的就是落在格上的 304（框里/读数/body 同一份）");
-	/* 7) 三态的另一半：被改过的那一行这才亮起来，没被改的行仍不亮；两态的 border 一字不差。 */
+	eq(String(nodes(third).find((node) => node.tag === "input" && node.props["aria-label"] === "左扩像素").props.value), "300", "0.9.3 ⑩/④) 输入框显示的就是用户打进去的 300（框里/读数/body 同一份；0.9.2 这里显示折过的 304）");
+	/* 0.9.2 ⑦：两行的口径就此拆开 —— 比例行是百分比（label 带 %、值也是百分比数），像素行是整数像素，
+	   占位则统一报「等效补边百分比」（这一边 ÷ 该边原图边长 ×100，一位小数）。0.9.1 的比例行占位放的是
+	   等效像素，两行看着同单位其实不同单位，用户按占位抄数必然抄错。 */
+	ok(/%$/.test(rtPlaceholderBefore), `0.9.2 ⑦) 固定比例行的占位是百分比口径（实得「${rtPlaceholderBefore}」；0.9.1 这里放的是等效像素）`);
+	ok(/%$/.test(String(leftInput.props.placeholder)), `0.9.2 ⑦) 固定像素行的占位也换成百分比（实得「${leftInput.props.placeholder}」；以前放的是等效倍数 0.125 那种没人看得懂的数）`);
+	eq(String(rtLeft.props.value), "12.5", "0.9.3 ④) 没被改过的比例格【不再是空的】：它显示的是从那份 pads 派生的百分比（128 ÷ 1024 ×100 = 12.5）。0.9.2 这里框里空着、只有占位能给联动值 —— 两族各存一套数的结果就是框里看不见另一行的数（T1 §4 B3d/B4b：框里与图里两套数同屏）");
+	eq(String(resW.props.value), "", "0.9.2 ⑨) 目标分辨率两个框默认留空（0.9.1 常驻 1024/1024，既盖住联动占位，又让「清空」根本做不到）");
+	ok(/^\d+$/.test(String(leftInput.props.value)), `0.9.2 ⑦) 像素行显示的是整数像素（实得「${leftInput.props.value}」）`);
+	/* 7) 0.9.3 ⑨（真机⑨）：固定像素 / 固定比例这两行【不再有激活态】—— 它们不是两个档，
+	   而是同一套几何的两个显示（④），所以「哪一行是生效档」这个问题对它们不存在：
+	   既不渲染 data-outpaint-row-active（属性缺席，不是 false），也不给激活样式（那圈主题描边）。
+	   另外两行（目标比例 / 目标分辨率）的 engaged 语义在 §8 第 8) 段与 §8b/§8c 各自钉住，没被顺手抹掉。 */
 	const labelsAfter = withAttr(third, "data-outpaint-mode");
-	const activeLabel = labelsAfter.find((node) => node && node.props["data-outpaint-mode"] === "pixels");
-	const idleLabel = labelsAfter.find((node) => node && node.props["data-outpaint-mode"] === "ratio");
-	eq(activeLabel.props["data-outpaint-row-active"], "true", "用户改过固定像素行 ⇒ 这一行标签才是激活态");
-	eq(activeLabel.props.style.background, ACTIVE, "激活态 = 实心（合同「激活态保持全黑」这句落在填充上）");
-	/* 被点亮的那一行标签 cursor 仍是 default：点亮只表示「现在生效的是这一档」，
-	   没有把它变回开关（合同 1 与合同 3 的交点，t7 F-04a 要求钉住）。 */
-	eq(activeLabel.props.style.cursor, "default", "…被点亮的那一行标签 cursor 还是 default（点亮 ≠ 可点，它依旧不是开关）");
-	eq(idleLabel.props["data-outpaint-row-active"], "false", "没被改过的行仍是非激活态（不是「当前 mode 对应那行」就亮）");
-	eq(idleLabel.props.style.background, "transparent", "…非激活态仍是透明底");
-	noOutlineDiff(activeLabel, idleLabel, "三态·行标签");
+	const pixelsLabel = labelsAfter.find((node) => node && node.props["data-outpaint-mode"] === "pixels");
+	const ratioLabel = labelsAfter.find((node) => node && node.props["data-outpaint-mode"] === "ratio");
+	eq(pixelsLabel.props["data-outpaint-row-active"], undefined, "0.9.3 ⑨) 用户改过固定像素行 ⇒ 这一行【也没有】激活态属性（0.9.2 这里是 \"true\"）");
+	eq(ratioLabel.props["data-outpaint-row-active"], undefined, "0.9.3 ⑨) 固定比例行同样没有激活态属性（0.9.2 这里是 \"false\"：留着 false 等于还留着那套「谁生效」的概念）");
+	eq(pixelsLabel.props.style.background, "transparent", "0.9.3 ⑨) 两行的行名都是透明底（不再有实心主题描边），仅作行名");
+	eq(ratioLabel.props.style.background, "transparent", "0.9.3 ⑨) 固定比例行的行名同样透明底");
+	/* 行标签仍【不是开关】：cursor 还是 default，这条合同在 0.9.3 之后照旧（取消切档 ≠ 把它变回按钮）。 */
+	eq(pixelsLabel.props.style.cursor, "default", "…固定像素行的标签 cursor 还是 default（去激活态没有把它变成可点）");
+	eq(ratioLabel.props.style.cursor, "default", "…固定比例行的标签 cursor 还是 default");
+	noOutlineDiff(pixelsLabel, ratioLabel, "三态·行标签（0.9.3 ⑨：两行样式一致，都是行名）");
 	/* 8) 比例 chip 同样按三态走，且点 chip 不发任何请求。 */
 	const chips = (tree) => nodes(tree).filter((node) => node.tag === "button" && /^\d+:\d+$/.test(textOf(node)));
 	ok(chips(second).length >= 5, `比例 chip 至少 5 个：实得 ${chips(second).length}`);
@@ -1060,7 +1183,10 @@ section("8. 控件表：行标签不是控件、四行同时可用、三态只�
 	ok(Boolean(leftBack), "F-01 前置：点过 chip 之后固定像素行的输入框还在（四行同时可用 ≠ 只有生效那一行可改）");
 	leftBack.props.onChange({ target: { value: "200" } });
 	const fifth = instance.harness.pass(cardRoot(instance.api));
-	eq(withAttr(fifth, "data-outpaint-row-active").filter((node) => node.props["data-outpaint-row-active"] === "true").map((node) => node.props["data-outpaint-mode"]).join(","), "pixels", "F-01) 点过 chip 再去改四边输入 ⇒ 生效档真的回到 pixels（客户端那三处 mode 字面量少任何一处，这里就回不去）");
+	/* 0.9.3 ⑨/④：点过 chip（生效档在目标比例）再去改四边 ⇒ 生效档【视觉上】不再跟着跑：
+	   四边两行没有激活态，而「目标比例」那一行因为用户改回了 pads，也不再自称生效档 ⇒ 整帧零激活。
+	   实质仍要钉住（下面 pxBody.mode=pixels 那条），这里钉的是「界面不再靠谁最后被改而亮一行」。 */
+	eq(withAttr(fifth, "data-outpaint-row-active").filter((node) => node.props["data-outpaint-row-active"] === "true").map((node) => node.props["data-outpaint-mode"]).join(","), "", "0.9.3 ⑨) 点过 chip 再改四边 ⇒ 没有任何一行标自己是生效档（0.9.2 这里会亮 \"pixels\"，正是「靠谁最后被决定档」的界面表现）");
 	eq(nodes(fifth).filter((node) => node.tag === "button" && /^\d+:\d+$/.test(textOf(node)) && node.props.style.background === ACTIVE).map((node) => textOf(node)).join(","), "4:5", "F-01) 已经选中的比例值照旧留着（取消切档 ≠ 把别的档的值抹掉，那才是「四行同时可用」的本意）");
 	const submitPx = nodes(fifth).find((node) => node.tag === "button" && /生成扩图|扩图执行中/.test(textOf(node)));
 	eq(submitPx ? submitPx.props.disabled : undefined, false, "F-01 前置：这条路径上提交按钮可点");
@@ -1073,7 +1199,8 @@ section("8. 控件表：行标签不是控件、四行同时可用、三态只�
 	ok(pxKeys.every((key) => KERNEL.OUTPAINT_RUN_FIELDS.includes(key)), `F-01) body 键集合仍 ⊆ 服务端白名单：${pxKeys.join(",")}`);
 	eq(pxBody.mode, "pixels", "F-01) wire 语义：最后动过的是四边输入 ⇒ 发 mode=pixels，不是停在 targetRatio");
 	ok("padsPx" in pxBody, "F-01) pixels 档发的是它那一档的参数族 padsPx");
-	eq(JSON.stringify(pxBody.padsPx), JSON.stringify({ left: 208, right: 128, top: 64, bottom: 64 }), "F-01) 四边就是界面上落在格上的那四个数（200 按 snap=16 吸到 208，其余三边没动）");
+	eq(JSON.stringify(pxBody.padsPx), JSON.stringify({ left: 200, right: 128, top: 64, bottom: 64 }), "0.9.3 ⑩) 四边就是界面上打进去的那四个数（200 原样，不再被折到 snap=16 的格点：0.9.2 这里是 208）");
+	eq(String(nodes(fifth).find((node) => node.tag === "input" && node.props["aria-label"] === "左扩像素").props.value), "200", "0.9.3 ⑩) 框里也是 200（键入缓冲不被吸附反写；提交那一步 clamp+贴边归零之后仍是 200）");
 	for (const key of ["ratio", "mp", "ratios", "width", "height"]) {
 		ok(!(key in pxBody), `F-01) pixels 档的 body 里不带 ${key}（另两档的参数不会跟着漏上线）`);
 	}
@@ -1094,10 +1221,14 @@ section("8b. resolution 行改一个数：生效档到 resolution，body 发 wid
 	resWidth.props.onChange({ target: { value: "1200" } });
 	const resEdited = resInstance.harness.pass(cardRoot(resInstance.api));
 	eq(withAttr(resEdited, "data-outpaint-row-active").filter((node) => node.props["data-outpaint-row-active"] === "true").map((node) => node.props["data-outpaint-mode"]).join(","), "resolution", "F-01) 改目标宽 ⇒ 生效档到 resolution（同一套「改哪行=哪行」的机制，不是只给 pixels 行接过线）");
-	/* 目标高不写死数字：读界面上显示的那一个，再核 body 与它一字不差。
-	   （等效值只进占位符，不该进提交 —— 这条正是 resolution 档最容易写错的地方。） */
-	const shownHeight = Number(nodes(resEdited).find((node) => node.tag === "input" && node.props["aria-label"] === "目标高").props.value);
-	ok(Number.isFinite(shownHeight) && shownHeight > 0, `改完宽之后目标高仍有可读值（实得 ${shownHeight}）`);
+	/* 0.9.2 ⑨：这一格用户没输入过 ⇒ 框里【就该是空的】，联动等效值走占位；提交时这一格交的就是占位那个数。
+	   （0.9.1 反过来：框里常驻 1024，占位看不见，清空也做不到 —— 于是 body 里那个 1024 是谁选的没人说得清。） */
+	const resHeightNode = nodes(resEdited).find((node) => node.tag === "input" && node.props["aria-label"] === "目标高");
+	eq(String(resHeightNode ? resHeightNode.props.value : "?"), "", "0.9.2 ⑨) 只改了目标宽 ⇒ 目标高框里仍留空（没输入过就不该有值）");
+	const linkedHeightPlaceholder = String(resHeightNode ? resHeightNode.props.placeholder : "");
+	ok(/^\d+$/.test(linkedHeightPlaceholder), `0.9.2 ⑨) 空着的这一格靠占位把联动等效值报出来（实得「${linkedHeightPlaceholder}」）`);
+	const shownHeight = Number(linkedHeightPlaceholder);
+	ok(Number.isFinite(shownHeight) && shownHeight > 0, `改完宽之后目标高仍有可读的联动值（实得 ${linkedHeightPlaceholder}）`);
 	const resSubmit = nodes(resEdited).find((node) => node.tag === "button" && /生成扩图|扩图执行中/.test(textOf(node)));
 	eq(resSubmit ? resSubmit.props.disabled : undefined, false, "F-01 前置：resolution 这一路的提交按钮也可点");
 	await resSubmit.props.onClick();
@@ -1115,23 +1246,36 @@ section("8b. resolution 行改一个数：生效档到 resolution，body 发 wid
 	eq(resInstance.harness.errors.length, 0, "F-01) resolution 这一路没有错误落进边界");
 }
 
-/* ---------- §8c t16 F-06：剩下两行（固定比例行 / 百万像素滑条）的切档此前零护栏 ----------
-   t16 探针：摘掉 patchMp（client/index.js:11105）的 mode 字面量，三套当场全绿 —— 而 MP 滑条
-   那句「拖它就把生效档切到本行」正是靠这个字面量兑现的；patchRatios（:10646）也只被一枚
-   前缀假钉盖着。这里两条链各跑一遍：改这一行 ⇒ 生效档就是这一行 ⇒ body 就发这一档的参数。 */
-section("8c. 固定比例行与百万像素滑条：改哪行也切哪档，body 发对应参数族");
+/* ---------- §8c t16 F-06 + 0.9.3 ④/⑩：固定比例行 = 同一套几何的另一张脸；百万像素滑条仍是一档 ----------
+   t16 探针：摘掉 patchMp（旧 client/index.js:11105）的 mode 字面量，三套当场全绿。0.9.2 时
+   patchRatios 也写 mode（改比例行 ⇒ 档位切 "ratio"）；0.9.3 ④ 之后【固定像素与固定比例是同一份整数
+   pads 的两个显示】（队长裁定 8：ratios 降级为派生显示，线上永远发 padsPx），所以这一节的方向换了：
+   改比例行不再「切档」，而是【把同一份 pads 从百分比那一侧写进去】—— 上线的仍是 mode=pixels + padsPx，
+   并且像素行的读数【当场】跟着变。MP 滑条那一档语义不变（它仍是独立档）。 */
+section("8c. 固定比例行：改百分比就是改同一份 pads（上线 padsPx）；百万像素滑条仍切到目标比例档");
 {
 	/* 各自一份实例，理由同 §8b：不污染 §8/§8b 的 postCalls 计数与档位状态。 */
 	const rtInstance = instantiate(REGION_SRC, { fetch: () => Promise.resolve({ ok: true, status: 200, json: async () => BOARD_PAYLOAD }) });
 	rtInstance.harness.pass(cardRoot(rtInstance.api));
 	await new Promise((resolve) => setTimeout(resolve, 0));
 	const rtFirst = rtInstance.harness.pass(cardRoot(rtInstance.api));
-	const rtLeft = nodes(rtFirst).find((node) => node.tag === "input" && node.props["aria-label"] === "左扩比例");
+	const rtLeft = nodes(rtFirst).find((node) => node.tag === "input" && String(node.props["aria-label"] ?? "").startsWith("左扩比例"));
 	ok(Boolean(rtLeft), "t17 F-06 前置：固定比例行的「左扩比例」输入框在（patchRatios 的入口）");
+	const pxLeftBefore = nodes(rtFirst).find((node) => node.tag === "input" && node.props["aria-label"] === "左扩像素");
+	eq(String(pxLeftBefore.props.value), "128", "0.9.3 ④ 前置：改之前像素行左边的读数就是那份 pads（128）");
 	rtLeft.props.onChange({ target: { value: "1.5" } });
 	const rtEdited = rtInstance.harness.pass(cardRoot(rtInstance.api));
-	eq(withAttr(rtEdited, "data-outpaint-row-active").filter((node) => node.props["data-outpaint-row-active"] === "true").map((node) => node.props["data-outpaint-mode"]).join(","), "ratio", "t17 F-06) 改固定比例行 ⇒ 生效档到这一行（data-outpaint-mode=\"ratio\"），不是还停在别的档上");
-	eq(nodes(rtEdited).find((node) => node.tag === "input" && node.props["aria-label"] === "左扩比例").props.value, 1.5, "t17 F-06) 输入框里的读数就是写进 draft 的那一个（框里/提交里两套数那种毛病在比例行也一样不能有）");
+	/* 0.9.3 ⑨：这两行连「生效档」这个概念都不渲染 ⇒ 整帧里【没有任何】行标签带激活属性
+	   （另外两行的 engaged 语义在 §8/§8b/下面 MP 那一段各自钉着，这里不重复）。 */
+	eq(withAttr(rtEdited, "data-outpaint-row-active").filter((node) => node.props["data-outpaint-row-active"] === "true").map((node) => node.props["data-outpaint-mode"]).join(","), "", "0.9.3 ⑨) 改固定比例行【不切档】：没有任何一行标自己是生效档（0.9.2 这里是 \"ratio\"）");
+	eq(withAttr(rtEdited, "data-outpaint-mode").filter((node) => node.props["data-outpaint-mode"] === "pixels" || node.props["data-outpaint-mode"] === "ratio").map((node) => String(node.props["data-outpaint-row-active"])).join(","), "undefined,undefined", "0.9.3 ⑨) 固定像素 / 固定比例两行【连属性都不出现】（不是把 true 改成 false 留着）");
+	/* 0.9.3 ⑩：键入期框里就是用户打的那串字符（缓冲），写进 draft 的换算走 live 那条（只夹不吸）。 */
+	eq(String(nodes(rtEdited).find((node) => node.tag === "input" && String(node.props["aria-label"] ?? "").startsWith("左扩比例")).props.value), "1.5", "0.9.3 ⑩) 框里就是刚打的 1.5（键入缓冲，不被换算结果反写）");
+	/* 0.9.3 ④ 的正题：改百分比 ⇒ 像素那一行【当场】跟着变（不是只改占位）。
+	   1.5% × 该边缩放后边长 1024 = 15.36 ⇒ 取整规则钉死 Math.round ⇒ 15。 */
+	const pxLeftAfter = String(nodes(rtEdited).find((node) => node.tag === "input" && node.props["aria-label"] === "左扩像素").props.value);
+	eq(pxLeftAfter, "15", "0.9.3 ④) 改比例行的 1.5 ⇒ 像素行左边的读数当场变成 15（1.5% × 1024 = 15.36，取整 Math.round；0.9.2 这里两族互不写穿，T1 §4 的 B3b/B3c 就是这么作废另三条的）");
+	eq(String(nodes(rtEdited).find((node) => node.tag === "input" && node.props["aria-label"] === "右扩像素").props.value), "128", "0.9.3 ④) 只联动这一条边，其余三边原样");
 	const rtSubmit = nodes(rtEdited).find((node) => node.tag === "button" && /生成扩图|扩图执行中/.test(textOf(node)));
 	eq(rtSubmit ? rtSubmit.props.disabled : undefined, false, "t17 F-06 前置：固定比例这一路的提交按钮可点");
 	await rtSubmit.props.onClick();
@@ -1141,15 +1285,48 @@ section("8c. 固定比例行与百万像素滑条：改哪行也切哪档，body
 	const rtBody = rtInstance.postCalls[0].body;
 	const rtKeys = Object.keys(rtBody).sort();
 	ok(rtKeys.every((key) => KERNEL.OUTPAINT_RUN_FIELDS.includes(key)), `t17 F-06) 固定比例这一路的 body 键集合 ⊆ 服务端白名单：${rtKeys.join(",")}`);
-	/* 线上词表里【没有】 "ratios" 这个档名：固定比例行仍然走 mode=pixels，只是把四边换成 ratios 表达
-	   （卡片 :11132 那句 hint 「线上仍是 mode=pixels，只换发 ratios」就是在说这件事）。
-	   所以这里钉的是「档位标签切到本行 + 参数族换成 ratios」，而不是发明一个线上不存在的 mode。 */
+	/* 线上词表里【没有】 "ratios" 这个档名；0.9.3 ④ 之后连 ratios 字段都不发：
+	   四边永远以整数 padsPx 上线（服务端 B5c 已证 padsPx 与 ratios 等价，少一条换算路径就少一套数）。 */
 	eq(rtBody.mode, "pixels", "t17 F-06) wire 语义没被发明出来：固定比例行上线仍是 mode=pixels（线上词表只有 pixels/ratio/resolution）");
-	ok("ratios" in rtBody, "t17 F-06) 参数族换成了 ratios（摘掉 patchRatios 的切档写入，这里就会退回发 padsPx）");
-	eq(rtBody.ratios ? rtBody.ratios.left : undefined, 1.5, "t17 F-06) ratios.left 就是界面上那个 1.5（0–3 窗口内不夹紧）");
-	ok(!("padsPx" in rtBody), "t17 F-06) 这一路不再发 padsPx（同一档只发一种边距表达，服务端才不会两套数打架）");
+	eq(JSON.stringify(rtBody.padsPx), JSON.stringify({ left: 15, right: 128, top: 64, bottom: 64 }), "0.9.3 ④) 这一路发的是 padsPx，左边就是框里联动出来的那一份（15）");
+	ok(!("ratios" in rtBody), "0.9.3 ④) 上线不再有 ratios 这份平行的边距表达（0.9.2 这里是 ratios.left=0.015，两族互不写穿的病根之一）");
 	for (const key of ["ratio", "mp", "width", "height"]) ok(!(key in rtBody), `t17 F-06) 固定比例这一路不带 ${key}`);
 	eq(rtInstance.harness.errors.length, 0, "t17 F-06) 固定比例这一路没有错误落进边界");
+
+	/* ---------- 0.9.2 ⑧ + 0.9.3 ⑩：真机「比例框里输 1.2 出来变成 1」这条链，两头都要真 ----------
+	   现场是用户在「固定比例」四格里敲 1.2。走【真 input 事件路径】（onChange 收到的是字符串），
+	   链上任何一层截断都会红：
+	   ① step:0.1 ⇒ 浏览器 stepMismatch；
+	   ② 换算里任何 Math.trunc ⇒ 12 变 0 或 11；
+	   ③ 键入即时写回 ⇒ 框里的 1.2 被换算结果反写成 1.171875 那种没人看得懂的数（0.9.3 ⑩ 的缓冲就是为了这个）。
+	   另两行（固定像素 / 目标分辨率）本来就该是整数，它们仍走 step:1/32，这次不放宽。 */
+	const decInstance = instantiate(REGION_SRC, { fetch: () => Promise.resolve({ ok: true, status: 200, json: async () => BOARD_PAYLOAD }) });
+	decInstance.harness.pass(cardRoot(decInstance.api));
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	const decFirst = decInstance.harness.pass(cardRoot(decInstance.api));
+	const decLeft = nodes(decFirst).find((node) => node.tag === "input" && String(node.props["aria-label"] ?? "").startsWith("左扩比例"));
+	ok(Boolean(decLeft), "0.9.2 ⑧ 前置：左扩比例输入框在");
+	eq(String(decLeft.props.step), "any", "0.9.2 ⑧) 比例行的 step 是 any ⇒ 1.2 不会被浏览器的 step 校验打回（0.9.1 的 step:0.1 只放行一位小数，真机那一步的截断就从这里开始）");
+	eq(String(nodes(decFirst).find((node) => node.tag === "input" && node.props["aria-label"] === "左扩像素").props.step), "1", "0.9.2 ⑧ 对照：固定像素行仍是 step:1（那一行本来就该整数，这次没有顺手放宽）");
+	decLeft.props.onChange({ target: { value: "1" } });
+	const decHalf = decInstance.harness.pass(cardRoot(decInstance.api));
+	eq(String(nodes(decHalf).find((node) => node.tag === "input" && String(node.props["aria-label"] ?? "").startsWith("左扩比例")).props.value), "1", "0.9.3 ⑩) 键入过程中【逐字符不被改写】：打 1 就显示 1（下一步打 .2 才有 1.2；0.9.2 的即时吸附会把中间态吞掉）");
+	decLeft.props.onChange({ target: { value: "1.2" } });
+	const decEdited = decInstance.harness.pass(cardRoot(decInstance.api));
+	const decLeftShown = nodes(decEdited).find((node) => node.tag === "input" && String(node.props["aria-label"] ?? "").startsWith("左扩比例"));
+	eq(String(decLeftShown.props.value), "1.2", "0.9.2 ⑧) 输进去的 1.2 在框里还是 1.2（不是 1、不是 1.2000000000000002、也不是被吸成 1.5）");
+	const pxEcho = String(nodes(decEdited).find((node) => node.tag === "input" && node.props["aria-label"] === "左扩像素").props.placeholder);
+	eq(pxEcho, "1.2%", "0.9.2 ⑧) 这一路 draft(12px) → 占位再回读，小数没被吞：像素行占位报回的就是 1.2%（12 ÷ 1024 ×100 = 1.171875 → 一位小数 1.2）");
+	const decSubmit = nodes(decEdited).find((node) => node.tag === "button" && /生成扩图|扩图执行中/.test(textOf(node)));
+	eq(decSubmit ? decSubmit.props.disabled : undefined, false, "0.9.2 ⑧ 前置：这一路提交按钮可点");
+	await decSubmit.props.onClick();
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	decInstance.harness.pass(cardRoot(decInstance.api));
+	eq(decInstance.postCalls.length, 1, "0.9.2 ⑧) 这一路只发一个 run 请求");
+	const decBody = decInstance.postCalls[0].body;
+	eq(decBody.padsPx.left, 12, "0.9.2 ⑧/0.9.3 ④) 上线的四边就是 12（1.2% × 1024 = 12.288：任意一层截断都会在这里红，trunc ⇒ 12 也一样但换口径就露馅；0.9.2 这里发的是 ratios.left=0.012）");
+	eq(String(decBody.padsPx.left), "12", "0.9.2 ⑧/0.9.3 ④) 序列化上线的就是整数 12，没有 12.288000000000001 那种尾巴（服务端 JSON.parse 之后仍是 12）");
+	eq(decInstance.harness.errors.length, 0, "0.9.2 ⑧) 这一路没有错误落进边界");
 
 	/* 百万像素滑条：MP 只在「目标比例」这一行有意义，拖它 = 把生效档切到那一行。 */
 	const mpInstance = instantiate(REGION_SRC, { fetch: () => Promise.resolve({ ok: true, status: 200, json: async () => BOARD_PAYLOAD }) });
@@ -1232,6 +1409,12 @@ section("9. 内联画廊：提交成功当场进图、点开走既有灯箱、�
 	ok(thumbs.every((node) => String(node.props.src).startsWith("/comfyui/assets/raw?path=")), "缩略图的 src 走既有 assetRawSrcOf（同一条托管/签名机制，没有新路由、没有新依赖）");
 	ok(decodeURIComponent(String(thumbs[0].props.src)).includes("C:/w/ComfyUI/output/ComfyUI_00001_.png"), "src 里就是回执那条路径（数据源=回执 files，不是猜出来的文件名）");
 	ok(textOf(withAttr(third, "data-outpaint-gallery-head")[0]).includes("本次产物 2 张"), "第一行说清这是本次几张（用户不用数）");
+	/* 0.9.3 ⑦：这份 0.9.1 桩的回执【没有】 t2 那圈 slots（t2 之前 run 回执不带槽位）。
+	   卡片的兜底口径钉死：不猜哪张属于哪一抽 ⇒ 能显示的文件全落第 1 格，其余格留 pending；
+	   带 slots 的真实回执（slot==attemptIndex==第几格）在新夹具 tests/verify-0.9.3-client.mjs 里逐格钉。 */
+	eq(withAttr(third, "data-outpaint-tile-slot").map((node) => node.props["data-outpaint-tile-slot"]).join(","), "1,2", "0.9.3 ⑦) 抽数 2 ⇒ 两格按抽号排（槽位号就是 t2 的 attemptIndex）");
+	eq(withAttr(third, "data-outpaint-tile").map((node) => node.props["data-outpaint-tile"]).join(","), "filled,pending", "0.9.3 ⑦ 兜底：无 slots 的旧回执不猜归属 ⇒ 第 1 格 filled、第 2 格仍 pending（不装作两抽都成了）");
+	eq(withAttr(third, "data-outpaint-tile")[0].props["data-outpaint-tile-files"], "2", "0.9.3 ⑦ 兜底：那一格里装的就是回执那两张（一张都不少）");
 	eq(withAttr(third, "data-outpaint-gallery-empty").length, 0, "有图就不渲空态文案");
 	eq(withAttr(third, "data-outpaint-gallery-error").length, 0, "成功就不渲失败态文案");
 	eq(instance.lightboxCalls.length, 0, "没点缩略图之前不挂灯箱");
@@ -1264,11 +1447,17 @@ section("9. 内联画廊：提交成功当场进图、点开走既有灯箱、�
 	eq(withAttr(third, "data-outpaint-gallery-empty").length, 1, "空态文案在（不是静默）");
 	ok(textOf(third).includes("没有可显示的文件"), "空态说的是「这次回执里没有可显示的文件」这种可行动的话");
 	eq(withAttr(third, "data-outpaint-gallery-error").length, 0, "零文件不等于失败态：没报错就不挂失败文案（两种情况各说各的）");
+	/* 0.9.3 ⑤/⑦：这一遍 FULL_ARGS 的抽数是 2 ⇒ 轮里两格；空回执（零文件）既不落图也不删格，
+	   两格都停在 pending + 上面那句空态 —— 不假装落地，也不把整排塌掉。 */
+	eq(withAttr(third, "data-outpaint-tile").length, 2, "0.9.3 ⑦) 抽数 2 ⇒ 两格【按槽位】渲染（不是把回执摊平成一条）");
+	eq(withAttr(third, "data-outpaint-tile").map((node) => node.props["data-outpaint-tile"]).join(","), "pending,pending", "0.9.3 ⑦) 零文件回执 ⇒ 两格都还是 pending（不假装落地），整排不塌");
 }
 {
-	/* 8) t7 F-05：「本次产物」的语义 = 一次提交换一批，不是累加。走 t15 给的 (a) 路：只补行为钉，
-	   不改首行文案（真机上「本次」本来就是最近那次提交的意思）。同一张卡连做两次提交 ⇒ 第二帧的
-	   缩略图数 === 第二次回执的张数，且第一次那批一条都不留 —— 画廊改成累加式，下面两枚必红。 */
+	/* 8) t7 F-05 + 0.9.3 ⑤：这一节的方向【反过来了】。
+	   0.9.1/0.9.2 钉的是「一次提交换一批，旧批不留」；0.9.3 真机⑤ 用户要的正是
+	   「再次生成之后上一轮就没了」的反面 —— 每次提交 append 一轮，旧轮原样保留（上限 5 轮，
+	   超出折最早的轮并给可见提示）。所以同一张卡连做两次提交 ⇒ 两轮的图【都要在】，
+	   而且能数出两轮、各自带轮次标题。摘掉轮次模型（退回单槽覆盖）下面三枚必红。 */
 	const twice = instantiate(REGION_SRC, {
 		fetch: () => Promise.resolve({ ok: true, status: 200, json: async () => BOARD_PAYLOAD }),
 		postResponses: [
@@ -1279,6 +1468,7 @@ section("9. 内联画廊：提交成功当场进图、点开走既有灯箱、�
 	twice.harness.pass(cardRoot(twice.api));
 	await new Promise((resolve) => setTimeout(resolve, 0));
 	const beforeAny = twice.harness.pass(cardRoot(twice.api));
+	eq(withAttr(beforeAny, "data-outpaint-round").length, 0, "⑤ 前置：还没提交 ⇒ 一轮都没有（不是凭空摆一排空占位）");
 	const submitFirst = nodes(beforeAny).find((node) => node.tag === "button" && textOf(node).includes("生成扩图"));
 	ok(Boolean(submitFirst), "F-05 前置：第一次提交前找得到那颗提交按钮");
 	await submitFirst.props.onClick();
@@ -1292,11 +1482,24 @@ section("9. 内联画廊：提交成功当场进图、点开走既有灯箱、�
 	const afterSecond = twice.harness.pass(cardRoot(twice.api));
 	eq(twice.postCalls.length, 2, "F-05) 两次提交各发一个 run 请求（没有合并，也没拿旧回执敷衍）");
 	const thumbsSecond = withAttr(afterSecond, "data-outpaint-gallery-thumb");
-	eq(thumbsSecond.length, 1, "F-05) 第二帧的缩略图数 = 第二次回执的张数（一次提交换一批，不是累加）");
-	ok(thumbsSecond.every((node) => decodeURIComponent(String(node.props.src)).includes("second_only_.png")), "F-05) 框里只剩第二次那批");
-	ok(!textOf(afterSecond).includes("first_A_.png"), "F-05) 第一次那条路径整帧搜不到（缩略图、alt、文件名都不留）");
-	eq(withAttr(afterSecond, "data-outpaint-gallery").length, 1, "F-05) 还是那一段画廊，没有叠出第二段");
+	eq(thumbsSecond.length, 3, "0.9.3 ⑤) 第二帧的缩略图数 = 两轮之和（2 + 1）：旧轮不被新轮取代（0.9.2 这里是 1，正是真机⑤「再抽一次上一轮就没了」）");
+	const srcsOfSecond = thumbsSecond.map((node) => decodeURIComponent(String(node.props.src))).join("|");
+	ok(srcsOfSecond.includes("first_A_.png") && srcsOfSecond.includes("first_B_.png"), "0.9.3 ⑤) 第一次那两张【还在】同一帧里（旧轮保留，不是只靠记忆）");
+	ok(srcsOfSecond.includes("second_only_.png"), "0.9.3 ⑤) 第二次那一批也在（新一轮 append 而不是把整段换成新的）");
+	eq(withAttr(afterSecond, "data-outpaint-round").length, 2, "0.9.3 ⑤) 数得出两轮（每轮一段，不是一段里混着两批）");
+	eq(withAttr(afterSecond, "data-outpaint-round-seq").map((node) => node.props["data-outpaint-round-seq"]).join(","), "1,2", "0.9.3 ⑤) 轮次序号按提交顺序递增（第 1 轮在前、第 2 轮在后）");
+	ok(textOf(afterSecond).includes("第 1 轮") && textOf(afterSecond).includes("第 2 轮"), "0.9.3 ⑤) 每轮都有人看得懂的轮次标题");
+	eq(withAttr(afterSecond, "data-outpaint-gallery").length, 1, "F-05) 还是那一段画廊，没有叠出第二段（多轮在同一栏里分段）");
 	ok(textOf(withAttr(afterSecond, "data-outpaint-gallery-head")[0]).includes("本次产物 1 张"), "F-05) 首行报的就是这一批的张数（「本次」= 最近这一次提交）");
+	/* 0.9.3 t17 D（队长 m01702）改钉，旧→新：
+	   旧钉：head 含「最近 5 轮」—— 0.9.3 ⑤ 把上限常驻写在首行。
+	   新钉：head = 「内联画廊 · N 轮」，上限只在【真折叠过】时才写出来（「另有 N 轮已折叠（卡内只保留最近 5 轮）」），
+	   没折叠就不占一行。轮数信息仍在（这是 D 要求保留的那条），上限文案改由折叠注承担。
+	   折叠场景的正面钉在 tests/verify-0.9.3-client.mjs §5（连开 6 轮 ⇒ 「另有 1 轮已折叠」+ rounds-note=5），
+	   这里钉的是【没折叠就别常驻】这一半。信息没丢，只是不再对没到上限的用户唠叨。 */
+	ok(textOf(withAttr(afterSecond, "data-outpaint-gallery-head")[0]).includes("2 轮"), "t17 D 首行仍报轮数（旧轮不被取代这件事用户看得见）");
+	ok(!textOf(withAttr(afterSecond, "data-outpaint-gallery-head")[0]).includes("保留最近"), "t17 D 没折叠过就不在首行写上限（折叠注才写，见 verify-0.9.3-client.mjs §5）");
+	ok(!textOf(withAttr(afterSecond, "data-outpaint-gallery-head")[0]).includes("点缩略图放大"), "t17 D 删掉「点缩略图放大」这类操作解释（缩略图点开是常规交互，不需要一行字教）");
 	eq(twice.harness.errors.length, 0, "F-05) 连做两次提交一路没有错误落进边界");
 }
 section("9b. 内联画廊：失败态、网络异常、debug 步骤图");
@@ -1373,6 +1576,206 @@ section("9b. 内联画廊：失败态、网络异常、debug 步骤图");
 	eq(dbg.instance.lightboxCalls.length, 1, "步骤图点开走的是同一个既有灯箱");
 	ok(String(dbg.instance.lightboxCalls[0].item.path).includes("dshdbg-board-1-board.png"), "灯箱拿到的就是那张步骤图的落盘路径（临时目录在托管根内，按同一条 raw 路由取字节）");
 	eq(dbg.instance.harness.errors.length, 0, "debug 这一路也没有错误");
+}
+
+/* ---------- §11 0.9.2 真机③⑤⑩：视角尺度锁 / 原图不被整块裁没 / 真机视口下拖多少动多少 ----------
+   这一节全部在 DOM 层取证，不去重算口径（口径在 tests/outpaint_form_fixture_test.cjs 的纯函数那节钉）：
+   ⑤ 真机现象 = 改一个参数画面就自己缩放一次（fit=min(1,260/目标画布长边) 每趟重算）；
+   ⑩ 真机现象 = 点「目标比例」那行的 chip 之后原图整块消失（居中分配产生负四边 → stage overflow:hidden 裁掉）；
+   ③ 真机现象 = 在深灰网格空白处按下拖动毫无反应（内容 260px 小于视口 ~720×320 → 旧的 panClamp 把位移钉回 0）。
+   §7 那套假视口是 100×100，比内容还小，所以它天生测不到 ③ —— 这里补一个真机量级的视口。 */
+section("11. 0.9.2 ③⑤⑩：改四边不换尺度（fit 只在首屏/复位定一次）、档位切换不吞原图、720×320 视口下拖 120px 就动 120px");
+{
+	/* 本段自带一份 styleOf（§7 那个是块内的，够不到这里），口径一样：取带这个属性的第一个节点的 style。 */
+	const styleOf = (tree, attr) => {
+		const node = withAttr(tree, attr)[0];
+		return node && node.props && node.props.style ? node.props.style : {};
+	};
+	/* 客户端这些尺寸是带单位的字符串（"208px"），先剥成数再比，免得 NaN 一路假红。 */
+	const numPx = (value) => Number(String(value).replace("px", "").trim());
+	const layerPan = (tree) => {
+		const m = String(styleOf(tree, "data-outpaint-view-layer").transform).match(/calc\(-50% \+ (-?[0-9.]+)px\),\s*calc\(-50% \+ (-?[0-9.]+)px\)/u);
+		return m ? { x: Number(m[1]), y: Number(m[2]) } : { x: null, y: null };
+	};
+	const imgStyleOf = (tree) => {
+		const box = withAttr(tree, "data-outpaint-source-box")[0];
+		const img = box ? nodes(box).find((node) => node.tag === "img") : null;
+		return img && img.props.style ? img.props.style : null;
+	};
+	/* ---- ⑤ 尺度锁：右边距 128 → 800，目标画布 1280 → 1952，原图块在屏幕上该保持同一个像素尺度 ---- */
+	const lock = await renderFullCard(REGION_SRC);
+	const srcBefore = imgStyleOf(lock.second);
+	const stageBefore = styleOf(lock.second, "data-outpaint-stage");
+	ok(srcBefore && numPx(srcBefore.width) > 0 && numPx(srcBefore.height) > 0, `⑤ 前置：首屏真的挂了原图 <img>（${srcBefore ? `${srcBefore.width}×${srcBefore.height}` : "无"}），不是「原图」两个字顶替（真机④的另一种表现）`);
+	const rightPx = nodes(lock.second).find((node) => node.tag === "input" && node.props["aria-label"] === "右扩像素");
+	ok(Boolean(rightPx), "⑤ 前置：右扩像素输入框在");
+	rightPx.props.onChange({ target: { value: "800" } });
+	const widened = lock.instance.harness.pass(cardRoot(lock.instance.api));
+	ok(textOf(widened).includes("1952"), `⑤ 前置：目标画布确实被推到 1952（1024 + 左 128 + 右 800）：「${(/目标画布 [^·]+/.exec(textOf(widened)) || [""])[0]}」`);
+	const srcAfter = imgStyleOf(widened);
+	ok(srcAfter && numPx(srcAfter.width) > 0, "0.9.2 ⑤) 推到 1952 之后原图 <img> 还在场，没有换成占位");
+	eq(String(srcAfter.width), String(srcBefore.width), "0.9.2 ⑤) 目标画布从 1280 涨到 1952，肉眼看到的原图像素尺度【一点没变】⇒ fit 只在首屏定一次，不再随几何重算（0.9.1 这里会从 0.203 掉到 0.133，原图块 208px→136px）");
+	eq(String(srcAfter.height), String(srcBefore.height), "0.9.2 ⑤) 竖向同理不变");
+	const stageAfter = styleOf(widened, "data-outpaint-stage");
+	ok(numPx(stageAfter.width) > numPx(stageBefore.width), `0.9.2 ⑤) 变的是内容区本身（舞台宽度 ${stageBefore.width} → ${stageAfter.width}），不是整块视图被缩放 —— 「只有画布变大、看到的原图还是那么大」`);
+	/* 只有用户主动复位才重算尺度：按「复位」之后原图块才跟着新的 260 上限缩一次。 */
+	withAttr(widened, "data-outpaint-view").find((node) => node.props["data-outpaint-view"] === "reset").props.onClick();
+	const rearmed = lock.instance.harness.pass(cardRoot(lock.instance.api));
+	const srcReset = imgStyleOf(rearmed);
+	ok(numPx(srcReset.width) < numPx(srcBefore.width), `0.9.2 ⑤) 「复位」这一按才把尺度重新贴到 260 上限：原图块 ${srcBefore.width} → ${srcReset.width} ⇒ 改视角的入口只有首屏 / 缩放 / 复位这三个（真机⑤要的正是这个）`);
+	eq(lock.instance.postCalls.length, 0, "0.9.2 ⑤) 这一串调参与复位都没有偷偷提交（视角是界面状态，不上线）");
+
+	/* ---- ⑩ 档位切换不吞原图：9:16 chip → 居中分配必然出负四边（0.9.1 由 stage overflow:hidden 整块裁掉） ---- */
+	const chipCase = await renderFullCard(REGION_SRC);
+	const sixteen = nodes(chipCase.second).find((node) => node.tag === "button" && textOf(node) === "9:16");
+	ok(Boolean(sixteen), "⑩ 前置：目标比例行那枚 9:16 chip 在");
+	sixteen.props.onClick();
+	const tilted = chipCase.instance.harness.pass(cardRoot(chipCase.instance.api));
+	eq(withAttr(tilted, "data-outpaint-crop-shade").length > 0, true, `0.9.2 ⑩) 负四边那一侧改用斜纹遮挡标出来（实得 ${withAttr(tilted, "data-outpaint-crop-shade").length} 块），而不是把原图整块裁进隐藏框里`);
+	eq(styleOf(tilted, "data-outpaint-stage").overflow, "visible", "0.9.2 ⑩) 舞台不再 overflow:hidden ⇒ 切档位/点 chip 不会再「把原图变没」（真机⑩：原图消失、再点画布才回来）");
+	const tiltedImg = imgStyleOf(tilted);
+	ok(tiltedImg && numPx(tiltedImg.width) > 0 && numPx(tiltedImg.height) > 0, `0.9.2 ⑩) 点完 chip 原图 <img> 仍在 DOM 且尺寸没被压成 0（实得 ${tiltedImg ? `${tiltedImg.width}×${tiltedImg.height}` : "无"}）`);
+	const tiltedShadeEdges = withAttr(tilted, "data-outpaint-crop-shade").map((node) => node.props["data-outpaint-crop-shade"]).join(",");
+	ok(/left|right|top|bottom/.test(tiltedShadeEdges), `0.9.2 ⑩) 遮挡块标得出是哪一侧被裁（实得「${tiltedShadeEdges}」）`);
+	eq(chipCase.instance.postCalls.length, 0, "0.9.2 ⑩) 点 chip 只是换档，不提交、也不动四边的值（0.9.1 那一步在别的交互里会把负四边夹回 0 并翻档，见 §7/F-03）");
+	/* 被裁的读数也要说实话：crop 行在这一档必须出现（以前原图被裁而界面一个字不说）。 */
+	ok(/被裁|超出|crop/i.test(textOf(tilted)) || withAttr(tilted, "data-outpaint-crop").length > 0, `0.9.2 ⑩) 界面上说得出「这一档原图会被裁」（读数或 crop 行至少占一样）`);
+
+	/* ---- ③ 真机视口：内容 260×182 小于视口 720×320，拖 120/−80 必须真位移 120/−80 ---- */
+	const realCase = await renderFullCard(REGION_SRC);
+	const realCanvas = withAttr(realCase.second, "data-outpaint-canvas")[0];
+	ok(Boolean(realCanvas && realCanvas.props.ref), "③ 前置：画布挂了 ref ⇒ 视口尺寸有确定来源（0.9.2 起 beginPan 量的是这一层，不是事件目标）");
+	realCanvas.props.ref.current = { clientWidth: 720, clientHeight: 320, setPointerCapture: () => {}, releasePointerCapture: () => {} };
+	const realPan = (x, y) => ({ clientX: x, clientY: y, pointerId: 11, currentTarget: realCanvas, stopPropagation: () => {}, preventDefault: () => {} });
+	const downNode = withAttr(realCase.second, "data-outpaint-canvas")[0];
+	downNode.props.onPointerDown(realPan(300, 300));
+	const realMoved = realCase.instance.harness.pass(cardRoot(realCase.instance.api));
+	withAttr(realMoved, "data-outpaint-canvas")[0].props.onPointerMove(realPan(420, 220));
+	const realMoved2 = realCase.instance.harness.pass(cardRoot(realCase.instance.api));
+	const realBg = String(styleOf(realMoved2, "data-outpaint-canvas").backgroundPosition);
+	eq(realBg, "120px -80px", "0.9.2 ③) 真机量级的视口（720×320）里内容只有 260×182 ⇒ 在空白处拖 +120/−80 就真的平移 120/−80（0.9.1 的钳位是 free=(内容−视口)/2<0 ⇒ 钉回 0，实得 0px 0px，就是真机③「拖空白无效」）");
+	const realLayer = layerPan(realMoved2);
+	eq(realLayer.x, 120, `0.9.2 ③) 视角层与网格同一趟平移（transform「${styleOf(realMoved2, "data-outpaint-view-layer").transform}」的横向位移就是 120）⇒ 拖动中内容真的跟着走，不是网格动内容不动`);
+	eq(realLayer.y, -80, "0.9.2 ③) 竖向同理（内容跟着走，不是只换背景）");
+	withAttr(realMoved2, "data-outpaint-canvas")[0].props.onPointerUp(realPan(420, 220));
+	const realHeld = realCase.instance.harness.pass(cardRoot(realCase.instance.api));
+	eq(String(styleOf(realHeld, "data-outpaint-canvas").backgroundPosition), "120px -80px", "0.9.2 ③) 松手之后位置保持（不是抬手弹回居中）");
+	/* 缩放之后按新视口重钳，但不跳变：放大 1.25 趟里位移仍在钳位窗口内 ⇒ 数值不变。 */
+	withAttr(realHeld, "data-outpaint-view").find((node) => node.props["data-outpaint-view"] === "in").props.onClick();
+	const realZoomed = realCase.instance.harness.pass(cardRoot(realCase.instance.api));
+	eq(String(styleOf(realZoomed, "data-outpaint-canvas").backgroundPosition), "120px -80px", "0.9.2 ③) 点「放大」之后平移值不跳变（内容涨到 325×228 仍小于这个视口 ⇒ 钳位窗口跟着变但不把已有位移抹掉；0.9.1 这里会被弹回 0）");
+	const zoomedImg = imgStyleOf(realZoomed);
+	ok(zoomedImg && Math.abs(numPx(zoomedImg.width) - numPx(srcBefore.width) * 1.25) < 1.01, `0.9.2 ③) 缩放这一趟【用户主动】改的才是尺度：原图块 ${srcBefore.width} → ${zoomedImg ? zoomedImg.width : "?"}（×1.25）`);
+	eq(realCase.instance.harness.errors.length, 0, "0.9.2 ③) 这一路没有错误落进边界");
+}
+
+/* ---------- §12 0.9.2 ④ → 0.9.3 ①：board 给了尺寸但签不出 URL —— 卡片只【转述】服务端给的那句话 ---------- */
+section("12. 0.9.2 ④/0.9.3 ①：source 有尺寸但 url 空 ⇒ 原样转述 source.urlReasonText（不再三因猜测）+ 给重试");
+{
+	/* 0.9.3 ①：t2 把原因做成稳定码 + 中文原话（lib/routes/outpaint.js:133-145，八个码
+	   ok/empty/not-absolute/not-on-disk/ext/not-image/not-file/too-large），随 payload.source 给出
+	   {url,urlReason,urlReasonText}。卡片【只转述】，不再自己猜（0.9.2 那句「URL 签不出来」是猜的，
+	   真凶——按扩展名铸 URL、DSH 附件对象没有扩展名——差了一层）。
+	   所以这份桩按 t2 契约补上两个字段，钉的是「原话逐字到达界面」。 */
+	const nullUrlPayload = {
+		workflow: "flux-outpaint",
+		workflowDefaulted: true,
+		source: {
+			name: "pics/a.png",
+			width: 1024,
+			height: 768,
+			url: null,
+			urlReason: "not-absolute",
+			urlReasonText: "原图 pics/a.png 是相对名，服务端不肯为它签 URL（要给绝对路径，或改用会话附件）",
+		},
+		kit: { detected: false, level: "none" },
+		padRule: { min: -3000, max: 3000 },
+		limits: { marginAbs: 3000, maxSingleSideCrop: 4096 },
+		notes: [],
+		padColor: "#7f7f7f",
+	};
+	const nulled = await renderBoardCard({
+		args: { image: "pics/a.png", workflow: "", preview: true },
+		response: { ok: true, status: 200, json: async () => nullUrlPayload },
+	});
+	eq(nulled.instance.harness.errors.length, 0, "④ 这一路没有错误落进边界");
+	const issueNodes = withAttr(nulled.second, "data-outpaint-src-issue");
+	eq(issueNodes.length, 1, "0.9.2 ④) 多出一行「原图取不进来」的原因说明（0.9.1 这里只有画布上一个「原图」占位，用户完全不知道为什么没图）");
+	ok(textOf(issueNodes[0]).includes(nullUrlPayload.source.urlReasonText), `0.9.3 ①) 状态行【逐字】转述服务端那句原话（实得「${textOf(issueNodes[0])}」）`);
+	ok(textOf(issueNodes[0]).includes("pics/a.png"), "0.9.2 ④/0.9.3 ①) 原因里带着原图名 ⇒ 用户知道要换成绝对路径的是哪一个（真机④「尺寸正常但 source.url=null」的现场）");
+	eq(withAttr(nulled.second, "data-outpaint-source-reason-code").map((node) => node.props["data-outpaint-source-reason-code"]).join(","), "not-absolute", "0.9.3 ①) 占位框上那枚小徽把【稳定原因码】也写在 DOM 上（界面文案之外还能对齐服务端码表）");
+	ok(!textOf(nulled.second).includes("URL 签不出来"), "0.9.3 ①) 0.9.2 那三因猜测的措辞【整句消失】（卡片不再替服务端猜原因）");
+	ok(withAttr(nulled.second, "data-outpaint-retry").length >= 1, "0.9.2 ④) 这一态给「重试」按钮（0.9.1 只在 board 整体报错时给，这一态连重试都没有）");
+	const issueBoxImg = nodes(withAttr(nulled.second, "data-outpaint-source-box")[0] ?? nulled.second).filter((node) => node.tag === "img");
+	eq(issueBoxImg.length, 0, "0.9.2 ④ 对照：URL 签不出来时不挂 <img>（不装成加载成功），失败态由上面那行 + 占位说清楚");
+	ok(textOf(withAttr(nulled.second, "data-outpaint-source-box")[0] ?? nulled.second).includes("原图"), "画布上那块占位的字面还是「原图」（F-05 那枚文本节点口径不变）");
+}
+
+/* ---------- §13 0.9.2 ⑥：六枚边/角手柄都真在框上、命中区不零尺寸、光标与标签跟着边 ---- */
+section("13. 0.9.2 ⑥：左/上/左上角与右/下/右下角一样可拖（DOM 上六枚都要有确定的命中区、方向光标与中文标签）");
+{
+	/* 本段自带 helper（§7 / §11 的都是块内的，够不到这里）。口径与它们一致。 */
+	const styleOf = (tree, attr) => {
+		const node = withAttr(tree, attr)[0];
+		return node && node.props && node.props.style ? node.props.style : {};
+	};
+	const numPx = (value) => Number(String(value).replace("px", "").trim());
+	const handles = await renderFullCard(REGION_SRC);
+	const tree = handles.second;
+	const byEdge = new Map();
+	for (const node of withAttr(tree, "data-outpaint-frame-edge")) byEdge.set(String(node.props["data-outpaint-frame-edge"]), node);
+	const frameStyle = styleOf(tree, "data-outpaint-frame");
+	const frameW = numPx(frameStyle.width);
+	const frameH = numPx(frameStyle.height);
+	ok(frameW > 0 && frameH > 0, `⑥ 前置：尺寸框有实测尺寸（${frameStyle.width} × ${frameStyle.height}），下面的落位钉才是有根据的`);
+	const hit = numPx(byEdge.get("corner").props.style.width);
+	ok(hit > 0 && hit <= 24, `⑥ 前置：角手柄的命中区是 ${hit}px（太细拖不到，太粗会盖住两条边）`);
+	for (const edge of ["left", "top", "right", "bottom", "corner", "cornerTL"]) {
+		const node = byEdge.get(edge);
+		ok(Boolean(node), `0.9.2 ⑥) 尺寸框上渲染出 ${edge} 这一枚手柄（0.9.1 只有 right/bottom/corner 三枚 ⇒ 左、上根本拖不动）`);
+		const style = node.props.style ?? {};
+		const w = numPx(style.width);
+		const h = numPx(style.height);
+		ok(w > 0 && h > 0, `0.9.2 ⑥) ${edge} 的命中区不是零尺寸（${style.width} × ${style.height}；零尺寸等于挂上了但拖不到）`);
+		ok(typeof node.props["aria-label"] === "string" && node.props["aria-label"] !== "", `0.9.2 ⑥) ${edge} 有 aria-label（读屏与键盘用户也要知道这一枚改的是哪条边）`);
+		ok(String(style.cursor).endsWith("-resize"), `0.9.2 ⑥) ${edge} 的cursor 是方向性 resize（实得「${style.cursor}」），不是 0.9.1 那种统一 move`);
+	}
+	/* 落位：左/上/左上角贴在框的两端零点，右/下贴在对侧末端 —— 各边互不重合（重合会互相偷走拖动）。 */
+	eq(numPx(byEdge.get("left").props.style.left), 0, "0.9.2 ⑥) 左侧手柄贴在框的左端（left:0）");
+	ok(numPx(byEdge.get("left").props.style.height) >= frameH - hit, `0.9.2 ⑥) 左侧手柄铺满这一条边（高 ${byEdge.get("left").props.style.height}），中段也能拖，不只是角上一小块`);
+	eq(numPx(byEdge.get("top").props.style.top), 0, "0.9.2 ⑥) 上侧手柄贴在框的上端（top:0）");
+	ok(numPx(byEdge.get("top").props.style.width) >= frameW - hit * 2, `0.9.2 ⑥) 上侧手柄铺满这一条边（宽 ${byEdge.get("top").props.style.width}）`);
+	eq(numPx(byEdge.get("right").props.style.left), frameW - hit, `0.9.2 ⑥) 右侧手柄贴在框的右端（left = 框宽 ${frameW} − 命中 ${hit}）`);
+	eq(numPx(byEdge.get("bottom").props.style.top), frameH - hit, `0.9.2 ⑥) 下侧手柄贴在框的下端（top = 框高 ${frameH} − 命中 ${hit}）`);
+	eq(numPx(byEdge.get("cornerTL").props.style.left), 0, "0.9.2 ⑥) 左上角手柄贴在左端（left:0）");
+	eq(numPx(byEdge.get("cornerTL").props.style.top), 0, "0.9.2 ⑥) 左上角手柄贴在上端（top:0）—— 这一枚 0.9.1 完全没有");
+	eq(numPx(byEdge.get("corner").props.style.left), frameW - hit, "0.9.2 ⑥) 右下角手柄仍在右端（0.9.1 的落位没被顺手挪走）");
+	eq(numPx(byEdge.get("corner").props.style.top), frameH - hit, "0.9.2 ⑥) 右下角手柄仍在下端");
+	/* 六枚互不「同形同位」：位置加尺寸的四元组必须各不相同。角与它相邻的两条边共享同一个锚点是故意的
+	   （0.9.1 右下角就这么干），所以这里比的是完整命中块，而不是锚点；共享锚点时谁压在上方由 DOM 顺序决定，
+	   下面单独钉「角必须在两条邻边之后」。 */
+	const blocks = new Set(["left", "top", "right", "bottom", "corner", "cornerTL"].map((edge) => {
+		const s = byEdge.get(edge).props.style;
+		return `${numPx(s.left)},${numPx(s.top)},${numPx(s.width)},${numPx(s.height)}`;
+	}));
+	eq(blocks.size, 6, `0.9.2 ⑥) 六枚手柄的命中块两两不同（实得 ${blocks.size} 种；完全重叠的两枚会互相偷走拖动，看起来就像某一拖没反应）`);
+	const order = withAttr(tree, "data-outpaint-frame-edge").map((node) => String(node.props["data-outpaint-frame-edge"]));
+	const at = (edge) => order.indexOf(edge);
+	ok(at("corner") > at("right") && at("corner") > at("bottom"), "0.9.2 ⑥) 右下角画在右、下两条边之后 ⇒ 共享的那一小块归角（与 0.9.1 同一处理）");
+	ok(at("cornerTL") > at("left") && at("cornerTL") > at("top"), "0.9.2 ⑥) 左上角同理画在左、上两条边之后 ⇒ 拖左上角不会误改左边距或上边距");
+	/* 光标与边的方向一致：横边 ew、竖边 ns、两个角各按自己那条对角线。 */
+	for (const edge of ["left", "right"]) eq(byEdge.get(edge).props.style.cursor, "ew-resize", `0.9.2 ⑥) ${edge} 是竖向的一条边 ⇒ 光标 ew-resize`);
+	for (const edge of ["top", "bottom"]) eq(byEdge.get(edge).props.style.cursor, "ns-resize", `0.9.2 ⑥) ${edge} 是横向的一条边 ⇒ 光标 ns-resize`);
+	eq(byEdge.get("corner").props.style.cursor, "nwse-resize", "0.9.2 ⑥) 右下角沿 nw→se 那条对角线");
+	eq(byEdge.get("cornerTL").props.style.cursor, "nesw-resize", "0.9.2 ⑥) 左上角沿 ne→sw 那条对角线（与右下角相反的一条，不是复制过来的 nwse）");
+	/* 中文标签点名每一条边：用户不看光标也知道这一枚拖的是左边距还是右边距（0.9.1 三枚共用的那句不够用）。 */
+	const labelWord = { left: "左", top: "上", right: "右", bottom: "下", cornerTL: "左上角", corner: "右下角" };
+	for (const [edge, word] of Object.entries(labelWord)) {
+		const label = `${byEdge.get(edge).props["aria-label"] ?? ""}|${byEdge.get(edge).props.title ?? ""}`;
+		ok(label.includes(word), `0.9.2 ⑥) ${edge} 的标签里点得出「${word}」（实得「${label}」）`);
+	}
+	eq(handles.instance.postCalls.length, 0, "0.9.2 ⑥) 只是渲染一遍就把六枚都挂上了，没有任何一次提交");
+	eq(handles.instance.harness.errors.length, 0, "0.9.2 ⑥) 这一路没有错误落进边界");
 }
 
 console.log(`\n${assertions - failed}/${assertions} assertions passed`);

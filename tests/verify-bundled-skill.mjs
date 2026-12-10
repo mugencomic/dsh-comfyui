@@ -126,7 +126,7 @@ const pkgRaw = read("package.json");
 const pkg = JSON.parse(pkgRaw);
 ok(Array.isArray(pkg.files), "package.json 的 files 必须是数组");
 ok((pkg.files ?? []).includes("skills"), `package.json 的 files 必须含 "skills"（否则 tgz 里没有随包技能），实得 ${JSON.stringify(pkg.files)}`);
-eq(pkg.version, "0.9.1", "package.json 的版本应是 0.9.1（0.9.1：外补扩图不再「像生成后拼上去」——单边外扩时喂给模型的参考图从灰带换成整块画布 / comfy_outpaint 新增 debug 步骤预览（8 步中间图进资产侧栏 + 回执按「步骤名→节点→文件」列出）/ 扩图预览表九项 UX 重构（深灰网格画布、平移缩放复位、真原图、隐藏交互覆盖层、像素吸附、四档全可用、按钮三态、抽数一行、方向标识）/ 预览表下方内联画廊实时进图 / 0.9.x 待办 P1–P4 清零（TTS 零命中不再报假命中、语言认不出的口径、描述与时机措辞等）/ comfy_inspect 之后生成工具不出现的那次可见性回归热修；这一处是每轮发版要跟着动的字面钉）");
+eq(pkg.version, "0.9.3", "package.json 的版本应是 0.9.3（这一处是全仓唯一写死版本号的字面钉 ⇒ 每轮发版要跟着动；逐版改动见 CHANGELOG.md，逐版回归数字见 docs/0.9.3-verify.md；客户端的 CLIENT_DIAG_VERSION / CARD_ART_ASSET_REV 与 README 的 tgz 名都从 package.json 派生或同源钉）");
 eq(pkg.name, "@mugencomic/dsh-comfyui", "package.json 的包名应是 scoped 的 @mugencomic/dsh-comfyui（npm 上裸名 dsh-comfyui 已被他人占用；改名连带下面三条同源钉）");
 
 // ---------- §7 README 的当前版本段：两个路径 + 挂载用法 ----------

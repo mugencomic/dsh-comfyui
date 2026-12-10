@@ -16,10 +16,18 @@ needle 选的是每段句首的标记短语（`Multi-image edit (M2, 0.9.0)` / `
 它同时充当「这一段属于哪次修复」的锚：真要重写描述，请连同这个标记一起改，然后同步这里的 needle。
 C2 那条钉的是时机短语本体（`refused before anything is queued`）——F-R3-2 已确认：超限拒绝发生在
 prompt/参数入队之前，但图片此前已经上传，所以措辞里不许写「什么都不会发生」，只钉这个不越界的短语。
+
+0.9.2 t2（backlog 0.9.2 待办①②）追加两节：第 7 节钉 preview 的服务端语义（只有显式 true 早退、缺省
+false、previewOnly 只有生产处 + 收款处），第 8 节按 comfy_outpaint 块切片钉「描述里不再要求先问用户 /
+先出空表让用户填」。两节沿用上面的钉法（存在性 + 次数 + 内核行为），措辞再润也不会误伤，但改判点必须连
+段首标记和这里的 needle 一起改。
 */
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+// 0.9.2 t2（待办②）：preview 的语义不靠抄文案，直接调归一内核（lib/outpaint.js 是它的单一来源，
+// 纯函数、离线、无副作用 —— tests/verify-outpaint-params.mjs 早就这么用它）。
+import { outpaintFlag } from "../lib/outpaint.js";
 
 const ROOT = join(import.meta.dirname, "..");
 const IDX_SRC = readFileSync(join(ROOT, "index.js"), "utf8");
@@ -84,8 +92,90 @@ const descNamingIt = IDX_SRC.split("\n").filter((line) => line.includes("GRAY_CL
 ok(descNamingIt.length === 1, `模型可见面恰好一处点名 GRAY_CLAUSE_STATE —— 实得 ${descNamingIt.length}`);
 
 // 6) 0.9.1 t5（backlog P1「comfy_outpaint 描述缺空参照出空表占位」）：这句警示本身就是判点。
+//    0.9.2 t2（待办①）重写尺寸纪律时这句护栏按裁定保留（只是换了它前面的措辞），所以 needle 不动，
+//    出现次数仍然恰好一处 —— 换文案没把护栏换成第二份说法。
 const EMPTY_PREVIEW_NEEDLE = "PLACEHOLDER table with four pads at 0";
 ok(countOf(IDX_SRC, EMPTY_PREVIEW_NEEDLE) === 1, `comfy_outpaint 的「空参照出空表占位」警示在 index.js 里恰好一处 —— 实得 ${countOf(IDX_SRC, EMPTY_PREVIEW_NEEDLE)}`);
+
+// ── 0.9.2 t2 起（下面 7/8 两节）：契约要求把 preview 的语义与「描述里不再要求先问用户」钉成回归。
+//    7/8 节沿用上面同一套纪律：只断存在性 / 出现次数 / 内核真实行为，不复制整句措辞。
+//    范围边界：客户端那张表的门控属 T3，本节只看服务端（index.js + lib/outpaint.js 的归一内核）。
+
+// 7) 0.9.2 t2（backlog 0.9.2 待办②）：服务端 preview 只有一种语义 —— 显式 true 才早退，缺省 false。
+//    勘探已证、这里钉住：run 路只在 previewFlag.value === true 时走 outpaintPreviewCall；
+//    previewOnly 全仓只有「生产处 + 收款处」两处真代码，没有别的隐式预览入口。
+const OUTPAINT_GATE = "if (previewFlag.value === true) return outpaintPreviewCall(args, exec, previewFlag);";
+ok(countOf(IDX_SRC, OUTPAINT_GATE) === 1, `② 预览早退那一句在 index.js 里恰好一处 —— 实得 ${countOf(IDX_SRC, OUTPAINT_GATE)}`);
+ok(countOf(IDX_SRC, "outpaintPreviewCall(") === 1, `② 预览载荷的唯一生产者全仓只被那一处早退调用（定义行写作 const outpaintPreviewCall = …，不计入括号计数）—— 实得 ${countOf(IDX_SRC, "outpaintPreviewCall(")}`);
+ok(countOf(IDX_SRC, "const outpaintPreviewCall") === 1, "② 预览载荷定义只有一个（两份定义 = 两份可能互相矛盾的预览载荷）");
+ok(countOf(IDX_SRC, "previewOnly: true") === 1, `② previewOnly 载荷的生产处恰好一处 —— 实得 ${countOf(IDX_SRC, "previewOnly: true")}`);
+ok(countOf(IDX_SRC, "value.previewOnly === true") === 1, `② previewOnly 的收款处恰好一处（早退结果不进 runId/产物那套）—— 实得 ${countOf(IDX_SRC, "value.previewOnly === true")}`);
+// 语义本体走内核函数，不抄文案：不带 preview 就是 false ⇒ 早退条件不成立 ⇒ 那次调用是提交跑图，
+// 不会返回 previewOnly（这正是契约要的「不带 preview 的调用不返回 previewOnly」的可证形式）。
+for (const missing of [undefined, null]) {
+	const flag = outpaintFlag(missing, "preview");
+	ok(flag.value === false, `② 不带 preview（收到 ${String(missing)}）必须解析为 false ⇒ 走 run 提交，不会返回 previewOnly`);
+	ok(flag.note === null, `② 不带 preview（收到 ${String(missing)}）不该给模型一条「按 false 处理」的噪音 note`);
+}
+ok(outpaintFlag(false, "preview").value === false, "② 显式 preview: false 同样是提交跑图");
+ok(outpaintFlag(true, "preview").value === true, "② 只有显式布尔 true 让早退条件成立");
+ok(outpaintFlag("true", "preview").value === true, "② t40 根因①：字符串 \"true\" 仍归一为真（本次改动没碰这条归一）");
+ok(outpaintFlag("false", "preview").value === false, "② 字符串 \"false\" 归一为假 = 提交跑图");
+ok(outpaintFlag("banana", "preview").value === false, "② 表外拼写按 false：宁可少做一件事，不替用户打开开关");
+
+// 8) 0.9.2 t2（backlog 0.9.2 待办①）：comfy_outpaint 的描述里不再出现「先问用户 / 先出空表让用户填」。
+//    真机现象（backlog:198-216 第 1 条）：旧文案的「不猜」让模型一边提问一边出预览表、用户答完再二次调用。
+//    裁定：含糊尺寸这一枪就带 preview: true + 预填一档猜测几何，把可编辑表一次交给用户。
+//    必须按 comfy_outpaint 块切片断言 —— index.js 另一处 "ask the user"（:876 附近）是 comfy_resize 的
+//    resolution 停止闸门描述，属 comfy_generate，不在本次范围，全文件断会误伤。
+const TOOL_AT = IDX_SRC.indexOf('name: "comfy_outpaint",');
+const TOOL_END = IDX_SRC.indexOf('name: "comfy_video",');
+ok(TOOL_AT > 0 && TOOL_END > TOOL_AT, "① comfy_outpaint 描述块可切片（两个 name 标记都在，切片顺序正确）");
+const OUTPAINT_BLOCK = IDX_SRC.slice(TOOL_AT, TOOL_END);
+// 正向：新判点的段首标记 + 四条核心句，各自恰好一处（两处 = 同一判点两份文案）。
+const T2_SIZE_NEEDLE = "Sizing discipline (0.9.2 t2";
+ok(countOf(IDX_SRC, T2_SIZE_NEEDLE) === 1, `① 新尺寸纪律的段首标记在全文件恰好一处（单一来源）—— 实得 ${countOf(IDX_SRC, T2_SIZE_NEEDLE)}`);
+ok(countOf(IDX_SRC, "Sizing discipline") === 1, "① 「Sizing discipline」这个段首标记只有一个（旧 (0.9.0 验收④) 段不得并存）");
+for (const live of [
+	"is NOT a reason to ask the user anything",
+	"Do not stop to ask for numbers and do not wait for an answer",
+	"carries `preview: true` AND a prefilled best guess",
+	"only the run call (preview omitted, or preview: false) submits",
+	"不要为尺寸提问",
+	"一次把可编辑的表交给用户改",
+]) {
+	ok(countOf(OUTPAINT_BLOCK, live) >= 1, `① 新判点句必须在 comfy_outpaint 描述块里存在：「${live}」`);
+}
+// 负向：旧「先问用户 / 空表让用户填」的措辞一句都不许残留（并存 = 判点漂移，同第 3 节 C2 那套纪律）。
+for (const stale of [
+	"do NOT invent numbers",
+	"ask the user for",
+	"invented numbers",
+	"numbers THEY chose",
+	"Call with `preview: true` first",
+	"先问用户",
+	"把表交给用户填",
+	"别自己猜数字",
+	"等用户定数字",
+]) {
+	ok(countOf(OUTPAINT_BLOCK, stale) === 0, `① 旧「先问用户 / 空表让用户填」措辞不得残留在 comfy_outpaint 描述块：「${stale}」`);
+}
+
+/* 9) 0.9.3 t18：`comfy_outpaint` 的 snap 窗口与卡片滑条同源（0–48，卡片默认 16）。
+ *    为什么钉在描述侧：模型只有这一面可读。t17 先把卡片滑条抬到 0–48（撞服务端旧上限 ⇒ 真机 21–48 提交 400），
+ *    t18 把服务端那扇窗抬到同一个数；描述若还写旧范围，模型就会自己限定「只传 ≤20」或反问用户，
+ *    而服务端这时其实放行 —— 那正是 0.9.0 三条老根因里「模型看到的描述与宿主放行的枚举不一致」那一族的复发。
+ *    服务端那份数字本身由 tests/verify-outpaint-params.mjs §Q 钉（内核 + HTTP 两层），这里只钉描述与「只有一份」。
+ *    0.9.3 t18 新增（不改任何既有钉的语义）。 */
+ok(countOf(IDX_SRC, "`snap` 0–48") === 1, "⑨ 长描述里 snap 的窗口必须与新上限一字不差，且全仓只出现一次（模型据此才知道 21–48 能传）");
+ok(countOf(IDX_SRC, "`snap` 0–20") === 0, "⑨ 旧窗口的英文写法不得残留（描述与实际放行错过 = 0.9.0 老根因复发）");
+ok(countOf(OUTPAINT_BLOCK, "像素吸附 0–48") === 1, "⑨ 参数短说明里也必须是新窗口（同一段描述两处写数字，就会有一次漏改）");
+ok(countOf(OUTPAINT_BLOCK, "像素吸附 0–20") === 0, "⑨ 参数短说明里旧窗口不得残留");
+ok(countOf(OUTPAINT_BLOCK, "滑条默认 16") === 1, "⑨ 短说明复述卡片滑条默认 16（契约要求复述默认值；卡片滑条起始值就是它）");
+ok(OUTPAINT_BLOCK.includes("0 = 不吸附"), "⑨ 抬上限没把「0 = 不吸附」这层意思挤掉（0 仍是关闭吸附的那档）");
+ok(OUTPAINT_BLOCK.includes("不是你该替他补的默认"), "⑨ 短说明明说 16 是卡片起始值、不是模型该替用户补的默认（工具路不带这个键＝不吸附，两种默认不能混）");
+ok(countOf(OUTPAINT_LIB_SRC, "snapMax: 48,") === 1, "⑨ 服务端上限在 lib 里只有一处、且是新值（路由 400 文案与 board 回显都从这份 limits 派生）");
+ok(countOf(OUTPAINT_LIB_SRC, "snapMax: 20,") === 0, "⑨ 旧上限字面量不得残留在 lib（两处数字 = 两侧各改一套的老病）");
 
 console.log(`verify-description-regression-pins: ${checks} 项检查，失败 ${failed} 项`);
 process.exit(failed > 0 ? 1 : 0);

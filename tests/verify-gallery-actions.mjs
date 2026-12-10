@@ -54,7 +54,16 @@ const L = new Function(`${stripComments(LM.code)}
 	return { GALLERY_TOOL_NAMES, ASSET_REVEAL_ROUTE, assetRevealBodyOf, assetRevealFailureNote, assetRevealTransportNote, ASSET_REVEAL_SUCCESS_NOTE, ASSET_REVEAL_SUCCESS_MS, stage2ButtonVisible, STAGE2_RUN_ROUTE, stage2RunBodyOf, stage2RunFailureNote, stage2RunTransportNote, STAGE2_RUN_BUSY_LABEL, STAGE2_RUN_BUSY_TITLE, STAGE2_RUN_DONE_NOTE, STAGE2_RUN_DONE_MS, STAGE2_BUTTON_TITLE, STAGE2_BUTTON_LABEL, assetStageMapOf, assetStageOf, assetRawSrcOf, videoThumbSrcOf, VIDEO_THUMB_STYLE, assetOriginPathOf, assetThumbSrcOf, assetDisplaySrcOf, thumbDisplayNoteOf, thumbBadgeTitleOf };`)();
 
 eq("需求①：可重抽的只有四个生成类工具（这套合就是这条需求的白名单，别混进巡检/表单）", [...L.GALLERY_TOOL_NAMES].sort(), ["comfy_edit", "comfy_generate", "comfy_outpaint", "comfy_video"]);
-eq("需求①：comfy_inspect / comfy_tts_form 不在白名单里（TTS 那一轮末尾因此不再出重抽按钮）", [L.GALLERY_TOOL_NAMES.has("comfy_inspect"), L.GALLERY_TOOL_NAMES.has("comfy_tts_form"), L.GALLERY_TOOL_NAMES.has("comfy_tts")], [false, false, false]);
+/* 0.9.3 t21 F-3（t19 复审 low：负例名单缺 comfy_outpaint_form）：
+   旧 = 只点名 comfy_inspect / comfy_tts_form / comfy_tts 三枚不在白名单；
+   新 = 补上 comfy_outpaint_form（扩图【预览表】本身不是生成类工具，它那一轮出图走的是
+   卡片内的 formExec + /comfyui/outpaint/run，不给 turnId ⇒ 回合尾画廊按 origin/callId 证据
+   拒收，见 docs/0.9.3-t3-client-wiring.md §5.6）。这条负例是真咬的：谁把 comfy_outpaint_form
+   塞进 GALLERY_TOOL_NAMES，:56 那份「白名单恰四枚」的排序数组、本行、以及 §5 的
+   factsOf(["comfy_outpaint_form"]) ⇒ retryable===false 会【同时】红三处。
+   注意别混：白名单里那枚 comfy_outpaint 是【执行】工具（模型直接调它 ⇒ 那一轮该出重抽按钮），
+   带 _form 后缀的才是卡片表单；两枚的注册名在 index.js 与卡片里各自独立。 */
+eq("需求①：comfy_inspect / comfy_tts_form / comfy_tts / comfy_outpaint_form 都不在白名单里（t21 F-3 补齐负例）", [L.GALLERY_TOOL_NAMES.has("comfy_inspect"), L.GALLERY_TOOL_NAMES.has("comfy_tts_form"), L.GALLERY_TOOL_NAMES.has("comfy_tts"), L.GALLERY_TOOL_NAMES.has("comfy_outpaint_form")], [false, false, false, false]);
 
 eq("需求③：reveal 的路由就是服务端那条（lib/routes/assets.js 的 ASSET_REVEAL_ROUTE_PATH）", L.ASSET_REVEAL_ROUTE, "/comfyui/assets/reveal");
 eq("需求③：请求体只有 path（托管判定全在服务端，客户端不做路径猜测）", L.assetRevealBodyOf("store/tmp/sess-a/image/x.png"), { path: "store/tmp/sess-a/image/x.png" });
@@ -656,7 +665,10 @@ notHas("旧写法已删除（「只要不是 tts_form 就算可重抽」正是�
 			},
 			7,
 		);
-	for (const name of ["comfy_inspect", "comfy_tts_form"]) {
+	/* 0.9.3 t21 F-3：行为级负例名单补 comfy_outpaint_form（旧名单只有前两枚）。
+	   真跑 extractComfyTurn 而不是读源码：这样「把 comfy_outpaint_form 加进白名单」这种改动
+	   会当场把这条判红（comfy 仍 true、retryable 必须 false），而不是只翻一行 eq。 */
+	for (const name of ["comfy_inspect", "comfy_tts_form", "comfy_outpaint_form"]) {
 		const facts = factsOf([name]);
 		eq(`只跑 ${name} 的回合：仍是 comfy 回合（画廊照旧），但不再算「可重抽」⇒ 两枚按钮都不出现`, [facts.comfy, facts.retryable], [true, false]);
 	}

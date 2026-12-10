@@ -153,33 +153,48 @@ const galleryStart = REGION.indexOf('key: "outpaint-gallery"');
 ok(galleryStart > 0, "画廊 JSX 就在这段里（渲染测试的切片能看见它）");
 const textareaAt = REGION.indexOf('h("textarea"');
 const galleryRegion = REGION.slice(galleryStart, textareaAt > galleryStart ? textareaAt : galleryStart + 4000);
-has(galleryRegion, "assetRawSrcOf(path)", "缩略图的 src 走既有 assetRawSrcOf（同一条托管取字节机制）");
+/* 0.9.3 ⑤⑦（真机⑤⑦：重抽顶掉旧轮 / 抽 N 张只有最后一张）：画廊从【单槽一排】改成【按轮次多排 +
+   每轮按抽数占位格】，格子构造器因此被提出来成为一个函数（galleryTileOf，渲染时按 slot 调它），
+   不再内联在那段 JSX 里。切片跟着改：布局与段级挂点仍看 galleryRegion（顺序没动），
+   【条目本身】的钉改看 tileRegion。逐条披露旧→新：
+   · src 从 assetRawSrcOf(path) → assetRawSrcOf(slot.file)（格子持有的是【那一抽】的文件，不再是整排 files）
+   · 段级 head 文案从「本次产物 N 张」→「内联画廊 · 卡内保留最近 5 轮（当前 M 轮）… · 本次产物 N 张」
+     （0.9.1 那句读数原样保留在中间，只是多了轮次口径；本套件不钉文案，card-render 套件钉）
+   · 新增每轮的 data-outpaint-round / -seq / -run / -closed 与格子的 data-outpaint-tile[-slot|-error]
+     （断言在 tests/verify-0.9.3-client.mjs，本套件不重复钉） */
+const tileStart = REGION.indexOf("const galleryTileOf =");
+ok(tileStart > 0 && tileStart < textareaAt, "格子构造器 galleryTileOf 在这段里（0.9.3 ⑤⑦：条目从内联 JSX 提出成函数）");
+const tileRegion = tileStart > 0 ? REGION.slice(tileStart, textareaAt > tileStart ? textareaAt : tileStart + 6000) : "";
+has(tileRegion, "assetRawSrcOf(file)", "缩略图的 src 走既有 assetRawSrcOf（同一条托管取字节机制；0.9.3 起按【格子】给，一格 = 那一抽的整批文件）");
 ok(!/\/comfyui\/assets\/raw\?/.test(galleryRegion), "画廊里没有自己拼的 raw URL 字面量（口径只有 helper 那一份）");
 eq((CLIENT_SRC.match(/const assetRawSrcOf = /g) || []).length, 1, "assetRawSrcOf 全仓只有一处定义（画廊没复制第二份）");
 has(REGION, "assetLightbox(galleryOpen", "放大走既有 assetLightbox（不另起一份灯箱）");
 eq((REGION.match(/assetLightbox\(/g) || []).length, 1, "这一段里 assetLightbox 只调用一次（没有第二处灯箱入口）");
-eq((galleryRegion.match(/EventSource\(|new WebSocket|setInterval\(|fetch\(/g) || []).length, 0, "画廊不轮询、不自开连接、不自己 fetch（数据只来自这次提交回执 + 浏览器加载 <img>）");
+eq((galleryRegion.match(/EventSource\(|new WebSocket|setInterval\(|fetch\(/g) || []).length, 0, "画廊那段 JSX 不轮询、不自开连接、不自己 fetch（逐张填入靠卡片订阅的那一份 live 事件，格子只吃快照）");
+eq((tileRegion.match(/EventSource\(|new WebSocket|setInterval\(|fetch\(/g) || []).length, 0, "格子构造器也不轮询、不自开连接、不自己 fetch（数据只来自这次提交回执 + 逐张 live 事件；零新连接）");
 eq((galleryRegion.match(/\/comfyui\/assets\?/g) || []).length, 0, "画廊不查会话资产清单（那是会话流那份画廊的数据源，两边各走各的：recon §7.1）");
 const canvasAt = REGION.indexOf('"data-outpaint-canvas": "true"');
 ok(canvasAt > 0 && textareaAt > canvasAt, "先预览画布、后提示词输入框（定位锚点在）");
 ok(galleryStart > canvasAt && galleryStart < textareaAt, "画廊在预览画布【之后】、提示词输入框【之前】= 预览表下方（肉眼顺序可核，不是只靠 CSS 顺序）");
-has(galleryRegion, '"data-outpaint-gallery-item": "true"', "每张缩略图是一个条目（可点名可断言）");
-const itemAt = galleryRegion.indexOf('"data-outpaint-gallery-item": "true"');
-const itemHead = itemAt > 0 ? galleryRegion.slice(galleryRegion.lastIndexOf("h(", itemAt), itemAt + 400) : "";
+has(tileRegion, '"data-outpaint-gallery-item": "true"', "每张缩略图是一个条目（可点名可断言）");
+const itemAt = tileRegion.indexOf('"data-outpaint-gallery-item": "true"');
+const itemHead = itemAt > 0 ? tileRegion.slice(tileRegion.lastIndexOf("h(", itemAt), itemAt + 400) : "";
 has(itemHead, '"button"', "条目是 button（合同「可点开」含键盘：span + onClick 是 Tab 不到的）");
 has(itemHead, 'type: "button"', "button 显式 type=button（不会被表单语义默认成 submit）");
-has(galleryRegion, '"aria-label": `放大 ', "条目有 aria-label（读屏能说出放大哪张）");
-has(galleryRegion, "onError: () => setGalleryBroken(", "缩略图挂了 onError（取不到时换成文字，不是破图图标）");
+has(tileRegion, '"aria-label": `放大 ', "条目有 aria-label（读屏能说出放大哪张）");
+has(tileRegion, "onError: () => setGalleryBroken(", "缩略图挂了 onError（取不到时换成文字，不是破图图标）");
 for (const attr of [
 	'"data-outpaint-gallery": "true"',
 	'"data-outpaint-gallery-error": "true"',
 	'"data-outpaint-gallery-head": "true"',
 	'"data-outpaint-gallery-empty": "true"',
 	'"data-outpaint-gallery-strip": "true"',
-	'"data-outpaint-gallery-thumb": "true"',
 	'"data-outpaint-gallery-missing": "true"',
-	'"data-outpaint-gallery-step"',
 ]) has(galleryRegion, attr, `画廊有 ${attr} 这一处挂点（空态 / 失败态 / 步骤图都能单独断言）`);
+for (const attr of [
+	'"data-outpaint-gallery-thumb": "true"',
+	'"data-outpaint-gallery-step"',
+]) has(tileRegion, attr, `格子有 ${attr} 这一处挂点（0.9.3 ⑤⑦：条目构造器提出成函数，挂点跟着挪到 tileRegion）`);
 
 /* ---------- §4 状态不进提交 ---------- */
 section("4. 画廊状态一个字都不进提交 body（界面归界面，wire 归 wire）");
