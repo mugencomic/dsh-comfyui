@@ -13,7 +13,7 @@
         # workspace, or absolute.
         outputDir: comfyui-outputs
         # Per-job timeout in ms (queue wait + generation).
-        timeoutMs: 300000
+        timeoutMs: 900000  # 0.9.4: 5 min -> 15 min, same source as lib/runtime.js DEFAULT_COMFY_JOB_TIMEOUT_MS
         # Progress bar dock: "below" the composer card (default) or "above" it.
         progressPosition: below
         # API-format workflow registry. `file` resolves as absolute, or

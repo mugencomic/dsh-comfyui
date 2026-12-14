@@ -48,14 +48,42 @@ const H = new Function(
 )();
 
 const T0 = 1_737_000_000_000;
-eq(H.INLINE_SCOPE_SLACK_MS, 15000, "时间带兜底的 slack 仍是 15s（0.5.0 那档没动）");
-eq(H.INLINE_SCOPE_OPEN_MS, 120000, "node.endedAt 缺失时的上界档位是 120s（会话级上限那一族，见 §0.2）");
-eq(H.INLINE_CALL_NEAR_MS, 5000, "callId 反否决的窄带是 5s（只够时钟/SSE 抖动，不够跨两次任务）");
-eq(H.INLINE_ROUND_GAP_MS, 20000, "同桶切轮的时间档仍是 20s");
-// 0.2 「复用会话级上限常量」这一条在这里钉数值同源：那个常量在纯函数块之后（测试取块取不到它），
-// 所以实现里另立 INLINE_SCOPE_OPEN_MS，注释点名同源；两边数值必须一起漂移。
-ok(clientSrc.includes("const LIVE_ANCHOR_BEFORE_MS = 120_000"), "回合尾时间链的会话级上限是 LIVE_ANCHOR_BEFORE_MS = 120_000");
-eq(H.INLINE_SCOPE_OPEN_MS, 120_000, "INLINE_SCOPE_OPEN_MS 与 LIVE_ANCHOR_BEFORE_MS 同档（120s）");
+/* 0.9.4 I-c（t4）+ I-e（t12 口径纠偏）：RUN_BAND 口径（docs/0.9.4-exploration.md §B 第 3/4 行）。
+   作业上限【从 lib/runtime.js 现读】：服务端把 DEFAULT_COMFY_JOB_TIMEOUT_MS 一改，这几条钉立刻红，
+   客户端的窗口不会悄悄落后于服务端。
+   抽数基数【从 lib/settings.js 现读 COUNT_MAX】：0.9.4 I-e（R-c）发现旧推导用的 MAX_DRAWS = 4 是
+   lib/outpaint.js 那张【扩图表单】的 countMax，而工具路（comfy_generate / comfy_edit / comfy_outpaint；
+   comfy_video 不在名单里，它单抽 —— lib/runtime.js 对 kind === "video" 直接返回 VIDEO_DRAW_COUNT = 1）
+   的抽数闸是 lib/settings.js 的 COUNT_MAX（经 lib/runtime.js 的 resolveDrawCount 生效，也是 index.js
+   那四条 zod `.max(COUNT_MAX)` 的同一枚常量）。多抽是顺序提交（docs/0.9.x-backlog.md:254）
+   ⇒ 单次调用的最坏跨度 = COUNT_MAX × 作业上限 + 收尾余量。 */
+const runtimeSrc = fs.readFileSync(path.join(here, "..", "lib", "runtime.js"), "utf8");
+const settingsSrc = fs.readFileSync(path.join(here, "..", "lib", "settings.js"), "utf8");
+const jobCapMatch = /DEFAULT_COMFY_JOB_TIMEOUT_MS\s*=\s*([\d_]+)/.exec(runtimeSrc);
+const countMaxMatch = /export const COUNT_MAX\s*=\s*([\d_]+)/.exec(settingsSrc);
+ok(Boolean(jobCapMatch), "lib/runtime.js exports DEFAULT_COMFY_JOB_TIMEOUT_MS（RUN_BAND 的作业上限从这里现读）");
+ok(Boolean(countMaxMatch), "lib/settings.js exports COUNT_MAX（0.9.4 I-e：RUN_BAND 的抽数基数从这里现读，不再从 lib/outpaint.js 的表单 countMax 推）");
+const JOB_CAP_MS = jobCapMatch ? Number(jobCapMatch[1].replace(/_/g, "")) : 0;
+const DRAW_CAP_TOOL_PATH = countMaxMatch ? Number(countMaxMatch[1].replace(/_/g, "")) : 0;
+const RUN_BAND = DRAW_CAP_TOOL_PATH * JOB_CAP_MS + 120_000;
+eq(JOB_CAP_MS, 900_000, "0.9.4 契约：服务端作业等待上限 = 15 分钟（同源钉在 tests/probe-0.9.4-timeout.mjs）");
+eq(DRAW_CAP_TOOL_PATH, 8, "0.9.4 I-e：工具路抽数闸 = lib/settings.js 的 COUNT_MAX = 8（旧的推导值 4 是 lib/outpaint.js 扩图表单的 countMax，只约束表单那条路，不能拿来推工具路的 RUN_BAND）");
+eq(RUN_BAND, 7_320_000, "RUN_BAND = 8 × 900_000 + 120_000 = 7_320_000（≈122 分钟，覆盖 COUNT_MAX 8 抽顺序落盘 + 收尾；旧口径 4 抽 = 3_720_000 ≈62 分钟，选 5–8 抽时早几抽会被剪出本回合）");
+eq(H.INLINE_SCOPE_SLACK_MS, 15000, "时间带兜底的 slack 仍是 15s（0.9.4 I-c 裁定【不动】：它量的是时间戳抖动，不是作业时长；上界那一侧由 INLINE_SCOPE_OPEN_MS 管）");
+eq(H.INLINE_SCOPE_OPEN_MS, RUN_BAND, "0.9.4 I-c：node.endedAt 缺失时的上界封顶 = RUN_BAND（旧值 120_000 的前提是「一次正常生成也在 120s 内」；服务端等待上限抬到 15 分钟后，endedAt 缺失的恰恰是【正在跑的这一回合】，120s 会把第 2 分钟之后的每一抽判成非本回合）");
+eq(H.INLINE_CALL_NEAR_MS, 5000, "callId 反否决的窄带是 5s（0.9.4 I-c：【不动】—— 兜底带越宽，越需要这条只认 5s 调用证据的窄门防串轮）");
+eq(H.INLINE_ROUND_GAP_MS, 20000, "同桶切轮的时间档仍是 20s（0.9.4 I-c：【不动】—— 0.9.3+ 每次作业都带 attempt.index ⇒ 走 index 切簇，这条按时刻成簇的兜底在现服务端上是死路径）");
+/* 0.9.4 I-c（t4）：【拆开耦合】，改写旧的那条「同档」钉。
+   旧口径（0.7.1 需求①）：INLINE_SCOPE_OPEN_MS 与 LIVE_ANCHOR_BEFORE_MS 都取 120_000，实现里另立一份、
+   注释点名同源，「两边数值必须一起漂移」。
+   新口径：两条窗方向相反，撞在 120_000 上是巧合不是设计 ——
+   · LIVE_ANCHOR_BEFORE_MS 是回合尾那条实时行的【下界】余量（主路下界另有前一回合收尾时间，见 F-34）：
+     放宽它只会把上一回合的产物挂进本轮，正是 t19 那条 finding 的场景 ⇒ 0.9.4 明确【不跟着抬】，仍 120_000。
+   · INLINE_SCOPE_OPEN_MS 是缺 endedAt 时的【上界】封顶 ⇒ 抬到 RUN_BAND。
+   于是下面两条钉的是「不同档」，并同时钉住 LIVE_ANCHOR_BEFORE_MS 没被顺手改大。 */
+ok(clientSrc.includes("const LIVE_ANCHOR_BEFORE_MS = 120_000"), "回合尾时间链的下界余量仍是 LIVE_ANCHOR_BEFORE_MS = 120_000（0.9.4 I-c：不跟 RUN_BAND 一起抬）");
+ok(H.INLINE_SCOPE_OPEN_MS !== H.INLINE_SCOPE_SLACK_MS && H.INLINE_SCOPE_OPEN_MS !== 120_000, "0.9.4 I-c：INLINE_SCOPE_OPEN_MS 已【脱离】与 LIVE_ANCHOR_BEFORE_MS 同档（旧钉要求两者相等）");
+eq(H.INLINE_SCOPE_OPEN_MS, 7_320_000, "0.9.4 I-e：INLINE_SCOPE_OPEN_MS 字面档 = 7_320_000（= RUN_BAND，基数纠正为工具路 COUNT_MAX=8；同源见 client/index.js 那段注释与 tests/gallery_fixture_test.cjs 的公式钉。旧档 3_720_000 的基数是表单窗 4 抽）");
 
 /* ---------- 1. 源码形状：+Infinity 没了、窄带与封顶都在 ---------- */
 section("1. 源码形状（上界不再是 +Infinity）");
@@ -64,7 +92,9 @@ ok(block.includes(": from + INLINE_SCOPE_OPEN_MS") === true, "时间带上界用
 ok(block.includes("? to : from + INLINE_SCOPE_OPEN_MS") === true, "1b 窄带上界：endedAt 缺失时同样封顶");
 ok(countOf(block, "INLINE_SCOPE_OPEN_MS") >= 3, "INLINE_SCOPE_OPEN_MS 在块里至少三处（声明 + 时间带上界 + 1b 上界）");
 ok(countOf(block, "INLINE_CALL_NEAR_MS") >= 3, "INLINE_CALL_NEAR_MS 至少三处（声明 + 下界 + 调用证据下界）");
-ok(clientSrc.includes('const INLINE_SCOPE_OPEN_MS = 120000;'), "常量字面值写在源码里（不留隐式魔数）");
+ok(clientSrc.includes('const INLINE_SCOPE_OPEN_MS = 7_320_000;'), "常量字面值写在源码里（不留隐式魔数；0.9.4 I-c 从 120000 抬到旧的 3_720_000，I-e 再按工具路 COUNT_MAX 抬到 7_320_000）");
+ok(clientSrc.includes("const INLINE_SCOPE_OPEN_MS = 120000") === false, "0.9.4 I-c：旧字面量 120000 不得残留在这一档上（同源靠公式钉，不靠旧值）");
+ok(clientSrc.includes("const INLINE_SCOPE_OPEN_MS = 3_720_000") === false, "0.9.4 I-e：按表单窗 4 抽推的旧档 3_720_000 不得残留（负控腿：把这枚字面退回 3_720_000 ⇒ 本条与上面两条字面/取值钉必须一起红）");
 
 /* ---------- 2. 探针矩阵 P1：两侧都有 callId ⇒ 本来就不复现（基线） ----------
    回合 7 = 一次 count=3 的生成（callId C7a：a1/a2/a3 逐张落盘）；
@@ -115,7 +145,7 @@ eq(H.inlineSourceInTurn(srcOf({ promptId: "n7", callId: "X", startedAt: T0 + 450
 eq(H.inlineSourceInTurn(srcOf({ promptId: "n8", callId: "X", startedAt: 0, files: ["n.png"], origin: "tool" }), bareNode), false, "1b：没有开始时刻就不硬判（交 false，不猜时间）");
 eq(H.inlineSourceInTurn(srcOf({ promptId: "n9", callId: "X", startedAt: T0 + 41000, endedAt: T0 + 50000, files: ["n.png"], origin: "tool" }), { ...bareNode, endedAt: null }), true, "1b：endedAt 缺失时上界用封顶值，不是一律拒（在飞的回合也要画自己这一轮）");
 // 封顶本身：一条极晚的作业在「没有 turn/end」的回合里不再被无限吞。
-eq(H.inlineSourceInTurn(srcOf({ promptId: "late1", callId: "X", startedAt: T0 + 300000, endedAt: T0 + 301000, files: ["late.png"], origin: "tool" }), { ...bareNode, endedAt: null }), false, "1b 封顶：比回合开始晚 300s 的作业不再算这一回合（旧写法这里是 +Infinity）");
+eq(H.inlineSourceInTurn(srcOf({ promptId: "late1", callId: "X", startedAt: T0 + RUN_BAND + 280_000, endedAt: T0 + RUN_BAND + 281_000, files: ["late.png"], origin: "tool" }), { ...bareNode, endedAt: null }), false, "1b 封顶：比回合开始晚 RUN_BAND+280s 的作业不再算这一回合（旧写法这里是 +Infinity；0.9.4 I-c 前这条fixture 用的是 300_000，因为旧封顶只有 120_000）");
 eq(H.inlineSourceInTurn(srcOf({ promptId: "open1", callId: "X", startedAt: T0 + 41000, endedAt: T0 + 50000, files: ["n.png"], origin: "retry", turnId: "" }), P1_T7), false, "retry 却没带 turnId ⇒ 不再落时间带（内联画廊本来就按 origin 把重抽整批挡住）");
 
 /* ---------- 5. 上界不是 Infinity：规则 4 的时间带封顶（三件套全缺那条兜底） ---------- */
@@ -123,10 +153,13 @@ section("5. 规则 4 的兜底：窄化 + 封顶（不再有无限上界）");
 const openNode = { turn: 11, startedAt: T0, endedAt: null, closed: false, comfy: [] };
 const bandSrc = (over) => srcOf({ promptId: "b", startedAt: T0 + 5000, endedAt: T0 + 6000, files: ["x.png"], ...over });
 eq(H.inlineSourceInTurn(bandSrc({}), openNode), true, "规则 4 仍在：三件套全缺 + 清单里没有任何 callId ⇒ 按时间带归本回合");
-eq(H.inlineSourceInTurn(bandSrc({ startedAt: T0 + 100000, endedAt: T0 + 101000 }), openNode), true, "封顶档内（120s）：这一回合的画廊仍然兜得住它");
-eq(H.inlineSourceInTurn(bandSrc({ startedAt: T0 + 200000, endedAt: T0 + 201000 }), openNode), false, "上界不是 Infinity：没有 turn/end 的回合不再无限期吞后一次任务的产物（P2/T-b 的根因）");
-eq(H.inlineSourceInTurn(bandSrc({ startedAt: T0 + 119000, endedAt: T0 + 120000 }), openNode), true, "封顶边界内 119s ⇒ 仍算本回合");
-eq(H.inlineSourceInTurn(bandSrc({ startedAt: T0 + 121000, endedAt: T0 + 122000 }), openNode), false, "封顶边界外 121s ⇒ 不算（档位就是档位）");
+eq(H.inlineSourceInTurn(bandSrc({ startedAt: T0 + 14 * 60_000, endedAt: null }), openNode), true, "0.9.4 I-c 验收：endedAt 缺失（null ⇒ when 退回 startedAt）+ startedAt 在回合开始 14 分钟后（15 分钟级作业跑到一半）⇒ inlineSourceInTurn 仍判本回合。旧封顶 120_000 时这里是 false —— 内联画廊正是在这种回合里中途瞎掉");
+eq(H.inlineSourceInTurn(bandSrc({ startedAt: T0 + DRAW_CAP_TOOL_PATH * JOB_CAP_MS, endedAt: null }), openNode), true, "0.9.4 I-e 验收（R-c 的 A5 方向）：工具路选满 COUNT_MAX=8 抽、顺序提交每发各 15 分钟 ⇒ 最后一抽到回合开始后 8×15 = 120 分钟才落盘，仍在这一回合的封顶档内（旧档 3_720_000 ≈62 分钟时这一条是 false，第 5 抽之后全被剪出本回合）");
+eq(H.inlineSourceInTurn(bandSrc({ startedAt: T0 + DRAW_CAP_TOOL_PATH * JOB_CAP_MS + 120_000 + 1, endedAt: null }), openNode), false, "0.9.4 I-e 反例：再晚 1 毫秒就越过收尾余量 ⇒ 不算这一回合（封顶仍在，没有因为抬档变成无限）");
+eq(H.inlineSourceInTurn(bandSrc({ startedAt: T0 + 1_000_000, endedAt: T0 + 1_001_000 }), openNode), true, "封顶档内（RUN_BAND ≈ 122 分钟之内）：这一回合的画廊仍然兜得住它（旧 120s 档会把这条甩到档外）");
+eq(H.inlineSourceInTurn(bandSrc({ startedAt: T0 + RUN_BAND + 200_000, endedAt: T0 + RUN_BAND + 201_000 }), openNode), false, "上界不是 Infinity：没有 turn/end 的回合不再无限期吞后一次任务的产物（P2/T-b 的根因；档外沿从 120s 挪到 RUN_BAND，这条钉的是新外沿之外）");
+eq(H.inlineSourceInTurn(bandSrc({ startedAt: T0 + RUN_BAND - 1000, endedAt: T0 + RUN_BAND }), openNode), true, "封顶边界内：endedAt 正好 = 回合开始 + RUN_BAND ⇒ 仍算本回合（闭区间）");
+eq(H.inlineSourceInTurn(bandSrc({ startedAt: T0 + RUN_BAND, endedAt: T0 + RUN_BAND + 1 }), openNode), false, "封顶边界外 1ms ⇒ 不算（档位就是档位；旧口径这里是 120s±1ms）");
 eq(H.inlineSourceInTurn(bandSrc({ startedAt: T0 + 11500, endedAt: T0 + 11600 }), { turn: 12, startedAt: T0, endedAt: T0, closed: true, comfy: [] }), true, "endedAt === 0（脏值）走封顶分支，不当成合法上界");
 eq(H.inlineSourceInTurn(bandSrc({ origin: "tool" }), openNode), false, "兜底只留给真正没有归属键的形状：bus 作业带 origin 时不再走时间带（0.7.1 的窄化，代价见 §5.2 说明）");
 // 带 callId 与不带 callId 的两条同时间来源，在同一个节点上分道扬镳：这就是「1b 走窄带、不走 ±15s 宽时间带」的证明。

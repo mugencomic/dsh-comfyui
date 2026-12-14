@@ -75,12 +75,22 @@ window.__ModuleLoader__.load({
 
 		/* ---- 0.3.0 live-draw helpers (pure, DOM-free; tests/live_strip_fixture_test.cjs evals this exact block) ----
 		   实时逐张交付: 每抽 bus.finish 已带 files(落盘资产路径, lib/runtime.js :1626), SSE 快照重放保证刷新不丢。
-		   产物带比进度条活得更久(进度 chip 6s 衰减, 图预览留 10min), 窗口按 job.endedAt 判定——旧任务经
+		   产物带比进度条活得更久(进度 chip 6s 衰减, 图预览留 25min = SINGLE_BAND —— 0.9.4 I-c 从 10min 抬上来), 窗口按 job.endedAt 判定——旧任务经
 		   snapshot 重放进来也不会复活。0.3.0 那会儿刻意不做会话过滤(dock 全局带, 回合内持久视图归
 		   turnTail gallery);0.4.x t2-A 起这一条改掉了:归属在 store 的快照层做(liveScopedFor),
 		   这里只留一枚纯比对 liveScopeMatches,空值一律放行以兜住没有 sessionId 的旧服务端。
 		   失败抽不出图(state!=="done" 即空), 按改动最小。 */
-		const LIVE_ARTIFACT_WINDOW_MS = 10 * 60 * 1000;
+		/* 0.9.4 I-c (docs/0.9.4-exploration.md §B-1 + §F #R-3 裁定): 10min -> 25min = SINGLE_BAND
+		(= 作业等待上限 15min + 10min 余量；上限是 lib/runtime.js 的 DEFAULT_COMFY_JOB_TIMEOUT_MS)。
+		这条窗的锚是 artifact.endedAt，跟作业跑多久无关(在飞的作业走 jobs + 占位格，从来不被这条窗剪)，
+		它只决定「跑完之后这张图还在流动带里躺多久」，所以取【单抽口径】而不是 RUN_BAND(COUNT_MAX(8)×作业上限 + 收尾
+		余量)：多抽的每一张各带自己的 endedAt，这条窗不需要横跨一整 run。抬到 25min 的理由是口径一致 ——
+		服务端等待上限抬到 15 分钟(两段式视频两段各算 ⇒ 一次调用最坏 30 分钟)之后，10 分钟的尾巴会让
+		「跑完一次长作业、刷一次新就没图」。卡面上早先写过「≥30 分钟」，队长按 #R-3 把它替换成精确档位
+		SINGLE_BAND；长作业「在飞期间不被剪」由 INLINE_SCOPE_OPEN_MS / GALLERY_* / LIVE_NO_ANCHOR_SPAN_MS
+		那四条 RUN_BAND 档负责，这条只管落地之后的尾巴。放大也不会让上一回合的产物复活(归属那一层另有
+		liveScopedFor / liveGroupsForTurn 两道门)。 */
+		const LIVE_ARTIFACT_WINDOW_MS = 25 * 60 * 1000; // = 1_500_000（SINGLE_BAND：作业上限 15min + 10min 尾巴）
 		const LIVE_ARTIFACT_CAP = 16;
 		const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif)$/i;
 		const VIDEO_EXT_RE = /\.(?:mp4|webm|mov|mkv)$/i;
@@ -206,7 +216,7 @@ window.__ModuleLoader__.load({
 		const GALLERY_TOOL_NAMES = new Set(["comfy_generate", "comfy_edit", "comfy_outpaint", "comfy_video"]);
 		/* 0.7.8：客户端自报的版本号，只用于真机诊断（启动时打一行、合成拖动时带上）。
 		   它必须与 package.json 的 version 同步——tests/verify-client-report.mjs 钉着这条。 */
-		const CLIENT_DIAG_VERSION = "0.9.3";
+		const CLIENT_DIAG_VERSION = "0.9.4";
 		/* 0.7.7 真机诊断：把「客户端自己看到的事实」（本包版本、拖动时那份 File 的 name/type/size）
 		   记到服务端环形表里（GET /comfyui/client-report 读回）。宿主按 File.type 分桶，而 synthetic
 		   File 的 type 在浏览器侧与宿主侧未必一致，只有把实际塞进 DataTransfer 的那份记下来，才能
@@ -250,21 +260,53 @@ window.__ModuleLoader__.load({
 		const OUTPAINT_FORM_ANCHOR_OFFSET = 0.03;
 		// 直跑重抽不开新回合（F-39 那条），服务端也没把 receiptId 挂到 bus job 上，所以「第 N 轮」只能
 		// 按落盘时间成簇：同一轮里几张抽张相隔几秒，两轮重抽之间至少隔着「用户看完回执再点一次按钮」。
+		/* 0.9.4 I-c：【不动】。① 它切的是【同一回合内】的轮，与单次作业跑多久无关；② 0.9.3+ 服务端每次
+		   作业都带 attempt.index ⇒ inlineCluster 走 index 切簇，这条按时刻成簇的兜底在现服务端上是死路径
+		   （docs/0.9.4-exploration.md §B 第 12 行）。真要按 15 分钟口径调它，得先裁定 #R-2/#R-4（跨 callId
+		   聚合那套），不是这一张卡的范围。 */
 		const INLINE_ROUND_GAP_MS = 20000;
 		// 归属三件套（callId / turnId / origin）全缺时（旧服务端，以及表单直跑那批）退回时间带，前后各留余量。
+		/* 0.9.4 I-c：【不动】（15s）。这条是时钟抖动 + SSE 抖动的对称余量，量的是「同一件事的两个时间戳能差
+		   多远」，不是作业时长；上界那一侧真正管时长的是 INLINE_SCOPE_OPEN_MS（见下面那段）。 */
 		const INLINE_SCOPE_SLACK_MS = 15000;
 		/* 0.7.1 需求①（docs/0.7.1-design.md §1.5-1）：时间带兜底不再有「无限上界」。旧写法在 node.endedAt
 		   缺失或不为正（这一回合的 turn/end 被历史窗口裁掉、或被压缩吃掉）时把上界写成 +Infinity ⇒ 这一
 		   回合的画廊从此无限期吞后面的回合，用户看到的正是「第二次生成的图挂到上一轮末尾、上一轮容量被
-		   改写」。现在缺 endedAt 就用 node.startedAt + 这个档位封顶。120s 不是拍脑袋：回合尾那条实时行的
-		   时间链用的就是同一档（下面 LIVE_ANCHOR_BEFORE_MS = 120_000 那组会话级上限），而一次正常生成
-		   （count ≤ 8 逐张抽、每张几十秒）也在它之内 —— 比这更晚落盘的作业只能是后一次任务的产物，
-		   宁可少挂一格也不能串轮。 */
-		const INLINE_SCOPE_OPEN_MS = 120000;
+		   改写」。现在缺 endedAt 就用 node.startedAt + 这个档位封顶。
+		   0.9.4 I-c（docs/0.9.4-exploration.md §B 第 10 行 + §F #R-3 已裁定按 RUN_BAND）：这一档从
+		   旧值 120_000 抬到 RUN_BAND，并且【刻意不再与 LIVE_ANCHOR_BEFORE_MS 同档】。旧口径 120s 的前提是
+		   「一次正常生成也在 120s 之内」，这个前提在 0.9.4 之后不成立：服务端等待上限就是 lib/runtime.js
+		   那枚 DEFAULT_COMFY_JOB_TIMEOUT_MS（15 分钟；两段式视频两段各计时 ⇒ 一次调用最坏 30 分钟）。
+		   而 endedAt 缺失的回合恰恰就是【正在跑的这一回合】（turn/end 还没发出来），120s 的封顶会把跑到
+		   第 2 分钟之后的每一抽判成「不是本回合」⇒ 内联画廊中途瞎掉：这条兜底最需要生效的场合，正是
+		   旧档位最先失效的场合。
+		   0.9.4 I-e（R-c 口径纠偏）：RUN_BAND 的【基数】从「表单窗 4 抽」纠正为【工具路 COUNT_MAX(8)】。
+		   工具路真正的抽数闸是 lib/settings.js 的 COUNT_MAX = 8（经 lib/runtime.js 的 resolveDrawCount 生效，
+		   也是 index.js 那四条 zod `.max(COUNT_MAX)` 的同一枚常量）；lib/outpaint.js 里那张扩图表单的
+		   countMax = 4 只约束【表单那条路】，不是工具路的上限 —— 之前按 4 推 RUN_BAND 就是把表单窗当成了
+		   工具路。count > 1 是【顺序】提交（docs/0.9.x-backlog.md:254）、每发各自计 15 分钟 ⇒ 单次调用的最坏
+		   跨度 = 8 × 15 = 120 分钟。新档 = RUN_BAND = COUNT_MAX(8) × 作业上限(15min) + 收尾余量(2min)
+		   = 7_320_000（122 分钟）：第一抽与最后一抽落盘之间能隔整整 120 分钟，按旧的 4 抽口径（62 分钟）会把
+		   comfy_generate / comfy_edit 选 5–8 抽时早几抽的顺序落盘剪出这一回合。
+		   同源的是【口径】不是【引用】：GALLERY_WINDOW_AFTER_MS / GALLERY_FALLBACK_BEFORE_MS /
+		   LIVE_NO_ANCHOR_SPAN_MS 各写一份同样的字面量 —— 它们在不同的取块区间里（夹具按标记切源码，
+		   跨块引用会让 new Function 抛 ReferenceError），同源由 tests/gallery_fixture_test.cjs 与
+		   tests/verify-gallery-round-scope.mjs 里的公式钉兜住：改数值必须连那两处钉一起改。
+		   LIVE_ANCHOR_BEFORE_MS（回合尾那条实时行）【不跟着抬】：它管的是下界余量，主路下界另有前一回合
+		   收尾时间（F-34），放宽它只会把上一回合的产物挂进本轮（t19 那条 finding 的场景）。两条窗方向相反，
+		   旧值撞在一起是巧合不是设计 —— tests/verify-gallery-round-scope.mjs 里那条「同档」钉已按此改写。
+		   代价（这条兜底换的仍然是「少挂」而不是「串轮」，只是换得少了）：三件套（callId / turnId /
+		   origin）全缺、且本回合清单里一条 callId 都没有的来源，122 分钟内都可能被算进这一回合。
+		   0.9.3+ 的【工具路】作业一定带 callId + attempt.index（lib/runtime.js:4225-4230 busJobAttribution），
+		   表单直跑那次 exec 不带（lib/runtime.js:4322-4323、lib/outpaint.js:2116：callId / turnId 全空串）——
+		   所以走这条兜底的是旧服务端载荷与表单直跑那批，不是工具路主路。 */
+		const INLINE_SCOPE_OPEN_MS = 7_320_000; // RUN_BAND：COUNT_MAX(8) × 15min + 2min（见上面那段）
 		/* 0.7.1 需求①：来源带了 callId、本回合的 ComfyUI 清单里却一条 callId 都没有时（宿主没交 callId、
 		   或这一回合的 tool/call 被裁窗），不按宽时间带兜底，改按「这条抽张【开始】的时刻离本回合的调用
 		   证据有多远」判，只留 5s 容差：时钟抖动 + SSE 抖动用不完 5s，而两次任务只隔几秒时，宽窗口正是
-		   把后一轮产物吃进前一轮的那道缝（见 inlineSourceInTurn 的 1b）。 */
+		   把后一轮产物吃进前一轮的那道缝（见 inlineSourceInTurn 的 1b）。
+	   0.9.4 I-c：【不动】（5s），而且它正是上面那条宽档的对照面 —— 长作业时代越宽的兜底带，越需要这条
+	   「只认 5s 内调用证据」的窄门来防串轮；放宽宽带的代价就是靠它兜住。 */
 		const INLINE_CALL_NEAR_MS = 5000;
 		// 内联画廊渲染出来之后，同一回合尾巴上那条「本次运行 · 未归档」实时行就收起，否则同一批图在同一
 		// 屏里出现两次。渲染器挂载时认领、卸载时释放（历史窗口把节点挤掉时自动退回原来的形态）。
@@ -308,7 +350,7 @@ window.__ModuleLoader__.load({
 		   按这份清单去重：t4 的 inlineTurn 门只收起「本次运行 · 未归档」那条实时行，0.4.x 既有的
 		   「本回合生成的 ComfyUI 产物」那一行照样把同一批图再画一遍（m00003 抱怨的同一屏两处）。
 		   记的是渲染器交出去那一份，不是回合账本本身：0.8.6 起内联那一格读的是回合持久事实账本（inlineArtifactLedger，
-		   不按时窗剪，全局上限 INLINE_LEDGER_CAP=96、每回合 INLINE_LEDGER_ROWS_MAX=24），清单跟着账本走；产物带那 10 分钟
+		   不按时窗剪，全局上限 INLINE_LEDGER_CAP=96、每回合 INLINE_LEDGER_ROWS_MAX=24），清单跟着账本走；产物带那 25 分钟
 		   窗口只管 dock / 实时条 / 托盘，不再决定这一格空不空 —— 去重不能把图变没，也不该因为窗口过期
 		   把「本回合生成的 ComfyUI 产物」那一行再放回来（重开会话且那几项作业已被宿主持久记录淘汰时除外）。 */
 		const inlineGalleryShown = new Map(); // 回合键 → 去重后的路径数组
@@ -986,7 +1028,7 @@ window.__ModuleLoader__.load({
 			/* 0.8.6 t5（需求②）：第三路来源 = 这一回合的持久事实账本（inlineLedgerRowsFor 给的，
 			   不按 LIVE_ARTIFACT_WINDOW_MS 剪）。产物带到点逐张出局是【实时带】的语义（输入框上方那条
 			   实时带与托盘要的就是这个），内联画廊要的却是「这一轮已经落盘的东西」，于是两路并读：
-			   产物带排在前面（同一抽它更新），账本兜住掉出 10 分钟窗的那几张 —— 这就是「图不再一张
+			   产物带排在前面（同一抽它更新），账本兜住掉出产物带窗口（0.9.4 起 25 分钟）的那几张 —— 这就是「图不再一张
 			   一张掉到会话底部」那条修法。persisted 不传的旧调用（0.3.0 起的实时那侧）一字不变。 */
 			const persistedRows = Array.isArray(persisted) ? persisted : [];
 			const sources = [];
@@ -1358,10 +1400,10 @@ window.__ModuleLoader__.load({
 			};
 		};
 		/* ---- /0.8.6 t4 tag-editor placement helpers ---- */
-		/* ---- 0.8.6 t5（需求②）：内联画廊读的是「这一回合已落盘的事实」，不是被 10 分钟窗剪掉的实时产物带 ----
+		/* ---- 0.8.6 t5（需求②）：内联画廊读的是「这一回合已落盘的事实」，不是被产物带时间窗（0.9.4 起 25 分钟）剪掉的实时产物带 ----
 		   实时产物带（artifacts，喂输入框上方那条实时带与托盘）必须继续按 LIVE_ARTIFACT_WINDOW_MS
-		   活衰减——那是 0.3.0 t2 的设计，本次一字不动。问题是 0.5.0 起会话流里那一格内联画廊也读它：
-		   每张抽张各自卡在自己的 10 分钟边界上逐张出局 ⇒ 格子空了 ⇒ 渲染器 return null ⇒ 认领被
+		   活衰减——那是 0.3.0 t2 的设计，本次一字不动（0.9.4 I-c 只把那一档从 10min 抬到 25min，语义没动）。问题是 0.5.0 起会话流里那一格内联画廊也读它：
+		   每张抽张各自卡在自己的活衰减边界（当时是 10 分钟）上逐张出局 ⇒ 格子空了 ⇒ 渲染器 return null ⇒ 认领被
 		   release ⇒ 回合尾那条「本回合产物」行原样回来。用户看到的就是图一张一张「掉到会话底部」。
 		   下面这几件修这个：账本行（形状与产物带一致，差别只有【不按时窗剪】）、就地并入、按会话/回合查、
 		   以及「副本就绪才可拖」那枚闸门。全是纯函数（DOM-free），模块级那份 Map 由实时订阅那侧喂。 */
@@ -1562,7 +1604,7 @@ window.__ModuleLoader__.load({
 				// 0.4.x t2-B（F-39 延伸）：当年这里对 retry 一律 continue，因为终态重抽作业一进产物带就
 				// 会冒到 strip 实时带上，看起来就是「上一轮重抽的图又冒出来」。0.5.0 内联画廊之后这样
 				// 不对了：作业只活 KEEP_DONE_MS（6 秒），重抽轮跑完就连同它的归属信息一起被 prune 掉，
-				// 重抽那一轮的内联画廊当场消失、只剩回执文本。现在让终态重抽也进产物带（带 10 分钟窗口），
+				// 重抽那一轮的内联画廊当场消失、只剩回执文本。现在让终态重抽也进产物带（带时间窗 0.9.4 起 25 分钟），
 				// 「别串到别的界面」改成在消费端按 origin 显式过滤：strip 带（ComfyProgress）与回合尾
 				// 的未归档行（liveGroupsOwned 规则 1）各自跳过 retry。
 				if (job.origin === "retry" && inlineGalleryReady() === false) continue;
@@ -2344,7 +2386,7 @@ window.__ModuleLoader__.load({
 		素材版本号：换图（或改了 cards/*.webp 的内容）就把这里 bump 一次，浏览器自然当新资源取。
 		tests/verify-card-art.mjs 断言它等于 package.json 的 version，等于把「发版时别忘」变成断言。
 		路由只读 family 这个 query key，多带一个 v 对它完全透明（那边没动，也不在本轮改动范围内）。 */
-		const CARD_ART_ASSET_REV = "0.9.3";
+		const CARD_ART_ASSET_REV = "0.9.4";
 		const FAMILY_RULES = [
 			{ family: "index-tts", tokens: [], joinedPrefixes: ["indextts"] },
 			{ family: "minimax-h3", tokens: ["minimax", "hailuo"], joinedPrefixes: ["minimax", "hailuo"] },
@@ -7428,7 +7470,16 @@ window.__ModuleLoader__.load({
 			try {
 				comfyTurn = subscribeChat((snapshot) => {
 					const facts = extractComfyTurn(snapshot, turnId);
-					return facts !== null && facts.comfy === true && facts.retryable === true;
+					/* 0.9.4 #21（队长裁定 #R-8 = 方案 A）：闸门在这里多加一条【独立】事实 ——
+					   这一回合已经物化出一张可见的扩图卡 ⇒ 会话底部这组「再次重抽 / 改变提示词重抽」不再挂
+					   （卡里本来就有两个重抽入口，见 extractComfyTurn 上面那段注释）。
+					   retryable 那一半一字未动，也没有被改成 false：它继续回答「这回合有没有可回放的 comfy_ 调用」，
+					   所以「四个生成类工具 ⇒ retryable=true」的既有钉（tests/verify-gallery-actions.mjs 那组）
+					   继续绿；新事实叫 cardTurn，与 retryable 分离。
+					   新事实这一半写成「不等于 true」而不是取反（`!== true` 而非 `!…`）：老快照、别家夹具的桩（例如
+					   tests/retry_fixture_test.cjs 那个只返回 comfy/retryable 的桩）不带这个字段 ⇒ 缺失时
+					   行为【等于改动前】照旧挂，不会因为多一个字段就把已有 UI 关掉。 */
+					return facts !== null && facts.comfy === true && facts.retryable === true && facts.cardTurn !== true;
 				}) === true;
 			} catch {
 				comfyTurn = false;
@@ -7541,9 +7592,13 @@ window.__ModuleLoader__.load({
 		- Fallback source (the turn ran a comfy_* tool but its result text is not
 		  in the store yet — streaming, or an older host that moved it): fetch the
 		  session asset list once and keep rows whose mtime falls inside
-		  [nodeTime − 2s, nodeTime + 10s], where nodeTime is the tool call's own
-		  timestamp; with no timestamp at all, use the conservative band that starts
-		  one minute in the past (see GALLERY_FALLBACK_*) instead of anchoring at
+		  [nodeTime − 2s, nodeTime + RUN_BAND], where nodeTime is the tool call's own
+		  timestamp. 0.9.4 I-c: the old "+10s" upper edge encoded the assumption
+		  "files land within seconds of the call node", which only holds for quick
+		  jobs — a 15-minute job lands at nodeTime + its own duration, so the upper
+		  edge now covers a whole sequential multi-draw run. With no timestamp at
+		  all, use the fallback band anchored one minute in the past (see
+		  GALLERY_FALLBACK_*) instead of anchoring at
 		  "now". The band runs ONLY for the session's newest turn and ONLY while the
 		  receipt is still missing: a receipt that named no file, or paths whose
 		  rows are gone, renders nothing rather than sweeping an earlier turn's
@@ -7553,7 +7608,23 @@ window.__ModuleLoader__.load({
 		------------------------------------------------------------------ */
 
 		const GALLERY_WINDOW_BEFORE_MS = 2000; // mtime clock vs store timestamps is never exact
-		const GALLERY_WINDOW_AFTER_MS = 10000;
+		/* 0.9.4 I-c（docs/0.9.4-exploration.md §B 第 5 行 + §F #R-3 已裁定按 RUN_BAND）：
+		   窗口 = 资产落盘时刻与「这一回合 comfy 节点自己的时间戳」的比对带；锚 = 节点时间戳（很可能是
+		   【调用发起】那一刻，也可能是完成那一刻，两种都只能往「更晚落盘」的方向偏）；旧值 10_000；
+		   新值 = RUN_BAND = COUNT_MAX(8) × 作业上限(15min) + 收尾余量(2min) = 7_320_000（122 分钟）。
+		   0.9.4 I-e（R-c 纠偏）把基数从「扩图表单窗 4 抽」改成【工具路 COUNT_MAX = 8】：lib/settings.js
+		   的 COUNT_MAX 才是 comfy_generate / comfy_edit / comfy_outpaint 那条路的抽数闸（经 lib/runtime.js
+		   的 resolveDrawCount 生效），lib/outpaint.js 那张表单的 countMax = 4 只管表单那条路；comfy_video 不在这条
+		   名单里 —— 它单抽：resolveDrawCount 对 kind === "video" 直接返回 VIDEO_DRAW_COUNT = 1。
+		   为什么必须抬：10s 编码的是「文件几秒内落盘」这个旧假设 —— 15 分钟作业的文件落在
+		   nodeTime + 一整个作业上限之后，两段式视频再晚一倍，8 抽顺序落盘的跨度接近 8×15 = 120 分钟，这条网对
+		   长作业【完全捞不到】。§B #7 那个「无真锚时最近 50 秒被排除」的空洞也是由这一条抬档盖住的
+		   （锚仍不动，见下面 GALLERY_FALLBACK_ANCHOR_MS）。
+		   为什么下界仍留 2s、不跟着抬：回合是串行的，上一回合的文件必然早于本回合节点时间，放宽下界
+		   才是真串轮。上界放宽的串轮风险由调用点的守卫压住（matched/anchors 全空 + 没有回执文本 +
+		   本会话最新一回合才跑这条网，见下面调用点那段 windowAssetRows 的守卫注释）：最新那一回合没有
+		   「更晚的回合」可被污染；更早的回合根本不跑这条网。 */
+		const GALLERY_WINDOW_AFTER_MS = 7_320_000; // RUN_BAND：COUNT_MAX(8) × 15min + 2min
 		const GALLERY_MAX_ITEMS = 16;
 
 		/* "Saved: a.png, b.mp4" → the path list. The server's gallery contract
@@ -7688,6 +7759,39 @@ window.__ModuleLoader__.load({
 			// 重抽按钮只对「可回放的 comfy_* 工具」有意义：TTS 已改由 comfy_tts_form + 直跑矩阵完成，
 			// 它的回合没有可回放的调用（真机 m02190①：表格后面还挂着两颗无效的重抽按钮）。
 			let retryable = false;
+			/* 0.9.4 #21（队长裁定 #R-8 = 方案 A）：新增一条与 retryable 完全【分离】的事实 cardTurn ——
+			   「这一回合里有一张真的物化出来的扩图卡」。retryable 本身一字未改（它回答的是「这回合有没有
+			   可回放的 comfy_ 调用」，0.7.0 需求① 那四个生成类工具的白名单语义原样保留），cardTurn 只回答
+			   「这一回合的重抽入口在不在卡里」。闸门在下面的 ComfyRetryActions（同一文件里 facts 的唯一消费者）
+			   从 retryable 改成 retryable && !cardTurn ⇒ 卡片回合不再在会话底部挂「再次重抽 / 改变提示词重抽」，
+			   因为卡里本来就有两个重抽入口（同一张卡上的 data-outpaint-redraw，取值 "same" 与 "prompt"），
+			   底部这组对扩图回合做的是什么：「再次重抽」＝直跑本回合上一次那条 comfy 调用（POST /comfyui/retry，
+			   不再经过模型），「改变提示词重抽」＝发一句预设语让模型重新生成 —— 后者对扩图来说是一条【新的
+			   comfy_outpaint 调用】= 另一张卡（见 #20 那条口径），不是「这张卡再抽一轮」。
+			   判据两半，缺一不可（都由【本回合】的节点喂）：
+			   ① 出现过 name === "comfy_outpaint" 的 comfy_ 调用 —— 就是上面 OUTPAINT_FORM_TOOL_NAME 那个值；
+			   ② 同一回合里有一个 kind === "comfyui-outpaint-form"（= OUTPAINT_FORM_NODE_KIND）且 data
+			      是对象的节点。那个节点就是 comfyOutpaintFormDefinition 的 buildViewNode 交出的【可见卡节点】
+			      （visibility:"visible" + data:value 那条分支），它的 data 正是该回合 location store 发布的
+			      OUTPAINT_FORM_NODE_KIND 值（同 Definition 的 buildLocationData：value 为 null 时根本不发布）；
+			      store 里没值时 buildViewNode 只交 visibility:"hidden" + data:null 的占位，而本函数循环开头那行
+			      `if (!data) continue` 本来就会跳过它 ⇒ 第②半不成立。⇒「那次 comfy_outpaint 调用失败所以不出卡」
+			      （0.9.0 t31 的失败过滤）这类回合并不会被误关掉：它没有可见卡、也就没有卡内重抽入口，
+			      底部那组照旧留着。
+			   为什么这里写死两个字符串字面量、不直接引用上面那两个常量：extractComfyTurn 被别的测试夹具用
+			   new Function 求值，注入表是固定的（tests/verify-gallery-actions.mjs 只喂 GALLERY_TOOL_NAMES /
+			   parseSavedPaths / blockText / nodeTimestamp；tests/gallery_fixture_test.cjs 那张表更小，
+			   而那份夹具不在本卡可改范围）。凭空多一个裸常量 = 在别人夹具里 ReferenceError。
+			   同源改由钉锁：tests/verify-0.9.3-client.mjs 与 tests/verify-gallery-actions.mjs 都断言这两个
+			   字面量与 OUTPAINT_FORM_TOOL_NAME / OUTPAINT_FORM_NODE_KIND 的声明值一字不差，改常量不改这里就红。
+			   已知代价（写清，不藏）：一个回合里【既】有 comfy_generate 之类的调用、【又】物化了扩图卡时，
+			   底部重抽组会一起消失（判据是回合级的）。这种混合回合本轮不按工具拆开处理 —— 拆开要让 facts
+			   带 per-tool 明细，闸门与五处 GALLERY_TOOL_NAMES 用法都得跟着改；用户侧仍然能直接再说一句重抽，
+			   卡内两个入口也还在。已作为观察项写进交付说明。 */
+			const CARD_FORM_TOOL_NAME = "comfy_outpaint"; // 与上面 OUTPAINT_FORM_TOOL_NAME 同源，钉在两支测试里
+			const CARD_FORM_NODE_KIND = "comfyui-outpaint-form"; // 与上面 OUTPAINT_FORM_NODE_KIND 同源，同上
+			let cardFormCall = false;
+			let cardFormPublished = false;
 			let hasResult = false;
 			let time = null;
 			const noteTime = (value) => {
@@ -7711,6 +7815,10 @@ window.__ModuleLoader__.load({
 					// 也会让整回合挂上「再次重抽 / 改变提示词重抽」两个按钮 —— 点了重放的是 inspect。
 					// 白名单就是画廊那一套 GALLERY_TOOL_NAMES（同一批工具、同一批标签）。
 					if (GALLERY_TOOL_NAMES.has(name)) nodeRetryable = true;
+					/* 0.9.4 #21 判据①：卡工具的调用名。注意它【不】动 nodeRetryable / retryable ——
+					   comfy_outpaint 仍在 GALLERY_TOOL_NAMES 里，retryable 的语义一字未改（队长 acceptance ③：
+					   不许把 retryable 本身改成 false），关掉底部那组靠的是下面那条独立事实。 */
+					if (name === CARD_FORM_TOOL_NAME) cardFormCall = true;
 					// Result-shaped candidate = the tool already answered. Even when its
 					// text names no file (a failed run) this turn produced nothing to show,
 					// and the time-window band must NOT run on top of that.
@@ -7720,6 +7828,11 @@ window.__ModuleLoader__.load({
 					noteTime(candidate.callTime);
 				};
 				if (node.kind === "tool-call") consider(data.root);
+				/* 0.9.4 #21 判据②：本回合有没有【可见的】扩图卡节点。data 为 null 的隐藏占位节点在上面
+				   `if (!data) continue` 已经被跳过，所以走到这里的一定是 buildViewNode :871-881 那条
+				   visibility:"visible" + data:value 的分支 ⇒ 等价于「该回合 store 里发布了
+				   OUTPAINT_FORM_NODE_KIND 的 value」。 */
+				if (node.kind === CARD_FORM_NODE_KIND && typeof data === "object") cardFormPublished = true;
 				if (Array.isArray(data.blocks)) {
 					for (const block of data.blocks) consider(block);
 				}
@@ -7756,7 +7869,7 @@ window.__ModuleLoader__.load({
 					if (best > 0) prevTime = best;
 				}
 			}
-			return { comfy, retryable, paths: [...new Set(paths)], hasResult, time, prevTime, lastTurn: turnOrder === null ? false : turnOrder[turnOrder.length - 1] === turnId };
+			return { comfy, retryable, cardTurn: cardFormCall === true && cardFormPublished === true, paths: [...new Set(paths)], hasResult, time, prevTime, lastTurn: turnOrder === null ? false : turnOrder[turnOrder.length - 1] === turnId };
 		};
 
 		/** useChat is a store subscription (useSyncExternalStore underneath): the
@@ -7841,7 +7954,7 @@ window.__ModuleLoader__.load({
 		同名不同路径是两张合法文件，按名字去重会把真图藏掉。非媒体文件不出卡（它们在 strip 模式下本来
 		就是文字 chip）；这里没有分辨率可查（SSE 不带宽高），所以宽度交给 tileBoxOf 的 1:1 兜底。 */
 		/* 0.4.0 t10 (F-01)：实时组要不要出，是个纯判断，单独拎出来才测得到。live store 是
-		【会话全域 + 10 分钟窗口】，不是回合级的；宿主对每一回合都挂一个 turnTail occurrence
+		【会话全域 + 产物带时间窗（0.9.4 I-c 起 25 分钟，之前是 10 分钟）】，不是回合级的；宿主对每一回合都挂一个 turnTail occurrence
 		（见 ComfyTurnGallery :3058-3064 记的那次同类 bug），所以只有「本会话最新那一回合」才
 		有资格挂未归档产物，否则上一回合尾巴下会挂出这一轮的图，而那块容器 title 写的是「本回合
 		生成的 ComfyUI 产物」。宽时间带兜底早就按 facts.lastTurn 收口（:3270），这里同一道门。 */
@@ -8012,7 +8125,8 @@ window.__ModuleLoader__.load({
 		   （liveAssetItems 按精确 path 去重），再挂一份就是多余的「临时」卡。
 		5) sessionId / turnId / origin 三个全缺（旧服务端）→ 整组原样放行，退化回 t23 的时间带过滤。
 		注意：能进 live.jobs 的作业已经按当前会话过滤过一层（store 的 liveScopedFor），但产物条目来自
-		10 分钟窗、可能比在飞列表老；而且 dock 那条链能不能申报到 sessionId 取决于宿主给不给这个槽
+		产物带时间窗（0.9.4 I-c 起 25 分钟，比在飞列表老得更多）—— 窗口越宽这一层越不能省。
+		而且 dock 那条链能不能申报到 sessionId 取决于宿主给不给这个槽
 		的 inject（不给就只是继承模块 scope）—— 所以这一层判定不能省。 */
 		const liveGroupsOwned = (groups, sessionId, turnId) => {
 			const rows = Array.isArray(groups) ? groups : [];
@@ -8042,15 +8156,26 @@ window.__ModuleLoader__.load({
 			return kept;
 		};
 
-		/* t18：串轮过滤。实时带是【会话全域 + 10 分钟窗口】，同一会话里上一回合的产物也在里面，
+		/* t18：串轮过滤。实时带是【会话全域 + 25 分钟窗口】（0.9.4 I-c：LIVE_ARTIFACT_WINDOW_MS 从 10min
+		抬到 25min，带里因此更可能压着上一回合的产物），同一会话里上一回合的产物也在里面，
 		而容器 title 写的是「本回合生成的 ComfyUI 产物」—— 上一轮的图挂到这一轮尾巴下面就是假证据。
 		（t10 F-01 修的是【哪一回合有资格挂】，这条修的是【挂进来的条目得属于这一轮】，两道门叠用。）
 		锚优先取 facts.time（store 里这一回合 comfy 节点的时间）；留 LIVE_ANCHOR_BEFORE_MS 的余量是
 		因为节点时间与文件落盘时间有偏差，而且 facts.time 完全可能记的是节点【完成】时刻 —— 比它早
 		开跑、先落盘的那几抽不能被藏掉。没有真锚时退一步：只认「最近一批」，即最新一枚往前
-		LIVE_NO_ANCHOR_SPAN_MS 以内的，再早一律藏掉（宁可少挂，不串轮）。 */
+		LIVE_NO_ANCHOR_SPAN_MS 以内的，再早一律藏掉（宁可少挂，不串轮）。
+		0.9.4 I-c（docs/0.9.4-exploration.md §B 第 13/14 行）两条分开裁定：
+		- LIVE_NO_ANCHOR_SPAN_MS 旧值 90_000 → RUN_BAND = COUNT_MAX(8) × 作业上限(15min) + 收尾
+		  余量(2min) = 7_320_000（122 分钟；0.9.4 I-e 把基数从扩图表单窗的 4 抽纠正为工具路 lib/settings.js
+		  的 COUNT_MAX = 8，见 INLINE_SCOPE_OPEN_MS 那段注释）。这条「最近一批」的跨度在旧作业时代够用（一次
+		  会话几抽也就一分多钟），但多抽是【顺序】提交（docs/0.9.x-backlog.md:254）：无真锚时 newest 是已落盘
+		  的最新一枚，跨度按真实运行时长放宽之前，早落盘的那几抽会被这条 90s 网剪掉 —— 与 #20 那条「内联画廊
+		  只挂 1 轮」是两回事，这条剪的是【本回合内部】的前几抽（选 5–8 抽时尤其明显）。
+		- LIVE_ANCHOR_BEFORE_MS 故意【保持 120_000，不跟着抬】：它是【下界】余量（主路下界另有前一回合
+		  收尾时间，见下面 F-34 那段），放宽只会把上一回合的产物挂进本轮，正是 t19 那条 finding 的场景。
+		  它过去与 INLINE_SCOPE_OPEN_MS「同档」只是数值巧合，那条同档钉已按此拆开。 */
 		const LIVE_ANCHOR_BEFORE_MS = 120_000;
-		const LIVE_NO_ANCHOR_SPAN_MS = 90_000;
+		const LIVE_NO_ANCHOR_SPAN_MS = 7_320_000; // RUN_BAND：COUNT_MAX(8) × 15min + 2min
 		const liveGroupsForTurn = (groups, anchorTime, previousTurnTime) => {
 			const rows = Array.isArray(groups) ? groups : [];
 			const stamp = Number(anchorTime);
@@ -8193,14 +8318,35 @@ window.__ModuleLoader__.load({
 		};
 
 		/* Last-resort time anchor for turns whose store node exposes no timestamp
-		 * field. The band deliberately starts a minute in the past (upper bound
-		 * now−60s+10s): anchoring at "now" would sweep artifacts from EARLIER
-		 * turns of this session into a strip that claims to show only this turn,
-		 * and rows written seconds ago are normally already reachable through the
-		 * Saved: paths channel. The band is wide (≈6min) so it still catches a
-		 * long video turn whose files landed minutes before the strip mounted. */
-		const GALLERY_FALLBACK_ANCHOR_MS = 60_000; // anchor = now − 1min
-		const GALLERY_FALLBACK_BEFORE_MS = 5 * 60_000; // fallback window ≈ [now−6min, now−50s]
+		 * field. The band deliberately starts a minute in the past: anchoring at
+		 * "now" would sweep artifacts from EARLIER turns of this session into a
+		 * strip that claims to show only this turn, and rows written seconds ago
+		 * are normally already reachable through the Saved: paths channel.
+		 * 0.9.4 I-c (docs/0.9.4-exploration.md §B rows 7/8, ruling #R-3 = RUN_BAND):
+		 * the anchor stays at now−60s and the width is what moves.
+		 * GALLERY_FALLBACK_BEFORE_MS 5*60_000 → RUN_BAND = COUNT_MAX(8) × job cap (15min) +
+		 * closing margin (2min) = 7_320_000 (0.9.4 I-e, R-c correction: the draw basis is
+		 * the tool-path COUNT_MAX from lib/settings.js, NOT the outpaint form's countMax=4);
+		 * the upper edge comes from
+		 * GALLERY_WINDOW_AFTER_MS, also RUN_BAND. Old band was [now−6min, now−50s]:
+		 * a 15-minute job (two-pass video ≈30min, sequential 8-draw run ≈120min)
+		 * writes its files far outside that net, so the fallback caught nothing for
+		 * long jobs at all. §B row 7's 50-second hole — rows written during the last
+		 * minute were excluded — is closed by widening AFTER, NOT by moving the
+		 * anchor: moving the anchor to "now" is what re-opens the cross-turn leak this
+		 * band was built to avoid.
+		 * Cost, stated plainly: this net now reaches ≈123 minutes back, so a row from an
+		 * EARLIER turn of the same session can fall inside it. What bounds that is three
+		 * gates plus one scope — the band runs only for the session's newest turn, only
+		 * while the receipt text is still missing, only after the narrower channels
+		 * (anchors / receipt paths) matched nothing, and the row pool is the session's
+		 * own asset list (`scope=session`). There is NO turn key to filter by: an asset
+		 * row carries path/name/kind/size/mtime/sessionId/saved and nothing else
+		 * (lib/assets.js:419-427), so a turn-stamp on those rows is the real fix if this
+		 * exposure ever bites — that would be a lib/ route change, outside this card, and
+		 * it is the same family as ruling #R-4. */
+		const GALLERY_FALLBACK_ANCHOR_MS = 60_000; // anchor = now − 1min (deliberately NOT moved)
+		const GALLERY_FALLBACK_BEFORE_MS = 7_320_000; // RUN_BAND: band ≈ [now−123min, now+121min]
 
 		/* 0.5.0 t4（需求②）：内联画廊渲染器 —— 这一格长在【会话流】里，不在 composer dock。它是
 		comfyGalleryDefinition（上面 live-draw helper 块里那条 A2 Definition）的 keyed 渲染器：
@@ -8242,8 +8388,8 @@ window.__ModuleLoader__.load({
 			   ⇒ 会话流里那一格永远画不出来（0.8.6 t6 就是这么埋的；回归钉在 verify-inline-gallery §5.8）。 */
 			const [thumbTick, setThumbTick] = useState(0);
 			/* 0.8.6 t5（需求②）：rounds 先算 —— 它既是这一格的格子来源，也是「事实表要不要重取」的信号。
-			   第三实参 = 这一回合的持久事实账本（inlineArtifactLedger，不按时窗剪），所以 10 分钟到点
-			   不再逐张出局；同一抽在产物带里那份优先（inlineRoundsFor 内按行 key 去重）。
+			   第三实参 = 这一回合的持久事实账本（inlineArtifactLedger，不按时窗剪），所以产物带到点
+			   （那一档 0.9.4 I-c 起是 25 分钟）不再逐张出局；同一抽在产物带里那份优先（inlineRoundsFor 内按行 key 去重）。
 			   认领与去重那条链（claimInlineGalleryTurn / publishInlineGalleryShown / inlineGalleryClaimedEarlier）
 			   一字未改：修的是「格子从哪来」，不是「格子归谁」。 */
 			const rounds = inlineRoundsFor(
@@ -8601,9 +8747,16 @@ window.__ModuleLoader__.load({
 						// parsed to no file, or paths whose rows are gone (deleted or
 						// re-rooted), renders an empty strip instead: widening the net in
 						// those states would sweep an earlier turn's artifacts into this
-						// turn. A real store timestamp keeps the net narrow
-						// ([nodeTime − 2s, nodeTime + 10s]); the wide now−1min band is
-						// only defensible for the newest turn (see GALLERY_FALLBACK_*).
+						// turn. 0.9.4 I-c: both branches now share the same upper edge
+						// (GALLERY_WINDOW_AFTER_MS = RUN_BAND = COUNT_MAX(8) × job cap + closing
+						// margin) and differ ONLY in the lower one — a real store timestamp
+						// keeps the narrow 2s margin (a real anchor is never off by an hour),
+						// the anchorless fallback reaches RUN_BAND back from now−60s (see
+						// GALLERY_FALLBACK_*). The upper edge has to cover the job itself:
+						// the node timestamp is the call node's own stamp — whenever it was
+						// taken, the files of a 15-minute job land a full job later, and a
+						// sequential 8-draw run (COUNT_MAX = 8 in lib/settings.js; the outpaint
+						// form's countMax = 4 is only that form's cap) spans eight job caps.
 						const hasRealAnchor = facts.time !== null;
 						matched = windowAssetRows(
 							rows,
@@ -10798,6 +10951,14 @@ window.__ModuleLoader__.load({
 			padding: "1px 4px",
 			borderRadius: "3px",
 		};
+		/* 0.9.4 #19（用户 2026-12-10 14:25 真机：「不需要旁边那行小字说明」）：那句话【内容没错】，
+		   错的是它一直占在画布角上。这里把整句原样搬进 title + aria-label（悬停与读屏仍然说得出斜纹是什么），
+		   可见文案换成空串 ⇒ 图例块照旧按条件挂载（真出现斜纹、或手上正在拖时），只是退成纯可访问性挂点。
+		   不引入新的偏好开关：backlog 那版「默认关的开关」要多一条卡片偏好读写 + 一个控件，比这贵，
+		   而且与 0.9.3 t17 D 的「小字瘦身」方向重复。
+		   斜纹矩形本身（data-outpaint-crop-shade，数字出自纯函数 outpaintCropShadesOf）一个字未改：
+		   黑影斜纹位置是 t26 裁定「真机通过、不许再动」的三项之一，本卡不许以复查名义碰它。 */
+		const OUTPAINT_FORM_LEGEND_NOTE = "斜纹 = 原图整块里超出目标画布、会被裁掉的部分";
 		/* 0.9.2 ⑩（真机⑨）：被目标画布裁掉的那几块原图 —— 斜纹阴影，不是不透明灰块。
 		   它在原图块之后画、盖在图上，所以「这一条会被向内裁」一眼看得见，同时图本身不缺不少。
 		   尺寸由纯函数 outpaintCropShadesOf 给（矩形可钉），不靠 overflow:hidden 去裁。 */
@@ -12940,14 +13101,19 @@ window.__ModuleLoader__.load({
 										style: { ...OUTPAINT_FORM_CROP_SHADE_STYLE, left: `${shade.left}px`, top: `${shade.top}px`, width: `${shade.width}px`, height: `${shade.height}px` },
 									})),
 									/* 0.9.3 t17（同一条真机反馈：那块影子「不知道是什么」）：只在真出现斜纹、
-									   或手上正在拖的时候，给一行图例说明「斜纹 = 原图里会被裁掉的部分」。
+									   或手上正在拖的时候挂一枚图例 ⇒ 条件挂载一字未改。
+									   0.9.4 #19（用户 2026-12-10 14:25 真机：「不需要旁边那行小字说明」）：
+									   可见文案换成空串，整句说明搬进 title + aria-label（OUTPAINT_FORM_LEGEND_NOTE）
+									   ⇒ 屏幕上看不到字，悬停与读屏仍然说得出那块黑影是什么。
 									   绝对定位 + pointerEvents:none ⇒ 不增加卡片常驻高度、不挡任何命中区，
-									   也不改变上面那四块矩形的任何一个数字（队长 acceptance ④）。 */
+									   也不改变上面那四块矩形的任何一个数字（队长 acceptance ④ + t26 保护区）。 */
 									...(cropShades.length > 0 || dragging !== "" ? [h("span", {
 										key: "geom-legend",
 										"data-outpaint-legend": "true",
+										title: OUTPAINT_FORM_LEGEND_NOTE,
+										"aria-label": OUTPAINT_FORM_LEGEND_NOTE,
 										style: OUTPAINT_FORM_LEGEND_STYLE,
-									}, "斜纹 = 原图整块里超出目标画布、会被裁掉的部分")] : []),
+									}, "")] : []),
 								/* 需求②-五：尺寸框手柄【不可见】。0.9.0 这里是右边 / 下边两条半透明灰条（外加右下角一块更实的灰），
 								   现在样式常量里背景与描边都是 transparent ⇒ DOM 里没有可见灰条；命中区原样保留
 								   （各边 ≥OUTPAINT_FORM_HIT_PX，右下角最后画所以它压住右/下两条边，同一点拖角就是两轴一起改），
@@ -13120,11 +13286,27 @@ window.__ModuleLoader__.load({
 						{ key: "outpaint-gallery", "data-outpaint-gallery": "true", style: OUTPAINT_FORM_GALLERY_SECTION_STYLE },
 						h(
 							"div",
-							{ key: "gallery-head", "data-outpaint-gallery-head": "true", style: OUTPAINT_FORM_GALLERY_HEAD_STYLE },
+							{
+								key: "gallery-head",
+								"data-outpaint-gallery-head": "true",
+								/* 0.9.4 #20（队长裁定 #R-2 = C1：只校正【对外口径】，产品行为一行未改）：真机那句
+								   「同一张扩图卡连做两轮，只剩最后一轮」的成因由 tests/probe-0.9.4-card-rounds.mjs
+								   （ALL PASS 32/32）判掉 (a) 同 cardRun 原位并轮与 (b) 保留窗 5 轮 / 卡片记忆 LRU 8，
+								   落在 (c)：每一次新的 comfy_outpaint 调用 = 新的 callId = 另一个回合节点 = 【另一张卡】，
+								   各记自己的轮次。「保留最近 5 轮」从来就是【同一张卡内】的口径（outpaintRoundAppendOf /
+								   OUTPAINT_CARD_ROUND_LIMIT / 存储键 comfyui.outpaint.card.<sessionId>.<callId> 一行未动）。
+								   ⇒ 这里只把那句口径写进 title + aria-label（t17 D 删掉的可见小字不加回来）；
+								   C2（卡头给「上一张卡」入口）留 0.9.5 候选，C3（跨 callId 聚合成一张卡）本轮明确不做。 */
+								title: "内联画廊：同一张扩图卡内保留最近 5 轮（更早的轮次折进折叠计数）；每一次新的 comfy_outpaint 调用是另一张卡，各记自己的轮次",
+								"aria-label": "内联画廊：同一张扩图卡内保留最近 5 轮；每一次新的 comfy_outpaint 调用是另一张卡",
+								style: OUTPAINT_FORM_GALLERY_HEAD_STYLE,
+							},
 							/* 0.9.3 t17 D（真机第三批·文案）：头部只留【读数】——轮数、折叠数、本次产物数。
 							   删掉的两句解释：「卡内保留最近 5 轮」（上限在下面的 data-outpaint-rounds-note
 							   与折叠注里仍然说得到）、「点缩略图放大」（每格本来就有 aria-label「放大 …」
-							   与 title，键盘也按得开）⇒ 信息没丢，只是不再占一行小字。 */
+							   与 title，键盘也按得开）⇒ 信息没丢，只是不再占一行小字。
+							   0.9.4 #20 把「同一张卡内 / 换一次调用就是另一张卡」放进口径挂点（上面的 title），
+							   可见文案仍然是纯读数 ⇒ t17 D 的方向不变。 */
 							`内联画廊 · ${roundsState.rounds.length} 轮${roundsState.folded > 0 ? ` · ${outpaintRoundFoldNoteOf(roundsState.folded)}` : ""}${gallery && gallery.files.length > 0 ? ` · 本次产物 ${gallery.files.length} 张${galleryStepCount > 0 ? ` · 其中 debug 步骤图 ${galleryStepCount} 张` : ""}` : ""}`,
 						),
 						/* 0.9.3 ③（真机③）：「复位」清掉【本卡】的记忆（draft / 视角 / 轮次），

@@ -48,9 +48,20 @@ import { sanitizeTtsParams, setSettingsStore } from "./lib/runtime.js";
    上面那行保持逐字不变是 `tests/verify-tts-params.mjs` 的字面量契约（钉的就是这条 import 的字面文本，
    同一份白名单只认那一条）。 */
 import { resolveDrawCount } from "./lib/runtime.js";
+/* 0.9.4 I-a：作业等待上限的默认值只有一个真源（lib/runtime.js 导出的 DEFAULT_COMFY_JOB_TIMEOUT_MS）。
+   下面 Config.timeoutMs 的 zod 默认与 lib/runtime.js 里 submitAndTrack 的 `config.timeoutMs ?? …` 兜底
+   读的都是它，所以「配置默认」与「绕过配置的兜底」不可能各写一份裸数字、迟早漂移（0.9.3 及之前两处各写一份同一个字面量）。单独一条 import 是为了不动上面那两条 runtime 导入的字面文本——tests/verify-tts-params.mjs:504
+   逐字钉着 `import { sanitizeTtsParams, setSettingsStore } from "./lib/runtime.js";`（同一份白名单只认那一条）。 */
+import { DEFAULT_COMFY_JOB_TIMEOUT_MS } from "./lib/runtime.js";
 import { candidatesFor, setWorkflowStore } from "./lib/pick.js";
 import { migrateYamlWorkflows, seedZhMapFromLegacy } from "./lib/workflow-migrate.js";
 import { registerSettingsRoutes } from "./lib/routes/settings.js";
+/* 0.9.4 I-h：只读诊断路由 GET /comfyui/visibility 要挂到与 lib/routes/* 同一个路由基址上（ROUTE_BASE），
+   并走同一份 JSON 出口（sendJson）。单独一条 import 不并入上面任何一条 —— 上面那几条里
+   `import { PREVIEW_ROOT, …` 与 `import { sanitizeTtsParams, setSettingsStore } from "./lib/runtime.js";`
+   各有一条逐字面量钉（tests/verify-preview-pipeline.mjs / tests/verify-tts-params.mjs:504），
+   把它们改成多符号就会红。 */
+import { ROUTE_BASE, sendJson } from "./lib/http.js";
 import { registerStatusRoutes } from "./lib/routes/status.js";
 import { registerCardArtRoutes } from "./lib/routes/card-art.js";
 import { createRetryStore, RETRY_DIR_NAME } from "./lib/retry-store.js";
@@ -177,9 +188,22 @@ export function visibilityFallbackNotice(cause, errorText = "") {
  * 每个 agent 记两把遮罩（四个生成工具一把、comfy_tts_form 一把）：
  * 任何一次成功的 comfy_inspect 放第一把；只有查了 kind="tts"（或不带 kind 查全部）才放第二把，
  * 因为 comfy_tts_form 的语种纪律只有拿到 languages 之后才可能守。
- * 返回值：{ armAgent, forgetAgent, releaseOnInspect, gateFor, modeOf, enableGuardAll, ledgerSize }。
+ * 返回值：{ armAgent, forgetAgent, releaseOnInspect, gateFor, modeOf, enableGuardAll, ledgerSize, agentKey, snapshot }。
  * 三个入口全部不抛异常（宿主契约：serial agent/created 的监听器抛错会让 agent 注册失败）。
+ * snapshot() 是 0.9.4 I-h 加的只读取证面（GET /comfyui/visibility 的载荷真源）：它读账本 + 事件环，
+ * 不调 disposer、不删账、不改任何标记，判定语义一个字节都没动。
  */
+
+/**
+ * 事件环的容量（0.9.4 I-h）。内存、有界、不写盘 —— 这条环是给「无 GUI 开关也能取证」用的：
+ * DSH_COMFYUI_DEBUG 与 settings.json 的 debug 键都关着时落盘诊断一行都不写，
+ * 用户 / 支持人员仍然能在浏览器里打开 http://127.0.0.1:<port>/comfyui/visibility 看到
+ * 「arm 过没有、那次 inspect 解开的是哪一把、门有没有在拒人」。导出是为了测试按常量钉上限，
+ * 不在测试里写死 50。一次会话里 arm / release / miss / deny 各一次用不到 8 条，50 条足够倒着数很久；
+ * 再大只是把内存里旧得没用的行挤掉，不会把「刚才那次」挤出去。
+ */
+export const VISIBILITY_EVENT_LIMIT = 50;
+
 export function createToolVisibilityGate(options = {}) {
 	const log = typeof options.log === "function" ? options.log : () => {};
 	const warn = typeof options.warn === "function" ? options.warn : log;
@@ -205,6 +229,22 @@ export function createToolVisibilityGate(options = {}) {
 		} catch (error) {
 			warn(`[dsh-comfyui] 可见性诊断写不进去（已吞掉，诊断绝不能反过来搞挂门本身）：${errText(error)}`);
 		}
+	};
+
+	/* 0.9.4 I-h：内存里的有界事件环（GET /comfyui/visibility 的「最近发生了什么」）。
+	   它不是落盘日志的副本，而是开关关着时唯一可读的那份证据：diagLine 在开发模式没开时什么都不写，
+	   用户手上就只剩这条环。四类事件对应「门有没有装上 / 那次 inspect 有没有解开 / 解开的是哪一把 /
+	   门有没有在拒人」这四个问题：arm、release、miss、deny。
+	   刻意【不】记 forgetAgent（agent/disposed）：那是宿主每次收尾都会走的正常清账，
+	   记下来只会把有用行挤掉；账本现值（snapshot().agents + ledgerSize()）已经说明它不在了。
+	   里面只有 kind、账键（keyText 形态）与工具名 / 命中方式这类既有诊断字段 ⇒
+	   不会带 prompt、也不会带用户图片路径（路由那层的测试也钉着这条）。
+	   环只在内存，容量 VISIBILITY_EVENT_LIMIT，定义时初始化，不建目录、不写文件（工厂对磁盘零依赖，
+	   见 tests/verify-tool-visibility.mjs §5.7 那条「工厂内部不读不写文件」的形态钉）。 */
+	const eventRing = [];
+	const pushEvent = (kind, key, detail) => {
+		eventRing.push({ at: new Date().toISOString(), kind, key: keyText(key), detail: String(detail ?? "").slice(0, 240) });
+		while (eventRing.length > VISIBILITY_EVENT_LIMIT) eventRing.shift();
 	};
 
 	/* 账本键：优先 session id（插件别处也用它认会话：lib/assets.js:81、lib/runtime.js:572），
@@ -316,15 +356,18 @@ export function createToolVisibilityGate(options = {}) {
 			if (key === null) {
 				warn("[dsh-comfyui] agent/created 的载荷里没有可用的 agent（没有对象，也认不出 agentId）→ 本次不做工具可见性");
 				diagLine("arm skipped：载荷里没有可用的 agent（不是对象，也认不出 id）⇒ 这个 agent 不设可见性账");
+				pushEvent("arm", null, "skipped：载荷里没有可用的 agent ⇒ 这个 agent 不设可见性账");
 				return "skipped";
 			}
 			/* 0.9.1 t12：同一个 agent 可能先以【对象键】入账（arm 时 session 还没挂上），事后宿主又叫它
 			   session:<id>。旧键那条账的两把遮罩还挂着 —— restrict 是 intersect 的（SDK :643），留着它
 			   等于事后放多少次都解不开，所以先按引用把它找出来、撤干净、删账，再在新键下重装。 */
 			const stale = lookupEntry(agent, key);
+			let migrateNote = "";
 			if (stale !== null && stale.key !== key) {
 				closeEntry(stale.entry);
 				ledger.delete(stale.key);
+				migrateNote = ` 迁移旧账（${stale.via}）`;
 				diagLine(`arm 迁移旧账：${stale.via} ⇒ 新键 ${keyText(key)}（先撤旧遮罩再重装，restrict 不叠）`);
 			}
 			closeEntry(ledger.get(key));
@@ -335,6 +378,7 @@ export function createToolVisibilityGate(options = {}) {
 			ledger.set(key, entry);
 			log(`[dsh-comfyui] tool visibility armed for agent ${keyText(key)}: 已从清单遮掉 ${COMFY_GENERATION_TOOLS.join(" / ")} 与 ${COMFY_TTS_FORM_TOOL}（${entry.guard ? "guard 兜底，工具仍在清单里" : "agent-scope restrict"}）${diagNote === "" ? "" : `；${diagNote}`}`);
 			diagLine(`arm key=${keyText(key)} mode=${entry.guard ? "guard" : "restrict"} denied=${COMFY_GENERATION_TOOLS.join(",")}+${COMFY_TTS_FORM_TOOL}`);
+			pushEvent("arm", key, `mode=${entry.guard ? "guard" : "restrict"} 遮掉=${COMFY_GENERATION_TOOLS.join(",")}+${COMFY_TTS_FORM_TOOL}${migrateNote}`);
 			return entry.guard ? "guard" : "restrict";
 		} catch (error) {
 			warn(`[dsh-comfyui] 装工具可见性遮罩时抛错（已吞掉，不能让它搞挂会话创建）：${errText(error)}`);
@@ -366,6 +410,7 @@ export function createToolVisibilityGate(options = {}) {
 			const key = agentKey(agent);
 			if (key === null) {
 				diagLine("release miss：载荷里没有可用的 agent ⇒ 不放任何东西");
+				pushEvent("miss", null, "release miss：载荷里没有可用的 agent ⇒ 不放任何东西");
 				return { key: null, released: [], via: null };
 			}
 			const found = lookupEntry(agent, key);
@@ -373,6 +418,7 @@ export function createToolVisibilityGate(options = {}) {
 				/* 这条 miss 就是 0.9.0 真机上「inspect 成功之后工具仍然不出现」的唯一痕迹 ——
 				   当时这里静默 return，一行日志都没有，所以用户只能靠猜。 */
 				diagLine(`release miss key=${keyText(key)}：账本里没有这个 agent（按 key 找过，也按 agent / ctx 引用扫过）⇒ 本次什么都不放`);
+				pushEvent("miss", key, "release miss：账本里没有这个 agent（按 key 找过，也按 agent / ctx 引用扫过）⇒ 本次什么都不放");
 				return { key, released: [], via: null };
 			}
 			const { entry, via } = found;
@@ -388,6 +434,7 @@ export function createToolVisibilityGate(options = {}) {
 			}
 			if (released.length > 0) log(`[dsh-comfyui] tool visibility released for agent ${keyText(found.key)}: ${released.join(", ")}（下一步生效——宿主每次请求重算工具清单）`);
 			diagLine(`release key=${keyText(found.key)} 命中=${via} 放出=${released.length === 0 ? "（两把都已放开，无新增）" : released.join(",")}`);
+			pushEvent("release", found.key, `命中=${via} 放出=${released.length === 0 ? "（两把都已放开，无新增）" : released.join(",")} genOpen=${entry.genOpen} ttsOpen=${entry.ttsOpen}`);
 			if (entry.genOpen && entry.ttsOpen && !guardAll) {
 				/* t22 / t13-f1：guardAll（懒拦）下【不清账】。账一删，gateFor 下次就会按 key 补建一条
 				   关着的账，已经放开的工具重新挨拒 —— 用户看到的是「inspect 成功之后每次调生成工具
@@ -424,6 +471,10 @@ export function createToolVisibilityGate(options = {}) {
 			const lazy = { guard: true, genRelease: null, ttsRelease: null, genOpen: false, ttsOpen: false, agent: exec?.agent ?? null, ctx: ctxOf(exec?.agent) };
 			ledger.set(key, lazy);
 			diagLine(`gateFor 懒建拦人账 key=${keyText(key)}（guardAll 下第一次看见这个 agent）`);
+			/* 懒建也发一条 arm 事件：这条环回答的第一问就是「遮罩到底装上没有」，而 guardAll 这一路
+			   从来不走 armAgent —— 不记的话账本上凭空多出一条拦人的账却没有它的发生时刻。
+			   detail 里写清是懒建的，免得把它跟 agent/created 那条 arm 混成一回事。 */
+			pushEvent("arm", key, "mode=guard 懒建拦人账（guardAll 下第一次看见这个 agent，不走 agent/created）");
 			found = { key, entry: lazy, via: `key=${keyText(key)}` };
 		}
 		const entry = found.entry;
@@ -433,6 +484,7 @@ export function createToolVisibilityGate(options = {}) {
 		const open = isTtsForm ? entry.ttsOpen : entry.genOpen;
 		if (open) return undefined;
 		diagLine(`gateFor deny key=${keyText(found.key)} 命中=${found.via} tool=${toolName}（这一路靠 guard 拒绝，模型还没查过 comfy_inspect）`);
+		pushEvent("deny", found.key, `tool=${toolName} 命中=${found.via}（这一路靠 guard 拒绝，模型还没查过 comfy_inspect）`);
 		return TOOL_VISIBILITY_DENY_REASON;
 	}
 
@@ -454,7 +506,19 @@ export function createToolVisibilityGate(options = {}) {
 		return found.entry.guard ? "guard" : "restrict";
 	}
 
-	return { armAgent, forgetAgent, releaseOnInspect, gateFor, modeOf, enableGuardAll, ledgerSize: () => ledger.size, agentKey };
+	/** 0.9.4 I-h：只读取证快照（GET /comfyui/visibility 的载荷真源）。
+	   刻意不做任何副作用：不调 disposer、不删账、不改标记、不碰磁盘；返回的全是新建的副本，
+	   调用方改了也动不到账本。key 一律走 keyText（对象键就写 `<agent object>`，不把对象递进 JSON）。
+	   events 是新→旧（最近一条在最前），因为这条路由回答的是「刚才那次发生了什么」。 */
+	function snapshot() {
+		const agents = [];
+		for (const [key, entry] of ledger) {
+			agents.push({ key: keyText(key), mode: entry.guard ? "guard" : "restrict", genOpen: entry.genOpen === true, ttsOpen: entry.ttsOpen === true });
+		}
+		return { guardAll: guardAll === true, ledgerSize: ledger.size, agents, events: eventRing.slice().reverse() };
+	}
+
+	return { armAgent, forgetAgent, releaseOnInspect, gateFor, modeOf, enableGuardAll, ledgerSize: () => ledger.size, agentKey, snapshot, eventLogSize: () => eventRing.length };
 }
 
 /* ==================== 0.9.1 t12：可见性门的落盘诊断（默认关） ====================
@@ -543,6 +607,95 @@ export function createVisibilityDiagnostics(storedSettings, env = process.env, o
 /** 错误转文本（诊断器自己带一份，不依赖工厂里的 errText）。 */
 function errMessage(error) {
 	return error instanceof Error ? error.message : String(error);
+}
+
+/* ==================== 0.9.4 I-h：GET /comfyui/visibility（只读取证路由） ====================
+   0.9.0 / 0.9.1 那两次「comfy_inspect 之后工具没出现」的真机回归，插件侧唯一能读的东西是一条
+   需要 DSH_COMFYUI_DEBUG（进程环境变量）或 settings.json 里未登记的 debug 键才写得出来的日志文件，
+   GUI 里没有任何入口 ⇒ 支持人员只能让用户「重启宿主带上环境变量再复现一次」，成本极高。
+   这条路由把同一道门的账本直接摊在浏览器里：一条 URL，不需要开关、不需要重启、不写盘、不改行为。
+   只读取证面，判定语义一个字节都没动（snapshot() 不调 disposer、不删账、不改标记）。 */
+
+/** 路由路径（与 lib/routes/* 同一口径：路径常量导出，测试按常量注册与拉取）。 */
+export const VISIBILITY_DIAGNOSTIC_ROUTE_PATH = `${ROUTE_BASE}/visibility`;
+
+/** 插件自己的版本号：package.json 的 version 就躺在 index.js 旁边（BUNDLE_DIR）。
+ *  每次现读、不缓存（面板改不了它，但缓存会把「换了包没重启宿主」这种情况写死），读不到 ⇒ null，绝不抛。 */
+export function readPluginVersionAt(moduleDir = BUNDLE_DIR) {
+	try {
+		const raw = JSON.parse(readFileSync(join(moduleDir, "package.json"), "utf8"));
+		return typeof raw?.version === "string" ? raw.version : null;
+	} catch {
+		return null;
+	}
+}
+
+/** 取一个可能是「值」也可能是「取值函数」的依赖（路由用函数形态，保证每次现读、不在注册时定稿）。 */
+function depValue(dep, fallback = null) {
+	const value = typeof dep === "function" ? dep() : dep;
+	return value === undefined ? fallback : value;
+}
+
+/**
+ * 载荷本体（纯函数，任何异常都由 registerVisibilityDiagnosticRoute 收成 {ok:false,error}）。
+ * deps：{ getGate | gate, debugEnabled, debugPath, pluginVersion }。
+ * 只放行取证字段：账键走 keyText 形态（`session:<id>` / `<agent object>`），detail 只有 kind、
+ * 命中方式与工具名 —— 里面不会有 prompt、不会有图片路径、不会有 baseUrl、不会有密钥。
+ * 门没建起来（理论上不会发生）⇒ {ok:false, error:"visibility gate not initialised"}。
+ */
+export function visibilityDiagnosticPayload(deps = {}) {
+	const gate = depValue(deps.getGate ?? deps.gate);
+	if (gate === null || typeof gate !== "object" || typeof gate.snapshot !== "function") {
+		return { ok: false, error: "visibility gate not initialised" };
+	}
+	const snap = gate.snapshot();
+	const agents = Array.isArray(snap?.agents) ? snap.agents : [];
+	const events = Array.isArray(snap?.events) ? snap.events : [];
+	return {
+		ok: true,
+		pluginVersion: depValue(deps.pluginVersion),
+		guardAll: snap?.guardAll === true,
+		debugEnabled: depValue(deps.debugEnabled) === true,
+		debugPath: depValue(deps.debugPath),
+		ledgerSize: Number.isFinite(snap?.ledgerSize) ? snap.ledgerSize : (typeof gate.ledgerSize === "function" ? gate.ledgerSize() : agents.length),
+		eventLimit: VISIBILITY_EVENT_LIMIT,
+		agents,
+		events,
+	};
+}
+
+/**
+ * 注册只读诊断路由。注册走 ctx.effect + webServer.register（与其它 comfy 路由同一写法：register() 返回
+ * 拆卸器，所以把调用包在 thunk 里，别把拆卸器当 effect 体返回）。
+ * 刻意【不】套 lib/http.js 的 guardRoute / guardedRegister：那两条的兜底是 500，而这条路由的契约是
+ * 「任何内部异常都回 200 + {ok:false,error}」—— 一条诊断出口不该反过来造出一个 5xx（真机上用户
+ * 就是来看「为什么没 5xx 却什么都不发生」的）。于是 handler 自己兜底：载荷取不到就写 {ok:false}，
+ * 连写都写不进去（对端已经断开）就静默丢弃，绝不把异常冒回宿主的派发里。
+ */
+export function registerVisibilityDiagnosticRoute(ctx, webServer, deps = {}) {
+	const handler = async (req, res) => {
+		if (req?.method !== "GET") {
+			try {
+				sendJson(res, 405, { error: "method not allowed" });
+			} catch {
+				/* 对端已经不在了：写不进去就什么也不做，绝不抛回宿主派发 */
+			}
+			return;
+		}
+		let payload;
+		try {
+			payload = visibilityDiagnosticPayload(deps);
+		} catch (error) {
+			payload = { ok: false, error: `visibility 诊断取不到：${errMessage(error)}` };
+		}
+		try {
+			sendJson(res, 200, payload);
+		} catch {
+			/* 同上：这条路由宁可没答案，也不能造出一次未捕获异常 */
+		}
+	};
+	const register = () => webServer.register({ kind: "exact", path: VISIBILITY_DIAGNOSTIC_ROUTE_PATH, handler });
+	return typeof ctx?.effect === "function" ? ctx.effect(register) : register();
 }
 
 /* ==================== 0.8.1 需求 2.1 (t3): 目录 / 技能 / 中文透传三段的 comfy_inspect 门 ====================
@@ -840,8 +993,8 @@ export const Config = z.object({
 		.description("DEPRECATED (SPEC-assets.md §1): kept so an old profile still parses. Artifacts now go to the plugin's own tmp/sessions asset store and are served by /comfyui/assets; this key no longer affects where files are written."),
 	timeoutMs: z
 		.number()
-		.default(300000)
-		.description("Per-job timeout in milliseconds (queue wait + generation combined)."),
+		.default(DEFAULT_COMFY_JOB_TIMEOUT_MS)
+		.description("Per-job timeout in milliseconds (queue wait + generation combined). One submission = one timing: a two-pass video times each pass separately (worst case 2 × 15 min), and a multi-draw run times each draw separately (worst case count × 15 min); everything one submission produces (count > 1 from the same /prompt) shares that one timing. Default comes from lib/runtime.js: DEFAULT_COMFY_JOB_TIMEOUT_MS."),
 	progressPosition: z
 		.union([z.const("below"), z.const("above"), z.const("sidebar")])
 		.default("below")
@@ -2341,8 +2494,14 @@ export function apply(ctx, config) {
 		];
 		/* ⑪（0.9.3）：表已经换算完、马上交回 —— 就在返回这一刻把本回合结束掉（宿主随后给这次结果挂上
 		   concludesTurn），于是「preview 回来之后同一回合里不带 preview 再补一枪」在 loop 层不成立。
-		   上面所有 throw 都发生在这一行之前，所以标记只会挂在成功结果上。 */
-		concludePreviewTurn(exec);
+		   上面所有 throw 都发生在这一行之前，所以标记只会挂在成功结果上。
+		   0.9.4 待办③：这台宿主有没有那个能力，回执之前是丢弃的返回值 —— 模型看不到「回合到底由谁收尾」，
+		   于是老宿主上它会照旧在同一回合里补一枪，用户不知道那一下没人拦。这里只是把返回值说出来（不加参数、
+		   不改签名、不动调用位置）：两条 note 各说一种事实，note 里不带路径分隔符（P3-d 那条折叠链兜得住）。 */
+		const turnConcluded = concludePreviewTurn(exec);
+		notes.push(turnConcluded
+			? "本回合由插件收尾：这台宿主支持回合收束（结果带 concludesTurn），模型在你回话之前不会再调用扩图，也不会在同一回合里不带 preview 补一枪。"
+			: "本回合未由插件收尾：这台宿主没有回合收束能力（老宿主或测试桩），行为退化成 0.9.2 —— 模型若在同一回合里继续不带 preview 调用，需要你手动打断。");
 		return {
 			previewOnly: true,
 			kind: "outpaint",
@@ -2579,6 +2738,19 @@ export function apply(ctx, config) {
 		/* host-side settings store (settings.json in the bundle dir):
 		GET/POST /comfyui/settings — same envelope on both success paths */
 
+		/* 0.9.4 I-h：只读取证路由 GET /comfyui/visibility（排在其它 comfy 路由之前注册：它不依赖任何
+		   业务依赖，只读这道门的账本，所以哪怕别的注册出了状况，这条取证出口也还在）。
+		   不写盘、不建目录、不改判定语义；任何内部异常都回 200 + {ok:false,error}，绝不 500。
+		   用户 / 支持人员的用法：浏览器或 curl 打开 http://127.0.0.1:<宿主端口>/comfyui/visibility，
+		   不需要 DSH_COMFYUI_DEBUG，也不需要重启宿主。 */
+		registerVisibilityDiagnosticRoute(ctx, webServer, {
+			/* 全部走函数形态：注册那一刻不定稿，每次 GET 现读（settings.json 的 debug 键改了，
+			   debugEnabled / debugPath 下一次就跟着变，与 /comfyui/client-config 的现读口径一致）。 */
+			getGate: () => visibility,
+			debugEnabled: () => visibilityDevMode(visibilityStored, process.env),
+			debugPath: () => visibilityDiag.path,
+			pluginVersion: () => readPluginVersionAt(BUNDLE_DIR),
+		});
 		registerStatusRoutes(ctx, webServer, config, bus, settings);
 		registerSettingsRoutes(ctx, webServer, config, settings);
 		registerWorkflowRoutes(ctx, webServer, config, wfStore, settings);

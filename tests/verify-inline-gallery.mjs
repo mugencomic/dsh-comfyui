@@ -14,7 +14,7 @@
  *
  * 0.8.6 t5（用户 m00001 需求② + ④ 的客户端这一半）加的是 §5.7 那一节：
  *   · 这一格的格子来源升成【三路】——实时作业 + 实时产物带 + 这一回合的持久事实账本（inlineArtifactLedger），
- *     于是 10 分钟窗到点不再逐张出局（症状：生成时在格子里、十几分钟后一张一张「掉到会话底部」）；
+ *     于是产物带窗口到点不再逐张出局（旧窗口 10 分钟，0.9.4 I-c 起 25 分钟；症状：生成时在格子里、十几分钟后一张一张「掉到会话底部」）；
  *     实时带/托盘那侧仍旧按 LIVE_ARTIFACT_WINDOW_MS 活衰减，merge 本体一字未改（对照断言钉着）。
  *   · 事实表（path→副本事实）从前每会话只取一次 ⇒ 本页刚出的文件查不到副本 ⇒ 显示与拖拽都落到原图；
  *     现在跟着「这一轮的文件集合」重取（带去抖，仍旧只有一处请求），并钉死「副本没就绪就不许拖」。
@@ -206,7 +206,9 @@ ok(H.inlineSourceInTurn(src({}), nodeData) === false, "0.7.1 的门：本回合�
 ok(H.inlineSourceInTurn(src({ startedAt: T0 - 600000, endedAt: T0 - 599000 }), { ...nodeData, comfy: [] }) === false, "规则4 的边界：远在窗口之外（差 10 分钟）不算，兜底不是无底线");
 ok(H.inlineSourceInTurn(src({ startedAt: T0 + 40000, endedAt: T0 + 41000 }), { ...nodeData, comfy: [], endedAt: T0 + 9000 }) === false, "规则4：回合已结束后超过 slack（15s）的作业不再挂进来");
 ok(H.inlineSourceInTurn(src({ startedAt: T0 + 20000, endedAt: T0 + 21000 }), { ...nodeData, comfy: [], endedAt: T0 + 9000 }) === true, "规则4：回合结束后 15s 内落盘的作业仍然算这一回合（SSE 常比 turn/end 慢一点）");
-ok(H.inlineSourceInTurn(src({ startedAt: T0 + 3000000, endedAt: T0 + 3001000 }), { turn: 7, comfy: [], startedAt: T0, endedAt: null }) === false, "规则4 的上界不再是没有 turn/end 就 +Infinity：没有 endedAt 也用 startedAt + INLINE_SCOPE_OPEN_MS 封顶（P2/T-b 无限吞图的根因）");
+ok(H.inlineSourceInTurn(src({ startedAt: T0 + 14 * 60_000, endedAt: null }), { turn: 7, comfy: [], startedAt: T0, endedAt: null }) === true, "0.9.4 I-c：封顶档内的长作业仍算本回合 —— endedAt 缺失、startedAt 在回合开始 14 分钟后（15 分钟级作业跑到一半）。旧封顶 120_000 时这条是 false ⇒ 内联画廊在这种回合里中途瞎掉");
+ok(H.inlineSourceInTurn(src({ startedAt: T0 + 7_400_000, endedAt: T0 + 7_401_000 }), { turn: 7, comfy: [], startedAt: T0, endedAt: null }) === false, "规则4 的上界不再是没有 turn/end 就 +Infinity：没有 endedAt 也用 startedAt + INLINE_SCOPE_OPEN_MS 封顶（P2/T-b 无限吞图的根因）。0.9.4 I-e：这条【反例】偏移从 +4_000_000 挪到 +7_400_000 —— 封顶档按工具路 COUNT_MAX(8) 抬到 7_320_000 后，旧的 +4_000_000 落进档内、不再是档外反例（语义仍是 === false，没有为了绿把它翻成 true）");
+ok(H.inlineSourceInTurn(src({ startedAt: T0 + 7_200_000, endedAt: null }), { turn: 7, comfy: [], startedAt: T0, endedAt: null }) === true, "0.9.4 I-e 正例：工具路满 8 抽顺序提交（8×15min = 120 分钟 = 7_200_000）最后一抽落盘仍在这一回合的档内；旧的 3_720_000（表单窗 4 抽 ≈62 分钟）会把第 5 抽之后全判成非本回合");
 ok(H.inlineSourceInTurn(src({ startedAt: T0 + 900, when: T0 + 900 }), { turn: 7, comfy: [], startedAt: null, endedAt: null }) === false, "规则4 需要锚点：没有 startedAt 就交 false（不猜时间，宁可不画）");
 
 /* ---------- 3. 成轮：需求② 的两条硬要求 ---------- */
@@ -443,9 +445,9 @@ const gStart = clientSrc.indexOf("function ComfyInlineGallery(props) {");
 const gEnd = clientSrc.indexOf("function ComfyTurnGallery(");
 ok(gStart >= 0 && gEnd > gStart, "渲染器 ComfyInlineGallery 在 ComfyTurnGallery 之前（同一块区域，测试能切片）");
 const galleryCode = clientSrc.slice(gStart, gEnd);
-ok(/const rounds = inlineRoundsFor\(\s*live,\s*nodeData,\s*inlineLedgerRowsFor\(inlineArtifactLedger, sessionId, nodeData && nodeData\.turn\),\s*\)\.filter\(\(round\) => !\(round\.failed === true && round\.files\.length === 0\)\);/.test(galleryCode), "0.8.6 t5：渲染器每帧现算轮，来源是【三路】——实时作业 + 实时产物带 + 这一回合的持久事实账本（10 分钟到点不再逐张出局＝用户说的「图掉到会话底部」），并仍滤掉「失败且 0 张」的空轮（m03038① 那条没动）");
+ok(/const rounds = inlineRoundsFor\(\s*live,\s*nodeData,\s*inlineLedgerRowsFor\(inlineArtifactLedger, sessionId, nodeData && nodeData\.turn\),\s*\)\.filter\(\(round\) => !\(round\.failed === true && round\.files\.length === 0\)\);/.test(galleryCode), "0.8.6 t5：渲染器每帧现算轮，来源是【三路】——实时作业 + 实时产物带 + 这一回合的持久事实账本（产物带到点不再逐张出局＝用户说的「图掉到会话底部」；那一档 0.9.4 I-c 起是 25 分钟），并仍滤掉「失败且 0 张」的空轮（m03038① 那条没动）");
 ok(/inlineArtifactLedger = new Map\(\)/.test(clientSrc), "0.8.6 t5：账本是模块级一份（不随渲染器重建而丢，切会话也不会把别的会话的行读进来——按会话/回合过滤在 inlineLedgerRowsFor）");
-eq((galleryCode.match(/inlineLedgerRowsFor\(inlineArtifactLedger/g) || []).length, 1, "0.8.6 t5：只有会话流这一格读账本 ⇒ 输入框上方那条实时带与托盘仍旧按 10 分钟活衰减（实时语义一点没放宽）");
+eq((galleryCode.match(/inlineLedgerRowsFor\(inlineArtifactLedger/g) || []).length, 1, "0.8.6 t5：只有会话流这一格读账本 ⇒ 输入框上方那条实时带与托盘仍旧按产物带窗口活衰减（那一档 0.9.4 I-c 从 10 分钟抬到 25 分钟 = SINGLE_BAND，但实时语义没放宽到永久）");
 ok(galleryCode.includes("tileSlotsOf({ total: round.total, files: round.files }, true)"), "格子来自 tileSlotsOf(..., true) —— 占位与产物同一 attempt 作用域（就是那条修复）");
 ok(/round\.pending \? "准备中" : "生成中"/.test(galleryCode), "占位格文案分『准备中』（tool call 刚到）与『生成中』（作业已开）");
 ok(/title: `\$\{round\.label\} · 第 \$\{index \+ 1\} 张还在生成`/.test(galleryCode), "占位格 title 说清是第几张（用户数得出来）");
@@ -535,7 +537,7 @@ ok(clientSrc.includes("retryReceiptBlocks") && clientSrc.includes("重抽结果 
 ok(indexSrc.includes("YOU own translation") && indexSrc.includes("⚠ ${value.warn}"), "comfy_tts_form 描述声明模型负责翻译，渲染行也带上 warn");
 
 /* ---------- 5.7 0.8.6 t5（需求②/④）：格子读「这一回合已落盘的事实」，副本没就绪就不拖 ---------- */
-section("5.7 0.8.6 t5：内联画廊不再每 10 分钟逐张掉到会话底部（用户 m00001 需求②）");
+section("5.7 0.8.6 t5：内联画廊不再每过产物带窗口就逐张掉到会话底部（旧 10 分钟 / 0.9.4 I-c 起 25 分钟；用户 m00001 需求②）");
 const NOW5 = Date.UTC(2026, 10, 18, 9, 0, 0);
 // 一轮已经关闭的回合（closed:true ⇒ 不补「准备中」占位轮，格子数只由来源决定，好比对）
 const node7 = {
@@ -560,12 +562,14 @@ const doneJob = (id, endedAt, file, extra) => ({
 	...(extra || {}),
 });
 
-/* 11 分钟前与 60 分钟前落盘的两张：这是用户看到的现场 —— 产物带早已把它们剪光 */
+/* 11 分钟前与 60 分钟前落盘的两张：这是用户当年看到的现场（旧产物带 10 分钟 ⇒ 两条都在带外）。
+   0.9.4 I-c 把那一档抬到 25 分钟之后，11 分钟那条【已经在产物带里】、60 分钟那条仍在带外 ——
+   账本这一路不按时窗剪，所以两条照样保底（下面两条钉的就是这个差别）。 */
 const ledger5 = new Map();
 eq(H.inlineLedgerApply(ledger5, [doneJob("p-11", NOW5 - 11 * 60_000, "tmp/s1/image/a11.png"), doneJob("p-60", NOW5 - 60 * 60_000, "tmp/s1/image/a60.png")], NOW5), 2, "inlineLedgerApply：两条已落盘事实进账（11 分钟前与 60 分钟前各一条）");
 const rowsLate = H.inlineLedgerRowsFor(ledger5, "s1", 7);
-eq(H.inlineGalleryRoundFiles(H.inlineRoundsFor({ jobs: [], artifacts: [] }, node7, rowsLate)).length, 2, "11 分钟前与 60 分钟前的已落盘产物照旧在这回合的内联格子里（不再「生成时在、10 分钟后消失」）");
-eq(H.inlineGalleryRoundFiles(H.inlineRoundsFor({ jobs: [], artifacts: [] }, node7)).length, 0, "对照组：只读被 LIVE_ARTIFACT_WINDOW_MS 剪过的产物带就是 0 张 —— 这正是「掉到会话底部」的前半段（实时那侧的语义没动）");
+eq(H.inlineGalleryRoundFiles(H.inlineRoundsFor({ jobs: [], artifacts: [] }, node7, rowsLate)).length, 2, "11 分钟前与 60 分钟前的已落盘产物照旧在这回合的内联格子里（不再「生成时在、过一会儿就消失」；产物带那一路 0.9.4 起留 25 分钟，账本这一路永远保底）");
+eq(H.inlineGalleryRoundFiles(H.inlineRoundsFor({ jobs: [], artifacts: [] }, node7)).length, 0, "对照组：既不喂产物带也不喂账本就是 0 张 —— 「掉到会话底部」的前半段就出在实时那侧（产物带按 LIVE_ARTIFACT_WINDOW_MS 剪，那一档的数值钉在 tests/live_strip_fixture_test.cjs：0.9.4 I-c 起 25 分钟 = SINGLE_BAND）");
 /* 同一抽在产物带与账本里各有一份：按行 key 只认产物带那条（它的状态更新），不翻倍成两格 */
 const dupRounds = H.inlineRoundsFor(
 	{ jobs: [], artifacts: [{ key: "p-11|qwen2.1", endedAt: NOW5 - 30_000, files: ["tmp/s1/image/a11-fresh.png"], turnId: 7, toolName: "comfy_generate" }] },

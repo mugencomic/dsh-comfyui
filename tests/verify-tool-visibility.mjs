@@ -47,10 +47,14 @@ import {
 	TOOL_VISIBILITY_DENY_REASON,
 	VISIBILITY_DEBUG_ENV,
 	VISIBILITY_DEBUG_FILENAME,
+	VISIBILITY_EVENT_LIMIT,
+	VISIBILITY_DIAGNOSTIC_ROUTE_PATH,
 	createToolVisibilityGate,
 	createVisibilityDiagnostics,
 	rawSettingDebugValue,
+	readPluginVersionAt,
 	visibilityDevMode,
+	visibilityDiagnosticPayload,
 	visibilityFallbackNotice,
 } from "../index.js";
 
@@ -614,6 +618,155 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 	ok(WIRING.includes("diag: visibilityDiag.line") && WIRING.includes("diagNote: visibilityDiag.note"), "t12：接线把诊断钩子交给工厂（磁盘动作只发生在诊断器里）");
 	ok(IDX_SRC.includes("rawSettingDebugValue(settings.filePath)"), "t12：settings.json 的 debug 从原文件捞（readStored 的白名单会丢掉它）");
 	ok(IDX_SRC.includes("if (visibilityDiag.enabled) console.log("), "t12：开关生效时在启动日志里点名日志文件");
+}
+
+/* ---------------------------------------------------------------- §5.8 0.9.4 I-h：只读取证面（snapshot + 有界事件环）
+
+   这条路由要解决的是「现场读不到状态」：0.9.0 / 0.9.1 那两次真机回归里，插件侧唯一可读的东西
+   是一条要 DSH_COMFYUI_DEBUG（进程环境变量）或 settings.json 里未登记的 debug 键才写得出来的日志，
+   GUI 没有入口 ⇒ 支持人员只能请用户带环境变量重启再复现。GET /comfyui/visibility 把同一道门的
+   账本 + 最近事件摊在浏览器里，不需要开关、不写盘、不改判定。本节的判据：
+     · snapshot() 只有读、没有副作用（不调 disposer、不删账、不改标记）；
+     · 四类事件（arm / release / miss / deny）都真的被记录，且 armAgent 每次调用只记一条；
+     · 环有界（VISIBILITY_EVENT_LIMIT），溢出丢最旧的，返回顺序新→旧；
+     · 载荷里没有 prompt、没有图片路径、没有盘符路径、没有密钥；
+     · 路由排在其它 comfy 路由之前注册，且内部异常回 200 + {ok:false}，不会 500。
+   路由级（真 HTTP：200 / 稳定 keys / 载荷里不出现 5xx）那条钉放在 tests/verify-0.9.3-server.mjs §V，
+   那里已有 fake webServer + createServer 的现成模式；本节只钉门自己这侧。 */
+{
+	const { agent } = fakeAgent("sess-ring");
+	const { gate } = mkGate();
+	eq(typeof gate.snapshot, "function", "I-h：门导出 snapshot()（只读取证面）");
+	eq(Object.keys(gate.snapshot()), ["guardAll", "ledgerSize", "agents", "events"], "I-h：新门的返回键（判定语义的入口一个没少，只多了取证面）");
+	const fresh = gate.snapshot();
+	eq(fresh, { guardAll: false, ledgerSize: 0, agents: [], events: [] }, "I-h：空门 = 空账本 + 空事件，不是 undefined");
+	eq(gate.eventLogSize(), 0, "I-h：没发生过任何事 ⇒ 环是空的");
+
+	gate.armAgent(agent);
+	const afterArm = gate.snapshot();
+	eq(afterArm.events.length, 1, "I-h：arm 之后恰好一条事件（一次 armAgent 记一条，不重复记）");
+	eq(afterArm.events[0].kind, "arm", "I-h：那条事件是 arm");
+	eq(afterArm.events[0].key, "session:sess-ring", "I-h：事件里的 key 就是现成的 keyText 形态（session:<id>）");
+	eq(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(afterArm.events[0].at), true, `I-h：事件时间是 ISO 串（实得 ${JSON.stringify(afterArm.events[0].at)}）`);
+	ok(afterArm.events[0].detail.includes("mode=restrict"), "I-h：arm 事件的 detail 说清这次装的是 restrict（不是 guard 兜底）");
+	eq(afterArm.agents, [{ key: "session:sess-ring", mode: "restrict", genOpen: false, ttsOpen: false }], "I-h：agents 一行给出键 / 模式 / 两把遮罩的开合");
+	eq(afterArm.ledgerSize, 1, "I-h：ledgerSize 与 agents 行数一致");
+
+	/* 只放一把（kind 不带 tts）⇒ 账留着，取证面正好能看到「gen 开了、tts 还开着没放」。 */
+	gate.releaseOnInspect(agent, "image");
+	const halfOpen = gate.snapshot();
+	eq(halfOpen.events[0].kind, "release", "I-h：release 记一条事件，且它在最前（新→旧）");
+	ok(halfOpen.events[0].detail.includes("genOpen=true") && halfOpen.events[0].detail.includes("ttsOpen=false"), "I-h：release 的 detail 把两把遮罩的开合写出来（用户问「这次解开了哪一把」有直接答案）");
+	eq(halfOpen.agents, [{ key: "session:sess-ring", mode: "restrict", genOpen: true, ttsOpen: false }], "I-h：只放一把 ⇒ 账上那行跟着变成 genOpen=true / ttsOpen=false");
+
+	gate.releaseOnInspect(agent, "");
+	const cleared = gate.snapshot();
+	eq(cleared.agents, [], "I-h：两把都放完（restrict 主路）⇒ 既有规则清账 ⇒ 取证面也不再列它");
+	eq(cleared.ledgerSize, 0, "I-h：清账后 ledgerSize 归零");
+	eq(cleared.events.length, 3, "I-h：清账不额外记事件（四类之外不记，agent/disposed 也不记）");
+
+	/* miss：账不在这个门上（0.9.0 真机那条「inspect 成功但工具没出现」的唯一痕迹）。 */
+	const { agent: stranger } = fakeAgent("sess-stranger");
+	gate.releaseOnInspect(stranger, "");
+	eq(gate.snapshot().events[0].kind, "miss", "I-h：release 落空记一条 miss");
+	ok(gate.snapshot().events[0].detail.includes("账本里没有这个 agent"), "I-h：miss 的 detail 说清为什么放不了（按 key 找过、也按引用扫过）");
+
+	/* deny：guardAll 兜底那一路（工具仍在清单里、靠 guard 拒）。懒建的拦人账也记 arm，
+	   否则账本上会凭空多出一条拦人的账却没有它的发生时刻。 */
+	const { gate: guardGate } = mkGate({ guardAll: true });
+	const { agent: gAgent } = fakeAgent("sess-guard");
+	eq(guardGate.snapshot().guardAll, true, "I-h：guardAll 兜底在取证面里读得出来（它是「工具为什么还在清单里」的答案）");
+	guardGate.gateFor({ name: "comfy_generate", agent: gAgent });
+	const guarded = guardGate.snapshot();
+	eq(guarded.events.map((row) => row.kind), ["deny", "arm"], "I-h：guardAll 下第一次调用记两条：先 arm（懒建拦人账）后 deny");
+	ok(guarded.events[0].detail.includes("comfy_generate"), "I-h：deny 事件点名被拒的工具");
+	ok(guarded.events[1].detail.includes("懒建拦人账"), "I-h：那条 arm 写明是懒建的，不跟 agent/created 那条混");
+	eq(guarded.agents, [{ key: "session:sess-guard", mode: "guard", genOpen: false, ttsOpen: false }], "I-h：guardAll 的账在取证面里 mode=guard");
+	guardGate.releaseOnInspect(gAgent, "");
+	eq(guardGate.snapshot().agents, [{ key: "session:sess-guard", mode: "guard", genOpen: true, ttsOpen: true }], "I-h：guardAll 下终态不清账 ⇒ 取证面照样看得到两把都已放开");
+
+	/* 有界：连打 60 次 miss，环里只剩 50 条，而且丢的是最旧的。 */
+	for (let i = 0; i < 60; i += 1) {
+		const { agent: churn } = fakeAgent(`sess-churn-${i}`);
+		gate.releaseOnInspect(churn, "");
+	}
+	const bounded = gate.snapshot();
+	eq(bounded.events.length, VISIBILITY_EVENT_LIMIT, `I-h：事件环有界（打 60+ 次只剩 ${VISIBILITY_EVENT_LIMIT} 条）`);
+	eq(gate.eventLogSize(), VISIBILITY_EVENT_LIMIT, "I-h：环本体也被同样截断（不是只在返回时切片截短）");
+	eq(bounded.events[0].key, "session:sess-churn-59", "I-h：环里最前那条就是刚发生的那条（新→旧，溢出丢最旧）");
+	ok(bounded.events.some((row) => row.key === "session:sess-ring") === false, "I-h：溢出把最旧的行挤掉了，而不是把最新的挤掉");
+	eq(bounded.events.every((row) => typeof row.at === "string" && typeof row.kind === "string" && typeof row.key === "string" && typeof row.detail === "string"), true, "I-h：每条事件都是 {at,kind,key,detail} 四个字符串字段");
+	eq([...new Set([...bounded.events, ...guardGate.snapshot().events].map((row) => row.kind))].sort(), ["arm", "deny", "miss", "release"], "I-h：两道门的环里出现过的 kind 合起来就是那四类（没有第五种记录面）");
+	eq([...new Set(bounded.events.map((row) => row.kind))], ["miss"], "I-h：溢出后这个门上残留的全是刚连打的那一类 ⇒ 旧行（arm/release）确实被挤掉了");
+
+	/* 载荷安全性：这条路由是给人打开的，里面不能出现 prompt、图片路径、盘符路径。 */
+	const leaky = gate.snapshot().events.concat(guardGate.snapshot().events);
+	ok(leaky.every((row) => /[A-Za-z]:[\\/]/.test(`${row.key} ${row.detail}`) === false), "I-h：事件里没有 Windows 盘符路径（路由不泄露绝对路径）");
+	ok(leaky.every((row) => /prompt|图片|\.png|\.webp/i.test(`${row.key} ${row.detail}`) === false), "I-h：事件里没有 prompt 字样、也没有图片文件名（detail 只有 kind / 命中方式 / 工具名）");
+
+	/* 快照没有副作用：连拍两次一模一样，且不消耗任何遮罩。 */
+	const { agent: idemAgent } = fakeAgent("sess-idem");
+	const idemGate = mkGate().gate;
+	idemGate.armAgent(idemAgent);
+	const first = idemGate.snapshot();
+	const second = idemGate.snapshot();
+	eq(second, first, "I-h：snapshot() 幂等（读两次一模一样，不会自己改状态）");
+	eq(idemGate.ledgerSize(), 1, "I-h：拍了两次快照，账本还是那一条（没删账）");
+	const poked = idemGate.snapshot();
+	poked.agents.push({ key: "伪造" });
+	poked.events.length = 0;
+	eq(idemGate.snapshot().agents.length, 1, "I-h：返回的是副本，调用方改了动不到账本");
+	eq(idemGate.snapshot().events.length, 1, "I-h：events 也是副本（清空返回数组不影响环）");
+
+	/* 静态钉：上限只有一处定义，溢出写法有界，记录点就是那七个（四类）。 */
+	eq(countOf(IDX_SRC, "export const VISIBILITY_EVENT_LIMIT = 50;"), 1, "I-h：环上限是一枚导出常量，只定义一处（测试按它钉，不写死 50）");
+	ok(IDX_SRC.includes("const eventRing = [];"), "I-h：环在工厂定义时就初始化（不是懒建，避免「没建就没有取证面」）");
+	eq(countOf(IDX_SRC, "while (eventRing.length > VISIBILITY_EVENT_LIMIT) eventRing.shift();"), 1, "I-h：溢出写法是有界的 shift（不写盘、不无界增长）");
+	eq(countOf(IDX_SRC, "pushEvent(\"arm\""), 3, "I-h：arm 记录点三处（armAgent 的成功分支 / 载荷没有可用 agent 的跳过分支 —— 两条互斥，一次调用只记一条；第三处是 guardAll 的懒建）");
+	eq(countOf(IDX_SRC, "pushEvent(\"release\""), 1, "I-h：release 记录点一处");
+	eq(countOf(IDX_SRC, "pushEvent(\"miss\""), 2, "I-h：miss 记录点两处（没有可用 agent / 账不在）");
+	eq(countOf(IDX_SRC, "pushEvent(\"deny\""), 1, "I-h：deny 记录点一处");
+	eq(countOf(IDX_SRC, "pushEvent(\"forget\"") + countOf(IDX_SRC, "pushEvent(\"dispose\""), 0, "I-h：agent/disposed 刻意不记（正常清账会淹没有用行；账本现值已说明它不在了）");
+	eq(countOf(IDX_SRC, "const stale = lookupEntry(agent, key)"), 1, "I-h：加了取证面也没动 t12 那段迁旧账的写法");
+
+	/* 路由侧的形态钉（真 HTTP 那条在 verify-0.9.3-server.mjs §V）：排在前面注册、不套 500 兜底。 */
+	const ROUTE_FN = slice("export function registerVisibilityDiagnosticRoute(", "/* ==================== 0.8.1 需求 2.1 (t3)", "I-h 诊断路由工厂");
+	ok(IDX_SRC.includes("export const VISIBILITY_DIAGNOSTIC_ROUTE_PATH = `${ROUTE_BASE}/visibility`;"), "I-h：路由路径挂在 lib/http.js 的 ROUTE_BASE 上（不自己拼 /comfyui）");
+	ok(IDX_SRC.includes('path: VISIBILITY_DIAGNOSTIC_ROUTE_PATH'), "I-h：注册用的是那枚路径常量");
+	eq(countOf(IDX_SRC, "registerVisibilityDiagnosticRoute(ctx, webServer, {"), 1, "I-h：接线处只注册一次");
+	ok(IDX_SRC.indexOf("registerVisibilityDiagnosticRoute(ctx, webServer, {") < IDX_SRC.indexOf("registerStatusRoutes(ctx, webServer"), "I-h：这条取证路由排在其它 comfy 路由之前注册（后面的注册炸了它也还在）");
+	ok(ROUTE_FN.includes("sendJson(res, 200, payload)"), "I-h：载荷走 sendJson(res, 200, …)");
+	ok(ROUTE_FN.includes("guardRoute") === false && ROUTE_FN.includes("guardedRegister") === false && ROUTE_FN.includes("sendRouteFailure") === false, "I-h：不套 guardRoute / guardedRegister（那两条的兜底是 500，与这条路由「永远 200」的契约相反）");
+	ok(/catch\s*\{[^}]*\}/.test(ROUTE_FN) && ROUTE_FN.includes("ok: false"), "I-h：内部异常被收成 {ok:false,error}，不外抛");
+	eq(countOf(ROUTE_FN, "sendJson(res, 500"), 0, "I-h：这条路由没有任何 500 出口");
+	ok(IDX_SRC.includes("getGate: () => visibility") && IDX_SRC.includes("debugEnabled: () => visibilityDevMode(visibilityStored, process.env)") && IDX_SRC.includes("debugPath: () => visibilityDiag.path"), "I-h：接线把门、开关状态与日志路径都交给路由（每次现读，注册时不定稿）");
+	ok(IDX_SRC.includes("pluginVersion: () => readPluginVersionAt(BUNDLE_DIR)"), "I-h：版本号也从包自己的 package.json 现读（不写死版本串）");
+
+	/* 载荷本体：门没建起来 / 门齐了两种形状，外加字段清单与安全。 */
+	eq(visibilityDiagnosticPayload({}), { ok: false, error: "visibility gate not initialised" }, "I-h：门没 init ⇒ {ok:false,error}，不是抛、也不是空载荷");
+	/* 门自己崩了：载荷函数【会】往上抛（它只负责取数），兜底的是路由那层的 catch —— 下面这条钉的就是这个分工。 */
+	let throwingGateCrashed = false;
+	try {
+		visibilityDiagnosticPayload({ getGate: () => { throw new Error("门自己崩了"); } });
+	} catch {
+		throwingGateCrashed = true;
+	}
+	eq(throwingGateCrashed, true, "I-h：取数崩了时载荷函数把异常交给路由（它不吞，吞是路由的活）");
+	eq(visibilityDiagnosticPayload({ getGate: null }), { ok: false, error: "visibility gate not initialised" }, "I-h：getGate 是 null（门还没建起来的那种理论上状态）也说清原因");
+	eq(visibilityDiagnosticPayload({ getGate: { ledgerSize: () => 0 } }), { ok: false, error: "visibility gate not initialised" }, "I-h：旧形状的门（没有 snapshot）不当成可用门，直接点名原因");
+	const payloadGate = mkGate().gate;
+	payloadGate.armAgent(fakeAgent("sess-payload").agent);
+	payloadGate.releaseOnInspect(fakeAgent("sess-nope").agent, "");
+	const payload = visibilityDiagnosticPayload({ getGate: () => payloadGate, debugEnabled: false, debugPath: null, pluginVersion: "9.9.9-test" });
+	eq(Object.keys(payload), ["ok", "pluginVersion", "guardAll", "debugEnabled", "debugPath", "ledgerSize", "eventLimit", "agents", "events"], "I-h：载荷字段就是契约里那几项（多一枚 eventLimit 是为了让读的人知道环上限）");
+	eq(payload.ok, true, "I-h：正常路径 ok:true");
+	eq(payload.pluginVersion, "9.9.9-test", "I-h：pluginVersion 由注入的依赖给（测试可注假值，生产注 package.json 的）");
+	eq(payload.ledgerSize, 1, "I-h：载荷里的 ledgerSize 是账本现值");
+	eq(payload.eventLimit, VISIBILITY_EVENT_LIMIT, "I-h：eventLimit 就是那枚上限常量（读的人不用猜）");
+	eq(payload.events.map((row) => row.kind), ["miss", "arm"], "I-h：载荷里 events 也是新→旧");
+	eq(readPluginVersionAt(join(ROOT, "..", "nowhere")), null, "I-h：package.json 读不到 ⇒ pluginVersion 是 null，绝不抛");
+	eq(typeof readPluginVersionAt(ROOT), "string", "I-h：仓根的 package.json 读得出版本号");
+	eq(readPluginVersionAt(ROOT), JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version, "I-h：版本号真源就是 package.json（不写死版本串）");
 }
 
 /* ---------------------------------------------------------------- §6 0.9.1 t20：旧字节对照（t19 F-01 的可复算路径）

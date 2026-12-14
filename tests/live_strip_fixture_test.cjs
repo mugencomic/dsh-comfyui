@@ -78,7 +78,7 @@ const blockCode = blockRaw.replace(/\/\*[\s\S]*?\*\//g, "");
 const helpers = new Function(`${blockCode}
 	return { LIVE_ARTIFACT_WINDOW_MS, LIVE_ARTIFACT_CAP, IMAGE_EXT_RE, VIDEO_EXT_RE, AUDIO_EXT_RE, artifactFilesOf, artifactStampOf, fileBaseOf, fileIconOf, STRIP_TILE_H, STRIP_W_MIN, STRIP_W_MAX, STRIP_FILES_PER_JOB, GALLERY_TILE_H, GALLERY_W_MIN, GALLERY_W_MAX, tileBoxOf, liveScopeMatches, PLACEHOLDER_MAX, attemptTotalOf, tileSlotsOf, inFlightTileArtifacts, assetRawSrcOf, assetDisplaySrcOf, assetOriginPathOf };`)();
 
-eq(helpers.LIVE_ARTIFACT_WINDOW_MS, 600_000, "LIVE_ARTIFACT_WINDOW_MS = 10 分钟（产物带比进度 chip 活得久）");
+eq(helpers.LIVE_ARTIFACT_WINDOW_MS, 1_500_000, "LIVE_ARTIFACT_WINDOW_MS = 25 分钟 = SINGLE_BAND（0.9.4 I-c：旧值 10 分钟 ⇒ 新值 25 分钟；锚是 artifact.endedAt，跟作业跑多久无关，只决定跑完之后这张图还在流动带里躺多久。服务端等待上限抬到 15 分钟 ⇒ 尾巴至少跟一次作业同一量级；§F #R-3 裁定用单抽档 SINGLE_BAND = 15min + 10min，不用 RUN_BAND，因为多抽各带自己的 endedAt）");
 eq(helpers.LIVE_ARTIFACT_CAP, 16, "LIVE_ARTIFACT_CAP = 16");
 
 /* artifactFilesOf：只有 done 抽的 files 进带，脏值一律剔除 */
@@ -202,6 +202,20 @@ const gated = runMerge(
 );
 eq(gated.artifacts.length, 1, "merge: 只有窗口内的成功抽出图（旧抽/失败抽/未来抽/无产物抽都出局）");
 eq(gated.artifacts[0].key, "ok|qwen2.1", "merge: 活下来的正是那个窗口内成功抽");
+
+/* 0.9.4 I-c（t4）：产物带尾巴复算。这里【故意写死字面量】而不是用 helpers.LIVE_ARTIFACT_WINDOW_MS，
+   为的是把「SINGLE_BAND = 作业上限 15min + 10min 尾巴 = 25 分钟」这个验收档位本身钉住：
+   24 分钟前落盘的抽仍进带、26 分钟前的出局。旧值 10 分钟时两条都在带外 ⇒ 跑完一次 15 分钟级作业、
+   刷一次新就没图（这就是 §B-1 说的「跑完之后还在流动带里躺多久」，跟作业跑多久无关）。 */
+const longRun = runMerge(
+	[
+		job("m24", "wan2.2", "done", NOW - 24 * 60_000, ["tmp/s/image/m24.png"]),
+		job("m26", "wan2.2", "done", NOW - 26 * 60_000, ["tmp/s/image/m26.png"]),
+	],
+	NOW,
+);
+eq(longRun.artifacts.map((item) => item.files[0]), ["tmp/s/image/m24.png"], "0.9.4 I-c：endedAt 在 24 分钟前仍进带、26 分钟前出局（旧值 10 分钟时两条都被剪掉）");
+eq(helpers.LIVE_ARTIFACT_WINDOW_MS, 25 * 60_000, "0.9.4 I-c 验收档位：产物带窗口 = SINGLE_BAND 25 分钟（= 作业等待上限 15min + 10min 尾巴；§F #R-3 裁定的单抽口径，不用 RUN_BAND，因为多抽各带自己的 endedAt）");
 
 /* 快照重放不复活旧产物：同一份快照 merge 两次不会翻倍 */
 const replay = runMerge(
@@ -350,7 +364,7 @@ const attributed = runMerge(
 );
 /* 0.5.0 内联画廊（t4）改了这条老语义：终态重抽作业现在【进】产物带。理由——作业表只活 KEEP_DONE_MS
    （6 秒），重抽那一轮跑完就连同它的 turnId/origin 一起被 prune 掉，会话流里那一轮的重抽画廊当场
-   散架，只剩一张回执文本（真机截图②要的就是那一轮有自己的画廊）。产物带这条记录有 10 分钟窗口，
+   散架，只剩一张回执文本（真机截图②要的就是那一轮有自己的画廊）。产物带这条记录有 25 分钟窗口（0.9.4 I-c 前是 10 分钟），
    就是重抽那一轮的存档。「别串到别的界面」从入站一刀切挪到消费端按 origin 显式过滤：strip 实时带与
    回合尾未归档行各自跳过 retry（下面 renderProgress 与 gallery 套件分别钉）。 */
 eq(attributed.artifacts.length, 4, "0.5.0：终态重抽也进产物带（内联重抽画廊在作业被 prune 之后还要能画那一轮）");
@@ -450,7 +464,7 @@ eq(store.liveSnapshot().jobs.length, 3, "没有消费者申报会话（旧宿主
 eq(store.liveSnapshot().artifacts.length, 3, "降级同样不藏产物带条目");
 const offA = store.subscribeLive(() => {}, "sess-a");
 eq(store.liveSnapshot().jobs.map((item) => item.promptId), ["own", "legacy"], "申报 sess-a：别的会话的作业不进快照；缺 sessionId 的作业仍放行（旧服务端降级）");
-eq(store.liveSnapshot().artifacts.map((item) => item.key), ["own|wf", "legacy|wf"], "产物条目同样按会话过滤（10 分钟窗里的旧条目也藏得掉）");
+eq(store.liveSnapshot().artifacts.map((item) => item.key), ["own|wf", "legacy|wf"], "产物条目同样按会话过滤（0.9.4 起产物带是 25 分钟窗，别的会话那条一样藏得掉）");
 offA();
 eq(store.liveSnapshot().jobs.length, 2, "退订不撤销会话申报：切走一个组件不会闪回未过滤的快照");
 store.subscribeLive(() => {}, "sess-b");

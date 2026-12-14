@@ -105,7 +105,7 @@
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `baseUrl` | `http://127.0.0.1:8188` | ComfyUI 地址，局域网填内网 IP |
-| `timeoutMs` | `300000` | 单次生成超时，超时自动 `/interrupt` |
+| `timeoutMs` | `900000`（15 分钟，0.9.4 起；旧默认 5 分钟） | 一发作业的等待上限，到点自动 `/interrupt` |
 | `progressPosition` | `below` | 进度条位置：输入框下方 / 上方 / 侧边栏 |
 | `galleryPosition` | `strip` | 画廊位置：紧贴进度条 / 放进对话框 |
 | `saveCopies`（面板「ComfyUI 保存副本」） | 不勾选 | ComfyUI 是否在自己的 `output` 留副本，详见下文「产物落点与「ComfyUI 保存副本」」 |
@@ -113,6 +113,10 @@
 | `imageCount` / `editCount` / `outpaintCount` / `ttsCount` | `1` | 该 kind 的抽卡数（1–8） |
 | `videoDuration` | `5` | 生视频默认时长（5–15 秒） |
 | `imageSizeMode` / `editSizeMode` | `auto` | 设为 `ask` 时，未给尺寸先反问用户 |
+
+`timeoutMs` 的口径是**一发一次计时**（0.9.4 起默认 `900000` ms = 15 分钟，所有 kind 一起放宽，没有按 kind 分档）：一次提交工作流 + 等它跑完算一发，队列等待和生成时间合在这发里。所以两段式视频两段各算一发（最坏 2 × 15 分钟），面板/工具把抽数设成 N 就是 N 发顺序提交（每发吃的都是同一个 15 分钟默认值，整次调用最坏 N × 15 分钟；不是整次调用共用一个 15 分钟预算），而一次提交里图自己批量产的多张共用那一发的计时。到点上插件会给 ComfyUI 发 `/interrupt`，作业在卡片上落 `error`，已落盘的产物照旧交付。默认值只有一个真源（`lib/runtime.js` 导出的 `DEFAULT_COMFY_JOB_TIMEOUT_MS`），设置项与运行兜底读的都是它。
+
+> 老配置里若显式写过 `timeoutMs`（profile 的 `cordis.patch.yml`，或插件面板写的 `settings.json`），那个**显式值压过新默认**——0.9.4 之后仍是你写的那个数。要吃到 15 分钟，把那行改成 `900000` 或直接删掉让它吃默认。
 
 面板还会按 kind 分页展示工作流卡片，支持拖拽排序、上传、标签、技能、条目级 mp/count、中文透传勾选。所有面板改动**即时生效**，不需要改配置文件或重载插件。
 

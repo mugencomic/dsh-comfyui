@@ -25,6 +25,7 @@ const path = require("path");
 const ROOT = path.join(__dirname, "..");
 const clientSrc = fs.readFileSync(path.join(ROOT, "client", "index.js"), "utf8");
 const assetsSrc = fs.readFileSync(path.join(ROOT, "lib", "assets.js"), "utf8");
+const runtimeSrc = fs.readFileSync(path.join(ROOT, "lib", "runtime.js"), "utf8");
 
 let passed = 0;
 let failed = 0;
@@ -36,6 +37,34 @@ const ok = (name, cond) => {
 	}
 };
 const eq = (name, a, b) => ok(name + ` (got ${JSON.stringify(a)})`, JSON.stringify(a) === JSON.stringify(b));
+
+/* 0.9.4 I-c（t4）+ I-e（t12 口径纠偏）：RUN_BAND 口径（docs/0.9.4-exploration.md §B 第 3/4 行）。
+   「跨抽 / 无锚 / 缺 endedAt 上界」这三类窗口必须按【单次调用的最坏跨度】算，而不是按单抽时长：
+   多抽是顺序提交（docs/0.9.x-backlog.md:254），第 1 抽与最后一抽落盘之间能隔 (COUNT_MAX−1) × 作业上限，
+   再加最后一抽自己的 15 分钟 ⇒ 最坏 = COUNT_MAX × 作业上限。
+   作业上限【从 lib/runtime.js 现读】、抽数基数【从 lib/settings.js 现读 COUNT_MAX】：服务端把这两枚
+   任一改动，这几条带的钉立刻红，客户端窗口不会悄悄落后于服务端（同源靠公式钉，不靠引用：client 那几个
+   常量分属不同的源码切片区间，跨块引用会让下面的 new Function 抛 ReferenceError）。
+   ⚠ 基数不能取 lib/outpaint.js 的表单 countMax（4）：那是扩图表单窗的上限；工具路
+   （comfy_generate / comfy_edit / comfy_outpaint）的抽数闸是 lib/settings.js 的 COUNT_MAX=8，
+   经 lib/runtime.js 的 resolveDrawCount 生效 —— 0.9.4 I-e（R-c）就是纠在这个口径上。
+   comfy_video 不在名单里：它单抽（resolveDrawCount 对 kind === "video" 返回 lib/settings.js 的
+   VIDEO_DRAW_COUNT = 1），不贡献跨抽跨度。 */
+const jobCapMatch = /DEFAULT_COMFY_JOB_TIMEOUT_MS\s*=\s*([\d_]+)/.exec(runtimeSrc);
+ok("lib/runtime.js exports DEFAULT_COMFY_JOB_TIMEOUT_MS", Boolean(jobCapMatch));
+const settingsSrc = fs.readFileSync(path.join(ROOT, "lib", "settings.js"), "utf8");
+const countMaxMatch = /export const COUNT_MAX\s*=\s*([\d_]+)/.exec(settingsSrc);
+ok("lib/settings.js exports COUNT_MAX（RUN_BAND 的抽数基数从这里现读，不从 lib/outpaint.js 的表单 countMax 推）", Boolean(countMaxMatch));
+const JOB_CAP_MS = jobCapMatch ? Number(jobCapMatch[1].replace(/_/g, "")) : 0;
+const DRAW_CAP_TOOL_PATH = countMaxMatch ? Number(countMaxMatch[1].replace(/_/g, "")) : 0;
+const CLOSING_MARGIN_MS = 120_000; // 收尾余量：回执/SSE 落定与宿主渲染之间
+const RUN_BAND = DRAW_CAP_TOOL_PATH * JOB_CAP_MS + CLOSING_MARGIN_MS;
+ok(`0.9.4 契约：作业上限 15 分钟 × 工具路 COUNT_MAX=${DRAW_CAP_TOOL_PATH} ⇒ RUN_BAND = ${DRAW_CAP_TOOL_PATH} × ${JOB_CAP_MS} + ${CLOSING_MARGIN_MS} = ${RUN_BAND}（改这里必须连 lib/runtime.js、lib/settings.js 与 docs/0.9.4-exploration.md §B 一起改）`, JOB_CAP_MS === 900_000 && DRAW_CAP_TOOL_PATH === 8 && RUN_BAND === 7_320_000);
+/* 自钉：本文件里那行按表单 countMax 推的旧推导（`const MAX_DRAWS` + ` = 4`，0.9.4 I-e 之前）必须消失。
+   字面拆成两截写，免得这条 notHas 被自己的 needle 触发。 */
+const SELF_SRC = fs.readFileSync(path.join(ROOT, "tests", "gallery_fixture_test.cjs"), "utf8");
+ok("0.9.4 I-e：夹具不再从 lib/outpaint.js 的 countMax(4) 推 RUN_BAND（旧推导行必须已删）", !SELF_SRC.includes("const MAX_DRAWS " + "= 4"));
+ok("0.9.4 I-e：基数确实来自 lib/settings.js 的 COUNT_MAX（现读，不是抄死的 8）", SELF_SRC.includes("export const COUNT_MAX"));
 
 /* ---- 1. 切片 gallery 纯函数区（自证边界存在，防重构漂移） ---- */
 const START = "const GALLERY_WINDOW_BEFORE_MS";
@@ -108,11 +137,44 @@ const T6 = new Function(
 )(L.assetThumbSrcOf, L.assetOriginPathOf, DRAG.dragItemTooLarge, L.INLINE_THUMB_PENDING_NOTE);
 
 /* ---- 2. 常量基线 ---- */
-eq("window before ms", H.GALLERY_WINDOW_BEFORE_MS, 2000);
-eq("window after ms", H.GALLERY_WINDOW_AFTER_MS, 10000);
-eq("max items cap", H.GALLERY_MAX_ITEMS, 16);
-eq("fallback anchor ms", H.GALLERY_FALLBACK_ANCHOR_MS, 60_000);
-eq("fallback before ms", H.GALLERY_FALLBACK_BEFORE_MS, 5 * 60_000);
+/* 0.9.4 I-c（t4）逐条口径（窗口 → 锚 → 旧值 → 新值 → 为什么）写在 client/index.js 那两段注释里：
+   - GALLERY_WINDOW_BEFORE_MS：锚 = 回合内 comfy 节点自己的时间戳，下界余量。旧 2000 → 新 2000【不动】：
+     回合是串行的，上一回合的文件必然早于本回合节点时间，放宽下界才是真串轮。
+   - GALLERY_WINDOW_AFTER_MS：同一条带的上界。旧 10_000 → 新 RUN_BAND：10s 编码的是「文件几秒内落盘」，
+     15 分钟作业落在节点时间之后一整个作业上限，旧值对长作业【完全捞不到】。
+   - GALLERY_FALLBACK_ANCHOR_MS：无真锚时锚点 = now−60s。旧 60_000 → 新 60_000【不动】：把锚挪到 now 正是
+     这条兜底要避免的「把早几回合的产物扫进本轮」；§B 第 7 行那个「最近 50 秒」空洞由上界抬宽盖掉。
+   - GALLERY_FALLBACK_BEFORE_MS：同一条锚的下界。旧 5×60_000 → 新 RUN_BAND：兜底带要够长才追得上长作业
+     在 strip 挂载之前就已经落盘的那几张。 */
+eq("window before ms（0.9.4 I-c：不动，放宽下界＝串轮）", H.GALLERY_WINDOW_BEFORE_MS, 2000);
+eq("window after ms（0.9.4 I-c：10000 → RUN_BAND）", H.GALLERY_WINDOW_AFTER_MS, RUN_BAND);
+eq("max items cap（计数闸，与时长无关 ⇒ 不动）", H.GALLERY_MAX_ITEMS, 16);
+eq("fallback anchor ms（0.9.4 I-c：锚故意不动，挪锚会重新打开串轮的口子）", H.GALLERY_FALLBACK_ANCHOR_MS, 60_000);
+eq("fallback before ms（0.9.4 I-c：5 分钟 → RUN_BAND）", H.GALLERY_FALLBACK_BEFORE_MS, RUN_BAND);
+eq("0.9.4 I-c：三条按作业时长放宽的窗同源（AFTER / FALLBACK_BEFORE 都 = RUN_BAND）", [H.GALLERY_WINDOW_AFTER_MS, H.GALLERY_FALLBACK_BEFORE_MS], [RUN_BAND, RUN_BAND]);
+
+/* 0.9.4 I-c：长作业可见性复算（用【现值】跑，不是只钉数字）。
+   ① 真锚 + 15 分钟后落盘：旧 +10s 的网里它根本进不来。
+   ② 无真锚兜底：锚 = now−60s，14 分钟前落盘的文件必须在带内（旧 5 分钟前界把它剪掉）。
+   ③ §B 第 7 行那个「最近 50 秒」空洞：now−30s 落盘的文件在带内（旧上界 = now−50s ⇒ 它在带外）。
+   0.9.4 I-e（R-c）加两行【工具路满 8 抽】的最坏落盘：真锚后 120 分钟、无锚带里 120 分钟 —— 旧的 4 抽
+   档（62 分钟）会把这两行剪掉，那正是 comfy_generate/edit 选 5–8 抽时「早几抽看不见」的复现形状。 */
+const BAND_T0 = 1_737_000_000_000;
+const bandRow = (offsetMs, p) => ({ mtime: BAND_T0 + offsetMs, path: p, name: p, kind: "image" });
+eq("0.9.4 I-c：真锚 + 15 分钟后落盘进网（旧 +10s 捞不到）；0.9.4 I-e：真锚后满 8 抽（120 分钟）也在网内；上界边界落在 RUN_BAND（±1s 精确）", H.windowAssetRows([bandRow(15 * 60_000, "a/late.png"), bandRow(DRAW_CAP_TOOL_PATH * JOB_CAP_MS, "a/late-8draw.png"), bandRow(RUN_BAND - 1_000, "a/at-edge.png"), bandRow(RUN_BAND + 1_000, "a/too-late.png")], BAND_T0, H.GALLERY_WINDOW_BEFORE_MS, H.GALLERY_WINDOW_AFTER_MS).map((r) => r.path), ["a/late.png", "a/late-8draw.png", "a/at-edge.png"]);
+{
+	const fallbackAnchor = BAND_T0 - 60_000;
+	const fbRows = [
+		bandRow(-60_000 - (RUN_BAND - 1_000), "a/fb-in.png"), // 带内下边界（RUN_BAND−1s）
+		bandRow(-60_000 - (RUN_BAND + 1_000), "a/fb-out.png"), // 刚过下界 ⇒ 出局
+		bandRow(-14 * 60_000, "a/fb-14min.png"), // 旧 5 分钟前界会剪掉它
+		bandRow(-60_000 - (DRAW_CAP_TOOL_PATH * JOB_CAP_MS), "a/fb-8draw.png"), // 0.9.4 I-e：满 8 抽最坏落盘（120 分钟）
+		bandRow(-30_000, "a/fb-30s.png"), // §B 第 7 行的 50 秒空洞
+	];
+	eq("0.9.4 I-c：无真锚兜底带 = [now−60s−RUN_BAND, now−60s+RUN_BAND]，14 分钟前与 30 秒前都在带内、RUN_BAND+1s 出局；0.9.4 I-e：满 8 抽的 120 分钟落盘同样在带内（旧 4 抽档会剪掉它）",
+		H.windowAssetRows(fbRows, fallbackAnchor, H.GALLERY_FALLBACK_BEFORE_MS, H.GALLERY_WINDOW_AFTER_MS).map((r) => r.path),
+		["a/fb-in.png", "a/fb-14min.png", "a/fb-8draw.png", "a/fb-30s.png"]);
+}
 
 /* ---- 3. ASSET_EXT_SET 镜像 lib/assets.js ---- */
 const mapBody = assetsSrc.slice(assetsSrc.indexOf("ASSET_KIND_BY_EXT"), assetsSrc.indexOf("]]"));
@@ -328,7 +390,7 @@ eq("limit 生效（与 GALLERY_MAX_ITEMS 同通道）", H.liveAssetItems(liveRow
 eq("非媒体文件不出卡（strip 里本来就是文字 chip）", H.liveAssetItems([{ key: "k", workflow: "", files: ["C:/out/note.txt", "C:/out/x.json"] }], new Set(), 16).length, 0);
 eq("脏输入 -> []", H.liveAssetItems(null, new Set(), 16).length, 0);
 
-/* t10 F-01（high）：实时分组必须按回合限定。live store 是【会话全域 + 10min 窗口】而不是回合级，
+/* t10 F-01（high）：实时分组必须按回合限定。live store 是【会话全域 + 产物带时间窗（0.9.4 I-c 起 25min，之前 10min）】而不是回合级，
    宿主对每一回合都挂一个 turnTail occurrence，所以「非最新回合」也出实时组 = 旧回合尾巴挂上这一轮
    的图，而那块 title 写的是「本回合生成的 ComfyUI 产物」。这几条会在回归时真的红：判断本身是纯函数
    （下面），取值处必须用 facts.lastTurn（下面 §12 的接线断言）。 */
@@ -426,12 +488,20 @@ ok("dialog 判定只认字面量 dialog（脏值收敛成 strip，与服务端 r
 
 /* ---- 14. t18：实时条目按回合过滤（串轮）+ 在飞文件也进组（生成中就该看见）---- */
 /* 两条现场症状：①「生成过程中看不到，回合结束才出现在对话里」—— 服务端只在 job 收尾时把 files 挂上
-   并产出 artifact，dialog 那侧原来只读 artifacts 所以恒空；② 实时带是【会话全域 + 10 分钟】，同一会话
+   并产出 artifact，dialog 那侧原来只读 artifacts 所以恒空；② 实时带是【会话全域 + 25 分钟】（0.9.4 I-c 前是 10 分钟），同一会话
    里上一回合的产物也在里面，会被挂进写着「本回合生成的 ComfyUI 产物」的容器。先把两个纯 helper 的
    行为钉死（这两条回归时真的会红：把 liveFileSources 改回只读 artifacts，第 1 组立刻红；把
    liveGroupsForTurn 摘掉，第 4 组立刻红），再靠 §12 的接线断言保证调用点真的在用它们。 */
 const LT0 = Date.now();
-eq("t18: 常量 —— 锚前余量 120s、无锚只认最近一批 90s", [H.LIVE_ANCHOR_BEFORE_MS, H.LIVE_NO_ANCHOR_SPAN_MS], [120000, 90000]);
+/* 0.9.4 I-c（t4）：这两条【拆开裁定】，不再同档（旧钉把两条捆成 [120000, 90000]，见下面两条的新口径）。
+   - LIVE_ANCHOR_BEFORE_MS：有真锚时的【下界】余量。旧 120_000 → 新 120_000【不动】。它管的是「节点时间
+     与文件落盘时间能差多远」，主路下界另有前一回合收尾时间（F-34，下面 §15）；放宽它只会把上一回合的
+     产物挂进本轮，正是 t19 那条 finding 的场景。
+   - LIVE_NO_ANCHOR_SPAN_MS：无真锚时「只认最近一批」的跨度。旧 90_000 → 新 RUN_BAND。多抽是【顺序】提交
+     （docs/0.9.x-backlog.md:254），无锚时 newest 是已落盘的最新一枚，90s 的跨度会把本回合早落盘的那几抽
+     剪掉 —— 这条剪的是回合【内部】的前几抽，跟 #20「画廊只挂 1 轮」是两回事。 */
+eq("t18: 常量 —— 锚前余量 120s（0.9.4 I-c：不动，放宽它＝把上一轮挂进本轮）", H.LIVE_ANCHOR_BEFORE_MS, 120000);
+eq("t18: 常量 —— 无锚「最近一批」跨度（0.9.4 I-c：90s → RUN_BAND）", H.LIVE_NO_ANCHOR_SPAN_MS, RUN_BAND);
 /* 1) 在飞文件进组 */
 const inflightGroups = H.liveFileSources([{ name: "j1", state: "running", startedAt: LT0, workflow: "qwen-image-max", files: ["C:/out/a.png"] }], []);
 eq("t18: 生成中的 job 一条 artifact 都没有也出组（关键回归点）", inflightGroups.map((g) => [g.workflow, g.running, g.files.length]), [["qwen-image-max", true, 1]]);
@@ -444,11 +514,16 @@ eq("t18: 脏输入 -> []（null / 非数组 / files 空）", [H.liveFileSources(
 eq("t18: 同一个 path 在 jobs 与 artifacts 里各出现一次 -> 只出一张卡，且留下时间最新那组的 workflow", H.liveAssetItems(H.liveFileSources([{ state: "running", startedAt: LT0, workflow: "qwen-image-max", files: ["C:/out/a.png"] }], [{ workflow: "flux-dev", endedAt: LT0 + 1000, files: ["C:/out/a.png"] }]), new Set(), 16).map((r) => [r.path, r.workflow]), [["C:/out/a.png", "flux-dev"]]);
 eq("t18: 实时条目仍带 live 标记（「临时」角标的依据）", H.liveAssetItems(H.liveFileSources([{ state: "running", startedAt: LT0, workflow: "qwen", files: ["C:/out/a.png"] }], []), new Set(), 16).every((r) => r.live === true), true);
 /* 2) 按回合时间锚过滤 */
-const threeGroups = [{ workflow: "new", when: LT0 + 5000, running: false, files: ["n.png"] }, { workflow: "just-before", when: LT0 - 100000, running: false, files: ["j.png"] }, { workflow: "prev-turn", when: LT0 - 200000, running: false, files: ["p.png"] }];
-eq("t18: 有真锚 —— 锚前 120s 以内留下，上一回合（-200s）那条挡掉", H.liveGroupsForTurn(threeGroups, LT0).map((g) => g.workflow), ["new", "just-before"]);
+/* 0.9.4 I-c：threeGroups 里 prev-turn 的偏移从 -200000 改成「比 RUN_BAND 更远」（RUN_BAND+100000）。
+   旧口径下 −200s 已经越过 90s 的无锚跨度、也越过 120s 的锚前余量，两条退路都能挡掉它；现在无锚跨度是
+   RUN_BAND，要让它继续当「上一回合那条」，就得落在 RUN_BAND 之外。−100s 的 just-before 则从「无锚时被挡」
+   变成「无锚时保留」—— 这正是这次放宽要的语义（本回合内早落盘的那几抽不该被剪），下面逐条标了旧→新。 */
+const threeGroups = [{ workflow: "new", when: LT0 + 5000, running: false, files: ["n.png"] }, { workflow: "just-before", when: LT0 - 100000, running: false, files: ["j.png"] }, { workflow: "prev-turn", when: LT0 - (RUN_BAND + 100000), running: false, files: ["p.png"] }];
+eq("t18: 有真锚 —— 锚前 120s 以内留下，上一回合（RUN_BAND+100s）那条挡掉（120s 这条 0.9.4 不动）", H.liveGroupsForTurn(threeGroups, LT0).map((g) => g.workflow), ["new", "just-before"]);
 eq("t18: 边界（锚前正好 120s 留、再多 1ms 挡）", H.liveGroupsForTurn([{ when: LT0 - 120000, running: false, files: ["a.png"] }, { when: LT0 - 120001, running: false, files: ["b.png"] }], LT0).map((g) => g.when), [LT0 - 120000]);
 eq("t18: running 的组无视锚点留下（时间戳没落地也不该藏掉正在跑的那一轮）", H.liveGroupsForTurn([{ workflow: "run", when: 0, running: true, files: ["r.png"] }, { workflow: "old", when: 0, running: false, files: ["o.png"] }], LT0).map((g) => g.workflow), ["run"]);
-eq("t18: 锚脏值（0/null/NaN/字符串）走「只认最近一批」，90s 边界精确", [H.liveGroupsForTurn(threeGroups, 0).map((g) => g.workflow), H.liveGroupsForTurn(threeGroups, null).map((g) => g.workflow), H.liveGroupsForTurn(threeGroups, NaN).map((g) => g.workflow), H.liveGroupsForTurn([{ when: LT0, running: false, files: ["a.png"] }, { when: LT0 - 90000, running: false, files: ["b.png"] }, { when: LT0 - 90001, running: false, files: ["c.png"] }], "abc").map((g) => g.when)], [["new"], ["new"], ["new"], [LT0, LT0 - 90000]]);
+eq("t18: 锚脏值（0/null/NaN/字符串）走「只认最近一批」，跨度边界精确（旧：只留最新一枚 / 90s；新：RUN_BAND 以内都留 ⇒ just-before 从被挡变成保留）", [H.liveGroupsForTurn(threeGroups, 0).map((g) => g.workflow), H.liveGroupsForTurn(threeGroups, null).map((g) => g.workflow), H.liveGroupsForTurn(threeGroups, NaN).map((g) => g.workflow), H.liveGroupsForTurn([{ when: LT0, running: false, files: ["a.png"] }, { when: LT0 - RUN_BAND, running: false, files: ["b.png"] }, { when: LT0 - RUN_BAND - 1, running: false, files: ["c.png"] }], "abc").map((g) => g.when)], [["new", "just-before"], ["new", "just-before"], ["new", "just-before"], [LT0, LT0 - RUN_BAND]]);
+eq("0.9.4 I-c：无锚时四抽顺序落盘（每抽隔 15 分钟）全留下 —— 旧 90s 跨度只会剩下最后一抽", H.liveGroupsForTurn([{ workflow: "d1", when: LT0 - 3 * 15 * 60_000, running: false, files: ["1.png"] }, { workflow: "d2", when: LT0 - 2 * 15 * 60_000, running: false, files: ["2.png"] }, { workflow: "d3", when: LT0 - 15 * 60_000, running: false, files: ["3.png"] }, { workflow: "d4", when: LT0, running: false, files: ["4.png"] }], 0).map((g) => g.workflow), ["d1", "d2", "d3", "d4"]);
 eq("t18: 无锚时没落时间戳的组挡掉（宁可少挂不串轮），running 例外", H.liveGroupsForTurn([{ when: 0, running: false, files: ["x.png"] }, { when: LT0, running: false, files: ["y.png"] }, { when: 0, running: true, files: ["z.png"] }], 0).map((g) => g.files[0]), ["y.png", "z.png"]);
 eq("t18: 无锚且全是 0 时间 -> 原样返回（不把条目吞光）", H.liveGroupsForTurn([{ when: 0, running: false, files: ["a.png"] }, { when: 0, running: true, files: ["b.png"] }], 0).length, 2);
 eq("t18: 非数组输入 -> []", [H.liveGroupsForTurn(null, LT0).length, H.liveGroupsForTurn(undefined, 0).length], [0, 0]);
@@ -469,7 +544,7 @@ eq("F-34: 同一组数据不传 prevTime → 退固定余量，上一轮就被�
 eq("F-34: 下界精确落在 prevTime 本身（正好等于留、早 1ms 挡）", H.liveGroupsForTurn([{ when: PREV, running: false, files: ["a.png"] }, { when: PREV - 1, running: false, files: ["b.png"] }], LT0, PREV).map((g) => g.when), [PREV]);
 eq("F-34: running 的作业无视下界（在飞这条属于本轮，时间戳可能还没落地）", H.liveGroupsForTurn([{ workflow: "run", when: 0, running: true, files: ["r.png"] }, { workflow: "prev", when: PREV - 100000, running: false, files: ["p.png"] }], LT0, PREV).map((g) => g.workflow), ["run"]);
 eq("F-34: prevTime 脏值（null/0/NaN/字符串）退回 120s 余量，那条边界照旧精确", [H.liveGroupsForTurn(threeGroups, LT0, null).map((g) => g.workflow), H.liveGroupsForTurn(threeGroups, LT0, 0).map((g) => g.workflow), H.liveGroupsForTurn(threeGroups, LT0, NaN).map((g) => g.workflow), H.liveGroupsForTurn(threeGroups, LT0, "abc").map((g) => g.workflow), H.liveGroupsForTurn([{ when: LT0 - 120000, running: false, files: ["a.png"] }, { when: LT0 - 120001, running: false, files: ["b.png"] }], LT0, null).map((g) => g.when)], [["new", "just-before"], ["new", "just-before"], ["new", "just-before"], ["new", "just-before"], [LT0 - 120000]]);
-eq("F-34: 没有锚时 prevTime 不替代「只认最近一批」那套（两条退路各管各的）", H.liveGroupsForTurn(threeGroups, 0, LT0 - 1000).map((g) => g.workflow), ["new"]);
+eq("F-34: 没有锚时 prevTime 不替代「只认最近一批」那套（两条退路各管各的；0.9.4 I-c 后跨度是 RUN_BAND ⇒ 本回合内 −100s 那条从被挡变成保留，上一轮仍挡）", H.liveGroupsForTurn(threeGroups, 0, LT0 - 1000).map((g) => g.workflow), ["new", "just-before"]);
 eq("F-34: 链式 —— 上一轮的产物不挂进本轮，本轮在飞的文件当场挂上", H.liveAssetItems(H.liveGroupsForTurn(H.liveFileSources([{ state: "running", startedAt: LT0, workflow: "qwen", files: ["C:/in/1.png"] }], [{ workflow: "prev-turn", endedAt: LT0 - 30500, files: ["C:/out/2.png"] }]), LT0, PREV), new Set(), 16).map((r) => r.path), ["C:/in/1.png"]);
 ok("F-34: 调用点真的把 facts.prevTime 传进去（不是只写好 helper 没用）", /liveGroupsForTurn\(\s*liveGroupsOwned\(liveFileSources\(live\.jobs, live\.artifacts\), sessionId, turnId\),\s*liveAnchor,\s*facts\.prevTime,/.test(galleryCode));
 ok("t2-D: 调用点真的把本会话与本轮 turnId 报给归属过滤（不是只写好 helper 没用）", /liveGroupsOwned\(liveFileSources\(live\.jobs, live\.artifacts\), sessionId, turnId\)/.test(galleryCode));
@@ -739,7 +814,7 @@ const gOf = (over) => Object.assign({ workflow: "wf", when: LT0, running: false,
 eq("t2-D: 别的会话的组一律挡掉（哪怕时间就落在本回合窗口里）", H.liveGroupsOwned([gOf({ sessionId: "sess-b", running: true })], OWN, TURN).length, 0);
 eq("t2-D: 同会话、本轮收尾的组留下", H.liveGroupsOwned([gOf({ sessionId: OWN, turnId: "7" })], OWN, TURN).map((r) => r.workflow), ["wf"]);
 eq("t2-D: turnId 数字↔字符串都算同一条（宿主给数字，直跑重抽 POST 的是字符串）", H.liveGroupsOwned([gOf({ sessionId: OWN, turnId: 7 })], OWN, "7").length, 1);
-eq("t2-D: 带 turnId 但不是本回合 → 挡（10 分钟窗里的旧「临时」图不再串轮）", H.liveGroupsOwned([gOf({ sessionId: OWN, turnId: "6" })], OWN, TURN).length, 0);
+eq("t2-D: 带 turnId 但不是本回合 → 挡（产物带窗口里的旧「临时」图不再串轮；0.9.4 I-c 起那一档是 25 分钟，更宽 ⇒ 这层归属判定更不能省）", H.liveGroupsOwned([gOf({ sessionId: OWN, turnId: "6" })], OWN, TURN).length, 0);
 eq("t2-D: 本会话【在飞】的作业即使拿不到 turnId 也留下（生成中可见这条不能断）", H.liveGroupsOwned([gOf({ sessionId: OWN, running: true })], OWN, TURN).length, 1);
 eq("t2-D: 本会话已收尾、又没有 turnId → 挡（那些文件已在交付产物里，再挂就是重复的「临时」卡）", H.liveGroupsOwned([gOf({ sessionId: OWN })], OWN, TURN).length, 0);
 eq("t2-D: 直跑重抽带本回合 turnId → 留下来（真机 m02190③：重抽要实时出图，不能等回执）", H.liveGroupsOwned([gOf({ sessionId: OWN, turnId: "7", origin: "retry" }), gOf({ sessionId: OWN, running: true, origin: "retry" })], OWN, TURN).length, 1);

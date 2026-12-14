@@ -20,7 +20,7 @@
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `baseUrl` | `http://127.0.0.1:8188` | ComfyUI 地址（局域网如 `http://192.168.1.15:8188` 也可） |
-| `timeoutMs` | `300000` | 单次生成超时（毫秒），超时会自动 `/interrupt` |
+| `timeoutMs` | `900000`（15 分钟；0.9.4 前是 `300000` = 5 分钟） | 一发作业的等待上限（毫秒），到点自动 `/interrupt`。口径是**一发一次计时**：一次 `submitAndTrack` = 提交一次工作流 + 等它跑完（队列等待与生成合计）。两段式视频两段各走一次提交 ⇒ 两段各自计时（最坏 2 × 15 分钟）；`count` 抽成 N 发是 `runComfyUI` 的 attempt 循环里 N 次**顺序**提交（`lib/runtime.js:2287` → `runAttempt` → `submitAndTrack`），每发各自起一次 15 分钟的表 ⇒ 最坏 N × 15 分钟（同一默认值被每发共用，不是整次调用共用一个 15 分钟预算；要改成整次共用一个预算，得改 attempt 循环传剩余时间，本轮没做）；一次提交里图自己批量产的多张共用那一发。默认值单一真源 = `lib/runtime.js` 导出的 `DEFAULT_COMFY_JOB_TIMEOUT_MS`（`index.js` 的 zod 默认与 `lib/runtime.js` 里 `submitAndTrack` 的 `config.timeoutMs ?? …` 兜底都读它，两处不许各写字面量）。所有 kind 共用这一条，没有 per-kind 映射。**别与 `DEFAULT_PROMPT_TIMEOUT_MS = 120_000` 混**：后者是 `trackPrompt` 自己的失控保护（调用方没传 / 传了读不出来的值才生效，`tests/verify-stream-safety.mjs` §9 钉着），不是作业上限 |
 | `progressPosition` | `below` | 进度条位置：`below`＝输入框卡片下方（默认），`above`＝输入框上方，`sidebar`＝侧边栏（左下角，宽 ≤230px） |
 | `galleryPosition` | `strip` | 回合尾画廊位置（0.4.0）：`strip`＝紧贴进度条（随进度条 dock 走，产物横向挤入、按来图分辨率定窗格宽），`dialog`＝放进对话框（回合尾，宽窗格多行） |
 | `workflows` | `[]` | **已废弃（0.3.0）**：插件不再以此清单为注册表。若 profile 里仍有，启动时一次性自动迁移进插件工作流存储（面板「工作流」页签管理），之后可删该段；**测试 API 导入不要写入这里** |
@@ -44,7 +44,7 @@
   name: '@mugencomic/dsh-comfyui'
   config:
     baseUrl: http://127.0.0.1:8188
-    timeoutMs: 600000
+    timeoutMs: 900000  # 可选:写这一行就是「显式覆盖」,显式值压过出厂默认(出厂默认同样是 900000 = 15 分钟,真源 lib/runtime.js DEFAULT_COMFY_JOB_TIMEOUT_MS);删掉这一行也吃同一个默认。别写回旧的 300000(5 分钟)
     # workflows: 段已废弃——旧条目启动时自动迁移进存储,之后可删除
 ```
 

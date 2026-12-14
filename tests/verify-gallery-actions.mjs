@@ -635,12 +635,40 @@ notHas("旧写法已删除（「只要不是 tts_form 就算可重抽」正是�
 	has("回合尾画廊也从白名单取可重抽事实（两半注册用的是同一份 facts）", "extractComfyTurn", turnCode);
 }
 {
-	const gate = "facts.retryable === true";
-	eq("ComfyRetryActions 的闸门只认 retryable 一处（两枚按钮一起消失，不是只藏一枚）", [...clientSrc.matchAll(/facts\.retryable === true/g)].length, 1);
+	/* 0.9.4 #21（队长裁定 #R-8 = 方案 A）—— 本块旧→新逐条披露：
+	   旧钉：`[...clientSrc.matchAll(/facts\.retryable === true/g)].length === 1`，标签写的是「闸门只认 retryable 一处」。
+	   改完闸门多了一项 `&& facts.cardTurn !== true` ⇒ 旧那条计数【照旧 = 1】（retryable 的字样只出现一次），
+	   旧钉不会红，但它已经不再表达真正的判据（这正是 §C3 提醒的那类「绿着但失真」的钉）⇒ 本块改成钉新式样，
+	   同时把旧钉的语义（「只有一处闸门」「retryable 只判一次」）原样保住：
+	   新钉①新式样 `facts.retryable === true && facts.cardTurn !== true` 全仓恰 1 处；
+	   新钉②新事实 cardTurn 只被这一处消费（别处偷用 = 判据失控）；
+	   新钉③retryable 字样仍恰 1 处（没有被拆成两处各判一半）；
+	   新钉④不许走方案 B 的写法（把 retryable 摘掉 / 改成 !retryable）——那会把下面「四个生成类工具 ⇒ retryable=true」那组钉做红。 */
+	const gate = "facts.retryable === true && facts.cardTurn !== true";
+	eq("0.9.4 #21：闸门 = retryable && !cardTurn，全仓只此一处（两枚按钮一起消失，不是只藏一枚）",
+		[...clientSrc.matchAll(/facts\.retryable === true && facts\.cardTurn !== true/g)].length, 1);
+	eq("0.9.4 #21：新事实 cardTurn 只在闸门这一处被消费（别处偷用 = 判据失控）",
+		[...clientSrc.matchAll(/facts\.cardTurn !== true/g)].length, 1);
+	eq("0.9.4 #21：retryable 那半仍只判一次（旧钉语义原样保留：没被复制成两处各判一半）",
+		[...clientSrc.matchAll(/facts\.retryable === true/g)].length, 1);
+	notHas("0.9.4 #21：闸门不许写成 `!facts.retryable`（方案 B 的路线会把 comfy_outpaint 从白名单语义里摘掉，下面那组行为钉会红）",
+		"facts.comfy === true && !facts.retryable", clientSrc);
 	const at = clientSrc.indexOf(gate);
 	ok("那一处闸门就在 ComfyRetryActions 组件体内（不是别处的巧合）",
 		clientSrc.indexOf("function ComfyRetryActions({") > 0 && clientSrc.indexOf("function ComfyRetryActions({") < at && at - clientSrc.indexOf("function ComfyRetryActions({") < 6000);
 	has("闸门同时要求 comfy 事实成立（非 comfy 工具的回合不会冒出重抽按钮）", "facts.comfy === true", clientSrc.slice(clientSrc.indexOf("function ComfyRetryActions({"), at));
+}
+{
+	/* 0.9.4 #21 的同源钉：extractComfyTurn 里那两条【局部字面量】是为「能被 new Function 求值」而写死的
+	   （见该函数体里的注释），写死不等于可以漂移 —— 这里把它们比到那两个常量的声明值上。
+	   同时把卡节点的 kind 也从源码读出来，下面的行为钉不硬钉字面量。 */
+	const CARD_NODE_KIND = (clientSrc.match(/const OUTPAINT_FORM_NODE_KIND = "([^"]*)";/) || [])[1] || "";
+	const CARD_TOOL_NAME = (clientSrc.match(/const OUTPAINT_FORM_TOOL_NAME = "([^"]*)";/) || [])[1] || "";
+	ok(CARD_NODE_KIND !== "" && CARD_TOOL_NAME !== "", "能从源码读出扩图卡的节点 kind 与工具名（下面的行为钉不硬钉字面量）");
+	eq("0.9.4 #21：extractComfyTurn 里那条局部 kind 字面量与 OUTPAINT_FORM_NODE_KIND 同源（改常量不改这里 ⇒ 这条红）",
+		(clientSrc.match(/const CARD_FORM_NODE_KIND = "([^"]*)";/) || [])[1], CARD_NODE_KIND);
+	eq("0.9.4 #21：extractComfyTurn 里那条局部工具名字面量与 OUTPAINT_FORM_TOOL_NAME 同源（同上）",
+		(clientSrc.match(/const CARD_FORM_TOOL_NAME = "([^"]*)";/) || [])[1], CARD_TOOL_NAME);
 }
 {
 	/* 把 extractComfyTurn 真跑一遍：钉住源码那一行只能证明「写法改了」，证不出「巡检回合真的不出按钮」。
@@ -678,6 +706,30 @@ notHas("旧写法已删除（「只要不是 tts_form 就算可重抽」正是�
 	}
 	eq("同一回合里既有巡检又有生成：仍可重抽（白名单命中一个就够）", factsOf(["comfy_inspect", "comfy_generate"]).retryable, true);
 	eq("非 comfy 工具根本不构成 comfy 回合（闸门另一半没被放松）", [factsOf(["read"]).comfy, factsOf(["read"]).retryable], [false, false]);
+	/* 0.9.4 #21（队长裁定 #R-8 = 方案 A）：行为级判据，真跑 extractComfyTurn 而不是读源码 ——
+	   「把 cardTurn 写成常量」或「只改闸门那一行不改事实」都会当场红在这里。
+	   卡节点长什么样不是重点，重点是 kind = 扩图卡那枚 kind【且】data 是对象 = 这张卡在本回合落位
+	   （buildViewNode 的隐藏分支给的是 data:null ⇒ 不算落位，也不该关掉底部）。 */
+	const toolEntry = (names) => ["k", { kind: "tool-call", data: { blocks: names.map((name) => ({ kind: "tool-result", name, text: "", time: 1700000000000 })) } }];
+	// 卡节点的 kind 在这里再读一次（上面那块同源钉的常量是块内作用域，跨不到这里来）
+	const CARD_KIND = (clientSrc.match(/const OUTPAINT_FORM_NODE_KIND = "([^"]*)";/) || [])[1] || "";
+	const cardEntry = (data) => ["card", { kind: CARD_KIND, data }];
+	const factsWith = (entries) => extract({ nodes: new Map(entries), locations: { getTurn: () => entries.map(([entryKey]) => entryKey) }, timeline: null }, 7);
+	const triple = (entries) => { const f = factsWith(entries); return [f.comfy, f.retryable, f.cardTurn]; };
+	eq("0.9.4 #21 卡回合（comfy_outpaint 调用 + 卡已落位）⇒ comfy / retryable 照旧 true，新事实 cardTurn=true ⇒ 底部那两枚关掉",
+		triple([toolEntry(["comfy_outpaint"]), cardEntry({ turn: 7, anchorSeq: 1, calls: [{ callId: "call-1", argsRaw: "{}" }] })]), [true, true, true]);
+	eq("0.9.4 #21 新事实与 retryable【分离】：同一组里 retryable 仍是 true（不许把 retryable 本身改成 false）",
+		(() => { const f = factsWith([toolEntry(["comfy_outpaint"]), cardEntry({ turn: 7 })]); return f.retryable === true && f.cardTurn === true; })(), true);
+	eq("0.9.4 #21 只有 comfy_outpaint 调用、卡没落位（隐藏分支 data:null / 不经卡片的那条路）⇒ cardTurn=false ⇒ 底部重抽组照旧在",
+		triple([toolEntry(["comfy_outpaint"]), cardEntry(null)]), [true, true, false]);
+	eq("0.9.4 #21 纯 comfy_generate 的画布回合 ⇒ cardTurn=false（底部重抽组完全不受影响）",
+		triple([toolEntry(["comfy_generate"])]), [true, true, false]);
+	eq("0.9.4 #21 卡 + comfy_generate 同一回合 ⇒ cardTurn=true（回合级判据的已知代价：这回合底部两枚一并关，卡内仍各有两枚；代价写在闸门注释里）",
+		triple([toolEntry(["comfy_generate", "comfy_outpaint"]), cardEntry({ turn: 7 })]), [true, true, true]);
+	eq("0.9.4 #21 非 comfy 回合：comfy / retryable / cardTurn 三枚事实全 false（闸门的另一半没被放松）",
+		triple([toolEntry(["read"])]), [false, false, false]);
+	eq("0.9.4 #21 卡落位但【本回合没有】comfy_outpaint 调用（只有别的卡 kind 节点混进来）⇒ cardTurn=false（判据两半都要成立）",
+		triple([toolEntry(["comfy_generate"]), cardEntry({ turn: 7 })].map(([entryKey, node]) => [entryKey, node.kind === CARD_KIND ? { ...node, kind: "some-other-kind" } : node])), [true, true, false]);
 }
 
 /* ---- 6. 两个画廊的视频首帧 + 二采接线（源码级钉 + 真组件已由 gallery_fixture §26 求值）---- */
