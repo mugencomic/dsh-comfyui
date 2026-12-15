@@ -20,7 +20,7 @@
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `baseUrl` | `http://127.0.0.1:8188` | ComfyUI 地址（局域网如 `http://192.168.1.15:8188` 也可） |
-| `timeoutMs` | `900000`（15 分钟；0.9.4 前是 `300000` = 5 分钟） | 一发作业的等待上限（毫秒），到点自动 `/interrupt`。口径是**一发一次计时**：一次 `submitAndTrack` = 提交一次工作流 + 等它跑完（队列等待与生成合计）。两段式视频两段各走一次提交 ⇒ 两段各自计时（最坏 2 × 15 分钟）；`count` 抽成 N 发是 `runComfyUI` 的 attempt 循环里 N 次**顺序**提交（`lib/runtime.js:2287` → `runAttempt` → `submitAndTrack`），每发各自起一次 15 分钟的表 ⇒ 最坏 N × 15 分钟（同一默认值被每发共用，不是整次调用共用一个 15 分钟预算；要改成整次共用一个预算，得改 attempt 循环传剩余时间，本轮没做）；一次提交里图自己批量产的多张共用那一发。默认值单一真源 = `lib/runtime.js` 导出的 `DEFAULT_COMFY_JOB_TIMEOUT_MS`（`index.js` 的 zod 默认与 `lib/runtime.js` 里 `submitAndTrack` 的 `config.timeoutMs ?? …` 兜底都读它，两处不许各写字面量）。所有 kind 共用这一条，没有 per-kind 映射。**别与 `DEFAULT_PROMPT_TIMEOUT_MS = 120_000` 混**：后者是 `trackPrompt` 自己的失控保护（调用方没传 / 传了读不出来的值才生效，`tests/verify-stream-safety.mjs` §9 钉着），不是作业上限 |
+| `imageTimeoutMin` / `videoTimeoutMin` | `15` / `45`（分钟 = `900000` / `2700000` ms；窗族全表见 `docs/0.9.5-window-family.md`） | 0.9.5 #20 的两档时间窗。真源 = `lib/settings.js` 的 `IMAGE_TIMEOUT_KEY` / `VIDEO_TIMEOUT_KEY` 与 `DEFAULT_IMAGE_TIMEOUT_MIN` / `DEFAULT_VIDEO_TIMEOUT_MIN`（分钟→毫秒只在该文件的 `resolveTimeoutMsForKind` 一处换算）；运行侧取档只有一行 `timeoutMs: resolveJobTimeoutMs(config, kind),`（优先级：存储里的 LEGACY override > profile 里 > 0 的覆盖 > 档位）。口径仍是**一发一次计时**：一次 `submitAndTrack` = 提交一次工作流 + 等它跑完（队列等待与生成合计）。两段式视频两段各走一次提交 ⇒ 两段各自计时（最坏 2 × 45 分钟）；`count` 抽成 N 发是 `runComfyUI` 的 attempt 循环里 N 次**顺序**提交（→ `runAttempt` → `submitAndTrack`），每发各自起表 ⇒ 最坏 N × 档值（同一默认值被每发共用，不是整次调用共用一个 15 分钟预算；要改成整次共用一个预算，得改 attempt 循环传剩余时间，0.9.5 仍没做，已登记 0.9.6）；一次提交里图自己批量产的多张共用那一发。**`timeoutMs` 自 0.9.5 起降级为 LEGACY 显式覆盖键**（`lib/settings.js` 的 `TIMEOUT_OVERRIDE_KEY`，1–36,000,000 ms）：写了就**同时压住两档**，清除只能传 `null`（面板与通用设置页只发正整数 ⇒ UI 无撤销入口，属已知限制）。`DEFAULT_COMFY_JOB_TIMEOUT_MS = 900_000` 仍在，但只是图片档默认毫秒的推导基座，**不再是配置默认**；`index.js` 的 zod 默认已改成 `0`（= 未设置哨兵，本仓 `@deepseek-ai/schemastery` 的 `z` 没有 `.optional()`）。语音档与编辑档在 `resolveJobTimeoutMs` 里吃的就是图片档，没有第三档。**别与 `DEFAULT_PROMPT_TIMEOUT_MS = 120_000` 混**：后者是 `trackPrompt` 自己的失控保护（调用方没传 / 传了读不出来的值才生效，`tests/verify-stream-safety.mjs` §9 钉着），不是作业上限 |
 | `progressPosition` | `below` | 进度条位置：`below`＝输入框卡片下方（默认），`above`＝输入框上方，`sidebar`＝侧边栏（左下角，宽 ≤230px） |
 | `galleryPosition` | `strip` | 回合尾画廊位置（0.4.0）：`strip`＝紧贴进度条（随进度条 dock 走，产物横向挤入、按来图分辨率定窗格宽），`dialog`＝放进对话框（回合尾，宽窗格多行） |
 | `workflows` | `[]` | **已废弃（0.3.0）**：插件不再以此清单为注册表。若 profile 里仍有，启动时一次性自动迁移进插件工作流存储（面板「工作流」页签管理），之后可删该段；**测试 API 导入不要写入这里** |
@@ -33,9 +33,11 @@
 | `imagePassthroughZh` / `editPassthroughZh` / `outpaintPassthroughZh` / `ttsPassthroughZh` / `videoPassthroughZh` | `false` | **legacy（kind 级）**：0.3.0 起中文透传改为**条目级**——settings.json 里的 `passthroughZh: {工作流名: true/false}` 映射表为准（面板各 kind 页每个条目卡片的「中文透传」勾选框写入）；旧 kind 级值在首次启动自动换算成条目行（映射表为空且旧开关为 on 时），之后旧键仅作回退层 |
 | `rewriteSavePath` | `true` | 导入工作流时把保存节点前缀改到插件 tmp，产物名 `<工作流名>_00001_…` |
 
-**运行时覆盖（settings.json）**：插件卡片（左侧「插件」→ dsh-comfyui）里有内嵌设置面板，按 kind 分页（通用/生图/图片编辑/生视频/TTS/扩图）可直接改 **服务器地址**、**进度条位置**、**回合尾画廊位置（0.4.0：紧贴进度条 / 放进对话框）**、**每 kind 的百万像素滑块、对齐乘数、抽卡数、视频时长**，以及**每个工作流条目的中文透传勾选框**和 **拖拽排序**（列表顺序＝模型自动选型优先级，第 1 位是默认条目）。数值/地址类覆盖持久化在插件包目录的 `settings.json`，**优先级高于** `cordis.patch.yml` 同名字段；清空/置 null 即删覆盖回到 YAML 值。面板显示当前来源（storage/config）。
+**运行时覆盖（settings.json）**：插件卡片（左侧「插件」→ dsh-comfyui）里有内嵌设置面板，按 kind 分页（通用/生图/图片编辑/生视频/TTS/扩图）可直接改 **服务器地址**、**进度条位置**、**回合尾画廊位置（0.4.0：紧贴进度条 / 放进对话框）**、**每 kind 的百万像素滑块、对齐乘数、抽卡数、视频时长**，以及**每个工作流条目的中文透传勾选框**和 **拖拽排序**（列表顺序＝模型自动选型优先级，第 1 位是默认条目）。数值/地址类覆盖持久化在**数据目录**的 `settings.json`（0.9.5 #19 起不在插件包目录，落点见下一段），**优先级高于** `cordis.patch.yml` 同名字段；清空/置 null 即删覆盖回到 YAML 值（注意：`timeoutMs` 这类 LEGACY 键只能传 `null` 清除，面板发不出）。面板显示当前来源（storage/config）。0.9.5 #20 起两档时间窗有两处入口：插件这张卡，以及**宿主「通用设置」页**里我们注册的两行（slot `settings.general.item`，`id: comfyui.timeout.image` / `comfyui.timeout.video`；槽不可用时在 GeneralPanel 兜底挂同一对组件）——两处都只发分钟，客户端不做分钟→毫秒的算术。
 
-工作流条目的管理统一在面板「工作流」页签（0.4.0 起是玻璃卡片列表）：把 ComfyUI 导出的 API JSON **拖到面板或点上传按钮选文件**（不弹任何输入框，条目名取文件名并自动清洗/去重）/ 点卡片抽屉里的编辑、标签、删除 / 拖拽卡片排序，数据存插件包目录 `store/`（`store/index.json` + `store/workflows/<kind>/<name>.json`）。**随包的 bundled 示例（`workflows/*.json`）不会自动进入存储**（0.6.0 起恢复真实的纯示例语义）：需要用时在对应 kind 页签点「上传」选该文件导入一次，导入后即可调用；直接改示例文件不影响已导入条目。`cordis.patch.yml` 的 `workflows` 段已废弃：启动时旧条目自动一次性导入存储（图文件路径语义不变：绝对 / 相对会话工作区 / 相对插件包；`defaults` 随迁），导入后与存储条目完全等价，之后可删除该段。
+工作流条目的管理统一在面板「工作流」页签（0.4.0 起是玻璃卡片列表）：把 ComfyUI 导出的 API JSON **拖到面板或点上传按钮选文件**（不弹任何输入框，条目名取文件名并自动清洗/去重）/ 点卡片抽屉里的编辑、标签、删除 / 拖拽卡片排序，数据存**数据目录**的 `store/`（`store/index.json` + `store/workflows/<kind>/<name>.json`；0.9.5 #19 起数据目录不再是插件包目录，见下面「数据目录」段）。**随包的 bundled 示例（`workflows/*.json`）不会自动进入存储**（0.6.0 起恢复真实的纯示例语义）：需要用时在对应 kind 页签点「上传」选该文件导入一次，导入后即可调用；直接改示例文件不影响已导入条目。`cordis.patch.yml` 的 `workflows` 段已废弃：启动时旧条目自动一次性导入存储（图文件路径语义不变：绝对 / 相对会话工作区 / 相对插件包；`defaults` 随迁），导入后与存储条目完全等价，之后可删除该段。
+
+**数据目录（0.9.5 #19）**：宿主没有给插件 `dataDir`/`pluginData` 一类的服务（全 asar 扫过 `pluginData`/`getDataDir`/`ctx.store`/`pluginStorage` 全 0；cordis 的 `Context` 只有 root/baseUrl/events/logger/reflect/registry），所以插件自己定盘上目录，真源是 `lib/data-dir.js`。解析序 = `DSH_COMFYUI_DATA_DIR` > `DSH_COMFYUI_BUNDLE_DIR`（逃生口：故意把数据留在包内）> 宿主 `shellEnv` 服务的 `.dshHome`（`ctx.get("shellEnv")?.dshHome`）> `DSH_HOME` 环境变量 > `~/.dsh`，落点是 `<DSH home>/plugin-data/@mugencomic/dsh-comfyui`（照宿主 `~/.dsh/storages/<feature>` 的先例）。**别依赖 `process.env.DSH_HOME`**：`dsh-shell-env` 的 README 写明它是逐次命令注入、永不改 `process.env`。首次激活把旧包目录里的 `settings.json` 与 `store/` **复制**进数据目录（永不删源；标记文件 `.dsh-comfyui-data-migration.json` 说了算 —— 手工删掉数据目录里的 `store/` 不会自动重拷，恢复只能走面板导入，或删标记重启才会重迁）。目录不可写时退到 `<包>/data`（`source: fallback-bundle-data`），并在下一次激活由 `adoptFallbackWrites` **先收编、后迁移**（退路里的写入是用户现值，必须赢过包里的旧副本）。已知限制（登记 0.9.6）：`adoptTree` 覆盖前不留备份、只按 mtime 判新旧；`copyTreeMerged` 的 `existsSync` 短路不看目标形状；`dataDirStatus` / `settingsFileFor` 目前只有测试在用，激活失败（`!plan.ok`）还没挂到 `GET /comfyui/settings` 的载荷上。
 
 写入 profile 的 YAML 形态（`cordis.patch.yml` 内）：
 
@@ -44,13 +46,15 @@
   name: '@mugencomic/dsh-comfyui'
   config:
     baseUrl: http://127.0.0.1:8188
-    timeoutMs: 900000  # 可选:写这一行就是「显式覆盖」,显式值压过出厂默认(出厂默认同样是 900000 = 15 分钟,真源 lib/runtime.js DEFAULT_COMFY_JOB_TIMEOUT_MS);删掉这一行也吃同一个默认。别写回旧的 300000(5 分钟)
+    imageTimeoutMin: 15  # 可选:0.9.5 #20 的两档时间窗之一,单位是【分钟】(图片类每发作业上限;出厂默认同样是 15 = 900000 ms)
+    videoTimeoutMin: 45  # 可选:视频类每发作业上限,出厂默认 45(= 2700000 ms);两段式视频两段各算一发
+    # LEGACY:timeoutMs(毫秒)自 0.9.5 起是「显式覆盖」键,写这一行会【同时压住上面两档】;删掉这一行不等于清除 settings.json 里的覆盖(那要在数据目录的 settings.json 里传 null)。别写回旧的 300000(5 分钟)
     # workflows: 段已废弃——旧条目启动时自动迁移进存储,之后可删除
 ```
 
 注意：GUI 配置编辑器保存时会整体重写 `cordis.patch.yml`，手写条目可能被覆盖；优先在 GUI 里编辑。
 
-**开发纪律（2026-11-18 用户裁定）**：测试/导入工作流 API 一律走插件面板与工作流存储（`store/`），**不得写入 `cordis.patch.yml`**；profile 的 comfyui 段只保留 baseUrl / timeoutMs 等最小配置。
+**开发纪律（2026-11-18 用户裁定）**：测试/导入工作流 API 一律走插件面板与工作流存储（`store/`），**不得写入 `cordis.patch.yml`**；profile 的 comfyui 段只保留 baseUrl / 两档时间窗（`imageTimeoutMin` / `videoTimeoutMin`）等最小配置 —— `timeoutMs` 自 0.9.5 起是 LEGACY 覆盖键，别往 YAML 里写它。
 
 ## 接入你的工作流（关键）
 
@@ -85,7 +89,7 @@
 - **每条目百万像素 / 抽卡数（0.6.0）**：编辑页新增「为该工作流单独设置」勾选；默认不勾选＝完全跟随全局滑块（界面显示全局 effective 值）。勾选后该条目的 `mp`（**0.5–16**，0.7.1 需求④ 起不再被全局窗口卡住，上限＝ResolutionSelector 节点硬上限；全局滑杆那把尺是 0.5–4）与 `count`（1–8）独立生效，优先级为「工具显式参数 > 条目设置 > 全局设置」。`tts` 没有百万像素口径、也不接受条目级设置；`video` 的 `count` 恒为 1（视频按秒计费），只让 `mp` 生效；`outpaint` 的输出尺寸由原图 + 四边扩图决定，因此它的条目级 `mp` 不适用（界面隐藏该栏，只保留 `count`）。
 - 点卡片打开抽屉式编辑区：**已绑定变量置顶**（可一键解绑），下方候选列表仍完整列出（含已绑定的）；未绑定的输入保持图内原值。**改动即存**（280ms 防抖），没有保存按钮，失败只回滚本次字段；退出用右上角固定的「返回列表」，或右侧跟随滚动的悬浮栏（↑ 回到顶部 / ▦ 返回列表）。
 - 二采工作流的 **二采放大倍率 `upscale`** 在编辑区置顶（数字框 0.5 步进 + 服务端预设按钮）；`aspect_ratio` / `stage1_steps` 不再有专属预设控件，仍可手动绑到占位符。
-- 存储条目保存在插件包目录 `store/`（图 JSON + index），升级插件不丢；**工作流名只支持 ASCII**（字母数字开头，可含 `._-`）。
+- 存储条目保存在**数据目录**的 `store/`（图 JSON + index；0.9.5 #19 起不再是插件包目录，解析序与迁移语义见上面「数据目录（0.9.5 #19）」段）⇒ 宿主升级插件（整目录替换包）不再冲掉条目；**工作流名只支持 ASCII**（字母数字开头，可含 `._-`）。
 - 面板改完即生效（下次调用即读取），无需改 YAML、无需重载。
 - `comfy_edit` 支持多参考编辑：传 `image2/3/4`（可选）。绑定型多 LoadImage 条目下，**没传的空槽会自动摘掉该 LoadImage 的全部连线**，ComfyUI 实测接受（已用 4 槽工作流实证单图/双图/四图都出图）——同一工作流按实际图片数自适应。
 - 抽屉里可设 **标签（tags）** 与 **提示词技能（skill.md）**，卡片可**拖拽排序**（列表顺序＝默认条目优先级，排在第 1 位的就是 ★）：**0.8.1 起标签不参与自动选型**，只有三档——显式点名 `workflow`（名字必须逐字来自 `comfy_inspect`）→ 提示词里逐字出现条目名 → 列表最上方那条 ★；标签从此只作展示，插件不再按提示词替用户猜 API。条目清单（名字 / tags / slots / 技能路径 / 中文透传状态）也要先调用一次 `comfy_inspect` 才会进入系统提示，未查过时提示里查不到任何条目名。带技能的工作流会在 inspect 结果（绝对 `skillPath`）与工具回执里提醒模型先读技能文件。生视频条目若被判定为两段式，卡片上会带「二采」徽章；latent 通道可用（图里已预留 **或** 插件能自动挂上保存支路）时带「latent保存」徽章（0.2.1 起按类名子串检测，原名「潜空间预留」）。

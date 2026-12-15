@@ -3,7 +3,16 @@
    comfy_inspect 成功之后才放出。这份套件钉的是「账本」这层：
      · agent/created 到达时 restrict 收到哪几个名字（恰四个生成工具，另一次恰 comfy_tts_form）；
      · inspect 之后 disposer 恰被调一次（幂等，二次放不二次调），kind=tts/不带 kind 才顺带放 tts；
-     · agent/disposed 只清账，不重复调 disposer（agent scope 自带撤销）；
+     · agent/disposed：先撤层再删账（0.9.5 #3 F2）—— 旧写法只删账，留下「账被删、层还活」这个与
+       真机现场同形的形状（docs/0.9.4-visibility-regression.md §B5 探针 S2），之后每次 inspect 都是
+       空放；撤层走 closeEntry，它自带「只调一次」保护，所以重复路径不会多调 disposer；
+     · 0.9.5 #3（F1）：releaseOnInspect 落空（账找不到）⇒ 按【目录门同一口径】自愈补装再放开：
+       restrict 模式走 armAgent，guardAll 走与 gateFor 同形的 guard 懒账（那条路上【不装 restrict】——
+       没有 arm 事件源时，装一把解不开的层比懒拦更糟）；自愈在事件环与落盘诊断里都带「自愈补装」
+       标记，miss 那行仍先落痕（自愈不抹痕迹），补不出账时另落一行「release 止步」；
+     · 0.9.5 #3（F3 取证面）：进门那条 arm 带上宿主 announce 自带的 payload.source（startup / resume /
+       …），snapshot 与 GET /comfyui/visibility 的载荷各多两枚【门身份】字段 instanceId / activatedAt
+       （§D1 四种指纹里「两个门实例」以前根本分不开）；既有条目一项不改名、不挪顺序；
      · 同一个 agent 二次进门（resume/clear/compaction）必须先撤旧遮罩再装新的 —— restrict 会
        intersect（@deepseek-ai/dsh-tools/lib/types/index.d.ts:643），两把遮罩叠在一次 agent 上时
        只放一把等于没放，这是这条路径最阴的坑；
@@ -31,9 +40,17 @@
    'createVisibilityDiagnostics'"），连 §5 都进不去。所以「旧字节必红」那组对照搬到 §6：取一份 HEAD 字节的
    独立副本，再把套件指过去（副本必须落在【仓库内】——旧 index.js 的 ./lib/ 分支要落在副本那棵树，宿主包
    要从仓库根的 node_modules 解析）：
-     git -c core.autocrlf=false worktree add --detach .t20-scratch/headtree HEAD
-     node tests/verify-tool-visibility.mjs --legacy-dir=.t20-scratch/headtree   # 旧字节 RED + 现势 GREEN，exit 0
-     git worktree remove --force .t20-scratch/headtree; git worktree prune      # 用完必须移除
+     git -c core.autocrlf=false worktree add --detach .t20-scratch/pre-t12 4db7a0f
+     node tests/verify-tool-visibility.mjs --legacy-dir=.t20-scratch/pre-t12   # 旧字节 RED + 现势 GREEN，exit 0
+     git worktree remove --force .t20-scratch/pre-t12; git worktree prune      # 用完必须移除
+   0.9.5 #3（t4）：配方里的 ref 从 `HEAD` 改成【钉死的 pre-t12 提交 4db7a0f】。原因：这组「旧字节必红」
+   假定对照那份是 pre-t12 的 201,345 B（blob 63d144b8…），而 HEAD 早已把 t12 的引用扫描并进来了
+   （现势 HEAD blob = 9c4b24d3…，234,530 B）——拿 HEAD 当 legacy 时「旧字节」与「现势」行为相同，
+   §6 那组 RED 期望必然翻红：那是【基线选错】，不是回归。实测两面对照：
+     · 拿两枚干净 HEAD 工作树互当 legacy（字节一字不差）⇒ 翻红 9 条，全是 §6 家族；
+     · 按上面那条改指 4db7a0f（§6.1 的 blob 自证 = 63d144b8… / 201,345 B）⇒ 419 checks / 0 FAILED。
+   取副本必须带 `-c core.autocrlf=false`：不带它 checkout 出来是 CRLF 版（201,345 → 203,791 B），
+   §6.1 的字节自证当场就该红——这条针 t20 踩过，不是摆设。
    默认不带旗标 ⇒ 这套对照不跑（离线、不建副本、本套件零 child_process），但 §6.0 的自读钉常驻：
    那份不实的「git stash」配方一旦被写回来就红。 */
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -114,7 +131,9 @@ function fakeAgent(sessionId, options = {}) {
 	return { agent, state };
 }
 
-/** 把工厂接上假宿主：日志与告警都收进数组，断言只看数组。 */
+/** 把工厂接上假宿主：日志与告警都收进数组，断言只看数组。
+    0.9.5 #3（F3）：门身份两枚（instanceId / activatedAt）在这里给固定值 —— 取证面的等式断言
+    不该跟随机 UUID 打架；要验「两台门实例」的场景就显式传不同的值。 */
 function mkGate(options = {}) {
 	const lines = [];
 	const warns = [];
@@ -122,6 +141,8 @@ function mkGate(options = {}) {
 		log: (message) => lines.push(message),
 		warn: (message) => warns.push(message),
 		guardAll: options.guardAll === true,
+		instanceId: typeof options.instanceId === "string" ? options.instanceId : "test-instance",
+		activatedAt: typeof options.activatedAt === "string" ? options.activatedAt : "2026-01-01T00:00:00.000Z",
 	});
 	return { gate, lines, warns };
 }
@@ -170,8 +191,9 @@ eq(countOf(WIRING, 'ctx.on("agent/disposed"'), 1, "agent/disposed 只订一次")
 eq(countOf(WIRING, "{ global: true }"), 2, "两个监听器都显式 { global: true }（cordis 按 carrier 的 filter 过滤 hook；写 true 是 prepend 简写，等于没标）");
 eq(countOf(WIRING, "ctx.tools.register("), 0, "接线段不做任何工具注册（不新增全局注册表状态）");
 eq(countOf(WIRING, "restrict("), 0, "接线段自己不直接调 restrict（只在工厂里经 agent.ctx）");
-ok(WIRING.includes("try {\n\t\t\t\t\tvisibility.armAgent(payload?.agent);"), "agent/created 监听器内部再兜一层 try");
-ok(WIRING.includes("try {\n\t\t\t\t\tvisibility.forgetAgent(payload?.agent);"), "agent/disposed 监听器内部再兜一层 try");
+	ok(WIRING.includes("visibility.armAgent(payload?.agent, payload?.source);"), "0.9.5 #3（F3①）：agent/created 把宿主 announce 自带的 payload.source（startup / resume / …）一起递给 armAgent —— 旧写法只递 agent，落盘与事件环里看不出「这次 arm 是谁发起的」，自愈补装也没法跟进门那条分开");
+	ok(countOf(WIRING, "try {") >= 2, "agent/created 与 agent/disposed 两个监听器内部各自再兜一层 try（宿主用 ctx.serial 派发，监听器抛错会让 agent 注册失败 —— 这条钉只数 try 的个数，不锁它后面紧跟哪一行，注释插在中间也算数）");
+	ok(WIRING.includes("visibility.forgetAgent(payload?.agent);"), "agent/disposed 递的是 agent 本身：先撤层再删账都发生在 forgetAgent 内部，接线段不自己拆层");
 ok(WIRING.includes("guardAll: typeof ctx.on !== \"function\""), "订不到事件（宿主没有 ctx.on）时自动切 guard 兜底模式");
 ok(WIRING.includes("ctx.tools.guard((exec) => visibility.gateFor(exec));"), "guard 兜底通道常挂（restrict 模式下 gateFor 自己会放行）");
 
@@ -228,9 +250,17 @@ eq(countOf(IDX_SRC, 'ctx.inject(["systemPrompt"], (scope) => registerPromptSecti
 	eq(state[`dispose:${COMFY_TTS_FORM_TOOL}`], 1, "tts disposer 调了一次");
 	eq(gate.ledgerSize(), 0, "两把都放完 ⇒ 清账");
 
+	/* 0.9.5 #3（F1）：清账之后再 inspect 不再「什么都不放」，而是按目录门同一口径自愈补装再放开。
+	   原钉（released = [] / disposer 总数恰 2）钉的是「没有账可放」这个旧实现细节；这条场景真正要保的
+	   原意是【清单不会因此变短、不会叠层解不开、账本不泄漏】，所以换成下面五条：放出的仍是那五件
+	   （自愈补的账照样放开）、via 写明是补出来的、装了几层就解几层、账本回到 0。
+	   旧口径那个「空放」恰恰是 0.9.0 真机故障的形状（docs/0.9.4-visibility-regression.md §B3 / §E F1）。 */
 	const third = gate.releaseOnInspect(agent, "");
-	eq(third.released, [], "清账之后再 inspect 什么都不放（没有账可放，也不报错）");
-	eq(state.disposeCalls, 2, "总 disposer 调用恰两次（两把各一次）");
+	eq(third.released, [...COMFY_GENERATION_TOOLS, COMFY_TTS_FORM_TOOL], "0.9.5 #3：清账之后再 inspect ⇒ 自愈补装并放出那五件");
+	ok(String(third.via).includes("自愈补装"), `0.9.5 #3：via 写明这次是自愈补出来的（实得 ${JSON.stringify(third.via)}）`);
+	eq(state.restrictCalls.length, 4, "自愈补装又装了两把遮罩（restrict 调用累计四次）");
+	eq(state.disposeCalls, 4, "装了几层就解几层（disposer 也是四次）：restrict 是 intersect 的，留下一层就等于永远解不开");
+	eq(gate.ledgerSize(), 0, "自愈补出来的账走完照常清掉 ⇒ 账本不留常驻项（不泄漏）");
 	ok(lines.some((line) => /\[dsh-comfyui\] tool visibility released for agent session:sess-a:.*下一步生效/.test(line)), "合同要求的诊断日志在（released for agent … + 下一步生效）");
 }
 
@@ -245,15 +275,27 @@ eq(countOf(IDX_SRC, 'ctx.inject(["systemPrompt"], (scope) => registerPromptSecti
 }
 
 {
-	/* agent/disposed：只清账，不重复解（agent scope 自己会撤销遮罩）。 */
+	/* 0.9.5 #3（F2 + F1）：agent/disposed 先撤层再删账，清账之后的 inspect 走自愈补装。
+	   旧写法（只 delete、不调 disposer）留下的形状是「账没了、层还挂在一次 agent 上」—— 探针 S2
+	   （tmp/probe-0.9.4-visibility-asym.mjs）证明这个形状与真机故障同形：此后每次 inspect 都找不到账，
+	   两把遮罩就永远解不开（restrict 是 intersect 的）。于是两条判据一起钉：forget 之后两把 disposer
+	   各被调一次（层真撤了），且 inspect 仍能放出五件（自愈）。旧口径那两条
+	   （「清账不调 disposer」「清账后空放」）是旧实现的描述，不是需求 —— 保留原意的写法见下面。 */
 	const { gate, lines } = mkGate();
 	const { agent, state } = fakeAgent("sess-gone");
 	gate.armAgent(agent);
 	eq(gate.forgetAgent(agent), true, "agent/disposed 清账返回 true");
-	eq(state.disposeCalls, 0, "清账不调 disposer（scope 自带撤销，重复调是多余的副作用）");
+	eq(state.disposeCalls, 2, "0.9.5 #3（F2）：清账前先撤两把遮罩（disposer 恰两次）——账不在 ⇒ 层也不在");
+	eq(state[`dispose:${COMFY_GENERATION_TOOLS.join("|")}`], 1, "生成那把的 disposer 恰一次（不多不少，closeEntry 有「只调一次」保护）");
+	eq(state[`dispose:${COMFY_TTS_FORM_TOOL}`], 1, "comfy_tts_form 那把的 disposer 恰一次");
 	eq(gate.ledgerSize(), 0, "账已清");
+	eq(gate.modeOf(agent), "none", "清账之后 modeOf 报 none：账与层一起没了");
 	ok(lines.some((line) => line.includes("tool visibility ledger cleared for agent session:sess-gone") && line.includes("agent/disposed")), "清账日志点名 agent/disposed");
-	eq(gate.releaseOnInspect(agent, "tts").released, [], "清账之后的 inspect 不放任何东西");
+	const healed = gate.releaseOnInspect(agent, "tts");
+	eq(healed.released, [...COMFY_GENERATION_TOOLS, COMFY_TTS_FORM_TOOL], "0.9.5 #3（F1）：清账之后的 inspect 自愈补装并放出五件（旧口径的「空放」正是那次故障的形状）");
+	eq(state.restrictCalls.length, 4, "自愈补装重装两把（restrict 累计四次）");
+	eq(state.disposeCalls, 4, "补出来的两把随即也解开（disposer 累计四次）：自愈不留解不开的层");
+	eq(gate.ledgerSize(), 0, "自愈补出来的账照常清掉");
 	eq(gate.forgetAgent(agent), false, "重复清账是 no-op");
 	eq(gate.forgetAgent({ session: { id: "never-seen" } }), false, "不认识 agent 的清账不报错");
 }
@@ -269,6 +311,78 @@ eq(countOf(IDX_SRC, 'ctx.inject(["systemPrompt"], (scope) => registerPromptSecti
 	eq(state.restrictCalls.length, 4, "二次进门装了新的两把遮罩");
 	eq(state.disposeCalls - disposalsAfterFirst, 2, "装新遮罩之前先解掉旧的两把（restrict intersect，留着旧账等于永远放不开）");
 	eq(gate.ledgerSize(), 1, "二次进门不产生第二条账");
+}
+
+/* ---------------------------------------------------------------- §2.5 0.9.5 #3：自愈补装与撤层（T1 / T2 / T3）
+
+   事故文档 docs/0.9.4-visibility-regression.md §B5 的探针矩阵里，与真机现场【完全同形】的两条候选是
+   S2「账被删、层还活」与 S4「两个门实例」。本小节把它们的期望翻面成修复后的行为（= §E 的 T1 / T2 / T5
+   套件版）：探针脚本 tmp/probe-0.9.4-visibility-asym.mjs 不在本卡 inScope（也不是电池成员），
+   所以那两条的期望在这里以套件判据固化，每次回归都会跑。新判据一律是「离线假宿主」，不起真宿主。 */
+{
+	/* T1（= 探针 S2 的翻面）：arm → agent/disposed → 再 inspect。
+	   旧写法留下的形状：层还挂在 agent 上、账却没了 ⇒ 之后每次 inspect 都是空放，那五件永久缺席。
+	   现在：forget 先把层撤掉（net 归零），inspect 再自愈补装并放开，且不留解不开的层。 */
+	const { gate } = mkGate();
+	const { agent, state } = fakeAgent("sess-t1");
+	gate.armAgent(agent, "startup");
+	eq(state.restrictCalls.length - state.disposeCalls, 2, "T1：arm 之后这个 agent 上挂着两把遮罩（net = restrict − dispose = 2）");
+	ok(gate.snapshot().events[0].detail.includes("source=startup"), "0.9.5 #3（F3①）：进门那条 arm 把宿主给的 source 记进了事件（以前载荷里的 source 到这里就被丢掉了）");
+	eq(gate.forgetAgent(agent), true, "T1：agent/disposed 清账");
+	eq(state.restrictCalls.length - state.disposeCalls, 0, "0.9.5 #3（F2）：forget 之后 net 层数归零 —— 「账不在 ⇒ 层也不在」，这正是目录门一直在做的顺序");
+	const r1 = gate.releaseOnInspect(agent, "");
+	eq(r1.released.length, 5, "T1：清账之后再 inspect ⇒ 五件放出（旧写法在这里永远空放）");
+	eq(state.restrictCalls.length - state.disposeCalls, 0, "T1：自愈补上的两把当场也解开 ⇒ 不留解不开的层（restrict 是 intersect 的，留一层等于全遮）");
+	const r2 = gate.releaseOnInspect(agent, "");
+	eq(r2.released.length, 5, "T1：连着再 inspect 照样放得开（自愈可重复，不是「第一次侥幸」）");
+	eq(state.restrictCalls.length, state.disposeCalls, "T1：跑完这段 restrict 与 dispose 计数相等 ⇒ 没有任何一层被落下");
+	eq(gate.ledgerSize(), 0, "T1：账本不泄漏（自愈补的账按既有规则清掉）");
+}
+
+{
+	/* T2（= 探针 S4 的翻面）：两台门实例共用同一个 agent（link: 模式下重载 / 崩溃恢复都会再来一次）。
+	   B 从没 arm 过这个 agent ⇒ 它的账本本来就是空的：旧写法下 B 的 inspect 只留一行 miss、什么也不放，
+	   这正是真机「目录三段进来了、生成工具没解锁」那种只有目录门动过的现场。现在 B 自愈补装并放开，
+	   而且两台门的 instanceId 不同 ⇒ 读载荷的人能分清「回答 URL 的门」与「装遮罩的门」。 */
+	const { gate: gateA } = mkGate({ instanceId: "gate-A" });
+	const { gate: gateB } = mkGate({ instanceId: "gate-B" });
+	const { agent, state } = fakeAgent("sess-t2");
+	gateA.armAgent(agent, "startup");
+	eq(gateA.releaseOnInspect(agent, "").released.length, 5, "T2：A 这台门正常走完 inspect ⇒ 五件放出");
+	const viewA = visibilityDiagnosticPayload({ getGate: () => gateA, debugEnabled: false, debugPath: null, pluginVersion: "9.9.9-test" });
+	const viewB = visibilityDiagnosticPayload({ getGate: () => gateB, debugEnabled: false, debugPath: null, pluginVersion: "9.9.9-test" });
+	eq(viewA.instanceId, "gate-A", "T2：A 的载荷报自己的 instanceId");
+	ok(viewB.instanceId === "gate-B" && viewB.instanceId !== viewA.instanceId, `0.9.5 #3（F3②）：B 的载荷报的是 B 自己（实得 ${JSON.stringify(viewB.instanceId)} vs ${JSON.stringify(viewA.instanceId)}）⇒ 「问错了门」这件事在载荷里看得见`);
+	eq(viewB.ledgerSize, 0, "T2：B 的账本本来就是空的（它没 arm 过这个 agent）");
+	const rB = gateB.releaseOnInspect(agent, "");
+	eq(rB.released.length, 5, "T2：B 视角的 inspect 不再只留一行 miss ⇒ 自愈补装并放出五件（旧写法这一步就是那次故障的形状）");
+	const viewB2 = visibilityDiagnosticPayload({ getGate: () => gateB, debugEnabled: false, debugPath: null, pluginVersion: "9.9.9-test" });
+	eq(viewB2.events[0].kind, "release", "T2：B 的环里现在看得见那次放开（新→旧第一条就是 release）");
+	ok(viewB2.events.some((row) => row.kind === "miss"), "T2：那次 miss 仍在环里 ⇒ 自愈不抹痕迹");
+	ok(viewB2.events.some((row) => row.kind === "arm" && String(row.detail).includes("自愈补装")), "T2：B 补的那条 arm 在环里带「自愈补装」标记，跟进门那条分得开");
+	eq(state.restrictCalls.length, state.disposeCalls, "T2：两台门在这个 agent 上装过的层全都解干净（不留解不开的层）");
+	eq(gateA.ledgerSize() + gateB.ledgerSize(), 0, "T2：两台门的账本都不泄漏");
+}
+
+{
+	/* T3：guardAll（订不到 agent/created 的退化模式）下的同形场景。验收第 1 条要求自愈覆盖这条路，
+	   但这条路上【不能装 restrict】：guardAll 没有 arm 事件源，万一补上一把解不开的层（disposer 缺席
+	   或 disposer 抛错），那五件会从清单里永久消失，比懒拦更糟 ⇒ 补一条与 gateFor 懒建同形的 guard 账。 */
+	const { gate } = mkGate({ guardAll: true });
+	const { agent, state } = fakeAgent("sess-t3");
+	eq(gate.modeOf(agent), "none", "T3：guardAll 下这个 agent 从没被记过账");
+	const r = gate.releaseOnInspect(agent, "");
+	eq(r.released.length, 5, "T3：guardAll 下的 inspect 照样自愈放开五件（旧写法要先让 gateFor 懒建一条账才放得开）");
+	eq(state.restrictCalls.length, 0, "0.9.5 #3：guardAll 的自愈【不装 restrict】——这条路上没有可靠的 disposer，装一把解不开的层比懒拦更糟");
+	eq(gate.gateFor({ name: "comfy_generate", agent }), undefined, "T3：放开之后 guard 不再拦这个 agent");
+	eq(gate.gateFor({ name: COMFY_TTS_FORM_TOOL, agent }), undefined, "T3：comfy_tts_form 也不再被拦（它跟着这次查询放开过）");
+	eq(gate.ledgerSize(), 1, "T3：guardAll 下终态不清账（与 t13-f1 既有口径一致：一清就等于把放开的 agent 交回懒补的拦人账）");
+	const t3snap = gate.snapshot();
+	eq(t3snap.agents, [{ key: "session:sess-t3", mode: "guard", genOpen: true, ttsOpen: true }], "T3：自愈补的那条 guard 账在取证面里看得见，两把都已放开");
+	ok(t3snap.events.some((row) => row.kind === "arm" && String(row.detail).includes("guardAll 下不装 restrict")), "T3：那条 arm 写清「guardAll 下不装 restrict」，跟 agent/created 那条与 restrict 自愈那条都分得开");
+	eq(gate.forgetAgent(agent), true, "T3：agent/disposed 照样清得掉这条 guard 账");
+	eq(state.disposeCalls, 0, "T3：这条路一次 disposer 都没调过（本来就没装层）");
+	eq(gate.gateFor({ name: "comfy_generate", agent }), TOOL_VISIBILITY_DENY_REASON, "T3：清账之后重新先拦（不留「上一世放行」的鬼魂）");
 }
 
 /* ---------------------------------------------------------------- §3 guard 退路 */
@@ -452,12 +566,12 @@ eq(countOf(IDX_SRC, 'ctx.inject(["systemPrompt"], (scope) => registerPromptSecti
    （本队 t7 有过同类自伤先例），代价远大于收益；②照做也到不了「5.1 的第三条起连续 FAIL」——本套件
    :29-40 那组 import（现势行号已漂到 :38-53，找 `import {` 别看行号）里 t12 才有的 createVisibilityDiagnostics，对 HEAD 字节是链接期 SyntaxError，
    node 连模块图都建不起来，§5 一行都不会执行。可复算的配方在 §6：`git -c core.autocrlf=false worktree
-   add --detach .t20-scratch/headtree HEAD` 取一份独立副本，再 `node tests/verify-tool-visibility.mjs
-   --legacy-dir=.t20-scratch/headtree`；§6 只驱动旧树里【本来就有】的 createToolVisibilityGate（t19 已核
+   add --detach .t20-scratch/pre-t12 HEAD` 取一份独立副本，再 `node tests/verify-tool-visibility.mjs
+   --legacy-dir=.t20-scratch/pre-t12`；§6 只驱动旧树里【本来就有】的 createToolVisibilityGate（t19 已核
    HEAD:371 返回 armAgent / forgetAgent / releaseOnInspect / gateFor / modeOf / enableGuardAll /
    ledgerSize / agentKey，且 HEAD 的旧测试 :211 已经在用 releaseOnInspect(...).released ⇒ 两侧可同形驱动），
    于是「旧字节 RED / 现势 GREEN」能在同一次运行里对着看，CI 与人工都按注释跑得动。用完必须
-   `git worktree remove --force .t20-scratch/headtree; git worktree prune`。 */
+   `git worktree remove --force .t20-scratch/pre-t12; git worktree prune`。 */
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -579,18 +693,20 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 	eq(gate.armAgent(armed), "restrict", "t12：正常进门（这次两侧键相同，走的是 key 主路）");
 	ok(lines.some((line) => line.includes(diag.note)), "t12：arm 那行 console.log 带上了日志路径（用户不用猜开关到底生效没有）");
 	const ghost = fakeAgent("sess-ghost").agent;
-	eq(gate.releaseOnInspect(ghost, "").released, [], "t12：没装过遮罩的 agent ⇒ 空放（行为不变，但 miss 必须落盘）");
+	const ghostOut = gate.releaseOnInspect(ghost, "");
+	eq(ghostOut.released.length, 5, "0.9.5 #3（F1）：没装过遮罩的 agent ⇒ 就地自愈补装并放出五件（旧口径是空放，那正是 0.9.0 故障的形状；miss 仍照旧落盘一行）");
 	eq(gate.releaseOnInspect(armed, "").released.length, 5, "t12：正常释放两把");
 	await sleep(250);
 	const text = readFileSync(diag.path, "utf8");
 	ok(text.includes("arm key=session:sess-vis mode=restrict"), "t12：落盘里有 arm 行（带模式）");
-	ok(text.includes("release miss key=session:sess-ghost"), "t12：落盘里有 miss 行 —— 0.9.0 那次回归当时唯一的静默点就在这里");
+	ok(text.includes("release miss key=session:sess-ghost"), "t12：落盘里有 miss 行 —— 0.9.0 那次回归当时唯一的静默点就在这里（自愈也不抹掉它）");
 	ok(text.includes("按 key 找过，也按 agent / ctx 引用扫过"), "t12：miss 行写清找过哪些口径（键漂移 vs 真的没这个 agent）");
 	ok(text.includes("release key=session:sess-vis 命中=key=session:sess-vis"), "t12：release 行写明按哪个键命中");
+	ok(text.includes("命中=自愈补装（key=session:sess-ghost）"), "0.9.5 #3：自愈那次放开单独落一行，命中方式写明是自愈补出来的（跟正常命中分得开）");
 	eq(gate.gateFor({ name: "comfy_generate", agent: fakeAgent("sess-guard").agent }), undefined, "t12：restrict 模式下 guard 判定照旧放行（不写 deny 行）");
 	ok(readFileSync(diag.path, "utf8").split("\n").filter((line) => line !== "").length >= 3, "t12：arm / miss / release 各一行，一行一件事");
 	const written = readFileSync(diag.path, "utf8");
-	ok(written.split("\n").filter((line) => line.includes(" release ")).length === 2, "t12：一次 release 一行（miss 与命中各一），不重复刷");
+	ok(written.split("\n").filter((line) => line.includes(" release ")).length === 3, "0.9.5 #3：一次 release 一行 ⇒ 三行（ghost 的 miss 行 + ghost 的自愈放开行 + 正常命中行），不重复刷");
 	ok(written.includes("arm ") && written.includes("release miss ") && !written.includes("gateFor deny "), "t12：guard 判定只在真拦人时落一行（restrict 模式放行不写）");
 	/* 这份日志要回答的就是「谁先谁后」，所以写必须串行：arm 那次要先懒建目录（多一个 await），
 	   不串行就会出现「release 行排在 arm 行前面」这种时间戳倒挂，读日志的人会被骗一次。 */
@@ -637,9 +753,19 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 	const { agent } = fakeAgent("sess-ring");
 	const { gate } = mkGate();
 	eq(typeof gate.snapshot, "function", "I-h：门导出 snapshot()（只读取证面）");
-	eq(Object.keys(gate.snapshot()), ["guardAll", "ledgerSize", "agents", "events"], "I-h：新门的返回键（判定语义的入口一个没少，只多了取证面）");
+	eq(Object.keys(gate.snapshot()), ["instanceId", "activatedAt", "guardAll", "ledgerSize", "agents", "events"], "0.9.5 #3（F3②）：返回键头两枚是门自己的身份（instanceId / activatedAt），判定语义的入口一个没少");
+	eq(gate.snapshot().instanceId, "test-instance", "0.9.5 #3（F3②）：instanceId 可注入（测试注固定值，生产由 randomUUID 一份门实例一次）");
+	eq(gate.snapshot().activatedAt, "2026-01-01T00:00:00.000Z", "0.9.5 #3（F3②）：activatedAt 是这道门装配那一刻的 ISO 串");
 	const fresh = gate.snapshot();
-	eq(fresh, { guardAll: false, ledgerSize: 0, agents: [], events: [] }, "I-h：空门 = 空账本 + 空事件，不是 undefined");
+	eq(fresh, { instanceId: "test-instance", activatedAt: "2026-01-01T00:00:00.000Z", guardAll: false, ledgerSize: 0, agents: [], events: [] }, "I-h：空门 = 空账本 + 空事件（身份两枚照样在），不是 undefined");
+	/* 0.9.5 #3（F3②）：不注入时那两枚是真值，而且【每份门实例一份】—— 载荷能分清
+	   「回答 GET /comfyui/visibility 的门」与「装了遮罩的那一个门」，这正是 §D1 四种指纹里
+	   「两个门实例」那条以前分不开的原因（docs/0.9.4-visibility-regression.md §E F3②）。 */
+	const bareGateA = createToolVisibilityGate({});
+	const bareGateB = createToolVisibilityGate({});
+	ok(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(String(bareGateA.snapshot().instanceId)), `0.9.5 #3（F3②）：不注入时 instanceId 是一枚 UUID（实得 ${JSON.stringify(bareGateA.snapshot().instanceId)}）`);
+	ok(bareGateA.snapshot().instanceId !== bareGateB.snapshot().instanceId, "0.9.5 #3（F3②）：两台门实例的 instanceId 不同（同一份包被装两次也不会混成一件事）");
+	ok(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(String(bareGateA.snapshot().activatedAt)), "0.9.5 #3（F3②）：activatedAt 是 ISO 串（工厂在 activate 里建一次 ⇒ 它等于这道门的出生时刻）");
 	eq(gate.eventLogSize(), 0, "I-h：没发生过任何事 ⇒ 环是空的");
 
 	gate.armAgent(agent);
@@ -665,11 +791,16 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 	eq(cleared.ledgerSize, 0, "I-h：清账后 ledgerSize 归零");
 	eq(cleared.events.length, 3, "I-h：清账不额外记事件（四类之外不记，agent/disposed 也不记）");
 
-	/* miss：账不在这个门上（0.9.0 真机那条「inspect 成功但工具没出现」的唯一痕迹）。 */
+	/* miss：账不在这个门上（0.9.0 真机那条「inspect 成功但工具没出现」的唯一痕迹）。
+	   0.9.5 #3（F1）之后 miss 不再是这次调用的终点：紧跟着是自愈补装的 arm 与放开 ⇒ 环里三行，
+	   但【痕迹一行没少】——旧写法只留 miss 一行，读的人看见 miss 却不知道后来到底放没放。 */
 	const { agent: stranger } = fakeAgent("sess-stranger");
 	gate.releaseOnInspect(stranger, "");
-	eq(gate.snapshot().events[0].kind, "miss", "I-h：release 落空记一条 miss");
-	ok(gate.snapshot().events[0].detail.includes("账本里没有这个 agent"), "I-h：miss 的 detail 说清为什么放不了（按 key 找过、也按引用扫过）");
+	const strangerRows = gate.snapshot().events.slice(0, 3);
+	eq(strangerRows.map((row) => row.kind), ["release", "arm", "miss"], "0.9.5 #3：一次自愈补装在环里留三行（新→旧：release / arm / miss），miss 那行没被抹掉");
+	ok(strangerRows[2].detail.includes("账本里没有这个 agent"), "I-h：miss 的 detail 说清为什么放不了（按 key 找过、也按引用扫过）");
+	ok(strangerRows[1].detail.includes("source=releaseOnInspect 自愈补装"), "0.9.5 #3（F3①）：自愈那条 arm 带 source，跟 agent/created 那条 arm 在环里分得开");
+	ok(strangerRows[0].detail.includes("命中=自愈补装"), "0.9.5 #3：那条 release 写明命中方式是自愈补出来的（正常命中与补出来的分得开）");
 
 	/* deny：guardAll 兜底那一路（工具仍在清单里、靠 guard 拒）。懒建的拦人账也记 arm，
 	   否则账本上会凭空多出一条拦人的账却没有它的发生时刻。 */
@@ -697,7 +828,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 	ok(bounded.events.some((row) => row.key === "session:sess-ring") === false, "I-h：溢出把最旧的行挤掉了，而不是把最新的挤掉");
 	eq(bounded.events.every((row) => typeof row.at === "string" && typeof row.kind === "string" && typeof row.key === "string" && typeof row.detail === "string"), true, "I-h：每条事件都是 {at,kind,key,detail} 四个字符串字段");
 	eq([...new Set([...bounded.events, ...guardGate.snapshot().events].map((row) => row.kind))].sort(), ["arm", "deny", "miss", "release"], "I-h：两道门的环里出现过的 kind 合起来就是那四类（没有第五种记录面）");
-	eq([...new Set(bounded.events.map((row) => row.kind))], ["miss"], "I-h：溢出后这个门上残留的全是刚连打的那一类 ⇒ 旧行（arm/release）确实被挤掉了");
+	eq([...new Set(bounded.events.map((row) => row.kind))].sort(), ["arm", "miss", "release"], "0.9.5 #3：溢出后残留的全是刚连打那 60 轮留下的行（每轮 miss + 自愈 arm + 自愈 release）⇒ 旧行（arm/release）确实被挤掉了；kind 仍只有那四类里的三种出现，没有第五种记录面");
 
 	/* 载荷安全性：这条路由是给人打开的，里面不能出现 prompt、图片路径、盘符路径。 */
 	const leaky = gate.snapshot().events.concat(guardGate.snapshot().events);
@@ -722,7 +853,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 	eq(countOf(IDX_SRC, "export const VISIBILITY_EVENT_LIMIT = 50;"), 1, "I-h：环上限是一枚导出常量，只定义一处（测试按它钉，不写死 50）");
 	ok(IDX_SRC.includes("const eventRing = [];"), "I-h：环在工厂定义时就初始化（不是懒建，避免「没建就没有取证面」）");
 	eq(countOf(IDX_SRC, "while (eventRing.length > VISIBILITY_EVENT_LIMIT) eventRing.shift();"), 1, "I-h：溢出写法是有界的 shift（不写盘、不无界增长）");
-	eq(countOf(IDX_SRC, "pushEvent(\"arm\""), 3, "I-h：arm 记录点三处（armAgent 的成功分支 / 载荷没有可用 agent 的跳过分支 —— 两条互斥，一次调用只记一条；第三处是 guardAll 的懒建）");
+	eq(countOf(IDX_SRC, "pushEvent(\"arm\""), 4, "0.9.5 #3：arm 记录点四处（armAgent 成功分支 / 载荷没有可用 agent 的跳过分支 —— 两条互斥，一次调用只记一条；第三处 guardAll 的懒建；第四处是 #3 F1 在 guardAll 下自愈补的那条 guard 账）。四处都不离开那四类 kind ⇒ 记录面没有第五种");
 	eq(countOf(IDX_SRC, "pushEvent(\"release\""), 1, "I-h：release 记录点一处");
 	eq(countOf(IDX_SRC, "pushEvent(\"miss\""), 2, "I-h：miss 记录点两处（没有可用 agent / 账不在）");
 	eq(countOf(IDX_SRC, "pushEvent(\"deny\""), 1, "I-h：deny 记录点一处");
@@ -758,12 +889,15 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 	payloadGate.armAgent(fakeAgent("sess-payload").agent);
 	payloadGate.releaseOnInspect(fakeAgent("sess-nope").agent, "");
 	const payload = visibilityDiagnosticPayload({ getGate: () => payloadGate, debugEnabled: false, debugPath: null, pluginVersion: "9.9.9-test" });
-	eq(Object.keys(payload), ["ok", "pluginVersion", "guardAll", "debugEnabled", "debugPath", "ledgerSize", "eventLimit", "agents", "events"], "I-h：载荷字段就是契约里那几项（多一枚 eventLimit 是为了让读的人知道环上限）");
+	eq(Object.keys(payload), ["ok", "pluginVersion", "instanceId", "activatedAt", "guardAll", "debugEnabled", "debugPath", "ledgerSize", "eventLimit", "agents", "events"], "0.9.5 #3（F3②）：载荷字段 = 契约里那几项 + 门身份两枚（instanceId / activatedAt），既有条目一项没挪也没改名");
 	eq(payload.ok, true, "I-h：正常路径 ok:true");
 	eq(payload.pluginVersion, "9.9.9-test", "I-h：pluginVersion 由注入的依赖给（测试可注假值，生产注 package.json 的）");
+	eq(payload.instanceId, "test-instance", "0.9.5 #3（F3②）：载荷里的 instanceId 就是回答这条 URL 的那份门实例（真机上拿它跟另一份实例比，就知道是不是问错了门）");
+	eq(payload.activatedAt, "2026-01-01T00:00:00.000Z", "0.9.5 #3（F3②）：activatedAt 由门自己给出（插件不另造第二枚时间）");
 	eq(payload.ledgerSize, 1, "I-h：载荷里的 ledgerSize 是账本现值");
 	eq(payload.eventLimit, VISIBILITY_EVENT_LIMIT, "I-h：eventLimit 就是那枚上限常量（读的人不用猜）");
-	eq(payload.events.map((row) => row.kind), ["miss", "arm"], "I-h：载荷里 events 也是新→旧");
+	eq(payload.events.map((row) => row.kind), ["release", "arm", "miss", "arm"], "0.9.5 #3：载荷里 events 也是新→旧（第二次 inspect 落空后自愈 ⇒ 多出 release + 自愈 arm 两行，旧写法只有 miss + arm）");
+	ok(payload.events.every((row) => typeof row.at === "string" && typeof row.kind === "string" && typeof row.key === "string" && typeof row.detail === "string"), "I-h：载荷里每条事件仍是 {at,kind,key,detail} 四个字符串字段（门身份不带进事件）");
 	eq(readPluginVersionAt(join(ROOT, "..", "nowhere")), null, "I-h：package.json 读不到 ⇒ pluginVersion 是 null，绝不抛");
 	eq(typeof readPluginVersionAt(ROOT), "string", "I-h：仓根的 package.json 读得出版本号");
 	eq(readPluginVersionAt(ROOT), JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version, "I-h：版本号真源就是 package.json（不写死版本串）");
@@ -772,20 +906,20 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /* ---------------------------------------------------------------- §6 0.9.1 t20：旧字节对照（t19 F-01 的可复算路径）
 
    这套对照要回答一个此前无法自动回答的问题：§5.1 那组「旧代码必红」的断言不是空转。同一段时序、同一份
-   假 agent，喂给旧字节（HEAD 的 index.js）里的 createToolVisibilityGate 必须 RED，喂给现势必须 GREEN。
+   假 agent，喂给旧字节（钉死的 pre-t12 提交 4db7a0f 的 index.js）里的 createToolVisibilityGate 必须 RED，喂给现势必须 GREEN。
    它只在给旗标时跑（默认运行不建副本、不碰 git、零 child_process —— 本环境的命名管道不可开，进程内跑
    git 会被沙箱挡成 EPERM，所以 git 那两步留给外面，套件只吃路径）：
 
-     git -c core.autocrlf=false worktree add --detach .t20-scratch/headtree HEAD
-     node tests/verify-tool-visibility.mjs --legacy-dir=.t20-scratch/headtree    # 期望 exit 0：里面 RED/GREEN 成对
-     git -C .t20-scratch/headtree -c core.autocrlf=false checkout -- index.js   # 在副本上做反证探针之后，用这条还原（不带 -c 会还原成 CRLF 版）
-     git worktree remove --force .t20-scratch/headtree; git worktree prune       # 必须收尾，别留残副本
+     git -c core.autocrlf=false worktree add --detach .t20-scratch/pre-t12 4db7a0f
+     node tests/verify-tool-visibility.mjs --legacy-dir=.t20-scratch/pre-t12    # 期望 exit 0：里面 RED/GREEN 成对
+     git -C .t20-scratch/pre-t12 -c core.autocrlf=false checkout -- index.js   # 在副本上做反证探针之后，用这条还原（不带 -c 会还原成 CRLF 版）
+     git worktree remove --force .t20-scratch/pre-t12; git worktree prune       # 必须收尾，别留残副本
      node tests/verify-tool-visibility.mjs --src=<一份旧 index.js 的路径>                              # 只给一个文件时只跑 §6.1 字节自证，§6.2/§6.3 会【点名跳过】
 
    副本为什么必须在【仓库内】：旧 index.js 的 ./lib/ 分支要落在副本那棵树（那才是要测的旧环境），而宿主包
    @deepseek-ai/* 要从仓库根的 node_modules 解析（node 沿目录往上找）。放到系统临时目录会缺依赖。
    autocrlf=false 是必须的，而且取副本与【还原 / 重新 checkout】每一步都要带它：t20 实测不带它 checkout 出来是
-   CRLF 版（HEAD:index.js 201,345 B → 203,791 B，每行多一个 CR），§6.1 的字节自证会当场红。这个陷阱是我自己
+   CRLF 版（pre-t12 那份 index.js 201,345 B → 203,791 B，每行多一个 CR），§6.1 的字节自证会当场红。这个陷阱是我自己
    踩到的，所以那枚针把「期望 sha / 实得 sha / 字节数」一起打出来——一眼能分清是换行符被重写还是 HEAD 前进了。
    --src=<path to 一个旧 index.js> 是同一件事的低配入口（只有 index.js 一个文件时 ./lib/ 的相对 import 会
    落回现势树 ⇒ 那种用法只够看 §6.2 的链接期探针，跑不了 §6.3 的行为对照，所以 --src 单独给时套件会点名
@@ -811,14 +945,14 @@ const LEGACY_DIR_FLAG = "--legacy-dir=";
 const LEGACY_SRC_FLAG = "--src=";
 /* 注释里留档的对照锚点：HEAD 4db7a0f 的 index.js 的 git blob sha1（t19 与我各自独立重算过同一枚）。
    它不是判据（HEAD 会前进），只是让人一眼看出跑的是哪一枚字节。 */
-const HEAD_INDEX_BLOB = "63d144b87564db0e60f48b2a75637688d943471a";
+const PRE_T12_INDEX_BLOB = "63d144b87564db0e60f48b2a75637688d943471a";
 
 /* 6.1 旗标与字节自证：两侧必须是不同字节，且旧那份确实没有 t12 的导出。 */
 {
 	const dirArg = process.argv.find((item) => item.startsWith(LEGACY_DIR_FLAG));
 	const srcArg = process.argv.find((item) => item.startsWith(LEGACY_SRC_FLAG));
 	if (dirArg === undefined && srcArg === undefined) {
-		console.log("t20 旧字节对照：本次未跑（不带旗标时不建副本）。要跑：git -c core.autocrlf=false worktree add --detach .t20-scratch/headtree HEAD && node tests/verify-tool-visibility.mjs --legacy-dir=.t20-scratch/headtree");
+		console.log("t20 旧字节对照：本次未跑（不带旗标时不建副本）。要跑：git -c core.autocrlf=false worktree add --detach .t20-scratch/pre-t12 4db7a0f && node tests/verify-tool-visibility.mjs --legacy-dir=.t20-scratch/pre-t12");
 	} else {
 		const legacyIndex = srcArg !== undefined
 			? (isAbsolute(srcArg.slice(LEGACY_SRC_FLAG.length)) ? srcArg.slice(LEGACY_SRC_FLAG.length) : resolve(ROOT, srcArg.slice(LEGACY_SRC_FLAG.length)))
@@ -829,14 +963,16 @@ const HEAD_INDEX_BLOB = "63d144b87564db0e60f48b2a75637688d943471a";
 		const workBytes = readFileSync(join(ROOT, "index.js"));
 		const legacySha = gitBlobSha(legacyBytes);
 		const workSha = gitBlobSha(workBytes);
-		/* 0.9.1 t19 实测 HEAD 4db7a0f 的 index.js blob 就是这一枚；HEAD 一旦前进，这枚只用于人工对照，
-		   真正的判据是下面那条「旧那份没有 createVisibilityDiagnostics」——它不随 HEAD 前进而失效。 */
-		console.log(`t20 旧字节对照：legacy blob sha1=${legacySha}（${legacyBytes.length} B；注释里记的 HEAD 4db7a0f 是 ${HEAD_INDEX_BLOB} / 201,345 B）/ 现势 index.js=${workSha}（${workBytes.length} B）`);
+		/* 0.9.1 t19 实测 pre-t12 提交 4db7a0f 的 index.js blob 就是这一枚。0.9.5 #3（t4）起，配方直接把这枚
+		   基线钉在 4db7a0f 上（不再写 HEAD）：HEAD 早已把 t12 的引用扫描并进来了，拿 HEAD 当对照会让
+		   「旧字节」与「现势」行为相同 ⇒ §6 那组 RED 期望翻红（0.9.5 实测 9 条），那是基线选错不是回归。
+		   下面那条「旧那份没有 createVisibilityDiagnostics」仍然不随 HEAD 前进而失效。 */
+		console.log(`t20 旧字节对照：legacy blob sha1=${legacySha}（${legacyBytes.length} B；钉死的 pre-t12 基线 4db7a0f 是 ${PRE_T12_INDEX_BLOB} / 201,345 B）/ 现势 index.js=${workSha}（${workBytes.length} B）`);
 		ok(legacySha !== workSha, "t20：旧副本与现势 index.js 字节不同 ⇒ 这套对照不是自己对自己");
 		const legacyText = legacyBytes.toString("utf8");
 		const legacyHasDebugExport = legacyText.includes("export function createVisibilityDiagnostics(");
 		if (legacyHasDebugExport === false) {
-			ok(legacySha === HEAD_INDEX_BLOB, `t20：旧副本必须就是注释里记的那枚 HEAD 字节（期望 ${HEAD_INDEX_BLOB}，实得 ${legacySha} / ${legacyBytes.length} B）。对不上最常见的不是 HEAD 前进了，而是副本被换行符重写了一遍：取副本与还原都必须带 -c core.autocrlf=false，不带它 checkout 出来是 CRLF 版（实测 201,345 B → 203,791 B），对照的字节自证就该红——这条针 t20 当场踩过一次，不是摆设`);
+			ok(legacySha === PRE_T12_INDEX_BLOB, `t20：旧副本必须就是钉死的那枚 pre-t12 字节（4db7a0f 的 index.js）（期望 ${PRE_T12_INDEX_BLOB}，实得 ${legacySha} / ${legacyBytes.length} B）。对不上最常见的原因是副本被换行符重写了一遍（其次才是 ref 给错：给了 HEAD 而不是 4db7a0f）：取副本与还原都必须带 -c core.autocrlf=false，不带它 checkout 出来是 CRLF 版（实测 201,345 B → 203,791 B），对照的字节自证就该红——这条针 t20 当场踩过一次，不是摆设`);
 		} else {
 			console.log("t20：旧那份【有】createVisibilityDiagnostics ⇒ 这是变异副本用法（把 t12 的兜底拆掉再跑对照）：链接期探针跳过，§6.3 照跑；此时旧字节那一侧的断言【应当变红】——它不变红才说明那组断言在空转。");
 		}

@@ -81,7 +81,7 @@ ComfyUI 的任务进度（队列 / 采样步数 / 解码）以进度条形式显
 
 ### 步骤
 
-1. 到本仓库的 [Releases](https://github.com/mugencomic/dsh-comfyui/releases/tag/v0.9.4) 下载 **`mugencomic-dsh-comfyui-0.9.4.tgz`**（已含运行时文件与卡面图，无需 `npm install`）。**`v0.9.4` 已于 2026-12-14 发版**：GitHub Release 与 tag `v0.9.4` 都已上线，npm 上也有同一版（`@mugencomic/dsh-comfyui@0.9.4`），装哪一边拿到的都是同一个包。要装上一版，用 [v0.9.3](https://github.com/mugencomic/dsh-comfyui/releases/tag/v0.9.3) 的 `mugencomic-dsh-comfyui-0.9.3.tgz`。
+1. 到本仓库的 [Releases](https://github.com/mugencomic/dsh-comfyui/releases/tag/v0.9.5) 下载 **`mugencomic-dsh-comfyui-0.9.5.tgz`**（已含运行时文件与卡面图，无需 `npm install`）。**`v0.9.5` 已于 2026-12-15 发版**：GitHub Release 与 tag `v0.9.5` 都已上线，npm 上也有同一版（`@mugencomic/dsh-comfyui@0.9.5`），装哪一边拿到的都是同一个包（0.9.5 改了**数据目录**，升级行为见 `CHANGELOG.md` 的 0.9.5 段）。要装上一版，用 [v0.9.4](https://github.com/mugencomic/dsh-comfyui/releases/tag/v0.9.4) 的 `mugencomic-dsh-comfyui-0.9.4.tgz`（**`v0.9.4` 已于 2026-12-14 发版**：GitHub Release 与 tag `v0.9.4` 都已上线，npm 上也有同一版 `@mugencomic/dsh-comfyui@0.9.4`，装哪一边拿到的都是同一个包）。
 2. DSH GUI → **Settings → Plugins → Install from package**，选择该 tgz。
 3. 在插件管理里把 **ComfyUI 工作流**（bundle `@mugencomic/dsh-comfyui`）**启用**（默认装完是关闭的），然后**刷新 GUI 页面**。
 

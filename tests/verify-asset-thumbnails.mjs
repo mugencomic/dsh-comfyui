@@ -71,9 +71,21 @@ import {
 	imageThumbFailNote,
 	makeImageThumb,
 	previewTargetSize,
+	setSettingsStore,
 	shouldBuildImageThumb,
 	thumbPngAllowed,
 } from "../lib/runtime.js";
+/* 0.9.5 t21（夹具化第 8 枚，根因与另外七枚同族：套件读的是活数据）：
+   lib/runtime.js 的 settingsOf() 兜底实例在 #19 之后落在【宿主数据目录】（解析序见 lib/data-dir.js），
+   那台机器上只要跑过一次真插件，那里就有一份用户 settings.json，里面带的是真 ComfyUI 的 baseUrl。
+   本套件的 seam（createThumbBuilder）走的正是「settings 覆盖优先、profile config 兜底」那条与真实生成同源的
+   resolveBaseUrl 规则，于是它会被静默指向真服务器：本机实测 seam 的 mini-run 打到用户那份
+   baseUrl（https://…:47646），thumb/ 里自然一个字节都写不出来 ⇒ 584 号断言红。
+   修法是走【产品自己的注入口】：setSettingsStore 就是 apply() 注入那枚用的口，这里注入随包出厂夹具
+   （tests/fixtures/0.9.5-bundled-data/settings.json，它没有 baseUrl 覆盖）⇒ 「settings 覆盖优先」这条规则
+   照旧被走一遍，只是覆盖来源从用户机器换成夹具。产品码一字未改，断言只多不少。 */
+import { createSettingsStore } from "../lib/settings.js";
+import { FIXTURE_SETTINGS_DIR, fixtureLiveDriftNote } from "./fixtures/0.9.5-bundled-data/bundled-fixture.mjs";
 
 let assertions = 0;
 let failed = 0;
@@ -475,6 +487,18 @@ try {
 	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 	const baseUrl = `http://127.0.0.1:${server.address().port}`;
 
+	/* seam 段的设置实例钉到夹具（见上面 import 处的说明）：finally 里还原成 null，
+	   后面的路由段一块儿都不经过这枚实例。 */
+	const seamSettings = createSettingsStore(FIXTURE_SETTINGS_DIR, { log: { warn: () => {}, info: () => {}, error: () => {} } });
+	ok(typeof seamSettings.resolveBaseUrl === "function", "注入的是 lib/settings.js 真产的设置实例（不是手搓的假对象）");
+	eq(seamSettings.resolveBaseUrl(baseUrl), baseUrl, "夹具 settings.json 里没有 baseUrl 覆盖 ⇒ resolveBaseUrl 按 profile config 兜底，seam 指的就是这台假 ComfyUI");
+	/* 关键一步：把这枚夹具实例【装进产品】。0.9.5 #19 之后 lib/runtime.js 的 settingsOf() 兜底
+	   走宿主数据目录，那本真机 settings.json 里有一条 baseUrl 覆盖 ⇒ createThumbBuilder 里的
+	   resolveBaseUrl 会指到真机 ComfyUI，seam 这一段 45s 拿不到产物（本机实测 legs=[]、三档各 15s 到点）。
+	   不装就是一次【真·失败】，装了以后这一段才走这台假 ComfyUI。 */
+	setSettingsStore(seamSettings);
+	for (const note of fixtureLiveDriftNote(process.cwd())) console.log(`NOTE: ${note}`);
+
 	try {
 		/* 成功：副本落在 thumb/、写 sidecar、尺寸按原图算、prefix 带副本子目录 */
 		state.scenario = "ok";
@@ -583,6 +607,7 @@ try {
 		ok(builtVia && typeof builtVia === "object", "seam 回的是判定对象（路由据此决定状态码）");
 		eq(existsSync(join(TMP_SID, "thumb", "seam.png")), true, "seam 真的把副本写进了 thumb/（假 baseUrl 走 config.baseUrl，与真实生成同一套 resolveBaseUrl 规则）");
 	} finally {
+		setSettingsStore(null);
 		server.close();
 	}
 

@@ -37,6 +37,11 @@ import {
 	PRESET_MAX_SAME_HOST_REDIRECTS,
 	registerWorkflowRoutes,
 } from "../lib/routes/workflows.js";
+/* 0.9.5 t21：§10 的「条目级技能文件」原来读工作区活 store/skills/（用户数据：面板重命名一次条目，
+   文件名跟着变 ⇒ ENOENT 直接崩，t10 全量回归里本套件就是这么红的）。预设那半边同理读过 github-export/
+   （未跟踪目录，本机没有就没有）。两份都改读 tests/fixtures/0.9.5-bundled-data 的冻结出厂夹具；
+   对照语义一字未改（预设 ≠ 条目级文件的片段复制）。 */
+import { FIXTURE_PRESET_ROOT, FIXTURE_STORE_DIR, fixtureSelfCheck } from "./fixtures/0.9.5-bundled-data/bundled-fixture.mjs";
 
 let assertions = 0;
 let failed = 0;
@@ -66,8 +71,12 @@ const ROOT = join(import.meta.dirname, "..");
    所以预设根要按现场布局解析，不能写死 github-export 这一段（写死会在镜像里读成
    github-export/github-export/…）。条目级技能文件在 store/skills/（用户数据，不进公开仓库）⇒
    没有 store/ 时那半边对照跳过并打一行 SKIP，不记断言、不提前退出。 */
-const PRESET_ROOT = existsSync(join(ROOT, "presets", "skills")) ? ROOT : join(ROOT, "github-export");
-const HAS_ENTRY_SKILL_STORE = existsSync(join(ROOT, "store", "skills"));
+/* 0.9.5 t21：预设与条目级技能文件的家改读冻结夹具（夹具跟着 tests/ 走，公开镜像那侧也带得上）；
+   夹具不在时（例如镜像里没拷 fixtures/）退回原来的现场解析，不至于直接崩。 */
+const PRESET_ROOT = existsSync(join(FIXTURE_PRESET_ROOT, "presets", "skills"))
+	? FIXTURE_PRESET_ROOT
+	: (existsSync(join(ROOT, "presets", "skills")) ? ROOT : join(ROOT, "github-export"));
+const HAS_ENTRY_SKILL_STORE = existsSync(join(FIXTURE_STORE_DIR, "skills"));
 const WF_ROUTE_SRC = readFileSync(join(ROOT, "lib", "routes", "workflows.js"), "utf8");
 const SETTINGS_SRC = readFileSync(join(ROOT, "lib", "settings.js"), "utf8");
 
@@ -578,6 +587,9 @@ const IMPORT = `${ROUTE_BASE}/workflows/skill/import-preset`;
 	/* 家族级 ≠ 条目级逐字复制：条目级技能文件的中段不该原样搬进预设。
 	   条目级文件在 dev 侧仓库根的 store/ 里（用户数据），公开镜像故意不带 store/ ⇒ 没有 store/ 时
 	   这四条对照跳过、打一行 SKIP（不记断言、不提前退出）；预设那半边两种布局下都照常跑。 */
+	/* 夹具自检：这一节两半边读的盘都冻在 tests/fixtures/0.9.5-bundled-data 下，先把盘本身钉住。 */
+	const fxCheck = fixtureSelfCheck();
+	ok(fxCheck.ok, `§10 前置：随包出厂夹具 ${fxCheck.files} 枚逐字节对得上清单（${fxCheck.problems.slice(0, 3).join("；") || "无异常"}）`);
 	const presetQwen = readFileSync(join(PRESET_ROOT, "presets", "skills", "image", "qwen.md"), "utf8");
 	const presetTts = readFileSync(join(PRESET_ROOT, "presets", "skills", "tts", "index-tts.md"), "utf8");
 	const presetT2i = readFileSync(join(PRESET_ROOT, "presets", "skills", "image", "minimax-h3.md"), "utf8");
@@ -585,13 +597,13 @@ const IMPORT = `${ROUTE_BASE}/workflows/skill/import-preset`;
 	if (!HAS_ENTRY_SKILL_STORE) {
 		console.log("SKIP: 需要 dev 侧 store/skills 条目级文件做「预设不是片段复制」对照（§10 半边），公开镜像不带用户数据");
 	} else {
-		const entryQwen = readFileSync(join(ROOT, "store", "skills", "image", "qwen2.1.md"), "utf8");
+		const entryQwen = readFileSync(join(FIXTURE_STORE_DIR, "skills", "image", "qwen2.1.md"), "utf8");
 		eq(presetQwen.includes(entryQwen.slice(600, 900)), false, "image/qwen.md 预设不是条目级文件的片段复制");
-		const entryTts = readFileSync(join(ROOT, "store", "skills", "tts", "index2.5-TTS.md"), "utf8");
+		const entryTts = readFileSync(join(FIXTURE_STORE_DIR, "skills", "tts", "index2.5-TTS.md"), "utf8");
 		eq(presetTts.includes(entryTts.slice(400, 700)), false, "tts/index-tts.md 预设不是条目级文件的片段复制");
-		const entryT2i = readFileSync(join(ROOT, "store", "skills", "image", "image_minimax_h3_image_t2i.md"), "utf8");
+		const entryT2i = readFileSync(join(FIXTURE_STORE_DIR, "skills", "image", "image_minimax_h3_image_t2i.md"), "utf8");
 		eq(presetT2i.includes(entryT2i.slice(800, 1100)), false, "image/minimax-h3.md 预设不是条目级文件的片段复制");
-		const entryVideo = readFileSync(join(ROOT, "store", "skills", "video", "minimax-h3-video.md"), "utf8");
+		const entryVideo = readFileSync(join(FIXTURE_STORE_DIR, "skills", "video", "minimax-h3-video.md"), "utf8");
 		eq(presetVideo.includes(entryVideo.slice(1200, 1500)), false, "video/minimax-h3.md 预设不是条目级文件的片段复制");
 	}
 	/* 要点要留住：风格/构图/负面词这些是用户真正会用的部分。 */

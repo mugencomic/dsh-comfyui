@@ -13,11 +13,15 @@ import { candidatesFor } from "../lib/pick.js";
 import { createWorkflowStore } from "../lib/workflows.js";
 import { createSettingsStore } from "../lib/settings.js";
 import { inspectWorkflows } from "../lib/inspect.js";
+/* 0.9.5 t21：目录段的文本是从 store/settings 现算的，原来读【工作区活盘】——用户在面板重命名一次条目
+   （qwen2.1 → *_home 那一族），段落里的名字/★ 落点当场变，t10 全量回归里「最终 text 换成现算清单」那条
+   红就是它。改读 tests/fixtures/0.9.5-bundled-data 的冻结出厂夹具；index.js 源码那半边仍读包根（那是产品码）。 */
+import { FIXTURE_SETTINGS_DIR, FIXTURE_STORE_DIR, fixtureLiveDriftNote, fixtureSelfCheck } from "./fixtures/0.9.5-bundled-data/bundled-fixture.mjs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
 const BUNDLE_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
-const STORE_DIR = join(BUNDLE_DIR, "store");
+const STORE_DIR = FIXTURE_STORE_DIR;
 const ENTRY_NAMES = ["image_minimax_h3_image_t2i", "image_minimax_h3_image_edit", "krea2-t2i", "qwen2.1", "qwen2.1-edit", "qwen21-edit4slot", "minimax-h3-video", "index2.5-TTS"];
 const zh = (s) => String(s).replace(/[^\u4e00-\u9fff]+/g, "");
 
@@ -81,8 +85,12 @@ const noEntryNameLeak = (text, label) => {
 
 const logs = [];
 const warns = [];
+/* 夹具自检：目录文本是从这份 store/settings 现算的，先把盘钉住（缺文件/字节变了都要点名）。 */
+const fxCheck = fixtureSelfCheck();
+ok(fxCheck.ok, `前置：随包出厂夹具 ${fxCheck.files} 枚逐字节对得上清单（${fxCheck.problems.slice(0, 3).join("；") || "无异常"}）`);
+for (const driftNote of fixtureLiveDriftNote(BUNDLE_DIR)) console.log(`NOTE: ${driftNote}`);
 const realStore = createWorkflowStore(STORE_DIR, { log: () => {} });
-const realSettings = createSettingsStore(BUNDLE_DIR, { log: () => {} });
+const realSettings = createSettingsStore(FIXTURE_SETTINGS_DIR, { log: () => {} });
 const IDX_SRC = (await import("node:fs")).readFileSync(join(BUNDLE_DIR, "index.js"), "utf8");
 const gate = createPromptCatalogueGate({
 	log: (m) => logs.push(String(m)),

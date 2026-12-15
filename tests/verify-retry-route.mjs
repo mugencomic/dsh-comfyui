@@ -380,7 +380,10 @@ ok(/function retryExec\(sessionId, cwd, turnId, retryBatch\)/.test(IDX_SRC) && I
    通道保留，用于证明路由即使拿到 ctx.agents 也不再碰它。 */
 ok(IDX_SRC.includes("export const inject = [\"llm\", \"attachments\", \"tools\"]"), "插件静态注入声明不再含 agents(直跑重抽改成纯回执,不碰会话通道)");
 ok(!IDX_SRC.includes("\"agents\"]"), "inject 清单里不许残留 agents(t24 起零会话注入)");
-ok(IDX_SRC.includes("createRetryStore(join(BUNDLE_DIR, \"store\", RETRY_DIR_NAME))"), "快照落在 bundle 的 store/ 下(不在 tmp/、不在 sessions/)");
+ok(IDX_SRC.includes("createRetryStore(join(storeDirFor(dataPlan.dir), RETRY_DIR_NAME))"), "快照落在数据目录的 store/retry/ 下（0.9.5 #19 的新落点）");
+/* 这条钉原先写的是「快照落在 bundle 的 store/ 下」——那正是 #19 要修掉的落点：包目录会被宿主更新整目录替换
+   （真机 profile 的 pnpm 装卸日志实证），写在那里的用户数据随升级蒸发。「不在 tmp/、不在 sessions/」这半条意图原样保留。 */
+ok(!IDX_SRC.includes("createRetryStore(join(BUNDLE_DIR") && !IDX_SRC.includes("createRetryStore(join(TMP_ROOT") && !IDX_SRC.includes("createRetryStore(join(SESSIONS_ROOT"), "快照不指包目录、不指 tmp/、不指 sessions/（tmp/ 每次重载整根清空、sessions/ 会被资产扫描扫成画廊行）");
 const RT_IMPORT = RR_SRC.includes("from \"../runtime.js\"");
 ok(RT_IMPORT, "路由直接依赖 runtime 的计数(不是自己数 SSE 事件)");
 

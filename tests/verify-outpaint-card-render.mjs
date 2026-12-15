@@ -648,7 +648,11 @@ section("3d. 开发模式：debug=true 时那些说明文字原样回来，且�
 	const devExplainText = textOf(devExplains[0] ?? null);
 	ok(devExplainText.includes("改哪一行就用那一行那一档"), "t17 F-07) 钉对了那枚：它的开头就是 t15 F-02 改写后的那句（不是拖拽提示）");
 	eq(/t\d{1,2}\s*起/.test(devExplainText), false, "t17 F-07) 口径说明里没有内部任务号（把「t16 起」放回去 ⇒ 这条与 fixture 那两条一起红）");
-	ok(devExplainText.includes("0.9.1 起"), "t17 F-07) 版本口径统一写「0.9.1 起」（与卡片其它处一致）");
+	ok(devExplainText.includes("「固定像素/固定比例」的画布 = 缩放后原图 + 四边"), "0.9.5 #5) 那句是现势口径，定义写在自己句子里（不靠版本标记撑腰）");
+	eq(devExplainText.includes("0.9.1 起"), false, "0.9.5 #5) 口径说明里没有「0.9.1 起」这类陈旧版本标记（放回旧口径 ⇒ 这条与 fixture 那两条一起红）");
+	eq(devHintText.includes("0.9.1 起"), false, "0.9.5 #5) 拖拽提示里那个陈旧版本标记也删了（下面 :654 那四条短语仍是原样 ⇒ 删的只有标记）");
+	eq(/0\.9\.1\s*起/.test(textOf(dev.second)), false, "0.9.5 #5) 整张卡在开发模式下的可见文案里不再出现「0.9.1 起」（注释里留不留不管，用户看不到）");
+	eq(/0\.9\.1\s*起/.test(textOf(plain.second)), false, "0.9.5 #5) 默认视图同样没有");
 	eq(/t\d{1,2}\s*起/.test(textOf(dev.second)), false, "t17 F-07) 整张卡（开发模式）的可见文案里没有任何任务号字样");
 	eq(/t\d{1,2}\s*起/.test(textOf(plain.second)), false, "t17 F-07) 默认视图同样没有");
 	for (const phrase of ["命中区在光标变成", "这些手柄不可见", "等比缩放原图大小（同步", "落点按「像素吸附」阈值贴边归零（四边比阈值还小就当贴在原图边上归 0，其余保留你拖到的整数，0.9.3 ⑩）"]) {

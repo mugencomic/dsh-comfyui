@@ -216,7 +216,7 @@ window.__ModuleLoader__.load({
 		const GALLERY_TOOL_NAMES = new Set(["comfy_generate", "comfy_edit", "comfy_outpaint", "comfy_video"]);
 		/* 0.7.8：客户端自报的版本号，只用于真机诊断（启动时打一行、合成拖动时带上）。
 		   它必须与 package.json 的 version 同步——tests/verify-client-report.mjs 钉着这条。 */
-		const CLIENT_DIAG_VERSION = "0.9.4";
+		const CLIENT_DIAG_VERSION = "0.9.5";
 		/* 0.7.7 真机诊断：把「客户端自己看到的事实」（本包版本、拖动时那份 File 的 name/type/size）
 		   记到服务端环形表里（GET /comfyui/client-report 读回）。宿主按 File.type 分桶，而 synthetic
 		   File 的 type 在浏览器侧与宿主侧未必一致，只有把实际塞进 DataTransfer 的那份记下来，才能
@@ -2386,7 +2386,7 @@ window.__ModuleLoader__.load({
 		素材版本号：换图（或改了 cards/*.webp 的内容）就把这里 bump 一次，浏览器自然当新资源取。
 		tests/verify-card-art.mjs 断言它等于 package.json 的 version，等于把「发版时别忘」变成断言。
 		路由只读 family 这个 query key，多带一个 v 对它完全透明（那边没动，也不在本轮改动范围内）。 */
-		const CARD_ART_ASSET_REV = "0.9.4";
+		const CARD_ART_ASSET_REV = "0.9.5";
 		const FAMILY_RULES = [
 			{ family: "index-tts", tokens: [], joinedPrefixes: ["indextts"] },
 			{ family: "minimax-h3", tokens: ["minimax", "hailuo"], joinedPrefixes: ["minimax", "hailuo"] },
@@ -4783,6 +4783,211 @@ window.__ModuleLoader__.load({
 			["outpaint", "扩图"],
 		];
 
+		/* ---- 0.9.5 #20（用户 m00001）：通用设置里的【两档作业时间窗】，单位＝分钟 ------------------
+		服务端那一半（t2）已经把设置做成两枚整数分钟键（键名见下面那枚 TIMEOUT_BAND_KEYS，只此一处），
+		默认值与毫秒换算都在服务端一处（lib/settings.js）；读写走插件自己的 GET/POST /comfyui/settings
+		信封（stored / effective / source）。这一节是客户端那一半，口径如下：
+		· 客户端只做显示与写入：只发分钟。这里【不换算毫秒、不引用服务端的分钟常量、也不复制那两枚
+		  默认分钟数】（tests/verify-0.9.5-timeout-window.mjs §L 按这条钉，抄了默认值就是第二个真源）；
+		  当前值一律从信封现读，读不到就明说读不到，不自己编一个数冒充生效值。
+		  也不再出现那枚老的 timeoutMs（它是显式覆盖，走 Config / settings.json，不是本页要管的东西）。
+		· 一份组件、两处挂载：① 宿主通用设置页的 settings.general.item 槽（registerComfyuiTimeoutRows，
+		  接线在 apply() 里）；② 插件自己那张设置卡的「通用」分页（GeneralPanel 里那两行）——槽不可用
+		  （旧宿主没这个 key、或 inject 抛）时用户照样能配到，这就是兜底，两份永远同时存在。
+		· 槽那一侧【不给任何 props】（契约：settings.general.item 的 ownerProps 是空的，「copy, current
+		  value, and the write path are all yours」），所以行必须自带 label、自读当前值、自己写回，
+		  并且 band（哪一档）是在注册时绑死的（ComfyTimeoutImageRow / ComfyTimeoutVideoRow）。
+		· id 走 comfyui.* 命名空间：契约写着「a fresh id is added beside the shipped entries, while
+		  reusing a shipped id puts you in THAT cell and replaces it」⇒ 绝不复用出厂那几枚（locale /
+		  ui-theme / ui-conversation），否则是把宿主那一格顶掉。
+		· 保存后【下一次提交】就生效（服务端每次提交现读设置），文案不写「重启生效」那种假承诺。
+		· 越界与非整数在卡片上先拦（可读中文，只为少发一发必拒的请求），权威判定仍在服务端：400 的载荷
+		  是 { error: 中文 }（lib/routes/settings.js:1050 + lib/http.js sendError），卡片把那句原样转述。
+		· 超时之后会发生什么（回执、按 promptId 继续观察、不重投、不打断）只说行为，不复述服务端的
+		  尾窗算术——那是 lib/runtime.js 的算术，抄一份到文案里就是又一处真源。 ---- */
+		const SETTINGS_GENERAL_ITEM_SLOT = "settings.general.item";
+		const TIMEOUT_BANDS = ["image", "video"];
+		const TIMEOUT_BAND_KEYS = { image: "imageTimeoutMin", video: "videoTimeoutMin" };
+		const TIMEOUT_BAND_SLOT_IDS = { image: "comfyui.timeout.image", video: "comfyui.timeout.video" };
+		// 宿主自带那几行的 order 没有公开契约，这里取 40/41：只为两行彼此相邻、图片档在视频档之前。
+		const TIMEOUT_BAND_ORDERS = { image: 40, video: 41 };
+		const TIMEOUT_BAND_LABELS = {
+			image: "作业时间窗 · 图片档（生图 / 编辑 / 扩图 / 语音，单位：分钟）",
+			video: "作业时间窗 · 视频档（生视频，单位：分钟）",
+		};
+		/* 这段文案故意一个数字都不写：档位默认值、尾窗算法、毫秒数都是服务端事实（写在文案里就会变成
+		第二个真源，服务端改了这里就成假话）。只讲用户要判断的行为。 */
+		const TIMEOUT_BAND_HINTS = {
+			image: "一发超过这一档还没回到终态，插件不再干等：它会把回执交给你（带 promptId），并按那个 promptId 继续观察到尾窗耗尽，期间不重投、也不打断 ComfyUI。",
+			video: "视频动辄十几分钟，所以单独一档。超过这一档同样只是「交回执 + 继续观察」：不会取消 ComfyUI 那一发，也不会替你重抽。",
+		};
+		/* 卡片提交前的自查窗（真源 = lib/settings.js:216-218 那三枚：下限 / 图片档上限 / 视频档上限）。
+		这里【只镜像可拦的硬边界，不镜像默认值】：默认值由服务端在信封里给（effective 永远带着两档的
+		当前生效值），卡片不复制。这几枚边界和真源漂了，会被 tests/verify-0.9.5-client-settings.mjs
+		那枚「与 lib/settings.js 现读常量逐一对账」的红钉抓住。 */
+		const TIMEOUT_BAND_LIMITS = {
+			image: { min: 1, max: 240 },
+			video: { min: 1, max: 600 },
+		};
+		const timeoutBandLimitsOf = (band) => TIMEOUT_BAND_LIMITS[band] || TIMEOUT_BAND_LIMITS.image;
+		const timeoutBandKeyOf = (band) => TIMEOUT_BAND_KEYS[band] || TIMEOUT_BAND_KEYS.image;
+		/* 读当前生效值：优先 effective（服务端已把「没存过」换成它自己的默认），退一步看 stored；
+		两个都没有（旧信封 / 读失败）就交回 null 并标 known:false —— 卡片宁可显示「读不到」，
+		也不在客户端造一个冒充生效值的数。 */
+		const timeoutBandValueOf = (payload, band) => {
+			const key = timeoutBandKeyOf(band);
+			const source = payload && typeof payload.source === "string" ? payload.source : "";
+			const fromEffective = payload && payload.effective ? Number(payload.effective[key]) : Number.NaN;
+			if (Number.isInteger(fromEffective) && fromEffective > 0) return { value: fromEffective, source, known: true };
+			const fromStored = payload && payload.stored ? Number(payload.stored[key]) : Number.NaN;
+			if (Number.isInteger(fromStored) && fromStored > 0) return { value: fromStored, source, known: true };
+			return { value: null, source, known: false };
+		};
+		/* 提示文案的着色判据：空 / 读取中 / 保存中 / 已保存 / 「这一档没改动」都不是错误，其余按错误着色。
+		单独抽出来是为了这套判据能被测试钉住（着色写错，用户就看不出那是报错）。 */
+		const timeoutBandNotePendingOf = (note) => note === "" || note.indexOf("读取中") === 0 || note.indexOf("保存中") === 0;
+		const timeoutBandNoteErrorOf = (note) => !timeoutBandNotePendingOf(note) && note.indexOf("已保存") !== 0 && note.indexOf("这一档没改动") !== 0;
+		/* 提交前自查：整数 + 落在服务端那一扇窗里。文案点名「整数」「分钟」「范围」，
+		并且说清算的是哪一档；不写「请重试」那种把人支开的废话。 */
+		const timeoutBandDraftOf = (raw, band) => {
+			const limits = timeoutBandLimitsOf(band);
+			const text = String(raw === undefined || raw === null ? "" : raw).trim();
+			if (text === "") return { ok: false, message: `${band === "video" ? "视频档" : "图片档"}要一个 ${limits.min}–${limits.max} 之间的整数分钟，空着不算设置。` };
+			const parsed = Number(text);
+			if (!Number.isInteger(parsed)) return { ok: false, message: `${band === "video" ? "视频档" : "图片档"}只收整数分钟（服务端同一判据：lib/settings.js 的 validTimeout），「${text}」不是整数。` };
+			if (parsed < limits.min || parsed > limits.max) return { ok: false, message: `${band === "video" ? "视频档" : "图片档"}要在 ${limits.min}–${limits.max} 分钟之间（服务端同一扇窗），“${text}”发过去也是 400。` };
+			return { ok: true, value: parsed };
+		};
+		/* 一行组件的本体（band 由外层那两枚具名组件绑死）：自己 GET 一次、自己 POST 写回，
+		所以槽那一侧不需要任何 props，插件设置卡那一侧也只是 h(...) 挂上，不给 GeneralPanel 加参数
+		（GeneralPanel 的签名与调用点字面量都被 tests/verify-client-settings-io.mjs 钉死）。
+		注意它【不】共用 ComfySettings 那 20 多枚 state：那一段切片按调用顺序喂假 hook
+		（tests/panel_zh_order_fixture_test.cjs），加一行状态就会把那份顺序钉翻。 */
+		const timeoutBandRowBody = (band) => {
+			const { useEffect, useState } = React;
+			const limits = timeoutBandLimitsOf(band);
+			const key = timeoutBandKeyOf(band);
+			const [draft, setDraft] = useState(""); // 开局空着：当前值等信封回来填，卡片不自造默认值
+			const [saved, setSaved] = useState(null); // null = 还没读到服务端生效值（不是「0 分钟」）
+			const [known, setKnown] = useState(false);
+			const [readSource, setReadSource] = useState("");
+			const [note, setNote] = useState("读取中…"); // 读取中… | "" | 保存中… | 已保存… | 错误中文
+			useEffect(() => {
+				void window
+					.fetch("/comfyui/settings", { cache: "no-store" })
+					.then((response) => (response.status === 404 ? Promise.reject(new Error("404")) : response.json()))
+					.then((payload) => {
+						const got = timeoutBandValueOf(payload, band);
+						setSaved(got.value);
+						setKnown(got.known);
+						setReadSource(got.source);
+						// 只在「还没人动过输入框」时回填真值，免得把用户正在敲的数盖掉。
+						setDraft((current) => (current === "" && got.value !== null ? String(got.value) : current));
+						setNote(got.known ? "" : "服务端信封里没带这一档：不猜值，填了再保存");
+					})
+					.catch(() => setNote("读不到当前值（/comfyui/settings 没应答）：这一格先空着，填一个整数分钟再保存"));
+			}, []);
+			const commit = () => {
+				const checked = timeoutBandDraftOf(draft, band);
+				if (checked.ok !== true) {
+					setNote(checked.message);
+					return;
+				}
+				setDraft(String(checked.value));
+				if (checked.value === saved) {
+					setNote("这一档没改动，没发送请求。");
+					return;
+				}
+				setNote("保存中…");
+				void window
+					.fetch("/comfyui/settings", {
+						method: "POST",
+						headers: { "content-type": "application/json" },
+						body: JSON.stringify({ [key]: checked.value }),
+					})
+					.then((response) => {
+						if (response.ok) return response.json();
+						// 服务端 400 的载荷是 { error: 中文 }（lib/http.js sendError）：原样转述，不自己编原因。
+						return response.json().then((body) => Promise.reject(new Error(String((body && body.error) || `HTTP ${response.status}`)))).catch((error) => Promise.reject(error && error.message ? error : new Error(`HTTP ${response.status}`)));
+					})
+					.then((payload) => {
+						const got = timeoutBandValueOf(payload, band);
+						setSaved(got.value);
+						setKnown(got.known);
+						setReadSource(got.source);
+						// 回显里带着生效值就以它为准；读不到也保住用户刚提交的那个数，别把它抹成空。
+						setDraft(String(got.value === null ? checked.value : got.value));
+						setNote(`已保存 ✓：下一次提交就按 ${got.value === null ? checked.value : got.value} 分钟计时（不用重启，也不用改 profile）`);
+					})
+					.catch((error) => setNote(`没保存进去：${String((error && error.message) || error).slice(0, 240)}`));
+			};
+			return h(
+				"div",
+				{
+					"data-comfyui-timeout-band": band,
+					style: { display: "flex", flexDirection: "column", gap: "4px", border: "1px solid var(--dsw-alias-border-l1)", borderRadius: "8px", padding: "8px 12px" },
+				},
+				h("span", { style: labelStyle }, TIMEOUT_BAND_LABELS[band] || TIMEOUT_BAND_LABELS.image),
+				h(
+					"div",
+					{ style: { display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
+					h("input", {
+						type: "number",
+						min: String(limits.min),
+						max: String(limits.max),
+						step: "1",
+						value: draft,
+						"data-comfyui-timeout-input": band,
+						onChange: (event) => setDraft(event.target.value),
+						onBlur: commit,
+						style: { ...inputStyle, width: "96px" },
+					}),
+					h("span", { style: labelStyle }, "分钟"),
+					h("button", { type: "button", onClick: commit, "data-comfyui-timeout-save": band }, "保存"),
+					h(
+						"span",
+						{ "data-comfyui-timeout-note": band, style: { ...labelStyle, color: timeoutBandNoteErrorOf(note) ? "var(--dsw-alias-state-error-primary)" : labelStyle.color } },
+						note,
+					),
+				),
+				h("span", { "data-comfyui-timeout-current": band, style: labelStyle }, `当前生效：${saved === null ? "读不到（服务端信封里没带这一档）" : `${saved} 分钟`}${known ? "" : " · 不猜值"}${readSource === "storage" ? " · 界面保存的值" : readSource === "config" ? " · 配置文件值" : ""}`),
+				h("span", { style: labelStyle }, TIMEOUT_BAND_HINTS[band] || TIMEOUT_BAND_HINTS.image),
+			);
+		};
+		// 两枚具名组件：槽注册与设置卡都认它们（具名比闭包生成的匿名组件好调试）。
+		function ComfyTimeoutImageRow() {
+			return timeoutBandRowBody("image");
+		}
+		function ComfyTimeoutVideoRow() {
+			return timeoutBandRowBody("video");
+		}
+		const TIMEOUT_BAND_COMPONENTS = { image: ComfyTimeoutImageRow, video: ComfyTimeoutVideoRow };
+		/* 往宿主通用设置页贡献两行。slots.inject 的工厂在槽被渲染时才跑，unregister 原样交回；
+		两行各自 inject 一次（同一 slot key、不同 id）。返回值是一次性撤销两行，给 ctx.effect 的清理用。 */
+		const registerComfyuiTimeoutRows = (slots) => {
+			const disposers = [];
+			for (const band of TIMEOUT_BANDS) {
+				const component = TIMEOUT_BAND_COMPONENTS[band] || ComfyTimeoutImageRow;
+				const dispose = slots.inject(SETTINGS_GENERAL_ITEM_SLOT, () => {
+					const unregister = slots.register(
+						{ name: SETTINGS_GENERAL_ITEM_SLOT, id: TIMEOUT_BAND_SLOT_IDS[band], order: TIMEOUT_BAND_ORDERS[band] },
+						component,
+					);
+					return typeof unregister === "function" ? unregister : () => {};
+				});
+				if (typeof dispose === "function") disposers.push(dispose);
+			}
+			return () => {
+				for (const dispose of disposers) {
+					try {
+						dispose();
+					} catch {
+						// 撤销失败不影响别的贡献
+					}
+				}
+			};
+		};
+
 		function GeneralPanel({ state, save, changePosition, changeGalleryPosition, changeSaveCopies }) {
 			const { baseUrl, effectiveBaseUrl, position, galleryPosition, saveCopies, status, source } = state;
 			const statusText =
@@ -4868,6 +5073,12 @@ window.__ModuleLoader__.load({
 					h("input", { type: "checkbox", checked: saveCopies === true, onChange: (event) => changeSaveCopies(event.target.checked) }),
 					h("span", { style: { display: "flex", flexDirection: "column", gap: "2px" } }, "让 ComfyUI 在自己的 output 目录留一份副本", h("span", { style: labelStyle }, "默认不勾选：中间物只进 ComfyUI 的 temp 目录（随启停清理）。音频在 temp 里一律是 FLAC 128k。latent 不受影响，仍留在 output。")),
 				),
+				/* 0.9.5 #20（用户 m00001）：两档作业时间窗（分钟）也挂在这一页。理由同上——GeneralPanel
+				的签名与调用点字面量被 tests/verify-client-settings-io.mjs 钉死，不能加参数，所以两行
+				走模块级那块自持状态的组件（它们自己 GET/POST /comfyui/settings）。宿主通用设置页那份
+				（settings.general.item 槽）用的是【同一对组件】，这里这份就是槽不可用时的兜底。 */
+				h(ComfyTimeoutImageRow),
+				h(ComfyTimeoutVideoRow),
 				/* 0.8.6 需求③（用户 m00001）：通用设置卡里这一行「导出设置 / 导入设置」。整块能力（端点、
 				文件名、包校验、逐项中文报告、下载）都在模块级那块 t6 区里（那一行组件 + 它旁边那几枚
 				纯函数），这里只挂一行 —— GeneralPanel 的签名与调用点字面量都被测试钉死，不能给它加参数。 */
@@ -9423,8 +9634,14 @@ window.__ModuleLoader__.load({
 		   （outpaintPreviewOf / outpaintRunBodyOf / 整除数换算）——那是缺数据的保守值，不是用户档。
 		   「原图大小 / 像素吸附」两把滑条本来就读这两个常量 ⇒ 卡片与滑杆面板同一口径，不需要改第二处。
 		   旧快照（≤48）原值保留，>48 由同一条 clamp 夹到 48 ⇒ 不需要迁移代码。
-		   已知口径冲突（本卡 off-limits，只上报不改）：index.js:2383 的工具参数描述仍写
-		   「像素吸附 0–20」、index.js:2367 长描述里也是 `snap 0–20` ⇒ 已报队长派给管 schema 的卡。 */
+		   0.9.5 #5（backlog 0.9.4 第 16 条①收尾）：这里以前留着一句「已知口径冲突：index.js:2383 仍写
+		   『像素吸附 0–20』⇒ 已报队长」，那条上报早已结案 —— 服务端那扇窗由 0.9.3 t18 抬到 48，现势
+		   `index.js:2671` 的参数短说明写的就是「像素吸附 0–48（…卡片滑条是同一扇窗（0–48），滑条默认 16…)」。
+		   唯一真源 = `lib/outpaint.js:162` 的 `OUTPAINT_LIMITS.snapMax = 48`（路由 400 的中文与 board 回显的
+		   `limits.snap` 都从它派生，board 载荷里卡片也读得到）；下面这三枚常量是同一扇窗的【客户端副本】，
+		   改一处必须同步另一处，同源钉在 tests/verify-outpaint-params.mjs §Q 与
+		   tests/verify-description-regression-pins.mjs:177-178。历史段里的 0–20（docs/0.9.0-tool-descriptions-zh.md、
+		   CHANGELOG 0.9.0 段）是当时冻结口径，不许追改。 */
 		const OUTPAINT_FORM_SNAP_MIN = 0;
 		const OUTPAINT_FORM_SNAP_MAX = 48;
 		const OUTPAINT_FORM_SNAP_DEFAULT = 16;
@@ -10440,8 +10657,12 @@ window.__ModuleLoader__.load({
 			if (typeof url !== "string" || url === "") return;
 			setMap((current) => (current[url] !== true ? current : { ...current, [url]: false }));
 		};
-		/* 2) 预览区里的真实原图：有同源 URL（服务端 outpaintSourceUrl，lib/routes/outpaint.js:207 现拼，
-		   带 sig）就交 <img> 的 props，没有（image 为空 / 相对路径 / 服务端给 null）就交 null，
+		/* 2) 预览区里的真实原图：有同源 URL（服务端 `outpaintSourceUrl`，`lib/routes/outpaint.js:324` —— 它只是
+		   `outpaintSourceTicket`（同文件 :339 起）的一层薄壳，真正判定住在铸票器开头：:342 `if (!isAbsolute(raw))`
+		   交的就是 `{ url: null, code: "not-absolute" }`；铸票与读回共用 `outpaintSourceEligible` 同一条资格谓辞，
+		   所以「签得出 ⇒ 取得到」是结构性成立，带 sig 的票覆盖规范化绝对路径 + 字节数 + mtimeMs。
+		   0.9.5 #5：旧注释写的「`lib/routes/outpaint.js:207` 现拼」在 0.9.3 ① 带码改造之后已不存在。）
+		   没有 URL（image 为空 / 相对路径 / 服务端给 null）就交 null，
 		   卡片保留原来那块「原图」标注框 ⇒ 不出现破图。第三个参数 handlers 是卡片传进来的
 		   onError / onLoad（t51）：props 仍由纯函数一次性交出，state 接线留在卡片里。 */
 		const outpaintSourceImgPropsOf = (sourceUrl, box, handlers) => {
@@ -10772,11 +10993,16 @@ window.__ModuleLoader__.load({
 		   不在位图白名单，外加「把 image 换成绝对路径就一定出图」这条建议），而真机① 的真实原因是
 		   「DSH 附件对象是内容寻址的无扩展名文件」—— 猜的三条一条都不中，建议还是反的（T1 §1 根因：
 		   铸票与读回都按扩展名，量尺寸却按魔数）。t2 起服务端把拒绝理由【结构化】回传：
-		   board payload.source.urlReason = 八个稳定码之一（ok / empty / not-absolute / not-on-disk /
+		   board payload.source.urlReason = 八个码位之一（ok / empty / not-absolute / not-on-disk /
 		   ext / not-image / not-file / too-large），urlReasonText = 一行中文真话（lib/routes/outpaint.js
-		   的 OUTPAINT_SOURCE_REASON_TEXT）。客户端只【转述】它，不再自己编原因；真没带原因时
+		   的 OUTPAINT_SOURCE_REASON_TEXT，:133-145）。客户端只【转述】它，不再自己编原因；真没带原因时
 		   （旧服务端）也只说「没给原因 + 码名」，不编。仍只在「ready + 有 source + URL 空」这一路讲话：
-		   error 态另有服务端那句真话（走 board.error），srcBroken 有 t51 那一行，都不重复。返回 "" = 没什么要补的。 */
+		   error 态另有服务端那句真话（走 board.error），srcBroken 有 t51 那一行，都不重复。返回 "" = 没什么要补的。
+		   0.9.5 #5（0.9.4 I-b F-4 欠的那一半）：那八个码位是【完整集】，board 路可达的只有其中【六个】——
+		   ok / empty / ext / not-file / not-image / too-large；not-absolute 与 not-on-disk 在这条路上观测不到，
+		   因为服务端在铸票前已经把 imagePath 按会话工作区 resolve 成绝对路径、并对 sourceAbs 先 existsSync 掉 404
+		   （逐字口径与服务端那份同源：lib/routes/outpaint.js:773-782）。⇒ 本函数【不】为那两个码写专门文案：
+		   它们只在纯函数直调与工具路里出现，真收到也只走上面那条「没给原因 + 码名」的兜底真话，不猜、不编。 */
 		const outpaintSourceIssueOf = (board, srcBroken) => {
 			if (!board || board.status !== "ready" || !board.source) return "";
 			if (srcBroken === true) return "";
@@ -11926,20 +12152,37 @@ window.__ModuleLoader__.load({
 			   fit 0.203→0.133，原图块 208px→136px —— 用户看到的是「我改个参数，画面自己缩放」。
 			   首算的口径与 0.9.1 完全一致（outpaintFitOf 那份），只是从此锁住；换原图或点复位重新锁一次，
 			   用户主动缩放/复位仍是唯一能改屏幕尺度的入口（zoom 叠在锁住的 fit 上）。 */
-			const fitLockRef = useRef(0);
-			const fitLockKeyRef = useRef("");
+			/* 0.9.5 #8（0.9.3 待办 R2-L2）：这一段的锁值改成 useMemo 派生 —— 旧写法在【render 阶段】写两枚 ref
+			   （fitLockKeyRef / fitLockRef），React 明令禁止这个位置：并发渲染下被丢弃的那一趟也会写 ref，
+			   StrictMode 双调用同样，锁值于是可能被一趟作废的渲染污染。语义逐条保持不动：
+			   · deps = [boardKey, frameReady, fitReset.n] ⇒ 只有三件事能重算锁：【换原图】（boardKey 变）、
+			     【board 从还没成形到成形】（frameReady 翻一次）、【用户主动复位】（resetCardMemory / resetView
+			     把 fitReset 写成「{ key: 复位当时那一档 boardKey, n: 复位次数 +1 }」；n 保证连着点两次复位
+			     也能重新锁，key 保证作废只作用于当前这一档）；
+			   · 同一张原图上调四边 / 抽数 / 改档位 / 改原图大小 ⇒ preview 形状变了，但 boardKey 与 frameReady
+			     都不变 ⇒ 锁值不动 ⇒ 画面不跟着缩放（真机④/⑤ 那条抱怨，钉在 verify-outpaint-card-render.mjs 的
+			     画布 1280→1952 原图块逐值不变那组）；
+			   · preview 刻意【不进】deps —— 进了它就等于「几何一变就重锁」，正是要修掉的行为；factory 里读到的
+			     是触发那一趟的 preview，与旧写法「boardKey 变了那一趟现算并锁住」取的是同一份几何；
+			   · 记忆里的锁（restored.view.fitLock）仍只在【第一次认出这块画板】那一趟套回去，换原图照样重锁；
+			     restored 本身是挂载时读一次的 ref（见上面 restoredRef），对该卡是常量 ⇒ 不必进 deps；
+			   · 复位那条支路逐字等价于旧的「ref 清零 + 下一趟现算」：fitReset.key 记的是复位发生在【哪一档
+			     boardKey】上，所以作废只对当前这一档生效，之后换原图仍按 restored 重新锁（旧写法也是这个顺序）。
+			   首帧现算走 outpaintFrameGeomOf 自己交出的 fit0（喂 0 时 fit 就等于 fit0），跟旧 :11942 写进 ref
+			   的数是同一个真源的同一个数，不新起第二份算式。 */
 			const boardKey = board.source && outpaintNumOf(board.source.width, 0) > 0
 				? `${Math.round(board.source.width)}x${Math.round(board.source.height)}`
 				: "";
-			if (fitLockKeyRef.current !== boardKey) {
-				fitLockKeyRef.current = boardKey;
-				/* 0.9.3 ③：记忆里有锁住的 fit（同一张原图那一档尺度）就在【第一次认出这块画板】时套回去，
-				   省得切出去再回来发现「画面自己缩放了一次」（0.9.2 ⑤ 抱怨的那件事换了个触发源）。
-				   换原图（boardKey 变了）仍一律重新锁 —— 旧原图的尺度不该背到新原图身上。 */
-				fitLockRef.current = restored && boardKey !== "" ? restored.view.fitLock : 0;
-			}
-			const geom = outpaintFrameGeomOf(preview, OUTPAINT_FORM_PREVIEW_MAX, fitLockRef.current);
-			if (fitLockRef.current === 0 && geom) fitLockRef.current = geom.fit;
+			const frameReady = !!(preview && preview.canvas && preview.scaledSource && preview.pads);
+			const [fitReset, setFitReset] = useState({ key: "", n: 0 });
+			const fitLock = useMemo(() => {
+				if (boardKey === "" || !frameReady) return 0;
+				const memorized = restored && restored.view.fitLock > 0 && fitReset.key !== boardKey ? restored.view.fitLock : 0;
+				if (memorized > 0) return memorized;
+				const firstCalc = outpaintFrameGeomOf(preview, OUTPAINT_FORM_PREVIEW_MAX, 0);
+				return firstCalc ? firstCalc.fit0 : 0;
+			}, [boardKey, frameReady, fitReset.n]);
+			const geom = outpaintFrameGeomOf(preview, OUTPAINT_FORM_PREVIEW_MAX, fitLock);
 			const previewFit = geom ? geom.fit : 0;
 			const stageSize = geom ? geom.stage : null;
 			const sourceBox = geom ? geom.source : null;
@@ -11992,7 +12235,7 @@ window.__ModuleLoader__.load({
 			const flushCardPrefsRef = useRef(() => {});
 			const cardSnapshotNow = () => outpaintCardSnapshotOf(
 				draft,
-				{ zoom: view.zoom, panX: view.panX, panY: view.panY, fitLock: fitLockRef.current },
+				{ zoom: view.zoom, panX: view.panX, panY: view.panY, fitLock },
 				roundsState,
 			);
 			const flushCardPrefs = () => {
@@ -12092,7 +12335,10 @@ window.__ModuleLoader__.load({
 				flushCardPrefs();
 				setDraft(initialDraft());
 				setView({ ...OUTPAINT_FORM_VIEW_RESET });
-				fitLockRef.current = 0;
+				/* 0.9.5 #8：复位不再写 ref（旧 `fitLockRef.current = 0` 靠「下一趟 render 现算再锁」），
+				   改成把「复位发生在哪一档 boardKey + 第几次复位」写进 state ⇒ 下面那颗 useMemo 重算并按
+				   当前几何现算锁。只作废当前这一档：之后换原图仍按记忆里的 fit 重新锁，跟旧写法同一顺序。 */
+				setFitReset((current) => ({ key: boardKey, n: current.n + 1 }));
 				setRoundsState({ rounds: [], folded: 0 });
 				setInputBuffer({});
 				setGallery(null);
@@ -12183,9 +12429,11 @@ window.__ModuleLoader__.load({
 				});
 			};
 			/* 0.9.2 ⑤：复位 = 回到「按当前画布首算一次 fit」的基准（锁放开，下一渲染重新锁）+ zoom 1 + pan 0。
-			   这是用户能主动改屏幕尺度的另一个入口。 */
+			   这是用户能主动改屏幕尺度的另一个入口。
+			   0.9.5 #8：「锁放开」这一步以前是 render 外把 ref 清零、下一趟 render 里现算再锁；现在把复位档位
+			   写进 fitReset，同一趟 render 的 useMemo 就按当前几何现算 fit0 ⇒ 下一趟直接锁到新基准，数字不变。 */
 			const resetView = () => {
-				fitLockRef.current = 0;
+				setFitReset((current) => ({ key: boardKey, n: current.n + 1 }));
 				setView({ ...OUTPAINT_FORM_VIEW_RESET });
 			};
 			/* 开发模式（需求②-①）：说明 / debug / notes 这类长解释句默认不显示，只在开发模式下出现。
@@ -12918,9 +13166,13 @@ window.__ModuleLoader__.load({
 				   行标签不可点，生效档 = 用户最后改动的那一行。 */
 				...rows,
 				/* 0.9.1 需求②-①：这一大段「服务端口径怎么算」的解释句默认不显示，只在开发模式下可见
-				   （args 带 debug，或宿主置 window.__dshComfyDevMode）。文案一字不改，只是收进开发模式。 */
+				   （args 带 debug，或宿主置 window.__dshComfyDevMode）。文案一字不改，只是收进开发模式。
+				   0.9.5 #5：句里那句「0.9.1 起『固定像素/固定比例』的画布 = …」的版本标记删了 —— 用户读不出
+				   「0.9.1 起」是什么，而这条事实今天仍然成立（pixels 既不吸画布也不重算四边，t16 F3），
+				   所以按现势口径直接陈述，不再挂版本号；钉在 tests/outpaint_form_fixture_test.cjs 与
+				   tests/verify-outpaint-card-render.mjs 的「t17 F-07 版本口径」那两条同步改成新说法。 */
 				devMode
-					? h("div", { key: "hint-mode", "data-outpaint-dev-hint": "true", style: { opacity: 0.7, fontSize: "11px" } }, "四行输入都可以直接改，改哪一行就用那一行那一档（不必点行标签）；没在改的那几行照旧留着可读值，占位符是按当前生效档现算的等效值（服务端口径：ratioExpandToPixels = trunc(该边原图边长 × 比例)；distributePads = 目标画布 − 缩放后原图，居中分四边、余数给右/下；ratioCanvas 先按 MP 定长边再 32 取整，再按 snap 向上吸）。吸附阈值 0 = 不吸；0.9.1 起「固定像素/固定比例」的画布 = 缩放后原图 + 四边（精确相加，不吸画布），吸附通过画板节点的整除数 {0,8,16,32,64} 与 latent 的 32 取整起作用。")
+					? h("div", { key: "hint-mode", "data-outpaint-dev-hint": "true", style: { opacity: 0.7, fontSize: "11px" } }, "四行输入都可以直接改，改哪一行就用那一行那一档（不必点行标签）；没在改的那几行照旧留着可读值，占位符是按当前生效档现算的等效值（服务端口径：ratioExpandToPixels = trunc(该边原图边长 × 比例)；distributePads = 目标画布 − 缩放后原图，居中分四边、余数给右/下；ratioCanvas 先按 MP 定长边再 32 取整，再按 snap 向上吸）。吸附阈值 0 = 不吸；「固定像素/固定比例」的画布 = 缩放后原图 + 四边（精确相加，不吸画布），吸附通过画板节点的整除数 {0,8,16,32,64} 与 latent 的 32 取整起作用。")
 					: null,
 				h(
 					"div",
@@ -13075,6 +13327,12 @@ window.__ModuleLoader__.load({
 										   not-on-disk/ext/not-image/not-file/too-large，lib/routes/outpaint.js:133-145），
 										   卡片只转述：字节读不进来 → 「读不进来」；URL 空 → 「拿不到原图」并把
 										   服务端原话放进 title（下面那条状态行给整句）。
+										   0.9.5 #5（0.9.4 I-b F-4 的「两处别再打架」）：那八个码位是完整集，
+										   board 路只会给其中六个（ok / empty / ext / not-file / not-image /
+										   too-large）—— not-absolute 与 not-on-disk 在这条路上观测不到，服务端
+										   铸票前已把 imagePath resolve 成绝对路径、不在盘上的先 404
+										   （逐字口径同源：lib/routes/outpaint.js:773-782）；真收到也只走
+										   outpaintSourceIssueOf 那句「原因码：xxx」兜底，卡片不为它们写文案。
 										   这是另一个元素，占位那句「原图」本身一个字没改。 */
 										sourceImg && !srcBroken
 											? null
@@ -13234,9 +13492,13 @@ window.__ModuleLoader__.load({
 						   那条 169 字的完整口径句收进开发模式（值换成 "full"）。两种模式下这一行都有且只有一枚，
 						   §3 钉默认只出现短句、长句里那些独有措辞默认 ×0；§3d 钉开发模式下长句原样回来。
 						   为什么默认还要留一句：0.9.1 起四条命中区（三边 + 原图右下角）全隐形，
-						   「光标才会变」这件事得有个地方说一次；同样的话读屏那边在画布 aria-label 里已经给过。 */
+						   「光标才会变」这件事得有个地方说一次；同样的话读屏那边在画布 aria-label 里已经给过。
+						   0.9.5 #5：长句里那枚「0.9.1 起这些手柄不可见」的版本标记删了 —— 这条事实今天没变
+						   （手柄仍然不可见，只是命中区在光标变化时露出来），用户不需要版本号就能读懂；
+						   下面那四条措辞钉（命中区在光标变成 / 这些手柄不可见 / 等比缩放原图大小 / 落点按阈值归零）
+						   一字未动，只有版本前缀没了。 */
 						devMode
-							? h("span", { key: "drag-hint", "data-outpaint-hint": "full", style: OUTPAINT_FORM_DRAG_STYLE }, "拖画布空白 = 平移视角（＋/－ 与「复位视角」只改视角，不动扩图参数）· 按住原图拖 = 同时改四边（视角不动，画布大小不变；0.9.3 ② 按真机反馈加回）· 拖原图右下角 = 等比缩放原图大小（同步「原图大小」滑条；「目标分辨率」档下目标宽高不动，四边跟着联动，0.9.3 ⑧）· 拖尺寸框右/下边或右下角 = 改目标尺寸（切到能表达它的档；0.9.1 起这些手柄不可见，命中区在光标变成 ←→ / ↕ / ↘ 时才露出来）· 落点按「像素吸附」阈值贴边归零（四边比阈值还小就当贴在原图边上归 0，其余保留你拖到的整数，0.9.3 ⑩）")
+							? h("span", { key: "drag-hint", "data-outpaint-hint": "full", style: OUTPAINT_FORM_DRAG_STYLE }, "拖画布空白 = 平移视角（＋/－ 与「复位视角」只改视角，不动扩图参数）· 按住原图拖 = 同时改四边（视角不动，画布大小不变；0.9.3 ② 按真机反馈加回）· 拖原图右下角 = 等比缩放原图大小（同步「原图大小」滑条；「目标分辨率」档下目标宽高不动，四边跟着联动，0.9.3 ⑧）· 拖尺寸框右/下边或右下角 = 改目标尺寸（切到能表达它的档；这些手柄不可见，命中区在光标变成 ←→ / ↕ / ↘ 时才露出来）· 落点按「像素吸附」阈值贴边归零（四边比阈值还小就当贴在原图边上归 0，其余保留你拖到的整数，0.9.3 ⑩）")
 							: h("span", { key: "drag-hint", "data-outpaint-hint": "short", style: OUTPAINT_FORM_DRAG_STYLE }, "拖原图 = 调四边 · 拖原图右下角 = 缩放原图 · 拖目标框边/角 = 改尺寸 · 拖画布空白 = 平移视角"),
 						/* 0.9.1 需求②-九（最小版）：把这张表到底是哪几侧在外扩写成人话。数值就是状态行
 						   「四边 L… R… T… B…」那份 preview.pads，不另起一张表；t4 的控件表把方向标识挂到行标签上时复用同一个
@@ -14441,6 +14703,13 @@ window.__ModuleLoader__.load({
 					}),
 					"comfyui: plugin card settings panel",
 				);
+				/* 0.9.5 #20（用户 m00001）：通用设置页里那两行「作业时间窗 · 图片档 / 视频档」。
+				走 settings.general.item（kind list / scope root，options 只有 {id,order}，ownerProps 空
+				⇒ 行自带 label、现读值与写路径全在我这边，见模块级那一节）。id 用 comfyui.timeout.* 命名空间：
+				契约写着复用出厂 id 会把那一格顶掉，所以新 id 才是「加在旁边」。
+				这里挂了【不】代表设置卡那份不挂：GeneralPanel 里那两行是无条件渲染的兜底，槽不可用
+				（上面那条 `slots` 缺失就 console.error + return 的路径、或宿主没有这个 slot key）时用户照样能配。 */
+				ctx.effect(() => registerComfyuiTimeoutRows(slots), "comfyui: general-settings timeout band rows");
 				/* Asset viewport (SPEC-assets §6): a right-sidebar tab plus a
 				session-header button that opens it. Both are optional — shells
 				without the sidebarRightTabs service keep working unchanged. */

@@ -45,6 +45,9 @@ import {
 	sanitizeEntrySettings,
 } from "../lib/settings.js";
 import { createWorkflowStore } from "../lib/workflows.js";
+/* 0.9.5 #19：runtime 没被注入 store 时自建的那枚兜底 settings，落点已从包目录搬到数据目录；
+   本套件的「兜底不残留」对照要跟产品读同一份文件，所以这里现读数据目录，不写死任何数字。 */
+import { resolveDataDir } from "../lib/data-dir.js";
 import { storeRow } from "../lib/routes/workflows.js";
 import { inspectWorkflows } from "../lib/inspect.js";
 import { entrySettingsMarkFragment, workflowsCatalogSection } from "../index.js";
@@ -314,7 +317,7 @@ for (const key of ["name", "kind", "source", "family", "slots", "defaults", "bin
 }
 const rowBare = storeRow(wfStore, metaOf("img-plain"), {});
 eq(rowBare.settingsRaw, null, "storeRow 三参调用（既有测试与旧调用方）不报错");
-eq(typeof rowBare.settingsEffective?.mp, "number", "三参调用也给出 effective（用随包 settings.json 的全局口径）");
+eq(typeof rowBare.settingsEffective?.mp, "number", "三参调用也给出 effective（全局口径取自兜底 settings store —— 0.9.5 #19 后那份住在数据目录，不再住包目录）");
 eq(rowBare.settingsEffective.source, "global", "没勾选的条目在三参形态下同样是 global 来源");
 const inspected = inspectWorkflows(wfStore, {}, { kind: "image", settingsStore });
 const insOn = inspected.entries.find((row) => row.name === "img-on");
@@ -408,8 +411,8 @@ try {
 } finally {
 	setSettingsStore(null);
 }
-const bundleSettings = createSettingsStore(ROOT, { log: spyLog });
-eq(resolveDrawCount({}, "image", undefined, null), bundleSettings.resolveImageCount({}), "撤掉注入的 settings store 之后不残留（回到随包口径）");
+const bundleSettings = createSettingsStore(resolveDataDir({ bundleDir: ROOT }).dir, { log: spyLog });
+eq(resolveDrawCount({}, "image", undefined, null), bundleSettings.resolveImageCount({}), "撤掉注入的 settings store 之后不残留（回到 #19 的数据目录兜底口径：期望与产品读同一份文件，不写死数字）");
 eq(resolveDrawCount({}, "image", undefined, metaOf("img-on")), 3, "条目档位不依赖注入的 settings store（显式 > 条目 > 全局，条目那层始终在）");
 
 /* ---------- §9 口径唯一：只有一份规则，路由只做 400 映射 ---------- */

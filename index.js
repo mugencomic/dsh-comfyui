@@ -19,6 +19,7 @@
 
 import z from "@deepseek-ai/schemastery";
 import { defineTool } from "@deepseek-ai/dsh-tools";
+import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 /* 0.9.1 t12（可见性门真机回归）：诊断落盘要懒建目录 + 追加写，所以拿 promises 那两个。 */
 import { appendFile, mkdir } from "node:fs/promises";
@@ -48,11 +49,16 @@ import { sanitizeTtsParams, setSettingsStore } from "./lib/runtime.js";
    上面那行保持逐字不变是 `tests/verify-tts-params.mjs` 的字面量契约（钉的就是这条 import 的字面文本，
    同一份白名单只认那一条）。 */
 import { resolveDrawCount } from "./lib/runtime.js";
-/* 0.9.4 I-a：作业等待上限的默认值只有一个真源（lib/runtime.js 导出的 DEFAULT_COMFY_JOB_TIMEOUT_MS）。
-   下面 Config.timeoutMs 的 zod 默认与 lib/runtime.js 里 submitAndTrack 的 `config.timeoutMs ?? …` 兜底
-   读的都是它，所以「配置默认」与「绕过配置的兜底」不可能各写一份裸数字、迟早漂移（0.9.3 及之前两处各写一份同一个字面量）。单独一条 import 是为了不动上面那两条 runtime 导入的字面文本——tests/verify-tts-params.mjs:504
+/* 0.9.4 I-a → 0.9.5 #20：作业等待上限的【毫秒兜底】仍然只有 lib/runtime.js 那个名字是真源。
+   index.js 过去把它挂成 Config.timeoutMs 的 zod 默认（所以「配置默认」与「绕过配置的兜底」共用一枚常量，
+   不可能各写一份裸数字）；0.9.5 起两档时间窗（设置页存分钟）接管了这个默认，
+   Config.timeoutMs 退成「0 = 未设置」的老参数（schemastery 没有 .optional()，profile 里没写的键必须有默认），
+   所以 index.js 不再 import 那个名字，这里只留一条注释说明同源关系：正的默认在 lib/settings.js TIMEOUT_KEYS（分钟），
+   毫秒兜底仍只有 runtime 那一枚。
+   （tests/probe-0.9.4-timeout.mjs 还逐字钉着那条 import 与那枚 zod 默认 —— 它不在电池清单里，
+   转正由 0.9.5 #14 处理，本轮已把翻面清单写进 output。）
+   上面那行保持逐字不变是 `tests/verify-tts-params.mjs:504
    逐字钉着 `import { sanitizeTtsParams, setSettingsStore } from "./lib/runtime.js";`（同一份白名单只认那一条）。 */
-import { DEFAULT_COMFY_JOB_TIMEOUT_MS } from "./lib/runtime.js";
 import { candidatesFor, setWorkflowStore } from "./lib/pick.js";
 import { migrateYamlWorkflows, seedZhMapFromLegacy } from "./lib/workflow-migrate.js";
 import { registerSettingsRoutes } from "./lib/routes/settings.js";
@@ -65,6 +71,11 @@ import { ROUTE_BASE, sendJson } from "./lib/http.js";
 import { registerStatusRoutes } from "./lib/routes/status.js";
 import { registerCardArtRoutes } from "./lib/routes/card-art.js";
 import { createRetryStore, RETRY_DIR_NAME } from "./lib/retry-store.js";
+/* 0.9.5 #19：数据目录（settings.json 与 store/ 住哪）不再钉包目录。解析序、一次性迁移、完成标记
+   全在 lib/data-dir.js；这一条只取「解析 + 建目录 + 迁移 + 派生路径」那几个出口。
+   单独一条 import：上面 retry-store 那行有 tests 的字面钉（verify-retry-route.mjs 认 createRetryStore
+   那条文本），并进去会把它弄红。 */
+import { adoptFallbackWrites, bundleFallbackDir, dataDirDriftNote, hostDshHomeOf, migrateFromBundle, pendingAdoptFiles, resolveDataDir, resolveUsableDataPlan, storeDirFor } from "./lib/data-dir.js";
 import { registerRetryRoutes } from "./lib/routes/retry.js";
 /* 0.9.0 需求②/⑤ (t2): 扩图预览表的读侧（GET /comfyui/outpaint/board）与扩图直跑
    （POST /comfyui/outpaint/run）。换算与剪链全在 lib/outpaint.js，和 comfy_outpaint 工具同一份，
@@ -222,6 +233,15 @@ export function createToolVisibilityGate(options = {}) {
 	   console.log 尾巴上的说明（把日志文件路径写进去，用户不用猜开关到底开没开）。 */
 	const diag = typeof options.diag === "function" ? options.diag : null;
 	const diagNote = typeof options.diagNote === "string" ? options.diagNote : "";
+	/* 0.9.5 #3（F3）：这道门的「身份」与「出生时刻」，只为取证面存在，不参与任何判定。
+	   为什么需要：0.9.4 那次真机排查里，「账本空 + 只有 miss」这一指纹有两种成因（层还挂在门上但账被删 /
+	   回答这条 URL 的门根本不是装遮罩的那一个门实例），载荷里没有任何东西能把它俩分开
+	   （docs/0.9.4-visibility-regression.md §D1 四种指纹、§E F3）。同一份包在宿主里可能被装成两个实例
+	   （link: 模式下重载 / 崩溃恢复都会再来一次），带上 instanceId 之后，读的人一眼就能看出
+	   「装遮罩的门」与「回答 URL 的门」是不是同一个，activatedAt 则给出这道门是哪一刻装的。
+	   一份门实例一次定值（工厂在 activate 里建一次），不随请求变；测试可注入假值。 */
+	const instanceId = typeof options.instanceId === "string" && options.instanceId !== "" ? options.instanceId : randomUUID();
+	const activatedAt = typeof options.activatedAt === "string" && options.activatedAt !== "" ? options.activatedAt : new Date().toISOString();
 	const diagLine = (text) => {
 		if (diag === null) return;
 		try {
@@ -349,14 +369,19 @@ export function createToolVisibilityGate(options = {}) {
 		if (!entry.ttsOpen) openLayer(entry, "tts");
 	}
 
-	/** agent/created 的处理核心。返回 "restrict" | "guard" | "skipped"，任何情况都不抛。 */
-	function armAgent(agent) {
+	/** agent/created 的处理核心。返回 "restrict" | "guard" | "skipped"，任何情况都不抛。
+	   0.9.5 #3（F3）：多收一个 source —— 宿主 announce 时带的事实（"startup" / "resume" / …），
+	   以前插件把它丢了，导致落盘与事件环里看不出「这次 arm 是进门装的、还是别的路径补装的」
+	   （docs/0.9.4-visibility-regression.md §E F3①）。0.9.5 #3 的自愈补装也走这个函数，
+	   所以 source 同时用来区分「agent/created」与「releaseOnInspect 自愈」两类发生时刻。 */
+	function armAgent(agent, source = null) {
+		const srcNote = typeof source === "string" && source !== "" ? ` source=${source}` : "";
 		try {
 			const key = agentKey(agent);
 			if (key === null) {
 				warn("[dsh-comfyui] agent/created 的载荷里没有可用的 agent（没有对象，也认不出 agentId）→ 本次不做工具可见性");
-				diagLine("arm skipped：载荷里没有可用的 agent（不是对象，也认不出 id）⇒ 这个 agent 不设可见性账");
-				pushEvent("arm", null, "skipped：载荷里没有可用的 agent ⇒ 这个 agent 不设可见性账");
+				diagLine(`arm skipped：载荷里没有可用的 agent（不是对象，也认不出 id）⇒ 这个 agent 不设可见性账${srcNote}`);
+				pushEvent("arm", null, `skipped：载荷里没有可用的 agent ⇒ 这个 agent 不设可见性账${srcNote}`);
 				return "skipped";
 			}
 			/* 0.9.1 t12：同一个 agent 可能先以【对象键】入账（arm 时 session 还没挂上），事后宿主又叫它
@@ -377,8 +402,8 @@ export function createToolVisibilityGate(options = {}) {
 			entry.guard = entry.genRelease === null || entry.ttsRelease === null;
 			ledger.set(key, entry);
 			log(`[dsh-comfyui] tool visibility armed for agent ${keyText(key)}: 已从清单遮掉 ${COMFY_GENERATION_TOOLS.join(" / ")} 与 ${COMFY_TTS_FORM_TOOL}（${entry.guard ? "guard 兜底，工具仍在清单里" : "agent-scope restrict"}）${diagNote === "" ? "" : `；${diagNote}`}`);
-			diagLine(`arm key=${keyText(key)} mode=${entry.guard ? "guard" : "restrict"} denied=${COMFY_GENERATION_TOOLS.join(",")}+${COMFY_TTS_FORM_TOOL}`);
-			pushEvent("arm", key, `mode=${entry.guard ? "guard" : "restrict"} 遮掉=${COMFY_GENERATION_TOOLS.join(",")}+${COMFY_TTS_FORM_TOOL}${migrateNote}`);
+			diagLine(`arm key=${keyText(key)} mode=${entry.guard ? "guard" : "restrict"} denied=${COMFY_GENERATION_TOOLS.join(",")}+${COMFY_TTS_FORM_TOOL}${migrateNote}${srcNote}`);
+			pushEvent("arm", key, `mode=${entry.guard ? "guard" : "restrict"} 遮掉=${COMFY_GENERATION_TOOLS.join(",")}+${COMFY_TTS_FORM_TOOL}${migrateNote}${srcNote}`);
 			return entry.guard ? "guard" : "restrict";
 		} catch (error) {
 			warn(`[dsh-comfyui] 装工具可见性遮罩时抛错（已吞掉，不能让它搞挂会话创建）：${errText(error)}`);
@@ -386,14 +411,21 @@ export function createToolVisibilityGate(options = {}) {
 		}
 	}
 
-	/** agent/disposed 清账：agent scope 会自己撤销遮罩，所以这里只删账，不调 disposer。 */
+	/** agent/disposed 清账。0.9.5 #3（F2）：删账之前先把两把遮罩撤掉。
+	   旧写法只 delete，注释写的是「agent scope 会自己撤销遮罩」—— 那只在【宿主真的把 scope 拆掉】时成立；
+	   探针（tmp/probe-0.9.4-visibility-asym.mjs 的 S2）证明「账没了、层还挂在一次 agent 上」这个形状
+	   在本门里是可达的：此后任何一次 inspect 都找不到账 ⇒ 走 miss ⇒ 两把遮罩永远解不开，
+	   而 restrict 是 intersect 的（SDK :643），事后补装新的也压不住旧的。目录门早就先 disposeEntry
+	   再删账（index.js 里 catalogueGate.forgetAgent），两个门从此同口径（docs/0.9.4-visibility-regression.md §E F2）。
+	   closeEntry 自带「只调一次」保护（openLayer 先看 open 标记），所以幂等：已经放开的不会再调 disposer。 */
 	function forgetAgent(agent) {
 		try {
 			const found = lookupEntry(agent);
 			if (found === null) return false;
+			closeEntry(found.entry);
 			ledger.delete(found.key);
-			log(`[dsh-comfyui] tool visibility ledger cleared for agent ${keyText(found.key)}（agent/disposed：scope 自带撤销，不重复解除）`);
-			diagLine(`forget key=${keyText(found.key)} 命中=${found.via}（agent/disposed：只删账，disposer 不调）`);
+			log(`[dsh-comfyui] tool visibility ledger cleared for agent ${keyText(found.key)}（agent/disposed：先撤层再删账，账不在 ⇒ 层不在）`);
+			diagLine(`forget key=${keyText(found.key)} 命中=${found.via}（agent/disposed：先 closeEntry 撤两把，再删账）`);
 			return true;
 		} catch (error) {
 			warn(`[dsh-comfyui] 清工具可见性账时抛错（已吞掉）：${errText(error)}`);
@@ -401,10 +433,37 @@ export function createToolVisibilityGate(options = {}) {
 		}
 	}
 
+	/* 0.9.5 #3（F1）：inspect 落在「账本里没有这个 agent」上时，按目录门同一口径就地补装再打开。
+	   两个门以前不对称：目录门（createCatalogueGate.releaseOnInspect）miss 时就地 armAgent 然后放开，
+	   工具门 miss 时直接 return ⇒ 真机上就会出现「目录三段进来了、生成工具却没解锁」这种只有目录门
+	   动过的现场（docs/0.9.4-visibility-regression.md §B3 不对称来历、§E F1）。补装走 armAgent：
+	   它进门先 closeEntry 撤旧层再装新层，restrict 不会叠层；补出来的账走完下面的放开逻辑后，
+	   restrict 主路照旧清账（两把都开 ⇒ delete），所以自愈不在账本里留常驻项。
+	   guardAll（订不到 agent/created 的退化模式）下【不装 restrict】：那条路平时靠 gateFor 懒拦，
+	   这里万一装上一把解不开的层（disposer 缺席或 disposer 抛错），工具会从清单里永久消失，
+	   比懒拦更糟 —— 所以补一条与 gateFor 懒建同形的「尚未放开」guard 账，判定照旧走 open 标记。
+	   任何情况下都不抛；补不上就返回 null，由调用方维持旧行为（什么都不放）。 */
+	function selfHealEntry(agent, key) {
+		if (guardAll) {
+			const lazy = { guard: true, genRelease: null, ttsRelease: null, genOpen: false, ttsOpen: false, agent: agent ?? null, ctx: ctxOf(agent) };
+			ledger.set(key, lazy);
+			diagLine(`arm key=${keyText(key)} mode=guard 自愈补装（releaseOnInspect 落空，guardAll 下不装 restrict）`);
+			pushEvent("arm", key, "mode=guard 自愈补装（releaseOnInspect 落空 ⇒ 补一条 guard 账，guardAll 下不装 restrict）");
+			return { key, entry: lazy, via: "自愈补装（guard 懒账）" };
+		}
+		const armed = armAgent(agent, "releaseOnInspect 自愈补装");
+		if (armed === "skipped") return null;
+		const rearmed = lookupEntry(agent, key);
+		if (rearmed === null) return null;
+		return { key: rearmed.key, entry: rearmed.entry, via: `自愈补装（${rearmed.via}）` };
+	}
+
 	/** comfy_inspect 成功返回之后调用。kindAsked 是模型这次查的 kind（归一化后的小写串，没查就是 ""）。
-	   幂等：账已经放过 / 没有账，都返回 released:[] 且不会二次调用 disposer。
+	   幂等：同一把不重复放，已放开的不会二次调用 disposer。
 	   0.9.1 t12：查账走 lookupEntry —— 按 key 落空时按 agent / ctx 引用兜底，这样 arm 侧与 release 侧
-	   键算得不一样（真机那条回归）也能把遮罩解开；返回里多一个 via 说明这次怎么命中的。 */
+	   键算得不一样（真机那条回归）也能把遮罩解开；返回里多一个 via 说明这次怎么命中的。
+	   0.9.5 #3（F1）：账本里根本没有这个 agent 时不再原地 return，而是先补装再放开（见 selfHealEntry），
+	   命中方式在返回与取证里都写成「自愈补装（…）」，读的人能把「正常命中」与「补出来的」分清楚。 */
 	function releaseOnInspect(agent, kindAsked) {
 		try {
 			const key = agentKey(agent);
@@ -413,13 +472,18 @@ export function createToolVisibilityGate(options = {}) {
 				pushEvent("miss", null, "release miss：载荷里没有可用的 agent ⇒ 不放任何东西");
 				return { key: null, released: [], via: null };
 			}
-			const found = lookupEntry(agent, key);
+			let found = lookupEntry(agent, key);
 			if (found === null) {
-				/* 这条 miss 就是 0.9.0 真机上「inspect 成功之后工具仍然不出现」的唯一痕迹 ——
-				   当时这里静默 return，一行日志都没有，所以用户只能靠猜。 */
-				diagLine(`release miss key=${keyText(key)}：账本里没有这个 agent（按 key 找过，也按 agent / ctx 引用扫过）⇒ 本次什么都不放`);
-				pushEvent("miss", key, "release miss：账本里没有这个 agent（按 key 找过，也按 agent / ctx 引用扫过）⇒ 本次什么都不放");
-				return { key, released: [], via: null };
+				/* 先把痕迹落下来再自愈：这条 miss 就是 0.9.0 真机上「inspect 成功之后工具仍然不出现」的
+				   唯一证据（当时这里静默 return，一行日志都没有），自愈本身也恰恰是
+				   「这个 agent 从没被 arm 过」的指纹，所以两行都要留。 */
+				diagLine(`release miss key=${keyText(key)}：账本里没有这个 agent（按 key 找过，也按 agent / ctx 引用扫过）⇒ 走自愈补装`);
+				pushEvent("miss", key, "release miss：账本里没有这个 agent（按 key 找过，也按 agent / ctx 引用扫过）⇒ 走自愈补装");
+				found = selfHealEntry(agent, key);
+				if (found === null) {
+					diagLine(`release 止步 key=${keyText(key)}：自愈补装也没建出账 ⇒ 本次什么都不放`);
+					return { key, released: [], via: null };
+				}
 			}
 			const { entry, via } = found;
 			const released = [];
@@ -509,13 +573,16 @@ export function createToolVisibilityGate(options = {}) {
 	/** 0.9.4 I-h：只读取证快照（GET /comfyui/visibility 的载荷真源）。
 	   刻意不做任何副作用：不调 disposer、不删账、不改标记、不碰磁盘；返回的全是新建的副本，
 	   调用方改了也动不到账本。key 一律走 keyText（对象键就写 `<agent object>`，不把对象递进 JSON）。
-	   events 是新→旧（最近一条在最前），因为这条路由回答的是「刚才那次发生了什么」。 */
+	   events 是新→旧（最近一条在最前），因为这条路由回答的是「刚才那次发生了什么」。
+	   0.9.5 #3（F3）：头部多两枚门自己的身份字段（instanceId / activatedAt）—— 同一份包可能被装成两个实例，
+	   载荷必须能说清「回答这条 URL 的门」是不是「装遮罩的那一个门」，否则「账本空 + 只有 miss」这个指纹
+	   分不清是「层还挂着」还是「问错了门」（docs/0.9.4-visibility-regression.md §D1 / §E F3②）。 */
 	function snapshot() {
 		const agents = [];
 		for (const [key, entry] of ledger) {
 			agents.push({ key: keyText(key), mode: entry.guard ? "guard" : "restrict", genOpen: entry.genOpen === true, ttsOpen: entry.ttsOpen === true });
 		}
-		return { guardAll: guardAll === true, ledgerSize: ledger.size, agents, events: eventRing.slice().reverse() };
+		return { instanceId, activatedAt, guardAll: guardAll === true, ledgerSize: ledger.size, agents, events: eventRing.slice().reverse() };
 	}
 
 	return { armAgent, forgetAgent, releaseOnInspect, gateFor, modeOf, enableGuardAll, ledgerSize: () => ledger.size, agentKey, snapshot, eventLogSize: () => eventRing.length };
@@ -654,6 +721,9 @@ export function visibilityDiagnosticPayload(deps = {}) {
 	return {
 		ok: true,
 		pluginVersion: depValue(deps.pluginVersion),
+		/* 0.9.5 #3（F3②）：这道门的身份。两枚都来自门实例自己（snapshot），插件不另造。 */
+		instanceId: typeof snap?.instanceId === "string" ? snap.instanceId : null,
+		activatedAt: typeof snap?.activatedAt === "string" ? snap.activatedAt : null,
 		guardAll: snap?.guardAll === true,
 		debugEnabled: depValue(deps.debugEnabled) === true,
 		debugPath: depValue(deps.debugPath),
@@ -907,20 +977,72 @@ export const name = "comfyui";
 export const inject = ["llm", "attachments", "tools"];
 
 const BUNDLE_DIR = dirname(fileURLToPath(import.meta.url));
+/* 0.9.5 #19：三枚 store 的地址过去钉死在包目录（设置文件写在包根、工作流存储与重抽快照写在包根下的
+   store/ 里）。那是个会没的位子：宿主更新插件走 profile 的 pnpm
+   装卸（真机 profile 的 .plugin-manager 日志里 `+ @mugencomic/dsh-comfyui x.y.z` 与 `- 旧版本`
+   成对出现），node_modules 下这一格被整目录替换 ⇒ 用户改的 settings.json、工作流存储、重抽快照随每次升级蒸发
+   （backlog §0.9.5 第 19 条）。现在数据住在包外：解析序、一次性迁移与完成标记全在 lib/data-dir.js。
+   为什么挪到 apply() 里才建：宿主权威主目录要从 shellEnv 服务上取，而服务在 import 期不可达
+   （import 期只有 ctx-less 的三档：DSH_COMFYUI_DATA_DIR / $DSH_HOME / ~/.dsh）。
+   下面三枚 let 由 initDataStores() 赋值；模块级函数的默认参数（store = wfStoreOf() 之类）在【调用时】才求值，
+   所以照旧生效——它们走下面那三个惰性访问器，访问器自己会把 store 建出来，绝不读到 null。
+   （这里不复述旧写法原文：verify-0.9.5-datadir.mjs §I 用「源码里 grep 不到旧调用」当判据，
+   注释里留着那份原文会把这条判据弄成假红。） */
+let settings = null;
 /* settings.json overrides (baseUrl / progressPosition) — read lazily on every
 use so a POST from the client panel takes effect without a plugin reload */
-const settings = createSettingsStore(BUNDLE_DIR);
+let wfStore = null;
 /* GUI-uploaded workflow store (store/index.json + store/workflows/<kind>/<name>.json) —
 read lazily on every call so a save from the 工作流 页签 takes effect without a reload */
-const wfStore = createWorkflowStore(join(BUNDLE_DIR, "store"));
+let retryStore = null;
 /* 插件回执 (t22): one JSON per session under store/retry/ — the snapshot the 重抽 button
 replays, plus the receipts those replays produced. Needed because a run the model fired by
 calling a tool never appears in the transcript as an actionable card (the user's "重抽这一版"
 is not a tool call the model made), so the client has nothing to re-click: the plugin's own
 snapshot is the only faithful source of those parameters. Deliberately NOT tmp/ (apply and a
 plugin reload rmSync the whole tmp root, and a receipt is meant to survive both) and NOT
-sessions/ (the asset scan walks that root and would show receipts as gallery rows). */
-const retryStore = createRetryStore(join(BUNDLE_DIR, "store", RETRY_DIR_NAME));
+sessions/ (the asset scan walks that root and would show receipts as gallery rows).
+0.9.5 #19：这里的「store/」也跟着数据目录走，不再指包目录里那一格。 */
+let dataPlan = null;
+/** 解析数据目录 + 跑一次性迁移 + 建三枚 store（幂等：只有第一回调用得到）。
+ *  数据目录建不起来时 resolveUsableDataPlan 自己会退到包目录下的 data/ 并告警（合同里那条退路），
+ *  所以这里拿到的 dir 永远可用；退路的 source 是 fallback-bundle-data，状态路由与日志会把它念出来。
+ *  migrate:false + ensure:false 是给【apply() 之前】的惰性兜底用的（离线测试直接 import 本模块调段生成器那条路）：
+ *  真机永远先过 apply()，迁移与建目录只在 apply() 里做一次。本卡实测过代价：一次离线套件跑完，
+ *  数据目录里多出 98 个文件 / 384,588 B 的用户数据副本，还在包目录里落下 data/ —— 没被激活的进程
+ *  既不该复制用户数据、也不该写迁移标记、更不该在盘上留目录。所以这一条只算路径、只读盘。 */
+function initDataStores({ hostDshHome = null, log = console, migrate = true, ensure = true } = {}) {
+	if (settings === null) {
+		// ensure=false ⇒ 不碰盘（不建目录、也不走退路），只解析出「该用哪儿」；store 那边读不到文件就用默认值
+		dataPlan = ensure
+			? resolveUsableDataPlan({ bundleDir: BUNDLE_DIR, hostDshHome, log })
+			: { ...resolveDataDir({ bundleDir: BUNDLE_DIR, hostDshHome }), ok: true };
+		if (migrate) {
+			/* 0.9.5 t15 F2（t6）：【先收编、后迁移】。上一轮载入若数据目录建不起来、退到 <包>/data 写过，
+			   那一格里是用户【现值】；先跑迁移会让 #19 之前的包内旧副本先占住 <数据目录>/settings.json，
+			   收编的不覆盖规则就把它当成「目标已有更新值」保持不动 ⇒ 用户设置照样回退。顺序反过来就都顺：
+			   收编按 mtime 认新不认旧先进来，旧副本随后迁移时只会被 kept-existing / merged 让位。 */
+			adoptFallbackWrites({ dataDir: dataPlan.dir, bundleDir: BUNDLE_DIR, log });
+			const leftover = pendingAdoptFiles(bundleFallbackDir(BUNDLE_DIR), dataPlan.dir);
+			if (leftover > 0 && log?.warn) log.warn(`dsh-comfyui: 退路目录 ${bundleFallbackDir(BUNDLE_DIR)} 里还有 ${leftover} 个文件没收进数据目录 ${dataPlan.dir}（多半是这一轮收编没做完），下次载入会重试`);
+			migrateFromBundle({ dataDir: dataPlan.dir, bundleDir: BUNDLE_DIR, version: readPluginVersionAt(BUNDLE_DIR), log });
+		}
+		settings = createSettingsStore(dataPlan.dir);
+		wfStore = createWorkflowStore(storeDirFor(dataPlan.dir));
+		retryStore = createRetryStore(join(storeDirFor(dataPlan.dir), RETRY_DIR_NAME));
+	}
+	return dataPlan;
+}
+/** 惰性兜底：万一有代码在 apply() 之前就读这两枚（测试直接 import 本模块调导出函数的路），按 ctx-less 三档解析。
+ *  这一条【不建目录、不跑迁移、也不收编退路写入】：没被激活的进程不该复制用户数据、不该写迁移标记、也不该在盘上留目录
+ *  （见上面 initDataStores 的注释与那条实测）。
+ *  0.9.5 t15 F3 的代价要说清楚：先手走这条路会把【数据目录本身】锁在 ctx-less 三档的结果上
+ *  （settings / wfStore / retryStore 只在第一回调用时实例化），而宿主档（cordis 服务 shellEnv 的 .dshHome，
+ *  优先级在环境变量与 ~/.dsh 之前）要等 apply() 拿到 ctx 才可达 ⇒ 真机上一旦先手先跑，宿主档就在这一轮里不可达。
+ *  apply() 那边会点名两个目录（dataDirDriftNote），但不中途换目录：路由工厂按值捕获这三枚 store，
+ *  半路换会造出第二套生命周期。要真按宿主档走请重启宿主。 */
+function settingsOf() { initDataStores({ migrate: false, ensure: false }); return settings; }
+function wfStoreOf() { initDataStores({ migrate: false, ensure: false }); return wfStore; }
 /* The comfy_* tool objects by name, kept so a replay runs through the very same execute
 (argument validation included) instead of a second copy of the run path. Filled by
 registerComfyTool() during activation. */
@@ -991,10 +1113,20 @@ export const Config = z.object({
 		.string()
 		.default("comfyui-outputs")
 		.description("DEPRECATED (SPEC-assets.md §1): kept so an old profile still parses. Artifacts now go to the plugin's own tmp/sessions asset store and are served by /comfyui/assets; this key no longer affects where files are written."),
+	/* 0.9.5 #20：这一键从「有 zod 默认（那枚 runtime 毫秒常量）」降级成【老参数】。不设的时候，每发作业等多久由设置页的
+	   两档决定（settings.json 的 imageTimeoutMin / videoTimeoutMin，单位分钟，默认 15 / 45）；设了就一律
+	   覆盖两档，所以它是「老参数的显式覆盖」，不是「新口径的另一份真源」。
+	   为什么默认值是 0 而不是「可选」：本仓依赖的 @deepseek-ai/schemastery 没有 .optional()，而 profile 里
+	   没写的键【必须有默认】（否则宿主激活时这条 Config 解析不过，整个插件起不来）。所以用 0 当「未设置」哨兵：
+	   runtime 的 resolveJobTimeoutMs 只在【显式 > 0】时才认它，0 一律走两档。
+	   DEFAULT_COMFY_JOB_TIMEOUT_MS 在这里不再挂成 zod 默认，只作为【档位缺失时】runtime 那侧的兜底常量。
+	   注意：客户端展示窗（RUN_BAND / SINGLE_BAND）不吃这个键，见 docs/0.9.5-window-family.md。 */
 	timeoutMs: z
 		.number()
-		.default(DEFAULT_COMFY_JOB_TIMEOUT_MS)
-		.description("Per-job timeout in milliseconds (queue wait + generation combined). One submission = one timing: a two-pass video times each pass separately (worst case 2 × 15 min), and a multi-draw run times each draw separately (worst case count × 15 min); everything one submission produces (count > 1 from the same /prompt) shares that one timing. Default comes from lib/runtime.js: DEFAULT_COMFY_JOB_TIMEOUT_MS."),
+		.min(0)
+		.max(36_000_000)
+		.default(0)
+		.description("LEGACY override, in MILLISECONDS — 0 (the default) means NOT SET, i.e. the two time bands decide. When a positive value is given it overrides BOTH bands for every kind. Bands: imageTimeoutMin (default 15 min) covers image / edit / outpaint / tts, videoTimeoutMin (default 45 min) covers video, and a two-pass chain pays the video band for EACH pass. One submission = one timing: a two-pass video times each pass separately (worst case 2 × video band), and a multi-draw run times each draw separately (worst case count × band); everything one submission produces (count > 1 from the same /prompt) shares that one timing. The band values live in settings.json in MINUTES (lib/settings.js TIMEOUT_KEYS); the millisecond fallback when a band is unreadable stays in lib/runtime.js: DEFAULT_COMFY_JOB_TIMEOUT_MS."),
 	progressPosition: z
 		.union([z.const("below"), z.const("above"), z.const("sidebar")])
 		.default("below")
@@ -1217,7 +1349,7 @@ travel as local paths and lib/runtime.js uploads them (same /upload/image endpoi
 for every input asset), filling {{video_name}}/{{video_name2}}/{{audio_name}}/{{audio_name2}}. */
 const DURATION_PARAM = {
 	type: "number",
-	description: `Clip length in seconds ({{duration}} placeholder; ${DURATION_MIN}–${DURATION_MAX}, fractional steps like 7.5 are legal). Omit to use the panel's videoDuration setting (default 5). Only pass when the user explicitly states the exact duration. Never choose, guess, or tune this yourself — when omitted the workflow defaults block and the panel setting apply.`,
+	description: `Clip length in seconds ({{duration}} placeholder; ${DURATION_MIN}–${DURATION_MAX}, fractional steps like 7.5 are legal). Omit to use the panel's videoDuration setting (default 5). Only pass when the user explicitly states the exact duration. Never choose, guess, or tune this yourself — when omitted the workflow defaults block and the panel setting apply. When the user states an upper bound ("in under 15 s"), taking that bound is fine, but the closing summary must state the clip's actual delivered length (0.9.5 #13).`,
 };
 const VIDEO_PATH_PARAM = {
 	type: "string",
@@ -1309,7 +1441,7 @@ export function skillPathOf(store, name) {
  * a skill uploaded through the panel shows up without reloading the plugin; an empty string is
  * what drops the whole section (renderPrompt skips empty ones).
  */
-export function workflowSkillsSection(store = wfStore) {
+export function workflowSkillsSection(store = wfStoreOf()) {
 	const rows = [];
 	for (const meta of store.list()) {
 		if (!meta.skill) continue;
@@ -1593,7 +1725,7 @@ function catalogBlockKey(prepared) {
  * catalogBudgetOf() surfaces the over-budget number so a test can fail on it instead of shipping a
  * silently shortened name.
  */
-export function catalogBudgetOf(store = wfStore) {
+export function catalogBudgetOf(store = wfStoreOf()) {
 	return catalogBudgetResult(store);
 }
 
@@ -1761,7 +1893,7 @@ export function outpaintFactNote(value) {
 	return `外补链事实：${facts.join("；")}。`;
 }
 
-export function drawSummary(value, store = wfStore, settingsStore = settings) {
+export function drawSummary(value, store = wfStoreOf(), settingsStore = settingsOf()) {
 	/* t30 验收④ 根因 2：comfy_outpaint 的 preview:true 既没跑图也没产物，这条回执不能套生成类那套
 	   `finished. Saved: ` + 「产物已由插件自动交付进对话」模板 —— 那等于对一次没有产物的调用虚构交付，
 	   模型就会跟用户说「图已经生成」。工具的 output.render 不能按调用切换，所以在这里按 previewOnly
@@ -1913,6 +2045,20 @@ function generationResultRender(_args, value) {
 /* ------------------------------------------------------------------ */
 
 export function apply(ctx, config) {
+	/* 0.9.5 #19：数据目录【在这里】解析，不在 import 期 —— 宿主权威主目录要从 shellEnv 服务上取
+	   （@deepseek-ai/dsh-shell-env 的 .dshHome），而服务只有拿到 ctx 之后可达。这一次调用同时把
+	   三枚 store 建好，并按需跑一次「包内旧数据 → 数据目录」的一次性迁移（迁移只在没有完成标记时做，
+	   只复制不删除，失败只告警）。 */
+	const preLocked = settings !== null; // 0.9.5 t15 F3：先手（惰性访问器）有没有已经把数据面锁在 ctx-less 三档的结果上
+	const plan = initDataStores({ hostDshHome: hostDshHomeOf(ctx), log: ctx.logger });
+	if (preLocked) {
+		/* 先手那一趟拿不到 ctx ⇒ 宿主档（cordis 服务 shellEnv 的 .dshHome，优先级在环境变量与 ~/.dsh 之前）
+		   在这一轮里不可达，数据面已经按 ctx-less 三档锁死。这里【只点名、不换目录】：下面几行就把这三枚
+		   store 按值捕获进路由工厂，半路换目录会造出第二套生命周期（t6 F3 的裁定口径）。要按宿主档走请重启宿主。 */
+		const drift = dataDirDriftNote(plan, hostDshHomeOf(ctx), BUNDLE_DIR);
+		if (drift !== null) ctx.logger?.warn?.(`dsh-comfyui: ${drift}`);
+	}
+	console.log(`dsh-comfyui: 数据目录 ${plan.dir}（来源 ${plan.source}）`);
 	const bus = createJobBus();
 	setSettingsStore(settings);
 	setWorkflowStore(wfStore);
@@ -2028,7 +2174,10 @@ export function apply(ctx, config) {
 		try {
 			ctx.on("agent/created", (payload) => {
 				try {
-					visibility.armAgent(payload?.agent);
+					/* 0.9.5 #3（F3①）：把宿主 announce 自带的事实（payload.source：startup / resume / …）
+					   一起交给 armAgent —— 以前只取 agent，落盘与事件环里就看不出「这次 arm 是谁让它发生的」。
+					   自愈补装走的是同一条 armAgent，靠 source 把它与进门那条区分开。 */
+					visibility.armAgent(payload?.agent, payload?.source);
 				} catch (error) {
 					ctx.logger.warn(`dsh-comfyui: agent/created 处理抛错（已吞掉，不能让它拖垮会话创建）: ${error instanceof Error ? error.message : error}`);
 				}
@@ -2098,7 +2247,7 @@ export function apply(ctx, config) {
 		scope.systemPrompt.section({
 			name: "comfyui:parameters",
 			order: scope.systemPrompt.getSectionOrder("DELIVERABLE_FILE_REFERENCES"),
-			text: "ComfyUI parameter discipline: for the comfy_* tools (comfy_generate, comfy_edit, comfy_outpaint, comfy_tts_form, comfy_video) pass steps, cfg, seed, count, duration, upscale and stage1Steps ONLY when the user has explicitly stated that exact value or draw-count in this conversation. Never choose, guess, tune, \"improve\", or copy these values from your own experience — omit them and the workflow's defaults block plus the ComfyUI panel settings apply as the authoritative defaults. Never add extra draws the user did not ask for (count/draws), never re-run or \"re-roll\" a finished generation unless the user asks for it, and never call present or paste/re-send comfy_* artifacts yourself — the plugin auto-delivers them into the conversation (live artifact strip + turn-tail gallery), so close a generation turn with a brief assessment and suggestions instead of any re-delivery. Video is the same rule carried further: do NOT pull frames, take screenshots or transcode the clip to see what it looks like, do NOT conclude anything about its picture quality, and do NOT re-run or re-draw on your own — a clip renders in minutes rather than seconds and the verdict belongs to the user, so deliver it with a brief assessment and suggestions (prompt, duration, workflow or model) and wait for the user to decide. ComfyUI workflows, their prompt-skill files and their zh-passthrough state are discoverable ONLY through comfy_inspect: since 0.8.1 the standing prompt carries no workflow catalogue, no skill paths and no PASSTHROUGH declaration, so before a successful comfy_inspect you hold no entry names at all — query first, then choose. Selection discipline: the plugin never matches your prompt text against entry names or tags, and an omitted \`workflow\` ALWAYS runs that kind's ★ entry (the smallest order the user arranged in the panel). \`tags\` in an inspect result are author metadata for your reading only — they select nothing by themselves. If the user's request fits a different entry in MEANING, make that judgement visible by passing \`workflow\` with that exact name copied verbatim from an inspect result (a wrong name is refused and lists the available ones); never name an entry merely because it looks stronger or more capable, and never invent a name. The bracketed markers quoted in the disciplines below ([基于主图尺寸] / [mp=… count=…] / [含改写链，运行时旁路]) ride on the comfy_inspect entry rows under the field names each clause names, so you can read them straight off the query without waiting for the catalogue section. 「基于主图尺寸」纪律：目录行带 [基于主图尺寸] 的条目（comfy_inspect 里同名透出为 mainImageSized / mainImageSizeNote），它的输出宽高来自输入图或缩放链，改不了——用户明确给了输出宽高或比例时不要选它，改选尺寸可控的条目（slots 里有 width/height，或用 ResolutionSelector 控制尺寸的条目）；用户没提尺寸时可以选。没有这个标记的条目不受此限。「每工作流百万像素/重抽」纪律：目录行带 [mp=… count=…] 的条目（comfy_inspect 里透出为 settingsRaw / settingsEffective）已经把这个 API 的百万像素或出图张数固定在自己的值上——用户没有明说尺寸/张数时，不要传 size 或 count 去覆盖它，直接按条目值预期（要确认数值就查 comfy_inspect 的 settingsEffective）；用户明说了尺寸或张数才传对应参数，工具参数对这一次调用优先。video 永远只出 1 张，条目设置也不例外，目录里也不会给它印 count=。「含改写链，运行时旁路」纪律：目录行带 [含改写链，运行时旁路] 的条目（comfy_inspect 里同名透出为 rewriteBypass / rewriteBypassNote）把用户的提示词先交给一条作者接上的改写管线（TextGenerate / StringReplace / ComfySwitchNode 之类），插件在提交前已经把那条链剪掉、把 \`prompt\` 直接接进生成节点——你不需要做任何额外处理：不要为了「关闭改写」去动别的参数、删节点或换条目，用户的提示词就是模型看到的文本。「TTS 数值旋钮（13 键）」纪律：TTS 能调的数值旋钮只有 13 个——max_chars_per_chunk、max_text_tokens_per_segment、temperature、top_p、top_k 与 Happy/Angry/Sad/Surprised/Afraid/Disgusted/Calm/Melancholic 八项情绪；它们各自的作用、取值范围与默认表都写在 comfy_tts_form 的说明里，只有用户提出跟某项作用相符的要求时才在该工具的 params 里传那一项，没提就一个都别传，插件从不替你测算。条目已经把某个键绑上就走绑定（显式 params 优先）；没绑上的，插件在提交前按输入名把你显式传的值直接写进这一批语音的运行时图副本——只影响这批语音，绝不改写条目 defaults、settings.json 或任何 API 默认设置；那份图上找不到可写的同名输入时插件不动它，回执会点名「这个参数没写进去」，要生效请在面板里把该参数绑定到对应节点输入。 目录 / 技能 / 中文透传三段的门（0.8.1 需求①）：这三段以前常驻在你的上下文里，现在改成「查过才有」——comfy_inspect 成功返回之前它们是空的（不是被删掉，是还没解锁），所以别去回忆「上次那份目录」：本会话里你可能一次都没见过它。查过一次之后，清单（含 ★ 默认、tags、slots、条目级 mp/count、技能文件的绝对路径、真正开着的中文透传条目）会在你【下一轮】的上下文里出现，与工具清单同一条时序规则。之后用户在面板改了条目顺序 / tags / 勾选，重新 comfy_inspect 就以最新答案为准；本轮就直接用查询结果，不要拿旧印象补全。 工具可见性（0.7.1 需求②）：默认你的工具清单里 comfy 只有一个——comfy_inspect；comfy_generate / comfy_edit / comfy_outpaint / comfy_video 要先成功调用一次 comfy_inspect 才会放回清单，comfy_tts_form 更要那次查询覆盖到 tts（kind 填 tts，或干脆不填 kind 查全部）。放回清单发生在你的**下一步**，不是同一步：宿主每次请求都重算工具清单，所以在 comfy_inspect 的同一轮里点名生成工具是无效的。正确顺序永远是 comfy_inspect → 下一步 → 该 kind 的生成工具。某个生成工具此刻不在你的清单里，只说明你还没查过本机能力，不等于 ComfyUI 没有这个能力，也不需要用户去开任何开关——先调 comfy_inspect 就够了。",
+			text: "ComfyUI parameter discipline: for the comfy_* tools (comfy_generate, comfy_edit, comfy_outpaint, comfy_tts_form, comfy_video) pass steps, cfg, seed, count, duration, upscale and stage1Steps ONLY when the user has explicitly stated that exact value or draw-count in this conversation. Never choose, guess, tune, \"improve\", or copy these values from your own experience — omit them and the workflow's defaults block plus the ComfyUI panel settings apply as the authoritative defaults. Never add extra draws the user did not ask for (count/draws), never re-run or \"re-roll\" a finished generation unless the user asks for it, and never call present or paste/re-send comfy_* artifacts yourself — the plugin auto-delivers them into the conversation (live artifact strip + turn-tail gallery), so close a generation turn with a brief assessment and suggestions instead of any re-delivery. Video is the same rule carried further: do NOT pull frames, take screenshots or transcode the clip to see what it looks like, do NOT conclude anything about its picture quality, and do NOT re-run or re-draw on your own — a clip renders in minutes rather than seconds and the verdict belongs to the user, so deliver it with a brief assessment and suggestions (prompt, duration, workflow or model) and wait for the user to decide. 生视频是分钟级作业（0.9.5 #13：本机实测一采 15 秒竖版 ≈ 14 分钟，两段式要付两次这个钟）：一次调用超时绝不等于渲染失败 —— 作业很可能还在 ComfyUI 上跑，正确做法是把「还在跑」明确告诉用户、等用户决定，绝不重提交同一条 prompt（那是在别人也在等的队列上多烧十几分钟）、绝不自己写轮询脚本 / 调 /queue 与 /history 认领 / 用 /view 下载成片 / 手写插件的 <stem>.json sidecar 去硬凑二采；插件没交付的东西，请在回执里说清缺什么，让用户决定，不要自己造。超时时插件也还在看这一发：主窗口之后接一段观察尾窗，按同一个 promptId 继续观察，尾窗内渲染完成就照常交付成片；连尾窗也用尽时，超时回执会把这一发的 promptId 与服务端保存目录（ComfyUI 的 temp|output/dsh-comfyui/video/）交给你，请把这两样原样转达给用户、由用户决定下一步（这张回执从不声称这一发已被停止或取消）。 ComfyUI workflows, their prompt-skill files and their zh-passthrough state are discoverable ONLY through comfy_inspect: since 0.8.1 the standing prompt carries no workflow catalogue, no skill paths and no PASSTHROUGH declaration, so before a successful comfy_inspect you hold no entry names at all — query first, then choose. Selection discipline: the plugin never matches your prompt text against entry names or tags, and an omitted \`workflow\` ALWAYS runs that kind's ★ entry (the smallest order the user arranged in the panel). \`tags\` in an inspect result are author metadata for your reading only — they select nothing by themselves. If the user's request fits a different entry in MEANING, make that judgement visible by passing \`workflow\` with that exact name copied verbatim from an inspect result (a wrong name is refused and lists the available ones); never name an entry merely because it looks stronger or more capable, and never invent a name. The bracketed markers quoted in the disciplines below ([基于主图尺寸] / [mp=… count=…] / [含改写链，运行时旁路]) ride on the comfy_inspect entry rows under the field names each clause names, so you can read them straight off the query without waiting for the catalogue section. 「基于主图尺寸」纪律：目录行带 [基于主图尺寸] 的条目（comfy_inspect 里同名透出为 mainImageSized / mainImageSizeNote），它的输出宽高来自输入图或缩放链，改不了——用户明确给了输出宽高或比例时不要选它，改选尺寸可控的条目（slots 里有 width/height，或用 ResolutionSelector 控制尺寸的条目）；用户没提尺寸时可以选。没有这个标记的条目不受此限。「每工作流百万像素/重抽」纪律：目录行带 [mp=… count=…] 的条目（comfy_inspect 里透出为 settingsRaw / settingsEffective）已经把这个 API 的百万像素或出图张数固定在自己的值上——用户没有明说尺寸/张数时，不要传 size 或 count 去覆盖它，直接按条目值预期（要确认数值就查 comfy_inspect 的 settingsEffective）；用户明说了尺寸或张数才传对应参数，工具参数对这一次调用优先。video 永远只出 1 张，条目设置也不例外，目录里也不会给它印 count=。「含改写链，运行时旁路」纪律：目录行带 [含改写链，运行时旁路] 的条目（comfy_inspect 里同名透出为 rewriteBypass / rewriteBypassNote）把用户的提示词先交给一条作者接上的改写管线（TextGenerate / StringReplace / ComfySwitchNode 之类），插件在提交前已经把那条链剪掉、把 \`prompt\` 直接接进生成节点——你不需要做任何额外处理：不要为了「关闭改写」去动别的参数、删节点或换条目，用户的提示词就是模型看到的文本。「TTS 数值旋钮（13 键）」纪律：TTS 能调的数值旋钮只有 13 个——max_chars_per_chunk、max_text_tokens_per_segment、temperature、top_p、top_k 与 Happy/Angry/Sad/Surprised/Afraid/Disgusted/Calm/Melancholic 八项情绪；它们各自的作用、取值范围与默认表都写在 comfy_tts_form 的说明里，只有用户提出跟某项作用相符的要求时才在该工具的 params 里传那一项，没提就一个都别传，插件从不替你测算。条目已经把某个键绑上就走绑定（显式 params 优先）；没绑上的，插件在提交前按输入名把你显式传的值直接写进这一批语音的运行时图副本——只影响这批语音，绝不改写条目 defaults、settings.json 或任何 API 默认设置；那份图上找不到可写的同名输入时插件不动它，回执会点名「这个参数没写进去」，要生效请在面板里把该参数绑定到对应节点输入。 目录 / 技能 / 中文透传三段的门（0.8.1 需求①）：这三段以前常驻在你的上下文里，现在改成「查过才有」——comfy_inspect 成功返回之前它们是空的（不是被删掉，是还没解锁），所以别去回忆「上次那份目录」：本会话里你可能一次都没见过它。查过一次之后，清单（含 ★ 默认、tags、slots、条目级 mp/count、技能文件的绝对路径、真正开着的中文透传条目）会在你【下一轮】的上下文里出现，与工具清单同一条时序规则。之后用户在面板改了条目顺序 / tags / 勾选，重新 comfy_inspect 就以最新答案为准；本轮就直接用查询结果，不要拿旧印象补全。 工具可见性（0.7.1 需求②）：默认你的工具清单里 comfy 只有一个——comfy_inspect；comfy_generate / comfy_edit / comfy_outpaint / comfy_video 要先成功调用一次 comfy_inspect 才会放回清单，comfy_tts_form 更要那次查询覆盖到 tts（kind 填 tts，或干脆不填 kind 查全部）。放回清单发生在你的**下一步**，不是同一步：宿主每次请求都重算工具清单，所以在 comfy_inspect 的同一轮里点名生成工具是无效的。正确顺序永远是 comfy_inspect → 下一步 → 该 kind 的生成工具。某个生成工具此刻不在你的清单里，只说明你还没查过本机能力，不等于 ComfyUI 没有这个能力，也不需要用户去开任何开关——先调 comfy_inspect 就够了。",
 		});
 	} catch (error) {
 		console.warn(`dsh-comfyui: parameters prompt section not registered: ${error instanceof Error ? error.message : error}`);
@@ -2647,7 +2796,7 @@ export function apply(ctx, config) {
 		defineTool({
 			name: "comfy_video",
 			description:
-				"Generate a short video clip through a ComfyUI text/image-to-video workflow (kind \"video\"). prompt/duration/seed fill the workflow's {{placeholders}}; unless the call passes an explicit `size`, the plugin injects the panel's videoMp/videoMultiple into the workflow's own sizing node (ResolutionSelector-style, R14). Local reference files travel as paths and the plugin uploads them: image/image2-4 → {{image_name}}/{{image_name2..4}} (first frame), video1/video2 → {{video_name}}/{{video_name2}} (reference clips), audio1/audio2 → {{audio_name}}/{{audio_name2}} (driving audio). Two-pass video (M3, 0.9.0): an entry that renders in two passes is marked [two-pass] on its catalogue row — that mark comes from the graph, never from a tag — and those entries are the only ones whose four second-pass knobs mean anything. `stage1Steps` cuts that entry's own sigma schedule: it is the FIRST pass's sampling steps, the entry's scheduler keeps the total, so it is never extra steps on top. `stage2: true` runs the SECOND pass over an already-rendered first pass: with `fromVideo` it advances that clip (an absolute path, or a file name from this session's own receipts — the plugin reads that clip's sidecar and reuses the SAME noise seed, and a latent-reserve entry loads the stored latent instead of re-noising), and `stage2: true` on its own advances this session's newest first pass. On that second call `upscale` is the second pass's latent-upscaler multiplier and `aspectRatio` sizes that pass, both only where the entry binds them. On an entry the catalogue does not mark [two-pass] the four second-pass knobs — `fromVideo`, `stage2`, `stage1Steps`, `upscale` — are ignored: do not pass them there, and never claim or promise a second pass an entry does not have. `aspectRatio` is NOT one of those four: it is a general sizing knob with the same gate every other tool states for it — it sizes the run wherever that entry's \"slots:\" list contains aspect_ratio (a [two-pass] entry or not), and on an entry without that slot it is refused before the run instead of silently ignored. One clip per call — video is priced per second, so there is no draw count. Reference images are inputs, not workspace chores: pass the absolute path exactly as the user gave it (a tray file or a chat attachment counts) straight into this tool — the plugin uploads that file itself; never copy, move, rename or re-encode it into the session workspace or a temp directory first. Video receipts are for delivery, never for review: do NOT pull frames, take screenshots or transcode the clip to see what it looks like, do NOT conclude anything about its picture quality, and do NOT re-run or re-draw on your own — one clip renders in minutes rather than seconds, and whether the result is right is the user's call. Deliver the clip with a brief assessment and suggestions (prompt, duration, workflow or model) and let the user decide the next step.",
+				"Generate a short video clip through a ComfyUI text/image-to-video workflow (kind \"video\"). prompt/duration/seed fill the workflow's {{placeholders}}; unless the call passes an explicit `size`, the plugin injects the panel's videoMp/videoMultiple into the workflow's own sizing node (ResolutionSelector-style, R14). Local reference files travel as paths and the plugin uploads them: image/image2-4 → {{image_name}}/{{image_name2..4}} (first frame), video1/video2 → {{video_name}}/{{video_name2}} (reference clips), audio1/audio2 → {{audio_name}}/{{audio_name2}} (driving audio). Two-pass video (M3, 0.9.0): an entry that renders in two passes is marked [two-pass] on its catalogue row — that mark comes from the graph, never from a tag — and those entries are the only ones whose four second-pass knobs mean anything. `stage1Steps` cuts that entry's own sigma schedule: it is the FIRST pass's sampling steps, the entry's scheduler keeps the total, so it is never extra steps on top. `stage2: true` runs the SECOND pass over an already-rendered first pass: with `fromVideo` it advances that clip (an absolute path, or a file name from this session's own receipts — the plugin reads that clip's sidecar and reuses the SAME noise seed, and a latent-reserve entry loads the stored latent instead of re-noising), and `stage2: true` on its own advances this session's newest first pass. On that second call `upscale` is the second pass's latent-upscaler multiplier and `aspectRatio` sizes that pass, both only where the entry binds them. On an entry the catalogue does not mark [two-pass] the four second-pass knobs — `fromVideo`, `stage2`, `stage1Steps`, `upscale` — are ignored: do not pass them there, and never claim or promise a second pass an entry does not have. `aspectRatio` is NOT one of those four: it is a general sizing knob with the same gate every other tool states for it — it sizes the run wherever that entry's \"slots:\" list contains aspect_ratio (a [two-pass] entry or not), and on an entry without that slot it is refused before the run instead of silently ignored. One clip per call — video is priced per second, so there is no draw count. Reference images are inputs, not workspace chores: pass the absolute path exactly as the user gave it (a tray file or a chat attachment counts) straight into this tool — the plugin uploads that file itself; never copy, move, rename or re-encode it into the session workspace or a temp directory first. Video receipts are for delivery, never for review: do NOT pull frames, take screenshots or transcode the clip to see what it looks like, do NOT conclude anything about its picture quality, and do NOT re-run or re-draw on your own — one clip renders in minutes rather than seconds, and whether the result is right is the user's call. Deliver the clip with a brief assessment and suggestions (prompt, duration, workflow or model) and let the user decide the next step. Long-job reality (0.9.5 #13): a clip is a MINUTE-scale job, not a seconds-scale one — this machine's own image-to-video entry renders a 15 s 9:16 pass in roughly 14 minutes, and a two-pass chain pays that clock TWICE (each pass gets its own wait window; the wait is per job, never a shared budget for the whole call). So a timeout is NOT \"the render failed\": the job is very likely still running on ComfyUI, and the right next move is to say that plainly to the user and wait for their call — never re-submit the same prompt (a second submission burns another minute-scale render on a queue other people may be sharing), never write your own polling loop against ComfyUI's endpoints, never download the clip with `/view`, and never hand-write the plugin's own metadata sidecar (`<stem>.json`) to force a second pass: pass `stage2` / `fromVideo` only against a clip this plugin actually delivered, and if it refuses, report the refusal instead of fabricating the file. An outlived wait window does not end the job either: the plugin keeps watching that same submission through an observation tail, so a clip that lands late still arrives through the normal delivery chain. If even that tail runs out, the timeout receipt hands you two handles — that submission's `promptId` and its server-side save folder on ComfyUI (`temp|output/dsh-comfyui/video/`) — relay both to the user and let them decide the next step (the receipt never claims this job was stopped or cancelled).",
 			parameters: {
 				prompt: { type: "string", required: true, description: "Positive prompt text ({{prompt}})." },
 				duration: DURATION_PARAM,

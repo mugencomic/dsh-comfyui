@@ -310,7 +310,8 @@ ok(!selfSource.includes("ok(source.includes(" + String.fromCharCode(96) + "mode:
    所以这里钉的是：扩图卡区域内【字符串字面量】里不许出现「t<数字> 起」这种工单编号，注释里怎么写随人。 */
 const taskIdInStringLines = outpaintRegion.split("\n").filter((line) => /["'`][^"'`]*\bt\d{1,2}\s*起/.test(line));
 eq(taskIdInStringLines.length, 0, "t17 F-07) 用户可见文案里不印内部任务号（GUI 里点不开一个工单；要写就写版本号）");
-ok(/吸附阈值 0 = 不吸；0\.9\.1 起/.test(outpaintRegion), "t17 F-07) 那句已改口成「0.9.1 起」，读起来是版本事实，不是工单号");
+ok(/吸附阈值 0 = 不吸；「固定像素\/固定比例」的画布 = 缩放后原图 \+ 四边/.test(outpaintRegion), "0.9.5 #5 / t17 F-07) 那句读起来是现势事实：既没有工单号，也没有「0.9.1 起」这种陈旧版本标记（0.9.5 #5 删掉标记，其余一字未动）");
+eq(/吸附阈值 0 = 不吸；0\.9\.1 起/.test(outpaintRegion), false, "0.9.5 #5) 那句里「0.9.1 起」已删（把旧口径放回 ⇒ 这条与 card-render 那两枚一起红）");
 /* t17 F-06 的静态面：MP 滑条那句「拖它就把生效档切到本行」只活在 patchMp 的字面量上，
    字面量没钉 ⇒ 这句提示就是空头支票。这里钉文案，card-render §8c 钉行为（改档 + body 发这一档）。 */
 ok(source.includes('slider(draft.mp, OUTPAINT_FORM_MP_MIN, OUTPAINT_FORM_MP_MAX, 0.1, patchMp, "mp-slider", "百万像素"') && source.includes("拖它就把生效档切到本行"), "t17 F-06) MP 滑条走的是 patchMp，且那句「拖它就把生效档切到本行」的提示语在（行为由 card-render §8c 现算）");

@@ -88,7 +88,11 @@ function sliceBetween(src, startNeedle, endNeedle, what) {
 // for (const spec of LIMIT_KEYS/PASSTHROUGH_KEYS) 循环 —— 所以必须先把 parsePatch 的函数体单独切出来。
 const PARSE_BODY = sliceInner(SET_SRC, "\n\tfunction parsePatch(body) {", "\n\t}", "parsePatch 函数体");
 ok((PARSE_BODY.match(/for \(const spec of LIMIT_KEYS\) \{/g) ?? []).length === 1, "parsePatch 体内恰好一个 LIMIT_KEYS 循环(切片没有把 readStored 的同名循环混进来)");
-const LIMIT_LOOP = sliceBetween(PARSE_BODY, "for (const spec of LIMIT_KEYS) {", "for (const spec of PASSTHROUGH_KEYS) {", "LIMIT_KEYS 校验循环");
+const LIMIT_LOOP = sliceBetween(PARSE_BODY, "for (const spec of LIMIT_KEYS) {", "for (const spec of TIMEOUT_KEYS) {", "LIMIT_KEYS 校验循环");
+ /* 0.9.5 #20 新增的 TIMEOUT_KEYS 校验循环坐在 LIMIT 与 PASSTHROUGH 之间 ⇒ 旧版本把 LIMIT 切片结束锚点
+    定在 PASSTHROUGH，会把这枚新循环一起卷进来（文案计数虚高、"之间的整数" 串味）。这里给两档窗口单独切一段，
+    老的两段（LIMIT/PASS）判据一字不动，新的一段自带判据 —— 切片边界跟着源码形状走，不是把期望值调大蒙过去。 */
+ const TIMEOUT_LOOP = sliceBetween(PARSE_BODY, "for (const spec of TIMEOUT_KEYS) {", "for (const spec of PASSTHROUGH_KEYS) {", "TIMEOUT_KEYS 校验循环");
 const PASS_LOOP = sliceBetween(PARSE_BODY, "for (const spec of PASSTHROUGH_KEYS) {", "if (body[ZH_MAP_KEY] !== undefined) {", "PASSTHROUGH_KEYS 校验循环");
 const ZH_PARSE = sliceBetween(SET_SRC, "if (body[ZH_MAP_KEY] !== undefined) {", "return patch;", "zh map 的 parsePatch 分支");
 
@@ -111,6 +115,13 @@ ok(zhTemplateMatch !== null, "zh map 的 400 文案锚点在位");
 const zhMsg = zhTemplateMatch === null ? "" : `${ZH_MAP_KEY}${zhTemplateMatch[1]}`;
 ok(zhMsg.includes("必须是工作流名→true/false 的对象") && zhMsg.includes("传 null 清空整表"), `zh map 文案取自源码:${JSON.stringify(zhMsg)}`);
 ok(!LIMIT_LOOP.includes("之间的整数") && !PASS_LOOP.includes("之间的整数"), "上限/布尔文案与 SIZE/COUNT 的区间文案是不同代码路径(切片没有互相污染)");
+	/* 两档时间窗（0.9.5 #20）：它借的是 SIZE/COUNT 那套「区间整数」机械，文案里带「之间的整数」是应该的 ——
+	   但不能长得像上限文案（上限是 opt-in 天花板、没有区间，语义不同，用户看文案就该分得清）。 */
+	const timeoutTemplates = [...TIMEOUT_LOOP.matchAll(/`\$\{spec\.label\}([^`]*)`/g)].map((m) => m[1]);
+	eq(timeoutTemplates.length, 1, "TIMEOUT 循环里恰好一种 400 文案（两档共用同一份推导，不各自编文案）");
+	ok(timeoutTemplates[0].includes("之间的整数") && timeoutTemplates[0].includes("分钟"), `两档窗口的文案点明单位是分钟:${JSON.stringify(timeoutTemplates[0])}`);
+	ok(timeoutTemplates[0].includes("传 null 恢复默认"), "两档窗口的文案提示可传 null 回到 15/45 默认");
+	ok(!TIMEOUT_LOOP.includes("关闭上限") && !LIMIT_LOOP.includes("分钟"), "区间文案与上限文案互不串味（切片边界对齐源码里的循环边界）");
 ok(ZH_PARSE.includes("wholesale replacement"), "条目 map 是整表替换语义(源码注释自证)");
 ok(ROUTE_SRC.includes("sendError(res, 400, error.message)"), "路由把 SettingsValidationError 的 message 原样放进 400(不改写文案)");
 const ERROR_HELPER = sliceBetween(HTTP_SRC, "export function sendError(res, status, message) {", "}", "sendError 信封");

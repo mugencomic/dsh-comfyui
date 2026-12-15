@@ -25,6 +25,10 @@
  *  6) 单一真源 + 真源位置：VIDEO_SELFREVIEW_NOTE 的定义与整段措辞在 index.js 里各只一次；
  *     comfy_video 的 description 含英文版三条禁令与理由；comfyui:parameters 段内含同等英文条款，
  *     系统段段数不变（仍然是 5 段，不新开第二段）。
+ *  7) 0.9.5 #13（长作业语义，backlog 第 13 条 C-1/C-2/C-3）：同一处 description 里追加「超时 ≠ 渲染失败 /
+ *     别重提交 / 别自己轮询 / 别用 /view 下载 / 别手写 sidecar 硬凑二采」的英文条款（段首标记
+ *     `Long-job reality (0.9.5 #13)`），系统段里追加同口径的【中文】条款（`生视频是分钟级作业`），
+ *     duration 参数描述补「上界可取 + 收尾报成片实际长度」。三份各自只有一处真源，中英不互相复读。
  *
  * 手法：drawSummary / receiptText / editRetryNote / EDIT_RETRY_NOTE / VIDEO_SELFREVIEW_NOTE
  * 全部 import index.js 真实现（不手抄措辞副本）；client 的 parseSavedPaths 从 client/index.js
@@ -305,6 +309,45 @@ eq(countOf(IDX_SRC, "const extras = [pickNote, aspectNote, drawn, failed, previe
 	}
 	eq(countOf(desc, "Video receipts are for delivery, never for review"), 1, "description 里的视频条款只有一句（不复制）");
 	includes(desc, "so there is no draw count. Reference images are inputs", "0.8.1 的参考图纪律句仍在原位（append-only）");
+}
+
+/* 真源 ③（0.9.5 #13）：长作业与超时语义 —— 追加在【同一处】描述里（append-only，不新开第二份英文说法），
+   系统段那份是同等【中文】条款（视频不自评那条在中英两处各一份，是本文件既有口径的延续）。
+   钉法沿用本套件的段首标记：真要把这段重写，连同标记一起改，再同步这里的 needle。 */
+{
+	const desc = sliceBetween(IDX_SRC, 'name: "comfy_video",', "parameters: {", "comfy_video 工具块");
+	const section = sliceBetween(IDX_SRC, 'name: "comfyui:parameters"', "parameters prompt section not registered", "comfyui:parameters 系统段");
+	eq(countOf(IDX_SRC, "Long-job reality"), 1, "0.9.5 #13：长作业语义只有一份英文真源（工具描述里），系统段那份用中文，两边不互相复读");
+	includes(desc, "Long-job reality (0.9.5 #13)", "description 里那段有段首标记（跟 M2 / M3 / 0.9.2 t2 同一套标记法）");
+	for (const needle of ["MINUTE-scale job", "pays that clock TWICE", "a timeout is NOT", "very likely still running on ComfyUI", "never re-submit the same prompt", "never write your own polling loop", "never download the clip with `/view`", "never hand-write the plugin's own metadata sidecar", "report the refusal instead of fabricating the file"]) {
+		includes(desc, needle, `description 含长作业条款的 ${JSON.stringify(needle)}`);
+	}
+	eq(countOf(IDX_SRC, "生视频是分钟级作业"), 1, "0.9.5 #13：中文那份长作业条款只出现在系统段一处（不在回执里复读，也不在描述里复读）");
+	includes(section, "生视频是分钟级作业", "常驻纪律串（系统段）内含同等中文条款");
+	for (const needle of ["一次调用超时绝不等于渲染失败", "绝不重提交同一条 prompt", "用 /view 下载成片", "手写插件的 <stem>.json sidecar 去硬凑二采", "请在回执里说清缺什么", "让用户决定，不要自己造"]) {
+		includes(section, needle, `系统段含中文长作业条款的 ${JSON.stringify(needle)}`);
+	}
+	/* C-3：duration 的「上界可以取，但收尾要说成片实际长度」—— 把 B3 那类判断从自由心证变成有口径。 */
+	eq(countOf(IDX_SRC, "the clip's actual delivered length"), 1, "0.9.5 #13 C-3：成片实际长度的收尾口径只有一处（在 duration 参数描述里，不复制）");
+	ok(countOf(IDX_SRC, "sidecar") >= 1 && desc.includes("<stem>.json"), "描述点名插件自己的 sidecar（模型那次手写 foggy_v2.json 的形状，从「没说过」变成「明确禁止 + 给了正确出口」）");
+	/* ── C-1 / C-2 收尾（0.9.5 t13）：#9 观察尾窗 + #10 超时回执落地之后，模型可见面要交得出
+	   「超时之后还剩什么把手」。两份新子句各自只有一处真源；那枚目录口径必须与 lib/runtime.js 里
+	   回执真念的那一处同源（各写一套 = 0.9.0 那类「描述与实际放行错过」的老病）。 */
+	const RT_SRC = readFileSync(join(ROOT, "lib", "runtime.js"), "utf8");
+	includes(desc, "the timeout receipt hands you", "description 的 C-1 补上「超时回执交把手」这半句（#9/#10 之后描述才说得出剩下什么）");
+	for (const needle of ["observation tail", "that submission's `promptId`", "server-side save folder", "`temp|output/dsh-comfyui/video/`"]) {
+		includes(desc, needle, `description 含超时把手条款的 ${JSON.stringify(needle)}`);
+	}
+	eq(countOf(IDX_SRC, "the timeout receipt hands you"), 1, "0.9.5 #13 收尾：英文超时把手子句全仓只有一份（在 comfy_video 描述里，回执与系统段都不复读英文）");
+	eq(countOf(IDX_SRC, "observation tail"), 1, "0.9.5 #13 收尾：观察尾窗的英文说法只在描述里出现一次（不新开第二处英文真源）");
+	eq(countOf(IDX_SRC, "超时回执会把这一发的 promptId 与服务端保存目录"), 1, "0.9.5 #13 收尾：中文超时把手子句只在常驻纪律串里出现一次（回执里不复读）");
+	includes(section, "超时回执会把这一发的 promptId 与服务端保存目录", "常驻纪律串（系统段）内含同等中文把手条款");
+	includes(section, "观察尾窗", "系统段那份也说得清「主窗口之后还接一段观察尾窗」");
+	/* 跨源一致：描述承诺的目录，就是回执真念的那一处算出来的，不是文案里编的路径。 */
+	includes(RT_SRC, 'const SAVE_PREFIX_ROOT = "dsh-comfyui";', "服务端目录的前缀在 runtime 只有一份定义（描述不许自己编一套）");
+	includes(RT_SRC, "serverDir: `temp|output/${SAVE_PREFIX_ROOT}/${kind}/`,", "回执念的目录由这一处算出 ⇒ 描述与它同源");
+	includes(desc, "temp|output/dsh-comfyui/video/", "描述里那枚目录字面量 = SAVE_PREFIX_ROOT + video，跟 runtime 的口径一字不差");
+	ok(!desc.includes("已替你停") && !desc.includes("stopped the job") && !desc.includes("cancelled the job"), "#11 L1 的诚实边界：描述不许写「已经替你把它停了」（/interrupt 带 prompt_id 也给不出「停下的只是这一发」）");
 }
 
 /* 真源 ②：comfyui:parameters 系统段内追加的同等英文条款 —— 段内追加，不新开第二段。 */

@@ -12,8 +12,13 @@
         # Where finished artifacts are copied: relative to the session
         # workspace, or absolute.
         outputDir: comfyui-outputs
-        # Per-job timeout in ms (queue wait + generation).
-        timeoutMs: 900000  # 0.9.4: 5 min -> 15 min, same source as lib/runtime.js DEFAULT_COMFY_JOB_TIMEOUT_MS
+        # Per-job timeout: DO NOT ship a value here. 0.9.5 (#20) moved the
+        # wait window to two stored bands — imageTimeoutMin (default 15) and
+        # videoTimeoutMin (default 45), minutes, editable via
+        # POST /comfyui/settings. The `timeoutMs` key is a LEGACY millisecond
+        # override that outranks BOTH bands for every kind, so shipping it
+        # would pin video jobs back to 15 minutes. Only a user who really
+        # wants a single hard override should add it to their own patch.
         # Progress bar dock: "below" the composer card (default) or "above" it.
         progressPosition: below
         # API-format workflow registry. `file` resolves as absolute, or

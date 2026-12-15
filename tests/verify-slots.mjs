@@ -37,6 +37,16 @@ import { appendImageSlotNames, deriveSlots, slotNames, slotsLabel } from "../lib
 import { assertAspectRatioSlot, parseAspectToken, RUN_PREPARE_STEPS, foldRedundantAspectRatio, ASPECT_RATIO_SIZE_TOLERANCE } from "../lib/runtime.js";
 import { defaultWH, MP_MAX, MP_MIN, MULT_MAX, MULT_MIN } from "../lib/pixels.js";
 import { createSettingsStore } from "../lib/settings.js";
+/* 0.9.5 #19：runtime 没被注入 store 时自建的兜底 settings 落在【数据目录】，不再落包目录。 */
+import { resolveDataDir } from "../lib/data-dir.js";
+/* 0.9.5 t21：这一套件的 settings / workflow store 两面原来读【工作区活盘】（settings 走 resolveDataDir
+   的兜底链、store/ 直接拼仓库根）。那两份都是运行副本：用户在 ComfyUI 面板改一次档位或条目名，这里就从
+   「档位矩阵对不上」变成 `Cannot read properties of null (reading 'bindings')` 这种崩法（t10 全量回归里
+   本套件那条红正是它）。改读 tests/fixtures/0.9.5-bundled-data 的冻结出厂件：settings 那半边照走 #19 的
+   resolveDataDir 解析器（只是把落点用 DSH_COMFYUI_DATA_DIR 钉到夹具上，解析语义没有被绕过），store 那半边
+   直接指夹具目录。 */
+import { FIXTURE_DIR, FIXTURE_STORE_DIR, fixtureSelfCheck } from "./fixtures/0.9.5-bundled-data/bundled-fixture.mjs";
+process.env.DSH_COMFYUI_DATA_DIR = FIXTURE_DIR; // 必须早于下面 createSettingsStore(resolveDataDir(...))
 import { createWorkflowStore, multiImageEntryFields } from "../lib/workflows.js";
 import { storeRow } from "../lib/routes/workflows.js";
 import { inspectWorkflows, INSPECT_SLOTS_LIMIT } from "../lib/inspect.js";
@@ -263,7 +273,17 @@ const kreaSlots = deriveSlots(entryKrea.json, entryKrea.bindings);
 // F-35 契约核心:建议的尺寸 = lib/pixels.js 的真实换算。测试独立走一遍同一套 tier(直接读
 // settings store 的 resolveImageMp/resolveImageMultiple,即 runtime 的 sizeDefaultsOf 走的同一批
 // tier 函数),所以「文案里的数字」和「面板对未传 size 的换算」不可能各算各的。
-const SETTINGS = createSettingsStore(join(import.meta.dirname, ".."));
+/* 0.9.5 #19：那枚「没注入 store 时 runtime 自己建的兜底 settings」已经搬到数据目录（包目录会被宿主升级整目录
+   替换）。所以这里也读数据目录 —— 否则两边各读各的文件，上面那句「同一套 tier」就是空话。
+   判据不写死 MP 数值：它验的是「文案里的 size == defaultWH(当前 mp×1e6, 16/9, multiple)」这条换算纪律。 */
+/* 夹具自检：档位矩阵的期望值全从这份冻结 settings.json 推导，先把盘本身钉住；顺带钉住
+   「#19 的 resolveDataDir 在本套件解析到夹具目录」——解析链照走，只是落点被 DSH_COMFYUI_DATA_DIR 钉住。 */
+{
+	const fxCheck = fixtureSelfCheck();
+	ok(fxCheck.ok, `前置：随包出厂夹具 ${fxCheck.files} 枚逐字节对得上清单（${fxCheck.problems.slice(0, 3).join("；") || "无异常"}）`);
+	eq(resolveDataDir({ bundleDir: join(import.meta.dirname, "..") }).dir, FIXTURE_DIR, "前置：resolveDataDir 在本套件解析到夹具目录（不是包目录、也不是 ~/.dsh 那份运行副本）");
+}
+const SETTINGS = createSettingsStore(resolveDataDir({ bundleDir: join(import.meta.dirname, "..") }).dir);
 const cfgMp = SETTINGS.resolveImageMp(undefined);
 const cfgMultiple = SETTINGS.resolveImageMultiple(undefined);
 /* 0.7.1 需求④：区间的上界不再写死 2.5，改成从 lib/pixels.js 的 MP_MAX 派生（全局尺现在是 0.5–4）。
@@ -369,9 +389,12 @@ eq((cat.match(new RegExp(RULE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g")) ?? [
    14 个槽(真机上重新绑过变量后到了 17),旧上限 8 会把 duration/video_name/video_name2/
    audio_name/audio_name2/upscale 这些媒体类槽截掉,模型据此就以为这条视频工作流不吃这些
    参数(正是需求 12 的投诉点)。 */
-const realStore = createWorkflowStore(join(import.meta.dirname, "..", "store"), { log: quietLog });
+/* 0.9.5 t21：这一段要的是「随包分发那份 store」，原来拼的是【工作区活 store/】——用户在面板重命名条目后
+   minimax-h3-video 就不在里面了，realMeta 为 null，下一行 .bindings 直接崩（t10 全量回归那条红的确切形状：
+   `TypeError: Cannot read properties of null (reading 'bindings')`）。改读冻结出厂夹具里那一份，语义不变。 */
+const realStore = createWorkflowStore(FIXTURE_STORE_DIR, { log: quietLog });
 const realMeta = realStore.get("minimax-h3-video");
-ok(realMeta !== null && realMeta !== undefined, "仓库 store/index.json 里有 minimax-h3-video(随包分发的 5 个条目之一)");
+ok(realMeta !== null && realMeta !== undefined, "出厂夹具 store/index.json 里有 minimax-h3-video(随包分发的 5 个条目之一)");
 const realSlots = deriveSlots(realStore.graphOf("minimax-h3-video"), realMeta.bindings);
 /* t18 drift 收口：这一句原本把条目的槽数硬钉成 14。store/ 是真机上可写的运行副本，
    用户 2026-11-19 在面板里给 minimax-h3-video 多绑了 stage1_steps 之类（顺带还拖拽改过

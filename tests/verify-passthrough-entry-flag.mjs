@@ -36,6 +36,11 @@ import { ZH_MAP_KEY, createSettingsStore, entryPassthroughFlag, sanitizeZhMap } 
 import { seedZhMapFromLegacy } from "../lib/workflow-migrate.js";
 import { createWorkflowStore } from "../lib/workflows.js";
 import { passthroughZhNote, passthroughZhSection } from "../index.js";
+/* 0.9.5 t21：§3/§4/§5 原本读的是【工作区活 settings.json + 活 store/】。那两份都是运行副本——用户在
+   ComfyUI 面板里勾一次透传格、或重命名一次条目，文件当场被改写（t10 全量回归里本套件那条红正是这样来的：
+   用户把 krea2-t2i 的勾取消了）。判定口径本身一字未改：期望值仍从「被读的那份文件」推导，只是那份盘换成
+   tests/fixtures/0.9.5-bundled-data 里冻住的出厂件，套件不再跟着用户面板漂。 */
+import { FIXTURE_SETTINGS_DIR, FIXTURE_STORE_DIR, fixtureLiveDriftNote, fixtureSelfCheck } from "./fixtures/0.9.5-bundled-data/bundled-fixture.mjs";
 
 const BUNDLE_DIR = resolve(join(dirname(fileURLToPath(import.meta.url)), ".."));
 const QUIET = { warn() {}, log() {}, error() {} };
@@ -112,9 +117,13 @@ try {
 		eq(store.resolvePassthroughEntryFlag("fx-on", "image"), false, "§2 面板清空整表 ⇒ 全关（空表也算有表，legacy 不再抬）");
 	}
 
-	/* ---------------------------------------------------------------- §3 真机 settings.json（只读，期望从文件本身推导） */
+	/* ---------------------------------------------------------------- §3 随包 settings.json（只读，期望从文件本身推导） */
 	{
-		const realPath = join(BUNDLE_DIR, "settings.json");
+		/* 夹具自检：这一节的每一条都靠这份文件，先把夹具钉住（缺文件/字节变了都要点名）。 */
+		const fxCheck = fixtureSelfCheck();
+		ok(fxCheck.ok, `前置：随包出厂夹具 ${fxCheck.files} 枚逐字节对得上清单（${fxCheck.problems.slice(0, 3).join("；") || "无异常"}）`);
+		for (const driftNote of fixtureLiveDriftNote(BUNDLE_DIR)) console.log(`NOTE: ${driftNote}`);
+		const realPath = join(FIXTURE_SETTINGS_DIR, "settings.json");
 		ok(existsSync(realPath), "§3 随包 settings.json 存在（真机那份）");
 		const hashBefore = sha256Of(realPath);
 		const stored = JSON.parse(readFileSync(realPath, "utf8"));
@@ -127,14 +136,14 @@ try {
 		// 对照前提从文件推导：legacy 布尔是多少就按多少对照 —— 表可信时它们不影响任何 flag（这正是 2.2 的口径）。
 		const legacySaysOn = stored.imagePassthroughZh === true || stored.editPassthroughZh === true;
 		const expectOn = (name, kind) => (trusted ? realZhMap[name] === true : stored[`${kind}PassthroughZh`] === true);
-		const realStore = createSettingsStore(BUNDLE_DIR, { log: QUIET });
+		const realStore = createSettingsStore(FIXTURE_SETTINGS_DIR, { log: QUIET });
 		// 真机症状回归钉（数据推导）：image_minimax_h3_image_t2i / image_minimax_h3_image_edit ——
 		// 修之前就是这两条没勾却被 legacy imagePassthroughZh/editPassthroughZh 抬成了 on。
 		for (const [name, kind] of [["image_minimax_h3_image_t2i", "image"], ["image_minimax_h3_image_edit", "edit"]]) {
 			eq(realStore.resolvePassthroughEntryFlag(name, kind), expectOn(name, kind), `§3 真机：条目 "${name}" 的 flag 必须等于表行（legacy=${legacySaysOn ? "true 也不抬" : "false"}；没勾 ⇒ off，勾了 ⇒ on）`);
 		}
 		// 全条目扫描：store 里每一条的 flag 都等于它在表里的行（勾过的不被收紧误伤，没勾的不被抬，没在表里的 ⇒ off）。
-		const realEntries = createWorkflowStore(join(BUNDLE_DIR, "store"), { log: QUIET }).list();
+		const realEntries = createWorkflowStore(FIXTURE_STORE_DIR, { log: QUIET }).list();
 		ok(realEntries.length >= 8, `§3 真机 workflow store 非空（拿到 ${realEntries.length} 条）`);
 		for (const entry of realEntries) {
 			eq(realStore.resolvePassthroughEntryFlag(entry.name, entry.kind), expectOn(entry.name, entry.kind), `§3 真机全扫描：条目 "${entry.name}"（${entry.kind}）flag === 表行`);
@@ -145,13 +154,13 @@ try {
 
 	/* ---------------------------------------------------------------- §4 模型可见面（index.js 只调用） */
 	{
-		const realSettings = createSettingsStore(BUNDLE_DIR, { log: QUIET });
-		const realWfStore = createWorkflowStore(join(BUNDLE_DIR, "store"), { log: QUIET });
+		const realSettings = createSettingsStore(FIXTURE_SETTINGS_DIR, { log: QUIET });
+		const realWfStore = createWorkflowStore(FIXTURE_STORE_DIR, { log: QUIET });
 		const entriesFor = (kind) => realWfStore.list().filter((entry) => entry.kind === kind);
 		/* 勾选状态从真机文件本身推导，不写死「krea2-t2i 勾着」这类快照（这份文件会被用户面板实时改写）。
 		   正/负两条语义保持真验：勾过的条目回执带 =on、段落宣布；没勾的回执空串、段落不宣布；
 		   PASSTHROUGH 行数 === 勾过的条目数（多宣布、漏宣布都红）。 */
-		const storedLive = JSON.parse(readFileSync(join(BUNDLE_DIR, "settings.json"), "utf8"));
+		const storedLive = JSON.parse(readFileSync(join(FIXTURE_SETTINGS_DIR, "settings.json"), "utf8"));
 		const liveZhMap = sanitizeZhMap(storedLive[ZH_MAP_KEY]) ?? {};
 		const allEntries = realWfStore.list();
 		const onEntries = allEntries.filter((entry) => liveZhMap[entry.name] === true);
@@ -196,10 +205,10 @@ try {
 		eq(legacyStore.resolvePassthroughEntryFlag("anything-edit", "edit"), false, "§5 换算没有凭空多出 on");
 		eq(legacyStore.resolvePassthroughEntryFlag("brand-new-image", "image"), false, "§5 换算之后表就是权威：新加的条目默认未勾选（这正是 2.2 要的口径）");
 		// 真机那种「表里已有行」的文件：换算原样跳过，不写、不改（所以这次口径收紧不会改动用户配置）
-		const realPath = join(BUNDLE_DIR, "settings.json");
+		const realPath = join(FIXTURE_SETTINGS_DIR, "settings.json");
 		const hashBefore = sha256Of(realPath);
-		const realStore = createSettingsStore(BUNDLE_DIR, { log: QUIET });
-		const realEntries = createWorkflowStore(join(BUNDLE_DIR, "store"), { log: QUIET }).list().map((entry) => ({ name: entry.name, kind: entry.kind }));
+		const realStore = createSettingsStore(FIXTURE_SETTINGS_DIR, { log: QUIET });
+		const realEntries = createWorkflowStore(FIXTURE_STORE_DIR, { log: QUIET }).list().map((entry) => ({ name: entry.name, kind: entry.kind }));
 		ok(realEntries.length >= 8, `§5 真机 store 条目清单非空（拿到 ${realEntries.length} 条）`);
 		eq(seedZhMapFromLegacy(realStore, realEntries, { warn() {}, log() {}, error() {} }), null, "§5 真机：整表已有行 ⇒ seedZhMapFromLegacy 返回 null（不写用户文件）");
 		eq(sha256Of(realPath), hashBefore, "§5 真机 settings.json 在这一步之后仍然一字未改");

@@ -635,7 +635,10 @@ function readFileSyncExists(p) {
 	ok(!/[^A-Za-z_$.]signal\.aborted/.test(RUNTIME_CODE), "⑪ lib/runtime.js 真代码里不再有无兜底的 signal.aborted（缺省 signal 就是 TypeError）");
 	eq(countOf(RUNTIME_CODE, "const abortSignal = signal ?? null;"), 1, "⑪ 兜底写法恰好一处（两处 = 两套取消语义）");
 	eq(countOf(RUNTIME_CODE, "if (abortSignal === null) return;"), 1, "⑪ 无 signal ⇒ 这条 Promise 不装监听（race 少一条腿，其余判法不变）");
-	ok(/export async function trackPrompt\([\s\S]{0,220}?\{ signal, timeoutMs, onAbort \} = \{\}\)/.test(RUNTIME_CODE), "⑪ 第七参数带 = {} 兜底：连 options 对象都能不传");
+	/* 0.9.5 #9（队长批准的改钉）：trackPrompt 挂了第 8 位参数 resume = null（#9 的观察尾窗把手包）。
+	   第七参数的 `= {}` 兜底【一字未改】，只是解构后面多了 `, resume = null` ⇒ 正则跟着把新把手一起钉进签名，
+	   含义没有放宽：兜底必须还在（窄调用方连 options 都能不传），尾窗把手也必须显式缺省为 null（不给 ⇒ 不进尾窗）。 */
+	ok(/export async function trackPrompt\([\s\S]{0,220}?\{ signal, timeoutMs, onAbort \} = \{\}, resume = null\)/.test(RUNTIME_CODE), "⑪ 第七参数带 = {} 兜底：连 options 对象都能不传；0.9.5 #9 之后签名末尾钉着第 8 位的尾窗把手 resume = null（不给就不进尾窗）");
 	/* 0.9.2 ⑪b（t3）：timeoutMs 也有缺省了。老写法 `const deadline = Date.now() + timeoutMs` 在不给
 	   timeoutMs 时是 NaN ⇒ while 条件一进门就是 false ⇒ 当场抛「job did not finish within undefined ms」。
 	   那等于把「没给超时」实现成「立刻超时」，与「没给 signal = 不取消」正好相反：窄调用方不传 options 就永远跑不完。

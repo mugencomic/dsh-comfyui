@@ -16,6 +16,9 @@ needle 选的是每段句首的标记短语（`Multi-image edit (M2, 0.9.0)` / `
 它同时充当「这一段属于哪次修复」的锚：真要重写描述，请连同这个标记一起改，然后同步这里的 needle。
 C2 那条钉的是时机短语本体（`refused before anything is queued`）——F-R3-2 已确认：超限拒绝发生在
 prompt/参数入队之前，但图片此前已经上传，所以措辞里不许写「什么都不会发生」，只钉这个不越界的短语。
+ 0.9.5 t13（backlog 第 13 条 C-1/C-2 收尾）追加第 10 节：超时把手两枚子句的单一真源 + 顺序纪律（禁令在把手之前）
+ + 不许声称这一发已被停止 / 取消 + 与 lib/runtime.js 的 SAVE_PREFIX_ROOT 跨源对表。钉法沿用本文件的存在性 /
+ 次数 / 出处三条，不新增语义、不改任何既有钉。
 
 0.9.2 t2（backlog 0.9.2 待办①②）追加两节：第 7 节钉 preview 的服务端语义（只有显式 true 早退、缺省
 false、previewOnly 只有生产处 + 收款处），第 8 节按 comfy_outpaint 块切片钉「描述里不再要求先问用户 /
@@ -176,6 +179,41 @@ ok(OUTPAINT_BLOCK.includes("0 = 不吸附"), "⑨ 抬上限没把「0 = 不吸�
 ok(OUTPAINT_BLOCK.includes("不是你该替他补的默认"), "⑨ 短说明明说 16 是卡片起始值、不是模型该替用户补的默认（工具路不带这个键＝不吸附，两种默认不能混）");
 ok(countOf(OUTPAINT_LIB_SRC, "snapMax: 48,") === 1, "⑨ 服务端上限在 lib 里只有一处、且是新值（路由 400 文案与 board 回显都从这份 limits 派生）");
 ok(countOf(OUTPAINT_LIB_SRC, "snapMax: 20,") === 0, "⑨ 旧上限字面量不得残留在 lib（两处数字 = 两侧各改一套的老病）");
+
+/* 10) 0.9.5 t13（backlog 第 13 条 C-1/C-2 收尾）：#9 观察尾窗 + #10 超时回执落地之后，
+ *     comfy_video 的描述与常驻纪律串各补了一枚「超时之后还剩什么把手」的子句。
+ *     这一族要钉的是两条纪律（措辞本体由 tests/verify-video-no-selfreview-note.mjs 真源③块钉存在性，这里不重复）：
+ *       · 单一真源 —— 同一个判点写两份，迟早变成两份互相矛盾的文案（0.9.0 三根因那一族）；
+ *       · 描述不许越界 —— #11 L1 的 /interrupt 带 prompt_id 只保证服务器查了一眼 running 集合，
+ *         标志本身【非原子】（一手源码见 docs/0.9.5-exploration.md §Q3），所以模型可见面不能写
+ *         「已经替你把它停了」；同理，超时交出的两枚把手（promptId + 服务端目录）是【转达给用户】用的，
+ *         不是给模型自己取回的授权 ⇒ 那半句必须排在「never download the clip with /view」之后。
+ *     外加一枚跨源对表：描述里那枚目录字面量是从 runtime 的 SAVE_PREFIX_ROOT 读出来再拼的，改一侧必红另一侧。 */
+{
+	const RUNTIME_SRC = readFileSync(join(ROOT, "lib", "runtime.js"), "utf8");
+	const VIDEO_TOOL = IDX_SRC.indexOf('name: "comfy_video",');
+	const VIDEO_PARAMS = IDX_SRC.indexOf("parameters: {", VIDEO_TOOL);
+	const VIDEO_BLOCK = IDX_SRC.slice(VIDEO_TOOL, VIDEO_PARAMS);
+	ok(VIDEO_TOOL > 0 && VIDEO_PARAMS > VIDEO_TOOL, "⑩ comfy_video 描述块可切片（name 标记与紧随的 parameters 标记都在）");
+	// 单一真源：两枚新子句各恰好一处（中英各一份是本仓既有口径，同一语言不许有两份）。
+	ok(countOf(IDX_SRC, "the timeout receipt hands you") === 1, `⑩ 英文超时把手子句全文件恰好一处 —— 实得 ${countOf(IDX_SRC, "the timeout receipt hands you")}`);
+	ok(countOf(IDX_SRC, "超时回执会把这一发的 promptId 与服务端保存目录") === 1, `⑩ 中文超时把手子句全文件恰好一处 —— 实得 ${countOf(IDX_SRC, "超时回执会把这一发的 promptId 与服务端保存目录")}`);
+	// 顺序纪律：先禁令、后把手。倒了就等于把「自己去 /view 取回」重新授权给模型（0.9.5 #13 的原始故障形态）。
+	const forbidAt = VIDEO_BLOCK.indexOf("never download the clip with `/view`");
+	const handleAt = VIDEO_BLOCK.indexOf("the timeout receipt hands you");
+	ok(forbidAt >= 0 && handleAt > forbidAt, `⑩ 「别自己用 /view 取回」必须排在「超时交把手」之前（forbidAt=${forbidAt}, handleAt=${handleAt}）`);
+	// 不许声称这一发已被停止 / 取消：L1 给不出「停下的只是这一发」，超时那一发更没被停。
+	for (const claim of ["stopped the job", "cancelled the job", "已经替你停", "已把它停止", "已经把它取消"]) {
+		ok(countOf(IDX_SRC, claim) === 0, `⑩ 模型可见面不得声称这一发已被停止 / 取消：「${claim}」实得 ${countOf(IDX_SRC, claim)} 处`);
+	}
+	// 跨源对表：描述里的目录 = runtime 的 SAVE_PREFIX_ROOT + video，不是文案里编的一条路径。
+	const prefix = /const SAVE_PREFIX_ROOT = "([^"]+)";/.exec(RUNTIME_SRC);
+	ok(prefix !== null, "⑩ runtime 里 SAVE_PREFIX_ROOT 的定义仍可读取（描述那枚目录要跟它对表）");
+	if (prefix) {
+		ok(VIDEO_BLOCK.includes(`temp|output/${prefix[1]}/video/`), `⑩ comfy_video 描述里的服务端目录必须等于 runtime 的 SAVE_PREFIX_ROOT（${prefix[1]}）+ video —— 改一侧必然另一侧红，两侧不会各写一套`);
+	}
+	ok(RUNTIME_SRC.includes("serverDir: `temp|output/${SAVE_PREFIX_ROOT}/${kind}/`,"), "⑩ 超时回执念的目录确实由 runtime 那一处算出（描述的承诺有出处，不是描述自己造的一套）");
+}
 
 console.log(`verify-description-regression-pins: ${checks} 项检查，失败 ${failed} 项`);
 process.exit(failed > 0 ? 1 : 0);

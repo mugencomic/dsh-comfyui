@@ -37,6 +37,11 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createSettingsStore, effectiveEntrySettings, VIDEO_DRAW_COUNT } from "../lib/settings.js";
 import { createWorkflowStore } from "../lib/workflows.js";
+/* 0.9.5 t21：这一整套的「条目档 / tags / order」期望值都是【从盘上现读】的，原来读工作区活 store/。
+   store/ 是运行副本：用户在面板勾一下 perWorkflow、或重命名一次条目，这里就红（t10 全量回归里
+   「前置：真机 edit 条目至少有一个 tag」那条红就是它）。盘改成 tests/fixtures/0.9.5-bundled-data 的
+   冻结出厂夹具：期望值仍从盘上读、断言一条不动，只是那份盘不再跟着用户的 ComfyUI 面板漂。 */
+import { FIXTURE_STORE_DIR, fixtureLiveDriftNote, fixtureSelfCheck } from "./fixtures/0.9.5-bundled-data/bundled-fixture.mjs";
 import { pickWorkflow } from "../lib/pick.js";
 import { RUN_PREPARE_STEPS, resolveDrawCount, runSteps, setSettingsStore } from "../lib/runtime.js";
 import { defaultWH } from "../lib/pixels.js";
@@ -77,16 +82,20 @@ try {
 	const settings = createSettingsStore(settingsDir, { log: QUIET });
 	setSettingsStore(settings); // lib/runtime.js 里 settingsOf() 的那一层（selector-inject / size-defaults / resolveDrawCount 都问它）
 
-	// 真机 store：只读
-	const realStore = createWorkflowStore(join(BUNDLE_DIR, "store"), { log: QUIET });
+	// 出厂夹具 store：只读（不是工作区那份运行副本，见上面 import 处的说明）
+	const fxCheck = fixtureSelfCheck();
+	ok(fxCheck.ok, `前置：随包出厂夹具 ${fxCheck.files} 枚逐字节对得上清单（${fxCheck.problems.slice(0, 3).join("；") || "无异常"}）`);
+	for (const driftNote of fixtureLiveDriftNote(BUNDLE_DIR)) console.log(`NOTE: ${driftNote}`);
+	const realStore = createWorkflowStore(FIXTURE_STORE_DIR, { log: QUIET });
 
-	/* 真机条目那几条断言的【期望值从盘上现读】，不写死字面 —— 这一档是**用户数据**，面板那格随时可改。
+	/* 夹具条目那几条断言的【期望值从盘上现读】，不写死字面 —— 0.9.5 t21 起这份盘是冻在 tests/fixtures/
+	   0.9.5-bundled-data 的出厂夹具；改之前它读的是工作区活 store/，那是用户运行副本、面板那格随时可改。
 	   触发这次更正的事实：2026-12-01 10:39:35 用户在面板把 image_minimax_h3_image_t2i 的 mp 从 4 改成 5，
 	   代码一行没动 ⇒ §1/§3/§4 三条写死 4 的钉同时红（同族教训 0.8.1 记过一次：verify-unknown-node-tolerance
 	   曾硬钉用户条目名 Minimax-H3，后来改成按图形状断言）。所以这里钉的不变式是
 	   「pick 带出的 == store/index.json 那一行存的」＋「条目档与本套件的临时全局档可分辨」，不是具体数字。
 	   面板把值改回去或改成别的数字，本套件都不用动；若哪天改到与临时全局撞值，下面两条判别式会先红并点名改哪一边。 */
-	const rawIndex = JSON.parse(readFileSync(join(BUNDLE_DIR, "store", "index.json"), "utf8"));
+	const rawIndex = JSON.parse(readFileSync(join(FIXTURE_STORE_DIR, "index.json"), "utf8"));
 	const rawRow = (name) => rawIndex.entries?.[name];
 	const EXP_T2I = rawRow("image_minimax_h3_image_t2i")?.settings;
 	const EXP_EDIT = rawRow("image_minimax_h3_image_edit")?.settings;

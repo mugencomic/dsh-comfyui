@@ -16,6 +16,9 @@ import { join } from "node:path";
 import { inspectWorkflows } from "../lib/inspect.js";
 import { storeRow } from "../lib/routes/workflows.js";
 import { autoBind, createWorkflowStore } from "../lib/workflows.js";
+/* 0.9.5 t21：§5 要一份真机旧条目，原来直接读【工作区活 store/】（还顺带依赖启动目录 = process.cwd()）。
+   store/ 是运行副本，用户在面板改一次条目名这里就 ENOENT ⇒ 改读 tests/fixtures/0.9.5-bundled-data 的冻结夹具。 */
+import { FIXTURE_STORE_DIR, fixtureSelfCheck } from "./fixtures/0.9.5-bundled-data/bundled-fixture.mjs";
 
 let assertions = 0;
 let failed = 0;
@@ -140,7 +143,10 @@ try {
 	ok(!imageRow.slotNames.includes("image_name5"), "kind=image slotNames gains no 5..8 names");
 
 	/* ---- 5. legacy qwen21-edit4slot: image_1..4 kept, marker added, no renumber ---------------- */
-	const legacy = JSON.parse(readFileSync(join(process.cwd(), "store", "workflows", "edit", "qwen21-edit4slot.json"), "utf8"));
+	/* 夹具自检：这一节要的是「出厂那份旧条目」，所以先把夹具本身钉住（缺文件/字节变了都要点名）。 */
+	const fxCheck = fixtureSelfCheck();
+	ok(fxCheck.ok, `夹具自检：tests/fixtures/0.9.5-bundled-data 的 ${fxCheck.files} 枚逐字节对得上清单（${fxCheck.problems.slice(0, 3).join("；") || "无异常"}）`);
+	const legacy = JSON.parse(readFileSync(join(FIXTURE_STORE_DIR, "workflows", "edit", "qwen21-edit4slot.json"), "utf8"));
 	store.save({ name: "legacy-4slot", kind: "edit", graph: legacy, bindings: autoBind(legacy, "edit") });
 	const legacyGraph = JSON.parse(readFileSync(join(dir, "workflows", "edit", "legacy-4slot.json"), "utf8"));
 	const legacyNode = Object.values(legacyGraph).find((node) => node.class_type === "TextEncodeQwenImage21");

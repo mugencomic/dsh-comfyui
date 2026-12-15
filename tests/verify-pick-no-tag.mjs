@@ -17,6 +17,10 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createWorkflowStore } from "../lib/workflows.js";
 import { candidatesFor, pickWorkflow, tagsHit } from "../lib/pick.js";
+/* 0.9.5 t21：§1/§2 拿「随包那批条目」当选型现场，原来读的是【工作区活 store/】——用户在 ComfyUI 面板
+   重命名一次条目（qwen2.1 → *_home 那一族改名），这里就从「选中的不是 ★」变成「条目根本不在」，
+   红的不是选型逻辑而是运行副本。改成读 tests/fixtures/0.9.5-bundled-data 的冻结出厂夹具。 */
+import { FIXTURE_STORE_DIR, fixtureLiveDriftNote, fixtureSelfCheck } from "./fixtures/0.9.5-bundled-data/bundled-fixture.mjs";
 
 const BUNDLE_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
 const QUIET = () => {};
@@ -50,7 +54,12 @@ function stemsOfEntryName(name) {
 const stemFree = (prompt, rows) => stemsOfAll(rows).every((stem) => !String(prompt).toLowerCase().includes(stem));
 const stemsOfAll = (rows) => [...new Set(rows.flatMap((row) => stemsOfEntryName(row.name)))];
 
-const realStore = createWorkflowStore(join(BUNDLE_DIR, "store"), { log: QUIET });
+/* 夹具自检：这一节的判定完全建立在「出厂那批条目」上，先把夹具钉住（缺文件/字节变了都要点名）。 */
+const fxCheck = fixtureSelfCheck();
+ok(fxCheck.ok, `夹具自检：tests/fixtures/0.9.5-bundled-data 的 ${fxCheck.files} 枚逐字节对得上清单（${fxCheck.problems.slice(0, 3).join("；") || "无异常"}）`);
+/* 工作区那份 store/ 是运行副本，被面板改过就提示一句（纯信息，不参与判定，也不许拿它当事实）。 */
+for (const driftNote of fixtureLiveDriftNote(BUNDLE_DIR)) console.log(`NOTE: ${driftNote}`);
+const realStore = createWorkflowStore(FIXTURE_STORE_DIR, { log: QUIET });
 const realRows = realStore.list();
 const tinyGraph = { "1": { class_type: "EmptyLatentImage", inputs: { width: 512, height: 512, batch_size: 1 } } };
 
