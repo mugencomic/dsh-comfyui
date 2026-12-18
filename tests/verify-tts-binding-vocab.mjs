@@ -120,14 +120,18 @@ const SNAPSHOT_062 = [
 /* 0.8.6 t17（需求① R6 配套）：客户端 PH_VOCAB 在 image_name4 之后补 image_name5..8（与服务端
    lib/workflows.js 的 PH_VOCAB / IMAGE_SLOT_PH 同源，新绑定才不至于在面板上落进「自定义」）。
    上面那份 0.6.2 的 29 项快照【一字不动】——它仍是 tts 交集与历史口径的参照；只在它上面按位插入
-   四枚 image 槽位名拼出【当前】期望表，29 + 4 = 33 项。 */
+   四枚 image 槽位名拼出【当时】的期望表，29 + 4 = 33 项。
+   0.9.6 需求②（T7/C2）：词表末尾再加 mask_name（局部重绘蒙版占位符 {{mask_name}}，与服务端
+   lib/workflows.js 同源）⇒ 当前期望表 33 + 1 = 34 项；SNAPSHOT_062 仍旧一字不动。 */
 const IMAGE_SLOT_EXT = ["image_name5", "image_name6", "image_name7", "image_name8"];
+const MASK_SLOT_EXT = ["mask_name"];
 const EXPECTED_VOCAB = (() => {
 	const at = SNAPSHOT_062.indexOf("image_name4");
-	return [...SNAPSHOT_062.slice(0, at + 1), ...IMAGE_SLOT_EXT, ...SNAPSHOT_062.slice(at + 1)];
+	return [...SNAPSHOT_062.slice(0, at + 1), ...IMAGE_SLOT_EXT, ...SNAPSHOT_062.slice(at + 1), ...MASK_SLOT_EXT];
 })();
-eq(EXPECTED_VOCAB.length, 33, "期望表 = 0.6.2 的 29 项 + image_name5..8 四枚（33 项）");
+eq(EXPECTED_VOCAB.length, 34, "期望表 = 0.6.2 的 29 项 + image_name5..8 四枚 + mask_name（34 项）");
 eq(EXPECTED_VOCAB.filter((ph) => IMAGE_SLOT_EXT.includes(ph)), IMAGE_SLOT_EXT, "四枚新槽位名在期望表里按 5→8 的顺序出现一次");
+eq(EXPECTED_VOCAB[EXPECTED_VOCAB.length - 1], "mask_name", "mask_name 在期望表末尾（客户端 PH_VOCAB 也是在末尾追加）");
 /* 契约要求的 tts 词表（顺序也是契约给的顺序；0.6.3 C8 在 voice 之后补 narrator_voice，其余 15 项不动） */
 const TTS_WANT = [
 	"text",
@@ -209,9 +213,12 @@ function PH_RE_OK(ph) {
 }
 
 /* ---------------- §4 非 tts 与当前期望表逐字相等 ---------------- */
-eq(PH_VOCAB, EXPECTED_VOCAB, "PH_VOCAB 源码字面量 = 0.6.2 的 29 项快照按位插入 image_name5..8 后的 33 项（快照本体未动）");
-ok(PH_VOCAB.length === 33, `PH_VOCAB 是 33 项（实得 ${PH_VOCAB.length}）`);
-for (const kind of ["image", "edit", "outpaint", "video"]) ok(phVocabFor(kind).length === 33, `phVocabFor(${JSON.stringify(kind)}).length === 33`);
+eq(PH_VOCAB, EXPECTED_VOCAB, "PH_VOCAB 源码字面量 = 0.6.2 的 29 项快照按位插入 image_name5..8、末尾追加 mask_name 后的 34 项（快照本体未动）");
+ok(PH_VOCAB.length === 34, `PH_VOCAB 是 34 项（实得 ${PH_VOCAB.length}）`);
+/* 0.9.6 需求②：inpaint 这一枚 kind 也走全局词表（没有独立的 inpaint 词表分支）。 */
+for (const kind of ["image", "edit", "outpaint", "video", "inpaint"]) ok(phVocabFor(kind).length === 34, `phVocabFor(${JSON.stringify(kind)}).length === 34`);
+eq(phVocabFor("inpaint"), EXPECTED_VOCAB, "phVocabFor(\"inpaint\") 与非 tts 全局表逐字相等（含 mask_name）");
+ok(phVocabFor("inpaint").includes("mask_name"), "inpaint 词表里有 mask_name（局部重绘绑定不至于落进「自定义」）");
 /* 0.8.6 t17：1..4 的名字与顺序一字不动，四枚新名紧接 image_name4（不是追加到表尾，也不是另一张表） */
 eq(PH_VOCAB.slice(PH_VOCAB.indexOf("image_name"), PH_VOCAB.indexOf("image_name4") + 1), ["image_name", "image_name2", "image_name3", "image_name4"], "image_name..4 仍在各自原位、顺序不变");
 eq(PH_VOCAB.slice(PH_VOCAB.indexOf("image_name4") + 1, PH_VOCAB.indexOf("image_name4") + 5), IMAGE_SLOT_EXT, "image_name5..8 紧接 image_name4 之后，按 5→8 顺序");
@@ -290,7 +297,9 @@ function optionsLiteralForTest() {
 
 /* ---------------- §7 防回退 ---------------- */
 ok(SRC.includes("const PH_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;"), "PH_RE 未动");
-ok(SRC.includes("const KIND_LABELS = { image: \"生图\", edit: \"图片编辑\", video: \"生视频\", tts: \"TTS\", outpaint: \"扩图\" };"), "KIND_LABELS 未动（tts 这一枚一直在，词表分发才有的 kind 口径）");
+// 0.9.6 需求②：白名单加 inpaint（局部重绘）；这张表只服务「读得懂」的地方（aria-label / 占位符 kind 口径），
+// 卡面上的 kind 标签按 0.9.6 需求③ 已经删掉了 ⇒ 这里仍然钉住整行，只是多一枚词条。
+ok(SRC.includes("const KIND_LABELS = { image: \"生图\", edit: \"图片编辑\", video: \"生视频\", tts: \"TTS\", outpaint: \"扩图\", inpaint: \"局部重绘\" };"), "KIND_LABELS 含 tts 与 0.9.6 的 inpaint（词表分发才有的 kind 口径）");
 eq(SRC.split("gridTemplateColumns: \"repeat(auto-fill, minmax(240px, 1fr))\"").length - 1, 1, "卡片网格那行字面量未动（抽屉/卡片套件的正向钉仍成立）");
 ok(SRC.includes("const visibleAnalyzeCandidatesOf = "), "C6 的候选过滤仍在（本任务没牵连它）");
 ok(SRC.includes("const hiddenNodeIdsOf = "), "C6 的隐藏集合纯函数仍在");

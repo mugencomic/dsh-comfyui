@@ -113,7 +113,13 @@ includes(indexSrc, "const tmpSweep = sweepScratchDir(TMP_ROOT);", "tmp 的清扫
 /* 预览件不进托盘：托盘只有一条数据来源 = GET /comfyui/assets，它只扫两根。 */
 includes(routesSrc, "{ dir: join(tmpRoot, sessionId), saved: false, owner: sessionId }", "列根 1：tmp（t5 的桩名不变）");
 includes(routesSrc, "{ dir: join(sessionsRoot, sessionId), saved: true, owner: sessionId }", "列根 2：sessions");
-eq((routesSrc.match(/walkAssetFiles\(/g) ?? []).length, 1, "列目录只有一处 walkAssetFiles，扫的就是那两个根");
+/* 0.9.7 反馈轮 ⑥ F1：这唯一一条数据来源上多了一道落点闸 —— 别人塞进 tmp/ 的文件不再成行
+   （本机实测：tmp/feedback-2026-12-18/media/sha256_ae8da824…de39a.jpg 曾是一行 kind=image 的资产卡）。
+   旧 pin 钉的是「routes 里只有一处 walkAssetFiles(」；那一处现在换成 walkPluginAssets(，扫盘本体仍只有
+   lib/assets.js 里 walkPluginAssets 委托 walkAssetFiles 这一份。三条一起钉：谁想绕开闸直连裸扫盘，这里就红。 */
+eq((routesSrc.match(/walkPluginAssets\(/g) ?? []).length, 1, "列目录只有一处 walkPluginAssets，扫的还是那两个根（0.9.7 ⑥ F1 的落点闸）");
+eq((routesSrc.match(/walkAssetFiles\(/g) ?? []).length, 0, "资产路由不再直连裸扫盘 ⇒ 要列东西就必须过落点闸");
+includes(assetsSrc, "for (const abs of walkAssetFiles(dir)) {", "落点闸只是包一层：walkPluginAssets 委托 walkAssetFiles，没有第二份扫盘实现");
 excludes(routesSrc, "PREVIEW_ROOT", "资产路由完全不认识预览根 ⇒ 预览件不可能成为托盘行");
 excludes(clientSrc, "PREVIEW_ROOT", "客户端没有任何预览件入口（实时带/画廊只会拿到 tmp 产物）");
 excludes(clientSrc, "previewPathFor", "客户端不知道预览路径这件事：契约第 5 条要求不动 client");

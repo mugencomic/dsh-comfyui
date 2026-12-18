@@ -312,7 +312,7 @@ includes(IDX_SRC, 'const previewNote = typeof value.previewNote === "string" ? v
 {
 	const editTool = sliceThrough(IDX_SRC, 'name: "comfy_edit",', '\n\t\t\tname: "', "comfy_edit 工具块");
 	includes(editTool, 'output: { schema: { type: "json" }, render: generationResultRender }', "comfy_edit 的 render 是 generationResultRender（声明据此到达模型）");
-	eq(countOf(IDX_SRC, "render: generationResultRender"), 3, "generate/edit/outpaint 三个图像类工具共用这一份 render（tts/video 各有自己的 render，不受本任务影响）");
+eq(countOf(IDX_SRC, "render: generationResultRender"), 4, "generate/edit/outpaint 三个图像类工具 + 0.9.6 需求② 的 inpaint（局部重绘交的也是一批文件，回执口径就该跟编辑一致）共用这一份 render（tts/video 各有自己的 render，不受本任务影响）");
 	includes(IDX_SRC, "function generationResultRender(", "generationResultRender 存在");
 	eq(countOf(IDX_SRC, "text: receiptText("), 2, "两处 comfy_* 结果文本走 receiptText（与 gallery-contract 的既有计数钉一致，本任务没新增第二处）");
 }

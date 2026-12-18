@@ -179,12 +179,20 @@ ok(/function ensureDir\(\) \{\s*try \{/.test(SCAN.get("lib/retry-store.js")), "r
 /* ---------- 5. 每条 handler 都被兜住；不得有进程级错误兜底 ---------- */
 const ROUTE_COUNTS = {
 	"lib/routes/assets.js": 7, // GET 列表 / save / delete / raw / reveal + 0.8.0 thumb-src(prefix) / thumb-build
-	"lib/routes/workflows.js": 12,
+	// 0.9.6 需求①：POST /comfyui/workflows/outpaint-chain（普通编辑工作流「增链为扩图」的增/撤）= 第 13 条
+	"lib/routes/workflows.js": 13,
 	"lib/routes/tts.js": 3,
 	"lib/routes/status.js": 4, // jobs / progress(SSE) / client-config / client-report(0.7.7 诊断)
 	"lib/routes/retry.js": 2,
 	"lib/routes/settings.js": 3,
 	"lib/routes/card-art.js": 1,
+	// 0.9.6 需求②：局部重绘路由族 —— /comfyui/inpaint/board（GET）、/comfyui/inpaint/mask（【一条】注册里按
+	// method 分派：GET/HEAD 读持久化蒙版、POST 落盘）、/comfyui/inpaint/run（POST）。蒙版的字节只在 mask 那条
+	// 注册的 POST 分支进盘，蒙版图片的回读一律走 GET /comfyui/outpaint/source 的能力票，绝不在这族路由里把
+	// 盘上的字节写成响应体。条数是 3 不是 4：0.9.6 终验（docs/0.9.6-verification.md §4.2 的 B1）查明宿主的
+	// WebServer.register 按 (kind,path) 查重、重复即 throw，当年把 mask 的 GET 与 POST 各注册一次会在插件启动
+	// 时抛错并连累后面的路由 —— 同一 path 只许注册一次，动词在 handler 里分派（口径同 lib/routes/settings.js 的 /settings）。
+	"lib/routes/inpaint.js": 3,
 };
 const SITE = /(?:webServer\.register|guardedRegister)\(\s*(?:webServer,\s*)?\{/g;
 let sites = 0;
@@ -205,20 +213,47 @@ for (const name of Object.keys(ROUTE_COUNTS)) {
 		if (!boundary && !/handler:\s*guardRoute\(/.test(window)) unguarded.push(`${name}:${code.slice(0, m.index).split("\n").length}`);
 	}
 }
-eq(sites, 32, "全插件路由注册总数（assets 7（含 0.8.0 的 thumb-src/thumb-build）+ workflows 12 + tts 3 + status 4 + retry 2 + settings 3 + card-art 1）");
-eq(unguarded.length, 0, `每条注册的 handler 都在兜底之内（直写 guardRoute 或 guardedRegister 代包）${unguarded.length ? `：未兜 ${unguarded.join(" | ")}` : ""}`);
+eq(sites, 36, "全插件路由注册总数（assets 7（含 0.8.0 的 thumb-src/thumb-build）+ workflows 13（含 0.9.6 的 outpaint-chain）+ tts 3 + status 4 + retry 2 + settings 3 + card-art 1 + inpaint 3（0.9.6 需求②：mask 的一条注册服务 GET/HEAD 与 POST 两个动词））");
+	eq(unguarded.length, 0, `每条注册的 handler 都在兜底之内（直写 guardRoute 或 guardedRegister 代包）${unguarded.length ? `：未兜 ${unguarded.join(" | ")}` : ""}`);
 /* 需求⑥「崩溃不再复发」的验收面：0.6.x 里有 13 条 handler 完全裸着（workflows 10 + settings 1 +
-   retry 2）—— 它们的同步抛错与 async rejection 一路冒到宿主进程。如今走 guardedRegister 的是 17 条
-   （workflows 12 + settings 3 + retry 2；0.8.6 多出 workflows 的 preset 两条与 settings 的导出/导入两条），
-   由注册边界代包；另外 15 条（assets 7（含 0.8.0 的 thumb-src/thumb-build）+ card-art 1 + tts 3 + status 4）
-   在 handler 位直写 guardRoute，因为它们还要接 streamFileResponse 的桩位；两条路合计 32 条注册。两条路都必须存在，条数必须钉死。 */
-eq(boundarySites, 17, "曾经裸着的 17 条 handler（workflows 12 + settings 3 + retry 2）改走 guardedRegister，由注册边界代包");
-eq(directSites, 15, "另外 15 条在 handler 位直写 guardRoute（assets 7（含 0.8.0 的 thumb-src/thumb-build）+ card-art 1 + tts 3 + status 4）");
-for (const name of ["lib/routes/settings.js", "lib/routes/workflows.js", "lib/routes/retry.js"]) {
+   retry 2）—— 它们的同步抛错与 async rejection 一路冒到宿主进程。如今走 guardedRegister 的是 18 条
+   （workflows 13 + settings 3 + retry 2；0.8.6 多出 workflows 的 preset 两条与 settings 的导出/导入两条，
+   0.9.6 多出 workflows 的 POST /comfyui/workflows/outpaint-chain 一条），由注册边界代包；另外 18 条
+   （assets 7（含 0.8.0 的 thumb-src/thumb-build）+ card-art 1 + tts 3 + status 4 + inpaint 3（0.9.6 需求②））
+   在 handler 位直写 guardRoute，因为它们还要接 streamFileResponse 的桩位；两条路合计 36 条注册。两条路都必须存在，条数必须钉死。 */
+eq(boundarySites, 18, "曾经裸着的 handler 改走 guardedRegister，由注册边界代包（workflows 13（含 0.9.6 的 outpaint-chain）+ settings 3 + retry 2 = 18）");
+	eq(directSites, 18, "另外 18 条在 handler 位直写 guardRoute（assets 7（含 0.8.0 的 thumb-src/thumb-build）+ card-art 1 + tts 3 + status 4 + inpaint 3（0.9.6 需求②））");
+	for (const name of ["lib/routes/settings.js", "lib/routes/workflows.js", "lib/routes/retry.js"]) {
 	ok(countOf(SCAN.get(name), "webServer.register(") === 0 && countOf(SCAN.get(name), "guardedRegister(webServer, {") > 0, `${name} 不再直连 webServer.register（改走 guardedRegister，handler 由边界代包）`);
 }
-for (const name of ["lib/routes/assets.js", "lib/routes/card-art.js", "lib/routes/tts.js", "lib/routes/status.js"]) {
+for (const name of ["lib/routes/assets.js", "lib/routes/card-art.js", "lib/routes/tts.js", "lib/routes/status.js", "lib/routes/inpaint.js"]) {
 	eq(countOf(SCAN.get(name), "webServer.register("), ROUTE_COUNTS[name], `${name} 仍自己 register（handler 直写 guardRoute）`);
+}
+/* 0.9.6 B1（0.9.6 终验 docs/0.9.6-verification.md §4.2）：宿主的 WebServer.register 按 (kind,path) 查重，
+   `if (table.has(route.path)) throw new Error(\`webserver: duplicate ${route.kind} route "${route.path}"\`)`。
+   上面那条条数钉只保证「注册次数没变」，不保证「没有两条注册落在同一条 path 上」—— B1 恰恰是后者：
+   局部重绘的 /comfyui/inpaint/mask 被 GET、POST 各注册一次，总数仍是当年钉的 4，条数钉对此完全无感。
+   这里补的就是这一格：同一个路由文件里，一条 path（字面量或全大写常量）只许出现一次；
+   多动词靠 handler 内按 method 分派（口径同 lib/routes/settings.js 的 /settings）。
+   行为面（同一条注册上 GET 与 POST 真的都服务得到、其余动词 405）钉在 tests/verify-0.9.6-inpaint-server.mjs
+   与 tests/verify-0.9.6-inpaint-upload.mjs —— 那两套的假 webServer 已换成与宿主同语义的 (kind,path) 查重，
+   重复注册直接 throw（修复前必红）。桩若只是 push，这类 bug 在测试面永远不会红（V3）。 */
+const ROUTE_PATH_EXPR = /path:\s*("(?:\/[^"]|\\u)[^"]*"|[A-Z][A-Z0-9_]*ROUTE_PATH)/g;
+const dupPathReports = (code) => {
+	const seen = new Map();
+	for (const m of code.matchAll(ROUTE_PATH_EXPR)) seen.set(m[1], (seen.get(m[1]) ?? 0) + 1);
+	return [...seen].filter(([, times]) => times > 1).map(([pathExpr, times]) => `${pathExpr} 注册 ${times} 次`);
+};
+{
+	const dupPaths = [];
+	for (const name of Object.keys(ROUTE_COUNTS)) {
+		for (const report of dupPathReports(SCAN.get(name))) dupPaths.push(`${name}: ${report}`);
+	}
+	eq(dupPaths.length, 0, `没有任何路由文件把同一条 path 注册两次（宿主会直接 throw；违例：${dupPaths.join(" | ") || "无"}）`);
+	/* 自证这枚扫描不是空转 —— V3 的教训对刚加的钉本身同样成立：正则认不出 path 时，上面那条 eq 永远是绿的。
+	   ① 现势 inpaint 文件里三条 path 常量必须都被认出来；② 修复前那种「同一 path 注册两次」的源码必须报违例。 */
+	eq([...SCAN.get("lib/routes/inpaint.js").matchAll(ROUTE_PATH_EXPR)].map((m) => m[1]).join("|"), "INPAINT_BOARD_ROUTE_PATH|INPAINT_MASK_ROUTE_PATH|INPAINT_RUN_ROUTE_PATH", "扫描确实认得 inpaint 的三条 path（否则上面那条 eq 就是空转）");
+	eq(dupPathReports('register({ kind: "exact", path: INPAINT_MASK_ROUTE_PATH }); register({ kind: "exact", path: INPAINT_MASK_ROUTE_PATH });').join("|"), "INPAINT_MASK_ROUTE_PATH 注册 2 次", "负控：B1 那种「同一 path 两条注册」一定会被这枚扫描点名（修复前的源码在这里必红）");
 }
 let globalHandlers = 0;
 for (const [name, src] of SOURCES) {

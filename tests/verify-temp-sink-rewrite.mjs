@@ -146,6 +146,65 @@ section("S1 temp 模式：rewriteSinksForTempDelivery（真实现，单元级）
 	eq("TEMP_SINK_CLASSES.audio === PreviewAudio", TEMP_SINK_CLASSES.audio, "PreviewAudio");
 }
 
+/* 0.9.7 反馈轮⑥（真机「原图不知怎么也进了托盘」的机制假设之一，队长裁定 0.9.7 T3）：
+   0.9.6 的改写判据是「输入口字面叫 images/audio 且是个数组」——注意 Array.isArray 对**点菜单里的数组值**
+   也成立，所以一个既不是保存节点、也没有 filename_prefix 的中间节点（比对 / 批次 / 画蒙版那一类），
+   只要它的 images 口挂着两条链（典型：一条生成图 + 一条 LoadImage 的原图），就会被整段换成 PreviewImage，
+   于是插件把【原图】当交付物取回来、落 tmp、进资产托盘。这一段钉的是「非交付出口绝不再被改写」。 */
+section("S1b 0.9.7 反馈⑥：非交付出口不被改成 temp 投递出口（比对 / 批次 / 画蒙版那一类）");
+{
+	const graph = {
+		"3": { class_type: "LoadImage", inputs: { image: "photo.png" } },
+		"8": { class_type: "ResizeImageMaskNode", inputs: { input: link(3), width: 960, height: 2112 } },
+		/* 真机那条 H3 局部重绘条目里的 #9：上口叫 image（不是 images），本来就不该被改 */
+		"9": { class_type: "DrawMaskOnImage", inputs: { image: link(3), mask: link(8), color: "0, 0, 255" } },
+		/* 作者预览节点：0.6.0 起就不加 marker */
+		"13": { class_type: "PreviewImage", inputs: { images: link(9) } },
+		"15": { class_type: "VAEDecode", inputs: { samples: link(14) } },
+		/* 图上唯一的真出口 */
+		"16": { class_type: "SaveImage", inputs: { images: link(15), filename_prefix: "ComfyUI" } },
+		/* rgthree 比对节点：image_a=生成图、image_b=原图，另有一枚 baked 的 images 数组 widget */
+		"17": {
+			class_type: "Image Comparer (rgthree)",
+			inputs: { image_a: link(15), image_b: link(3), rgthree_comparer: [{ url: "/view?filename=temp_a.png&type=temp" }, { url: "/view?filename=photo.png&type=input" }] },
+		},
+		/* 最危险的一种形状：非保存节点、无 filename_prefix，但 images 口挂着【两条】链（其中一条就是原图）
+		   ⇒ 0.9.6 的 wiredImages 判据成立，会被换成 PreviewImage 并把原图交付回来。 */
+		"20": { class_type: "MakeImageBatch", inputs: { images: [link(3), link(15)] } },
+	};
+	const { converted } = rewriteSinksForTempDelivery(graph);
+	eq("只有真出口被改写（比对 / 批次 / 画蒙版 / 作者预览一个都不碰）", converted.map((c) => c.node), ["16"]);
+	eq("SaveImage → PreviewImage", graph["16"].class_type, "PreviewImage");
+	eq("SaveImage 带 marker", graph["16"].properties?.dshTempSink, true);
+	eq("批次节点 class 不变（绝不被当成投递出口）", graph["20"].class_type, "MakeImageBatch");
+	eq("批次节点 inputs 一字未改（两条链还在，包括原图那条）", graph["20"].inputs, { images: [link(3), link(15)] });
+	eq("批次节点没有 marker", graph["20"].properties?.dshTempSink, undefined);
+	eq("比对节点 class 不变", graph["17"].class_type, "Image Comparer (rgthree)");
+	eq("比对节点 inputs 一字未改（image_a / image_b / baked widget 都还在）", graph["17"].inputs, {
+		image_a: link(15),
+		image_b: link(3),
+		rgthree_comparer: [{ url: "/view?filename=temp_a.png&type=temp" }, { url: "/view?filename=photo.png&type=input" }],
+	});
+	eq("比对节点没有 marker", graph["17"].properties?.dshTempSink, undefined);
+	eq("画蒙版节点 class 不变", graph["9"].class_type, "DrawMaskOnImage");
+	eq("画蒙版节点 inputs 一字未改", graph["9"].inputs, { image: link(3), mask: link(8), color: "0, 0, 255" });
+	eq("作者预览节点仍原样、无 marker", graph["13"].inputs, { images: link(9) });
+	eq("LoadImage 原样（原图绝不进交付通道）", graph["3"].inputs, { image: "photo.png" });
+	/* 源码钉：出口判定只有一把尺子（lib/workflows.js 的 isDeliverySinkNode），改写侧不得自己再写一份类名判据。
+	   片段只截 rewriteSinksForTempDelivery 这一条函数体（到下一个 export 为止），免得把别处的判据算进来。 */
+	const rwStart = WORKFLOWS_SRC.indexOf("export function rewriteSinksForTempDelivery(graph) {");
+	ok("rewriteSinksForTempDelivery 仍可定位（源码钉的前提）", rwStart > -1);
+	const rw = WORKFLOWS_SRC.slice(rwStart, WORKFLOWS_SRC.indexOf("export function forceVideoCombineSaveOutput"));
+	has("改写循环显式过一遍 isDeliverySinkNode（出口判定只有一把尺子）", "if (!isDeliverySinkNode(entry)) continue;", rw);
+	/* 那道闸必须在 wiredImages 判据【之前】：先过尺子，再谈「上口叫 images」——顺序反了就等于没加。 */
+	ok(
+		"isDeliverySinkNode 那道闸排在 wiredImages 判据之前",
+		rw.indexOf("if (!isDeliverySinkNode(entry)) continue;") < rw.indexOf("const wiredImages ="),
+	);
+	eq("改写函数里 isDeliverySinkNode 只出现一次（闸只有一道）", countOf(rw, "isDeliverySinkNode(entry)"), 1);
+	ok("片段确实覆盖了函数尾（不是空切片）", rw.includes("dshTempSink"));
+}
+
 section("S2 keep 模式：forceVideoCombineSaveOutput（真实现，单元级）");
 {
 	const graph = mixedGraph();
@@ -371,7 +430,7 @@ section("S12 无版本判断 + 文档两处齐改");
 	has("README skill 段透明通道开场句（逐字）", "这是一张带透明通道的图片，扁平矢量风格的圆角方形应用图标", README_SRC);
 	has("README skill 段英文等价开场句", "This is a transparent-background image with an alpha channel", README_SRC);
 	has("README 待办小节", "## 待办", README_SRC);
-	has("README 待办扩图适配", "扩图（outpaint）工作流适配", README_SRC);
+	notHas("README 待办已移除已实现的扩图适配（0.9.6 起扩图已落地）", "扩图（outpaint）工作流适配", README_SRC);
 	has("README 待办姿势库", "资产托盘姿势库", README_SRC);
 	has("README 讲 FLAC 128k 代价", "FLAC 128k", README_SRC);
 	has("GUIDE 两种模式落点表", "### 产物落点与「ComfyUI 保存副本」", GUIDE_SRC);

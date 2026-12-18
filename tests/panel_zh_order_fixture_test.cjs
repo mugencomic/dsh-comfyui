@@ -305,6 +305,29 @@ ok(commitOrderCode.includes("setLocalOrder(names)") && commitOrderCode.includes(
 
 const uploadCode = braceBalance("const onUploadFile = async (file) => {", "onUploadFile");
 const readTextCode = braceBalance("const readTextAs = (file) =>", "readTextAs");
+/* t27（0.9.6）：onUploadFile 现在读保存回执里的 outpaintChainResult，并把上传高亮那枚定时器交给
+   registerUiTimeout 登记（F-08b）。两样都按现势锚点切出【真身】求值 —— 测试里不抄第二份逻辑，
+   抄的那份会跟实现漂（t8 审过的那种自证）。uploadChainReceiptOf 住在模块级、registerUiTimeout 住在
+   面板里，切片要各自够到自己的依赖：档位表＋字符串过滤器是前者的依赖，uiTimers 那枚 ref 是后者的。 */
+const kitLabelsCode = (source.match(/const OUTPAINT_FORM_KIT_LEVEL_LABELS = \{[^\n]*\};/) || [""])[0];
+const chainStringsCode = sliceBetween("const outpaintChainStringsOf = (list) =>", "const outpaintChainOutcomeOf = (result) => {");
+const chainReceiptCode = braceBalance("const uploadChainReceiptOf = (name, chainResult) => {", "uploadChainReceiptOf");
+/* 0.9.7 ②：回执的长技术说明（画板档位／服务端 notes／problems／422 后果）从 toast 主句退到
+   receipt.detail，调用处把它写进 console.warn 诊断。detail 由这把纯 helper 拼，切片要够得到它，
+   否则求值时会「uploadChainDetailOf is not defined」（上一轮那 6 条红就是这一发）。 */
+const chainDetailCode = braceBalance("const uploadChainDetailOf = (boardLabel, notes, problems, verdict) => {", "uploadChainDetailOf");
+const uiTimeoutCode = braceBalance("const registerUiTimeout = (timer) => {", "registerUiTimeout");
+ok(kitLabelsCode.startsWith("const OUTPAINT_FORM_KIT_LEVEL_LABELS"), "0.9.6 档位表锚点在（回执里那句画板人话取自它）");
+ok(chainStringsCode.includes("const outpaintChainStringsOf"), "0.9.6 outpaintChainStringsOf 锚点在（回执拼 problems/notes 要用）");
+ok(chainReceiptCode.includes("const uploadChainReceiptOf"), "0.9.6 uploadChainReceiptOf 锚点在（上传回执的判定住在这里）");
+ok(chainDetailCode.includes("const uploadChainDetailOf"), "0.9.7 ② 锚点在：回执细节（档位/notes/422）由 uploadChainDetailOf 拼进 detail");
+ok(uiTimeoutCode.includes("uiTimers.current.push(timer)"), "F-08b registerUiTimeout 锚点在（面板自起定时器都走它）");
+const chainReceiptFns = new Function(`${kitLabelsCode}\n${chainStringsCode}\n${chainDetailCode}\n${chainReceiptCode}\nreturn uploadChainReceiptOf;`)();
+const makeRegisterUiTimeout = () => {
+	const uiTimers = { current: [] };
+	const register = new Function("uiTimers", `${uiTimeoutCode}\nreturn registerUiTimeout;`)(uiTimers);
+	return { register, timers: uiTimers.current };
+};
 ok(uploadCode.includes('jsonPost("/comfyui/workflows/analyze", { kind, graph })'), "上传先 POST /workflows/analyze { kind, graph }");
 ok(uploadCode.includes('bindings: (analysed && analysed.bindings) || []'), "save 的 bindings 用 analyze 的自动绑定结果");
 ok(uploadCode.includes("defaults: {}"), "上传时 defaults 先留空（不在上传流程里填参数）");
@@ -327,7 +350,7 @@ async function runDrop({ entries, from, to, side = "before", fail = false }) {
 	return { posts, flashes, reloads, orderWrites };
 }
 
-async function runUpload({ fileName, graph, existing = [], analysed = { bindings: [{ node: "3", input: "prompt", ph: "prompt" }] }, failAt = "" }) {
+async function runUpload({ fileName, graph, existing = [], analysed = { bindings: [{ node: "3", input: "prompt", ph: "prompt" }] }, saveReceipt = { ok: true }, failAt = "" }) {
 	const posts = [];
 	const flashes = [];
 	const highlights = [];
@@ -342,19 +365,21 @@ async function runUpload({ fileName, graph, existing = [], analysed = { bindings
 	const jsonPost = async (route, body) => {
 		if (failAt === route) throw new Error("boom");
 		posts.push({ route, body });
-		return route === "/comfyui/workflows/analyze" ? analysed : { ok: true };
+		// t27：kind=outpaint 时服务端 save 回执会带 outpaintChainResult —— 这里让它可注入，回执文案才有三态可测。
+		return route === "/comfyui/workflows/analyze" ? analysed : saveReceipt;
 	};
 	const fakeWindow = { FileReader: FakeFileReader, setTimeout: () => 0 };
 	const readTextAs = new Function("window", `${readTextCode}
 		return readTextAs;`)(fakeWindow);
-	const onUpload = new Function("visible", "kind", "jsonPost", "reload", "flash", "setUploading", "setOpenName", "setHighlight", "window", "readTextAs", "cleanWorkflowName", "uniqueWorkflowName", `${uploadCode}
+	const ui = makeRegisterUiTimeout();
+	const onUpload = new Function("visible", "kind", "jsonPost", "reload", "flash", "setUploading", "setOpenName", "setHighlight", "window", "readTextAs", "cleanWorkflowName", "uniqueWorkflowName", "uploadChainReceiptOf", "registerUiTimeout", `${uploadCode}
 		return onUploadFile;`)(existing, "image", jsonPost, () => {
 		reloads += 1;
 	}, (message, level) => flashes.push(`${level}:${message}`), (next) => {
 		busy = next;
-	}, () => {}, (next) => highlights.push(next), fakeWindow, readTextAs, pureFns.cleanWorkflowName, pureFns.uniqueWorkflowName);
+	}, () => {}, (next) => highlights.push(next), fakeWindow, readTextAs, pureFns.cleanWorkflowName, pureFns.uniqueWorkflowName, chainReceiptFns, ui.register);
 	await onUpload({ name: fileName, text: JSON.stringify(graph) });
-	return { posts, flashes, highlights, reloads, busy };
+	return { posts, flashes, highlights, reloads, busy, timers: ui.timers };
 }
 
 const list = () => [
@@ -406,6 +431,37 @@ const list = () => [
 	const bad = await runUpload({ fileName: "broken.json", graph, failAt: "/comfyui/workflows/analyze" });
 	eq(bad.posts.length, 0, "analyze 失败时不发 save（绝不动已存在的条目）");
 	eq(bad.flashes, ["error:上传失败：boom"], "上传失败走 flash（error 级 + 「上传失败：」前缀）");
+
+	/* ---- C3b) t27：上传回执把「有没有顺手增链」讲清楚（kind=outpaint 时服务端才带 outpaintChainResult） ----
+	   三态要是听起来一样，用户就得等到打开扩图表单才发现这条根本跑不了 —— 这正是 0.9.6 需求① 的源头。 */
+	eq(fresh.timers.length, 1, "F-08b：上传高亮那枚定时器进了登记（切页签／关面板时会被 clearTimeout，不再打在已消失的组件上）");
+	ok(!String(fresh.flashes[0]).includes("增链"), "回执里没有 outpaintChainResult（kind=image／edit 就是这种）⇒ 旧文案一字不动，不打扰用户");
+
+	const chained = await runUpload({ fileName: "old-outpaint.json", graph, saveReceipt: { ok: true, outpaintChainResult: { applied: true, board: { kind: "goohai-board" }, notes: ["已把 #7 的 four corners 改接到 #12 的 four corners"] } } });
+	eq(chained.flashes.length, 1, "增链成功的上传也只落一条 flash（换措辞不等于多加一行）");
+	ok(String(chained.flashes[0]).startsWith("ok:"), `增链成功走 ok 级：${chained.flashes[0]}`);
+	/* 0.9.7 ②（backlog 375-378）：toast 主句收成用户点名的那句「已完成补链」；画板档位没被删掉，
+	   它搬进 receipt.detail（调用处进 console.warn 诊断）⇒ 这一对钉一条钉可见短句、一条钉 detail 里那条人话。 */
+	ok(String(chained.flashes[0]).includes("已完成补链"), `回执说清链刚写上（② 收敛后的短句）：${chained.flashes[0]}`);
+	ok(!String(chained.flashes[0]).includes("孤海外补画板"), "档位这种长技术说明不再出现在 toast 主句里（② 的收敛本身）");
+	ok(chainReceiptFns("old-outpaint", { applied: true, board: { kind: "goohai-board" }, notes: ["已把 #7 的 four corners 改接到 #12 的 four corners"] }).detail.includes("孤海外补画板"), "画板档位仍换成现势人话，只是退到 detail（诊断读得到，不是被删）");
+	ok(uploadCode.includes("console.warn"), "调用处确实把 detail 落进诊断日志（不是只在 helper 里拼好就扔掉）");
+	ok(String(chained.flashes[0]).includes('workflow="old-outpaint"'), "回执仍然把可用的名字给出来（这是上传回执的本分）");
+
+	const authorKit = await runUpload({ fileName: "author-kit.json", graph, saveReceipt: { ok: true, outpaintChainResult: { applied: false, alreadyChained: true, notes: ["这条图自带外补画板"] } } });
+	ok(String(authorKit.flashes[0]).startsWith("ok:") && String(authorKit.flashes[0]).includes("本来就有"), `幂等（自带画板）也是成功，但绝不说「已增链」：${authorKit.flashes[0]}`);
+	ok(!String(authorKit.flashes[0]).includes("已自动增链"), "自带画板那条不声称是插件写上的（服务端一个字节都没改）");
+
+	const unchained = await runUpload({ fileName: "legacy-outpaint.json", graph, saveReceipt: { ok: true, outpaintChainResult: { applied: false, problems: ["这条 API 图里认不出可以换成外补画板的落点"] } } });
+	eq(unchained.flashes.length, 1, "没增链也只落一条 flash（不刷屏）");
+	ok(String(unchained.flashes[0]).startsWith("error:"), `已上传但没链 ⇒ error 级（不是 ok：这条现在提交会被 422 顶回来）：${unchained.flashes[0]}`);
+	/* ② 之后：主句只留「无外补蒙版节点组 + 点【增链】」这条能行动的信息；服务端原因与 422 后果在 detail。
+	   level 仍是 error（上面那条钉着），所以「已上传」和「没链」仍旧是分开的两件事。 */
+	ok(String(unchained.flashes[0]).includes("当前工作流无外补蒙版节点组") && String(unchained.flashes[0]).includes("【增链】"), "回执把「已上传」和「没链」分开讲，主句给出路（点【增链】）");
+	ok(chainReceiptFns("legacy-outpaint", { applied: false, problems: ["这条 API 图里认不出可以换成外补画板的落点"] }).detail.includes("认不出"), "服务端那句原因原样带出：现在在 detail（诊断）里，一个字没少");
+	ok(chainReceiptFns("legacy-outpaint", { applied: false, problems: ["落点认不出"] }).detail.includes("422"), "后果（提交会被 422 拒）也在 detail 里 —— 严重性没有因为文案变短而丢掉");
+	ok(!String(unchained.flashes[0]).includes("已完成补链"), "没链上那条绝不写成「已完成补链」（语义护栏换措辞后照样钉）");
+	eq(unchained.reloads, 1, "没链也照样 reload（条目本身上传成功了，别把成功吞掉）");
 
 	function analysedBindings() {
 		return [{ node: "3", input: "prompt", ph: "prompt" }];

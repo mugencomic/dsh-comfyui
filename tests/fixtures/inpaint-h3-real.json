@@ -1,0 +1,300 @@
+{
+  "1": {
+    "inputs": {
+      "image": "fb9ea632f34462817f5cebc530f1d08f240c7692579395c5af2cfe0528c12af4.png [input]"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "加载图像"
+    }
+  },
+  "2": {
+    "inputs": {
+      "masks": [
+        "1",
+        1
+      ]
+    },
+    "class_type": "Mask Fill Holes",
+    "_meta": {
+      "title": "Mask Fill Holes"
+    }
+  },
+  "3": {
+    "inputs": {
+      "aspect_ratio": "original",
+      "proportional_width": 1,
+      "proportional_height": 1,
+      "fit": "letterbox",
+      "method": "lanczos",
+      "round_to_multiple": "8",
+      "scale_to_side": "longest",
+      "scale_to_length": 1024,
+      "background_color": "#000000",
+      "image": [
+        "1",
+        0
+      ],
+      "mask": [
+        "2",
+        0
+      ]
+    },
+    "class_type": "LayerUtility: ImageScaleByAspectRatio V2",
+    "_meta": {
+      "title": "LayerUtility: ImageScaleByAspectRatio V2"
+    }
+  },
+  "4": {
+    "inputs": {
+      "unet_name": "minimax_h3_image_pruned_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "UNet加载器",
+      "cnr_id": "comfy-core",
+      "ver": "0.45.1"
+    }
+  },
+  "5": {
+    "inputs": {
+      "clip_name": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+      "type": "minimax",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "加载CLIP",
+      "cnr_id": "comfy-core",
+      "ver": "0.45.1"
+    }
+  },
+  "6": {
+    "inputs": {
+      "vae_name": "minimax_h3_image_vae_fp16.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "加载VAE",
+      "cnr_id": "comfy-core",
+      "ver": "0.45.1"
+    }
+  },
+  "7": {
+    "inputs": {
+      "resize_type": "scale total pixels",
+      "resize_type.megapixels": 2,
+      "scale_method": "area",
+      "input": [
+        "9",
+        0
+      ]
+    },
+    "class_type": "ResizeImageMaskNode",
+    "_meta": {
+      "title": "调整图像/掩码大小",
+      "cnr_id": "comfy-core",
+      "ver": "0.45.1"
+    }
+  },
+  "8": {
+    "inputs": {
+      "resize_type": "scale to multiple",
+      "resize_type.multiple": 32,
+      "scale_method": "area",
+      "input": [
+        "7",
+        0
+      ]
+    },
+    "class_type": "ResizeImageMaskNode",
+    "_meta": {
+      "title": "调整图像/掩码大小",
+      "cnr_id": "comfy-core",
+      "ver": "0.45.1"
+    }
+  },
+  "9": {
+    "inputs": {
+      "color": "0, 0, 255",
+      "device": "cpu",
+      "image": [
+        "3",
+        0
+      ],
+      "mask": [
+        "3",
+        1
+      ]
+    },
+    "class_type": "DrawMaskOnImage",
+    "_meta": {
+      "title": "Draw Mask On Image"
+    }
+  },
+  "10": {
+    "inputs": {
+      "prompt": "移除蓝色区域，该蓝色区域为红色西服",
+      "width": [
+        "12",
+        0
+      ],
+      "height": [
+        "12",
+        1
+      ],
+      "clip": [
+        "5",
+        0
+      ],
+      "vae": [
+        "6",
+        0
+      ],
+      "images.image_0": [
+        "8",
+        0
+      ]
+    },
+    "class_type": "MiniMaxH3ImageConditioning",
+    "_meta": {
+      "title": "MiniMax H3 图像条件化",
+      "cnr_id": "comfy-core",
+      "ver": "0.45.1"
+    }
+  },
+  "11": {
+    "inputs": {
+      "conditioning": [
+        "10",
+        0
+      ]
+    },
+    "class_type": "ConditioningZeroOut",
+    "_meta": {
+      "title": "条件零化",
+      "cnr_id": "comfy-core",
+      "ver": "0.45.1"
+    }
+  },
+  "12": {
+    "inputs": {
+      "image": [
+        "8",
+        0
+      ]
+    },
+    "class_type": "GetImageSize",
+    "_meta": {
+      "title": "获取图像尺寸",
+      "cnr_id": "comfy-core",
+      "ver": "0.45.1"
+    }
+  },
+  "13": {
+    "inputs": {
+      "images": [
+        "9",
+        0
+      ]
+    },
+    "class_type": "PreviewImage",
+    "_meta": {
+      "title": "预览图像"
+    }
+  },
+  "14": {
+    "inputs": {
+      "seed": 234670156924897,
+      "steps": 6,
+      "cfg": 1,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1,
+      "model": [
+        "4",
+        0
+      ],
+      "positive": [
+        "10",
+        0
+      ],
+      "negative": [
+        "11",
+        0
+      ],
+      "latent_image": [
+        "10",
+        1
+      ]
+    },
+    "class_type": "KSampler",
+    "_meta": {
+      "title": "K采样器",
+      "cnr_id": "comfy-core",
+      "ver": "0.45.1"
+    }
+  },
+  "15": {
+    "inputs": {
+      "samples": [
+        "14",
+        0
+      ],
+      "vae": [
+        "6",
+        0
+      ]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAE解码",
+      "cnr_id": "comfy-core",
+      "ver": "0.45.1"
+    }
+  },
+  "16": {
+    "inputs": {
+      "filename_prefix": "ComfyUI",
+      "images": [
+        "15",
+        0
+      ]
+    },
+    "class_type": "SaveImage",
+    "_meta": {
+      "title": "保存图像"
+    }
+  },
+  "17": {
+    "inputs": {
+      "rgthree_comparer": {
+        "images": [
+          {
+            "name": "A",
+            "selected": true,
+            "url": "/view?filename=rgthree.compare._temp_eufzp_00001_pcjon_1795394981.jpg&type=temp&size=2728.18&width=1184&height=1728&label=Normal&score=0&auditDecision=PASS&auditRequestId=2026112308494238D538C526C6A0FB90BB&cos_url=https%3A%2F%2Frh-comfyui01.tos-cn-beijing.volces.com%2F7fac87564758df99b8cc4ae6d7692e8c%2Ftemp%2Frgthree.compare._temp_eufzp_00001_pcjon_1795394981.jpg&storageProvider=tos&bucket=rh-comfyui01&objectKey=7fac87564758df99b8cc4ae6d7692e8c%2Ftemp%2Frgthree.compare._temp_eufzp_00001_pcjon_1795394981.jpg&metadata=%5Bobject+Object%5D&subfolder=&rand=0.43456100522560304&Rh-Comfy-Auth=eyJ1c2VySWQiOiI3ZmFjODc1NjQ3NThkZjk5YjhjYzRhZTZkNzY5MmU4YyIsInNpZ25FeHBpcmUiOjE3OTU5OTk2MTE5MDAsInRzIjoxNzk1Mzk0ODExOTAwLCJzaWduIjoiMTM2MzkzNTVlYWU5YjZkODIzZTE1ODFkMWIyNzQwYWYifQ==&Rh-Identify=7fac87564758df99b8cc4ae6d7692e8c"
+          },
+          {
+            "name": "B",
+            "selected": true,
+            "url": "/view?filename=rgthree.compare._temp_eufzp_00002_ppufs_1795394983.jpg&type=temp&size=1011.89&width=712&height=1024&label=Normal&score=0&auditDecision=PASS&auditRequestId=20261123084944239E76B2285069EEEAEC&cos_url=https%3A%2F%2Frh-comfyui01.tos-cn-beijing.volces.com%2F7fac87564758df99b8cc4ae6d7692e8c%2Ftemp%2Frgthree.compare._temp_eufzp_00002_ppufs_1795394983.jpg&storageProvider=tos&bucket=rh-comfyui01&objectKey=7fac87564758df99b8cc4ae6d7692e8c%2Ftemp%2Frgthree.compare._temp_eufzp_00002_ppufs_1795394983.jpg&metadata=%5Bobject+Object%5D&subfolder=&rand=0.6684040955593726&Rh-Comfy-Auth=eyJ1c2VySWQiOiI3ZmFjODc1NjQ3NThkZjk5YjhjYzRhZTZkNzY5MmU4YyIsInNpZ25FeHBpcmUiOjE3OTU5OTk2MTE5MDAsInRzIjoxNzk1Mzk0ODExOTAwLCJzaWduIjoiMTM2MzkzNTVlYWU5YjZkODIzZTE1ODFkMWIyNzQwYWYifQ==&Rh-Identify=7fac87564758df99b8cc4ae6d7692e8c"
+          }
+        ]
+      },
+      "image_a": [
+        "15",
+        0
+      ],
+      "image_b": [
+        "3",
+        0
+      ]
+    },
+    "class_type": "Image Comparer (rgthree)",
+    "_meta": {
+      "title": "Image Comparer (rgthree)"
+    }
+  }
+}

@@ -111,7 +111,7 @@
 | `galleryPosition` | `strip` | 画廊位置：紧贴进度条 / 放进对话框 |
 | `saveCopies`（面板「ComfyUI 保存副本」） | 不勾选 | ComfyUI 是否在自己的 `output` 留副本，详见下文「产物落点与「ComfyUI 保存副本」」 |
 | `imageMp` / `editMp` / `videoMp` | `1` / `1` / `0.5` | 未指定尺寸时的默认百万像素（全局滑杆 0.5–4） |
-| `imageCount` / `editCount` / `outpaintCount` / `ttsCount` | `1` | 该 kind 的抽卡数（1–8） |
+| `imageCount` / `editCount` / `outpaintCount` / `ttsCount` | `1` | 该 kind 的抽卡数（1–8）。**局部重绘（inpaint）不吃这四档**：插件侧恒 1 张（`INPAINT_DRAW_COUNT`，0.9.7 真机反馈 ⑤），条目级张数也不放行；只有这次提交显式带的 `count` 改得动它，而局部重绘那条带是 1–4，不是 1–8 |
 | `videoDuration` | `5` | 生视频默认时长（5–15 秒） |
 | `imageSizeMode` / `editSizeMode` | `auto` | 设为 `ask` 时，未给尺寸先反问用户 |
 

@@ -213,10 +213,13 @@ window.__ModuleLoader__.load({
 		/* 0.5.0 真机第 49 轮：TTS 的产物改由「表单卡结果区」呈现（克隆源 × 第 N 抽的音频控件），
 		   所以 comfy_tts 不再进内联画廊——模型若无视表单自己跑 comfy_tts，音频也不会以画廊格
 		   的形式顶在表格上方（产物仍在会话资产里，回合尾的交付块照常列出）。 */
-		const GALLERY_TOOL_NAMES = new Set(["comfy_generate", "comfy_edit", "comfy_outpaint", "comfy_video"]);
+		/* 0.9.6 需求②（T7/C2）：comfy_inpaint（局部重绘）也会产出媒体文件 —— 模型带着 mask 参数直跑
+		   （preview=false 那一支）时成片落在资产里，应当顶在回合开头的画廊格里，所以进这份名单。
+		   卡片里「提交修改」那条走 POST /comfyui/inpaint/run，不是工具调用，不进画廊（跟扩图同理）。 */
+		const GALLERY_TOOL_NAMES = new Set(["comfy_generate", "comfy_edit", "comfy_outpaint", "comfy_inpaint", "comfy_video"]);
 		/* 0.7.8：客户端自报的版本号，只用于真机诊断（启动时打一行、合成拖动时带上）。
 		   它必须与 package.json 的 version 同步——tests/verify-client-report.mjs 钉着这条。 */
-		const CLIENT_DIAG_VERSION = "0.9.5";
+		const CLIENT_DIAG_VERSION = "0.9.7";
 		/* 0.7.7 真机诊断：把「客户端自己看到的事实」（本包版本、拖动时那份 File 的 name/type/size）
 		   记到服务端环形表里（GET /comfyui/client-report 读回）。宿主按 File.type 分桶，而 synthetic
 		   File 的 type 在浏览器侧与宿主侧未必一致，只有把实际塞进 DataTransfer 的那份记下来，才能
@@ -237,8 +240,10 @@ window.__ModuleLoader__.load({
 			}
 		};
 		// 直跑重抽（POST /comfyui/retry）只能回放这些工具；TTS 走表单矩阵，没有可回放的调用。
-		const REPLAYABLE_TOOL_NAMES = new Set(["comfy_generate", "comfy_edit", "comfy_outpaint", "comfy_video"]);
-		const GALLERY_TOOL_LABELS = { comfy_generate: "生成", comfy_edit: "编辑", comfy_outpaint: "扩图", comfy_tts: "语音", comfy_video: "视频" };
+		/* 0.9.6 需求②：comfy_inpaint 也可回放 —— 它的入参里 mask 是本地蒙版路径（服务端 T5 的口径），
+		   回放同一次调用就是把同一张蒙版重贴一遍，语义跟扩图回放同参数一致。 */
+		const REPLAYABLE_TOOL_NAMES = new Set(["comfy_generate", "comfy_edit", "comfy_outpaint", "comfy_inpaint", "comfy_video"]);
+		const GALLERY_TOOL_LABELS = { comfy_generate: "生成", comfy_edit: "编辑", comfy_outpaint: "扩图", comfy_inpaint: "局部重绘", comfy_tts: "语音", comfy_video: "视频" };
 		// 合成节点相对首条 Match（正常就是 turn/start）的 seq 余量。宿主自己那组余量（CHAT:7648-7654）
 		// 用了 -0.9 / -0.8 / -0.1 / +0.05 / +0.1，0.025 谁都不撞，位置正好落在用户输入行之后、助手行之前。
 		const GALLERY_ANCHOR_OFFSET = 0.025;
@@ -2293,7 +2298,11 @@ window.__ModuleLoader__.load({
 
 		/* ---------------- workflow management (per kind tab) ---------------- */
 
-		const KIND_LABELS = { image: "生图", edit: "图片编辑", video: "生视频", tts: "TTS", outpaint: "扩图" };
+		/* 0.9.6 需求②（T7/C2）：kind 白名单新增 inpaint（局部重绘）。KIND_LABELS 仍只服务「读得懂」的地方
+		   （卡片无障碍名、抽屉与绑定行的 kind 名）——卡面那颗 kind chip 已按需求③ 摘掉。
+		   0.9.6 需求②（T7/C2）：PH_VOCAB 补 mask_name（局部重绘蒙版占位符，服务端 T5 的 {{mask_name}} 口径），
+		   追加在表尾：image_name..image_name4 的相对顺序是 tests/verify-per-entry-ui.mjs:412 钉死的，不动。 */
+		const KIND_LABELS = { image: "生图", edit: "图片编辑", video: "生视频", tts: "TTS", outpaint: "扩图", inpaint: "局部重绘" };
 		const PH_VOCAB = [
 			"prompt",
 			"negative",
@@ -2332,6 +2341,8 @@ window.__ModuleLoader__.load({
 			"video_name2",
 			"audio_name",
 			"audio_name2",
+			// 0.9.6 需求②：局部重绘蒙版占位符（黑白 PNG、白＝要重绘），与服务端 lib/workflows.js 的 mask_name 同源。
+			"mask_name",
 		];
 		const PH_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 		/* 0.6.3 C7（需求①客户端）：占位符词表按 kind 分发。PH_VOCAB 一字未改，仍是 image/edit/outpaint/video
@@ -2386,7 +2397,7 @@ window.__ModuleLoader__.load({
 		素材版本号：换图（或改了 cards/*.webp 的内容）就把这里 bump 一次，浏览器自然当新资源取。
 		tests/verify-card-art.mjs 断言它等于 package.json 的 version，等于把「发版时别忘」变成断言。
 		路由只读 family 这个 query key，多带一个 v 对它完全透明（那边没动，也不在本轮改动范围内）。 */
-		const CARD_ART_ASSET_REV = "0.9.5";
+		const CARD_ART_ASSET_REV = "0.9.7";
 		const FAMILY_RULES = [
 			{ family: "index-tts", tokens: [], joinedPrefixes: ["indextts"] },
 			{ family: "minimax-h3", tokens: ["minimax", "hailuo"], joinedPrefixes: ["minimax", "hailuo"] },
@@ -2849,6 +2860,79 @@ window.__ModuleLoader__.load({
 		const glassMix = (token, alpha) => `color-mix(in srgb, var(--dsw-alias-${token}) ${alpha}%, transparent)`;
 		/* 悬浮栏在窄容器里改挂右下角的宽度阈值（需求 4：窄的时候别遮内容）。 */
 		const RAIL_NARROW_PX = 640;
+		/* 0.9.6 t15 需求① · t27：「增链为扩图」在设置页这一侧的两件东西。
+		   ① 抽屉那颗图案自己另开一张路径表 —— 不能塞进 DRAWER_ICON_PATHS：
+		      tests/verify-drawer-align.mjs:138 把那张表钉成「pencil,skill,tags,trash 四键不多不少」，
+		      tests/verify-drawer-skill.mjs:216 又把抽屉行里的 drawerIcon( 调用钉成恰好四枚。
+		      按钮整块由面板末尾的 renderChainAction 渲染（抽屉那行只放一次函数调用），
+		      所以这两条计数钉都不动。 */
+		const DRAWER_CHAIN_ICON_PATHS = Object.freeze(["M10 7H7a4 4 0 0 0 0 8h3", "M14 7h3a4 4 0 0 1 0 8h-3", "M9 11h6"]);
+		/* 宽度算术（tests/verify-drawer-align.mjs:126-135 那条 240px 最窄列的账）：四枚图案 30px ＋ 本枚 24px
+		   ＋ 六段 gap 6px ＋ 中文 chip 约 40px ＋ 左右内边距 16px ＝ 236px ≤ 240px。
+		   这枚刻意比其它图案窄 6px，就是为了第五枚挤进最窄列时既不换行也不被 overflow:hidden 裁掉。 */
+		const DRAWER_CHAIN_ICON_BTN_W = 24;
+		/* ② 上传回执的口径（纯函数，测试跑现势）：保存路 kind=outpaint 时服务端才在回执里带
+		   outpaintChainResult = { applied, alreadyChained, board, carrier, notes[], problems[] }
+		   （lib/routes/workflows.js:298-… 造它，:953 挂上回执）；kind 不是 outpaint ⇒ 这条键压根不存在。
+		   三态分开讲，别把「没链」混进「已上传，可以直接用」：
+		   · 没这条键 ⇒ 与增链无关（旧文案原样，不打扰用户）
+		   · applied:true ⇒ 链刚写上，扩图表单可以直接跑
+		   · alreadyChained:true ⇒ 这条图本来就有外补画板（作者自带或已增过），没改图，也能直接跑
+		   · 其余 ⇒ 【已上传但没有自动增链】：主句说清下一步在哪点（点【增链】），原因（problems／notes 原话）
+		     与「会被 422 拒」这个后果进 detail → console.warn 诊断日志。
+		   0.9.7 ②（backlog 375-378）：三支的可见文案都收成用户点名的那两句（「已完成补链」/「本来就有」/
+		   「无外补蒙版节点组，点【增链】」），画板档位与服务端长说明退到 detail；三态的 level/chained 一个没松。 */
+		const uploadChainDetailOf = (boardLabel, notes, problems, verdict) => {
+			const bits = [`增链判定：${verdict}`];
+			if (boardLabel !== "") bits.push(`画板档位：${boardLabel}`);
+			if (notes.length > 0) bits.push(`服务端说明：${notes.join("；")}`);
+			if (problems.length > 0) bits.push(`服务端提示：${problems.join("；")}`);
+			return bits.join("；");
+		};
+		const uploadChainReceiptOf = (name, chainResult) => {
+			const head = `已上传「${name}」`;
+			if (chainResult === null || chainResult === undefined || typeof chainResult !== "object") {
+				return { level: "ok", chained: false, unrelated: true, text: `${head}，模型现在可以用 workflow="${name}"。`, detail: "" };
+			}
+			const notes = outpaintChainStringsOf(chainResult.notes);
+			const problems = outpaintChainStringsOf(chainResult.problems);
+			const boardOut = chainResult.board && typeof chainResult.board === "object" ? chainResult.board : null;
+			const boardLabel = boardOut ? OUTPAINT_FORM_KIT_LEVEL_LABELS[boardOut.kind] ?? boardOut.class ?? "" : "";
+			if (chainResult.applied === true) {
+				return {
+					level: "ok",
+					chained: true,
+					unrelated: false,
+					/* 0.9.7 ②（backlog 375-378）：用户点名的第二句就是「已完成补链」——画板档位、服务端 notes
+					   不再挤进这条一闪而过的 toast，改走下面的 detail（调用处进 console.warn 诊断日志）。
+					   「没链上」绝不混成成功：chained 只在 applied／alreadyChained 两支为 true，
+					   第三支仍是 level:"error"（chain-ui 3.8/3.9 的语义护栏 + 自变异对照钉着这个形状）。 */
+					text: `${head}，已完成补链。模型现在可以用 workflow="${name}"。`,
+					detail: uploadChainDetailOf(boardLabel, notes, problems, "已完成补链"),
+				};
+			}
+			if (chainResult.alreadyChained === true) {
+				return {
+					level: "ok",
+					chained: true,
+					unrelated: false,
+					/* 幂等那支照旧不许冒领「已增链」：这里只说「本来就有，没有改动图」。 */
+					text: `${head}，这条链本来就有，没有改动图。模型现在可以用 workflow="${name}"。`,
+					detail: uploadChainDetailOf(boardLabel, notes, problems, "本来就有（服务端一个字节都没改）"),
+				};
+			}
+			const why = problems.join("；") !== "" ? problems.join("；") : notes.join("；");
+			return {
+				level: "error",
+				chained: false,
+				unrelated: false,
+				/* 0.9.7 ②：主句只留用户能行动的那句（无外补蒙版节点组 + 点【增链】）；「为什么没链上」
+				   （problems／notes 原话）和 422 这个后果进 detail → console.warn，不再在 toast 里念节点类名。
+				   level 仍是 error、chained 仍是 false ⇒ 文案变短没有把「这条目跑不了扩图」糊过去。 */
+				text: `${head}，当前工作流无外补蒙版节点组，点击卡片下方【增链】按钮以正常使用。`,
+				detail: `没有自动增链：${why !== "" ? why : "服务端没有给出原因"}；这条目现在跑不了扩图（提交会被服务端以 422 拒绝）——在这条工作流的卡片上点【增链】，或在扩图预览表里点同一颗按钮，就能把这条链补上。`,
+			};
+		};
 
 		/* 条目级中文透传（SPEC-host-settings.md 补记2）：zhMap 是 settings GET/POST 信封里
 		effective.passthroughZh 的整表快照（条目名→布尔；没有这一行＝关）。saveZh(条目名, 布尔)
@@ -3126,6 +3210,75 @@ window.__ModuleLoader__.load({
 					flash("读取工作流列表失败。", "error");
 				}
 			}, []);
+
+			/* ---- 0.9.6 t15 需求① · t27：这一页里「没有外补链」的扩图条目，抽屉里给一颗「增链为扩图」 ------
+			   为什么这个入口得在设置页：外补链是【保存期】增的；保存那一步没成功（图里认不出落点、
+			   或当时 /object_info 读不到画板节点类）就留下一条「待在扩图分类里但没有画板」的条目，
+			   用户在扩图预览表里只看到「外补链：未命中」—— 0.9.5 之前那句结尾只说「请换一条」，等于没有出路（t27 的原始抱怨）。
+			   判定只看 entry.outpaintChain（插件写下的增链元数据；lib/workflows.js:2578 只在有元数据时才带这条键）：
+			   · 有这条键 ⇒ 已经增过链 ⇒ 按钮不出现（需求④：已增链的条目不误导）。
+			   · 没有 ⇒ 出现。注意【作者自带外补画板】的图同样没有这条元数据，所以那种条目也会看到一颗按钮：
+			     点下去服务端走幂等分支（alreadyChained:true，图一个字节不改），回执把真话讲完（「本来就有外补画板」），
+			     这里随后把它本地收掉（chainHidden），绝不假称改过图。要在设置页【预先】分辨「作者自带」，
+			     得让列表行也带外补链探测（现势 list 行没有那个字段）—— 已作为风险报给 captain / T10。 */
+			/* 位置钉（0.9.6 t33 真机崩溃）：这整段——三个 useState/useRef 加上面三个常量——必须留在
+				 ①所有条件 return【之前】（唯一的条件出口是下面 `if (editor) return renderEditor();`）：
+				   hook 挂在出口之后，进编辑态就少 3 个 hook ⇒ React 报「Rendered fewer hooks than were
+				   rendered by the previous commit」，整块设置区被插件的错误边界吞掉，页面只剩 README；
+				 ②renderCard／renderDrawer 首次调用【之前】（抽屉在下面 gridChildren 那轮 forEach 里就现调）：
+				   常量声明留在后面 ⇒ 点卡片时 chainActionAvailable 还在 TDZ ⇒ ReferenceError，症状同上。
+				 回归钉：tests/verify-0.9.6-outpaint-chain-ui.mjs（挂真工厂体 + 点卡片 + 点铅笔进编辑器）。 */
+			const [chainBusyName, setChainBusyName] = useState("");
+			const [chainHidden, setChainHidden] = useState({});
+			/* 防重入靠 ref 不靠 chainBusyName 状态：同一轮渲染里连点两下，闭包读到的还是旧值（setState 要下一次渲染
+			   才可见），只判断状态就会写出两发 POST。ref 是同步的，状态只用来画「进行中」那一态。 */
+			const chainBusyRef = useRef("");
+			const chainActionAvailable = (entry) => {
+				if (kind !== "outpaint") return false; // 只有扩图那一页掺这事（kind＝本页 tab）
+				if (entry === null || entry === undefined) return false;
+				if (entry.source !== "store") return false; // 内嵌默认条目改不了盘上的图
+				if (entry.outpaintChain !== null && entry.outpaintChain !== undefined) return false;
+				return chainHidden[entry.name] !== true;
+			};
+			const addChainToEntry = async (entry) => {
+				if (chainBusyRef.current !== "") return; // 防重入：整页一次只发一发（连点两下＝两次写盘，服务端虽幂等但也多刷一次）
+				chainBusyRef.current = entry.name;
+				setChainBusyName(entry.name);
+				try {
+					const result = await jsonPostStatus(OUTPAINT_FORM_CHAIN_ROUTE, outpaintChainAddBodyOf(entry.name));
+					const outcome = outpaintChainOutcomeOf(result);
+					if (outcome.ok) {
+						if (outcome.already) setChainHidden((previous) => ({ ...previous, [entry.name]: true }));
+						flash(`「${entry.name}」${outpaintChainNoteOf(outcome)}`, "ok");
+						// 成功 ⇒ 重拉列表（增链元数据回来了 ⇒ 按钮随之消失）；alreadyChained 那条靠 chainHidden 收掉。
+						await reload();
+					} else {
+						flash(`「${entry.name}」${outpaintChainNoteOf(outcome)}`, "error");
+					}
+				} catch (error) {
+					flash(`「${entry.name}」增链失败：${error && error.message ? error.message : String(error)}`, "error");
+				} finally {
+					chainBusyRef.current = "";
+					setChainBusyName("");
+				}
+			};
+			const renderChainAction = (entry) =>
+				h(
+					"button",
+					{
+						type: "button",
+						"data-comfyui-add-chain": entry.name,
+						"aria-label": `增链为扩图 ${entry.name}`,
+						title: `把「${entry.name}」这张图里的字面边距控件换成外补画板连线（POST ${OUTPAINT_FORM_CHAIN_ROUTE}：先读 /object_info 确认画板节点类在这台机器上存在，再改这一条 API 图，并写下可撤销的增链元数据）。这条图要是本来就有外补画板，服务端一个字节都不会改，只回一句「本来就有」。`,
+						disabled: chainBusyName !== "",
+						onClick: (event) => {
+							if (event && typeof event.stopPropagation === "function") event.stopPropagation(); // 别把这一发冒泡成「点空白收起抽屉」
+							void addChainToEntry(entry);
+						},
+						style: { ...drawerIconButtonStyle, width: `${DRAWER_CHAIN_ICON_BTN_W}px`, color: "var(--dsw-alias-state-warn-primary, inherit)", cursor: chainBusyName === entry.name ? "default" : "pointer" },
+					},
+					chainBusyName === entry.name ? "…" : drawerIcon(DRAWER_CHAIN_ICON_PATHS),
+				);
 
 			useEffect(() => {
 				void reload();
@@ -3467,14 +3620,25 @@ window.__ModuleLoader__.load({
 					const graph = JSON.parse(await readTextAs(file));
 					const analysed = await jsonPost("/comfyui/workflows/analyze", { kind, graph });
 					const name = uniqueWorkflowName(cleanWorkflowName(file.name), visible.map((entry) => entry.name));
-					await jsonPost("/comfyui/workflows/save", { name, kind, graph, bindings: (analysed && analysed.bindings) || [], defaults: {} });
+					/* 0.9.6 t15 需求① · t27：保存回执现在要看一眼 outpaintChainResult（kind=outpaint 时服务端才带这条键：
+					   lib/routes/workflows.js:298-… 造它、:953 挂上回执）。以前这里把返回值整个扔掉，于是
+					   「上传成功但没增链」和「上传并增链成功」听起来是同一句话，用户直到打开扩图表单才发现跑不了。
+					   bindings 照 analysed 原样发，不做任何裁剪（T8 的 F1 是服务端 autoBind 那条路要修，客户端不绕）。 */
+					const saved = await jsonPost("/comfyui/workflows/save", { name, kind, graph, bindings: (analysed && analysed.bindings) || [], defaults: {} });
+					const receipt = uploadChainReceiptOf(name, saved && saved.outpaintChainResult);
 					setOpenName(null);
 					await reload();
 					setHighlight(name); // 新卡点名高亮一圈，1.6s 后自己退
 					// F-08b（t11）：这处也走登记 —— t10 只把「已保存」chip 那枚定时器收进 uiTimers，
 					// 上传高亮这处漏了：切页签／关面板时它会打在已经不存在的组件上。
 					registerUiTimeout(window.setTimeout(() => setHighlight((current) => (current === name ? "" : current)), 1600));
-					flash(`已上传「${name}」，模型现在可以用 workflow="${name}"。`, "ok");
+					/* 0.9.7 ②：长技术说明（画板档位／服务端 notes／problems／422 后果）不再塞进这条 toast，
+					   改走宿主控制台这一行诊断（面板里 console.warn 是既有诊断口径，见拖拽拦下那条 :6142）；
+					   服务端 notes 本身一字未改，仍原样在回执与日志里。 */
+					if (typeof receipt.detail === "string" && receipt.detail !== "") {
+						console.warn(`dsh-comfyui client: 上传增链回执细节 —— ${receipt.detail}`);
+					}
+					flash(receipt.text, receipt.level);
 				} catch (error) {
 					flash(`上传失败：${error.message}`, "error");
 				} finally {
@@ -4421,7 +4585,10 @@ window.__ModuleLoader__.load({
 							"div",
 							{ style: { display: "flex", alignItems: "center", gap: "4px", minWidth: 0, overflow: "hidden" } },
 							...badges.map((text) => h("span", { key: `b:${text}`, style: cardChip(CARD_INK), title: badgeTitle(text) }, text)),
-							h("span", { key: "kind", style: cardChip() }, KIND_LABELS[entry.kind] || entry.kind),
+							/* 0.9.6 需求③（T7/C3）：这一行原本末尾还有一颗 kind chip（「生图 / 图片编辑 / 扩图 …」）。
+						   工作流卡本来就按 kind 分页签陈列，卡面再印一颗分类标签是重复噪音 ⇒ 摘掉。
+						   只摘卡面这一颗：badges（二采 / latent 保存）、下一行的 tags chips、主图定尺寸 / 技能 / +N
+						   全部原样保留；KIND_LABELS 本身留着，仍喂给卡片的 aria-label（读屏能读出类型）与抽屉、绑定行。 */
 						),
 						h(
 							"div",
@@ -4540,6 +4707,10 @@ window.__ModuleLoader__.load({
 						h("button", { type: "button", "aria-label": `编辑 ${entry.name}`, title: "编辑（打开参数绑定与默认值）", onClick: () => void editEntry(entry), style: drawerIconButtonStyle, ref: (node) => { drawerActionRef.current = node; } }, drawerIcon(DRAWER_ICON_PATHS.pencil)),
 						entry.source === "store" ? h("button", { type: "button", "aria-label": `标签 ${entry.name}`, title: "标签：回车加一枚、× 删一枚，改一次存一次", onClick: () => (tagsOpen ? closeTags() : openTags(entry)), style: drawerIconButtonStyle, ref: (node) => { tagAnchorRef.current = node; } }, drawerIcon(DRAWER_ICON_PATHS.tags)) : null,
 						entry.source === "store" ? h("button", { type: "button", "aria-label": `删除 ${entry.name}`, title: "删除该工作流条目", onClick: () => void removeEntry(entry), style: { ...drawerIconButtonStyle, color: "var(--dsw-alias-state-error-primary)" } }, drawerIcon(DRAWER_ICON_PATHS.trash)) : null,
+						/* 0.9.6 t15 需求① · t27：旧扩图条目没有外补链 ⇒ 这一行里多一颗补链图案。按钮整块住在面板末尾的
+						   renderChainAction 里（这一行只有一次调用、不带任何属性字面量）：上面那几枚图案的读屏动作名与
+						   悬停解释各有计数钉，在这一行里内联多写一枚就会把那些钉搞红。宽度算术见 DRAWER_CHAIN_ICON_BTN_W。 */
+						chainActionAvailable(entry) ? renderChainAction(entry) : null,
 						/* 中文透传收成一枚紧凑 chip（勾选框＋两字），整句解释留在 title —— 语义一条没改，
 						只是不再占一整截宽度（原来「中文透传」四个字＋间距在 240px 列里会挤换行）。 */
 						h(
@@ -4713,6 +4884,9 @@ window.__ModuleLoader__.load({
 					draft.busy ? h("span", { style: labelStyle }, "保存中…") : null,
 				);
 			};
+			/* 「增链为扩图」那颗按钮（chainActionAvailable／addChainToEntry／renderChainAction 和它们的三个 hook）
+			   住在 reload 之后、所有条件 return 之前 —— 见上面那段位置钉；搬回这里会当场炸穿设置页。 */
+
 			return h(
 				"div",
 				{
@@ -4781,6 +4955,8 @@ window.__ModuleLoader__.load({
 			["video", "生视频"],
 			["tts", "TTS"],
 			["outpaint", "扩图"],
+			/* 0.9.6 需求②（T7/C2）：局部重绘条目页签（服务端 T5 的 kind=inpaint 条目管理）。 */
+			["inpaint", "局部重绘"],
 		];
 
 		/* ---- 0.9.5 #20（用户 m00001）：通用设置里的【两档作业时间窗】，单位＝分钟 ------------------
@@ -9622,6 +9798,73 @@ window.__ModuleLoader__.load({
 		   测试跑的就是什么；往这段里塞任何副作用都会把回归网打断。 */
 		const OUTPAINT_FORM_RUN_ROUTE = "/comfyui/outpaint/run";
 		const OUTPAINT_FORM_BOARD_ROUTE = "/comfyui/outpaint/board";
+		/* 0.9.6 t15 需求① · t27：保存期增链没成功（旧条目压根没链、或那一步被挡下）时，
+		   「增链为扩图」这个动作在客户端只做三件小事：造请求体、把回执读成结构、再换成一句中文回执。
+		   这一段仍然【无 DOM / 无网络 / 无 window】—— tests/outpaint_form_fixture_test.cjs 按段标记
+		   整段现势求值，所以这里改了口径，测试跑的就是现势。
+		   回执形状（服务端 lib/routes/workflows.js:1085-1132 的 POST /workflows/outpaint-chain）：
+		   · 刚写上链 ⇒ 200 { alreadyChained:false, outpaintChain, board:{kind,class,node,…}, carrier, notes[], problems[], graphFile }
+		   · 本来就有外补链（作者自带 / 已经增过）⇒ 200 { alreadyChained:true, outpaintChain: 存着的元数据或 null, … }，图一个字节没改
+		   · 没成 ⇒ 400 / 500 / 502 + body { error:"中文" }（sendError），或 200 里 problems 非空
+		   ⚠️ 列表行只在【有插件元数据】时才带 outpaintChain（lib/workflows.js:2578）⇒ 「没有这条键」既可能是
+		   作者自带画板、也可能是旧条目没链，两者在列表里分不出来 ⇒ 卡上这颗按钮只看预览表读到的 kit，不拿这条键去猜。 */
+		const OUTPAINT_FORM_CHAIN_ROUTE = "/comfyui/workflows/outpaint-chain";
+		const outpaintChainAddBodyOf = (name) => ({
+			name: typeof name === "string" ? name : String(name === null || name === undefined ? "" : name),
+			action: "add",
+		});
+		const outpaintChainStringsOf = (list) =>
+			Array.isArray(list)
+				? list.filter((text) => typeof text === "string" && text.trim() !== "").map((text) => text.trim())
+				: [];
+		const outpaintChainOutcomeOf = (result) => {
+			const data = result && typeof result === "object" && result.data && typeof result.data === "object" ? result.data : null;
+			const status = result && typeof result.status === "number" ? result.status : 0;
+			const serverError = data && typeof data.error === "string" ? data.error.trim() : "";
+			const already = !!data && data.alreadyChained === true;
+			const stamped = !!data && data.outpaintChain !== null && data.outpaintChain !== undefined;
+			const boardOut = data && data.board && typeof data.board === "object" ? data.board : null;
+			const notes = outpaintChainStringsOf(data && data.notes);
+			const problems = outpaintChainStringsOf(data && data.problems);
+			// 「成功」只有两种：这次真写上链（带回元数据）或本来就有链。2xx 但两样都没有 ⇒ 按没成处理，别假称成功。
+			const ok = !!result && result.ok === true && (already || stamped);
+			if (ok) return { ok: true, already, chained: !already, board: boardOut, notes, problems, problem: "" };
+			return {
+				ok: false,
+				already: false,
+				chained: false,
+				board: null,
+				notes,
+				problems,
+				problem: serverError !== "" ? serverError : problems.join("；") || `HTTP ${status}`,
+			};
+		};
+		/* 0.9.7 ②（backlog 375-378 · 队长裁定）：可见回执收成用户点名的那两句 —— 成功就是「已完成补链」，
+		   幂等只说「本来就有」，失败仍带服务端原话（那是用户唯一能行动的信息）。画板档位与服务端 notes
+		   不再进主提示，改走下面这把 outpaintChainDetailOf：卡片那一格的 title（tooltip）读得到，
+		   服务端 notes／problems 本身一字未改，照样进回执与日志——命中哪种讲哪种，不美化、不替它圆场。
+		   0.9.6 那两条语义护栏原地保留：没链上不能混成成功（chain-ui 3.8/3.9 + 自变异对照）、
+		   幂等不能冒领「已增链」（chain-ui 2.9、card-render 14.4）。 */
+		const outpaintChainDetailOf = (outcome) => {
+			if (!outcome) return "";
+			if (!outcome.ok) {
+				const bits = [`服务端原话：${outcome.problem || "没有给出原因"}`];
+				if (Array.isArray(outcome.notes) && outcome.notes.length > 0) bits.push(`notes：${outcome.notes.join("；")}`);
+				if (Array.isArray(outcome.problems) && outcome.problems.length > 0) bits.push(`problems：${outcome.problems.join("；")}`);
+				return bits.join("；");
+			}
+			const level = outcome.board ? OUTPAINT_FORM_KIT_LEVEL_LABELS[outcome.board.kind] ?? outcome.board.class ?? "" : "";
+			const bits = [];
+			if (level !== "") bits.push(`画板档位：${level}`);
+			if (Array.isArray(outcome.notes) && outcome.notes.length > 0) bits.push(`服务端说明：${outcome.notes.join("；")}`);
+			if (Array.isArray(outcome.problems) && outcome.problems.length > 0) bits.push(`服务端提示：${outcome.problems.join("；")}`);
+			return bits.join("；");
+		};
+		const outpaintChainNoteOf = (outcome) => {
+			if (!outcome) return "";
+			if (!outcome.ok) return `增链失败：${outcome.problem || "服务端没有给出原因"}`;
+			return outcome.already ? "这条链本来就有，没有改动图。" : "已完成补链。";
+		};
 		const OUTPAINT_FORM_COUNT_MIN = 1;
 		const OUTPAINT_FORM_COUNT_MAX = 4;
 		const OUTPAINT_FORM_MP_MIN = 1;
@@ -11931,6 +12174,46 @@ window.__ModuleLoader__.load({
 			const [srcBrokenMap, setSrcBrokenMap] = useState({});
 			const [submitting, setSubmitting] = useState(false);
 			const [note, setNote] = useState("");
+			/* 0.9.6 t15 需求① · t27：这条卡自己的「增链为扩图」入口（只在预览表读到 kit.detected===false 时出现，
+			   见下面 kit 那段；已增链 / 作者自带画板的条目不会看到它）。
+			   chainBusy = 防重入（连点两下 = 两次写盘，服务端那条路幂等但也多刷一次图）；
+			   chainNote = 这一发点完的回执（成功 / 本来就有 / 失败三态都在里面）。
+			   两样都【不写进快照】：它讲的是「刚才那次点按钮」，不是用户填的参数，刷新后不该假装还在。 */
+			const [chainBusy, setChainBusy] = useState(false);
+			const [chainNote, setChainNote] = useState("");
+			/* 0.9.7 ②：可见回执只有短句（「已完成补链」/「本来就有」/「增链失败：<原话>」）；
+			   档位、服务端 notes／problems 这些技术细节跟着走同一格的 title（tooltip／诊断），
+			   不再挤在主提示里。与 chainNote 同源、同样不写进快照。 */
+			const [chainNoteDetail, setChainNoteDetail] = useState("");
+			/* 同上：防重入用 ref（状态要下一次渲染才可见，同一轮里连点两下会写两次盘），chainBusy 只负责把按钮画成「增链中…」。 */
+			const chainBusyRef = useRef(false);
+			const addOutpaintChain = async () => {
+				if (chainBusyRef.current) return;
+				const entryName = outpaintWorkflowNameOf(board.workflow, workflow);
+				if (entryName === "") {
+					setChainNote("增链失败：这条卡还没解析出工作流条目名，没有发请求。");
+					setChainNoteDetail("卡片没能从预览表里解析出条目名 ⇒ 这一发压根没发请求（不是服务端拒绝的）。");
+					return;
+				}
+				chainBusyRef.current = true;
+				setChainBusy(true);
+				setChainNote("");
+				setChainNoteDetail("");
+				try {
+					const result = await jsonPostStatus(OUTPAINT_FORM_CHAIN_ROUTE, outpaintChainAddBodyOf(entryName));
+					const outcome = outpaintChainOutcomeOf(result);
+					setChainNote(outpaintChainNoteOf(outcome) || `增链失败：HTTP ${result.status}`);
+					setChainNoteDetail(outpaintChainDetailOf(outcome));
+					// 成功 / 本来就有 ⇒ 让 board 重取一次（走同一条 effect，不新写第二份 fetch）：kit 会换成命中，按钮随之消失。
+					if (outcome.ok) setBoardTick((tick) => tick + 1);
+				} catch (error) {
+					setChainNote(`增链失败：${error && error.message ? error.message : String(error)}`);
+					setChainNoteDetail(`请求本身没走通：${error && error.message ? error.message : String(error)}`);
+				} finally {
+					chainBusyRef.current = false;
+					setChainBusy(false);
+				}
+			};
 			/* t5：当前正在拖的东西（"" = 没拖）。只用来切光标/取消文本选中，不参与几何。 */
 			const [dragging, setDragging] = useState("");
 			/* 已提交态：切成功后留在卡上（画布 / latent / 四边 / 产物数），参数照旧可读可改，
@@ -13482,11 +13765,52 @@ window.__ModuleLoader__.load({
 						board.status === "ready" && board.kit
 							? h(
 								"span",
-								{ key: "kit", "data-outpaint-kit": board.kit.detected ? "detected" : "missing", style: { ...OUTPAINT_FORM_KIT_STYLE, color: board.kit.detected ? "var(--dsw-alias-label-secondary)" : "var(--dsw-alias-state-error-primary)" } },
+								/* 0.9.7 ②（backlog 375-378）：可见那一句只剩「未命中 + 点【增链】」；节点类名清单
+								   （孤海外补画板可视化 / ImagePadForOutpaint / ImagePadKJ / LayerUtility: ExtendCanvasV2）、
+								   服务端 422（kitMissingError，lib/outpaint.js:851）怎么拒、增链这一步到底改什么，
+								   整段挪进这一行的 title（tooltip 里一条不少；源码里同时有「外补链：未命中」与
+								   「422」这条事实钉也照样成立）。 */
+								{
+									key: "kit",
+									"data-outpaint-kit": board.kit.detected ? "detected" : "missing",
+									title: board.kit.detected
+										? "这条工作流里有外补画板（或可换成按比例分支 / 核心补边节点）：扩图提交会按它写边距。"
+										: "外补链：未命中 —— 这条工作流里没有「孤海外补画板可视化 / 按目标宽高 / 按比例 / 按方向」任一节点，也没有核心 ImagePadForOutpaint / ImagePadKJ / LayerUtility: ExtendCanvasV2；提交会被服务端以 422 拒绝。下面「增链」就是补这条链的：把这条图里的字面边距控件换成外补画板连线，点一次就好（前提：这台机器上画板节点类存在、并且图里认得出落点）。",
+									style: { ...OUTPAINT_FORM_KIT_STYLE, color: board.kit.detected ? "var(--dsw-alias-label-secondary)" : "var(--dsw-alias-state-error-primary)" },
+								},
 								board.kit.detected
 									? `外补链：命中（${OUTPAINT_FORM_KIT_LEVEL_LABELS[board.kit.level] ?? board.kit.level}）${board.kit.ratioSupport === false && draft.mode === "targetRatio" ? " · 这条链不支持按比例，已按四边像素写入" : ""}`
-									: "外补链：未命中 —— 这条工作流里没有「孤海外补画板可视化 / 按目标宽高 / 按比例 / 按方向」任一节点，也没有核心 ImagePadForOutpaint / ImagePadKJ / LayerUtility: ExtendCanvasV2；提交会被服务端以 422 拒绝（请换一条带外补画板的工作流）。",
+									: "外补链：未命中 —— 当前工作流无外补蒙版节点组，点击卡片下方【增链】按钮以正常使用",
 							)
+							: null,
+						/* 0.9.6 t15 需求① · t27：缺链不再是「请换一条工作流」的死路。这条卡自己读到
+						   kit.detected===false ⇒ 就地给「增链为扩图」，点了发 POST /comfyui/workflows/outpaint-chain
+						   {name, action:"add"}（服务端会先读 /object_info 确认画板节点在这台机器上存在，再改这一条 API 图并记下可撤销的元数据）。
+						   判定只看预览表的 kit，不看列表行的 outpaintChain（那条键只在有插件元数据时才有，
+						   作者自带画板与旧条目没链在列表里长得一模一样）⇒ 已增链 / 自带链的条目不会出现这颗按钮（需求④）。
+						   按钮不带 data-outpaint-kit，免得把「kit 行恰一枚」那条计数钉搞红。 */
+						board.status === "ready" && board.kit && board.kit.detected === false
+							? h(
+								"button",
+								{
+									key: "add-chain",
+									type: "button",
+									"data-outpaint-add-chain": chainBusy ? "busy" : "idle",
+									disabled: chainBusy,
+									onClick: () => {
+										addOutpaintChain();
+									},
+									title: `向 ${OUTPAINT_FORM_CHAIN_ROUTE} 发 {name, action:"add"}：把「${outpaintWorkflowNameOf(board.workflow, workflow)}」里的字面边距控件换成外补画板连线（只改这一条 API 图，并写下可撤销的增链元数据）`,
+									style: { ...OUTPAINT_FORM_INPUT_STYLE, width: "auto", padding: "3px 10px", cursor: chainBusy ? "default" : "pointer" },
+								},
+								/* 0.9.7 ②（队长裁定）：可见文字对齐 backlog 那句里的「【增链】按钮」⇒ 按钮就叫「增链」。
+								   这条动作的真名、POST 落点、可撤销元数据那些细节仍在上面的 title 里；
+								   设置页抽屉那颗是图案按钮，aria-label 照旧写「增链为扩图 条目名」（读屏那条不红）。 */
+								chainBusy ? "增链中…" : "增链",
+							)
+							: null,
+						chainNote !== ""
+							? h("span", { key: "chain-note", "data-outpaint-chain-note": "true", title: chainNoteDetail, style: { ...OUTPAINT_FORM_KIT_STYLE, color: chainNote.indexOf("增链失败") === 0 ? "var(--dsw-alias-state-error-primary)" : "var(--dsw-alias-label-secondary)" } }, chainNote)
 							: null,
 						/* 0.9.1 需求②-①（t6 F-02）：默认视图只留【一句】短句（带 data-outpaint-hint，值是 "short"），
 						   那条 169 字的完整口径句收进开发模式（值换成 "full"）。两种模式下这一行都有且只有一枚，
@@ -14599,7 +14923,13 @@ window.__ModuleLoader__.load({
 							{ style: { display: "flex", flexDirection: "column", gap: "10px" } },
 							tab === "video"
 								? h(DurationRow, { key: "video-duration", value: videoDuration, save, status })
-								: h(CountRow, { key: `${tab}-count`, kind: tab, value: counts[tab], save, status }),
+								/* 0.9.6 需求②：inpaint 页签先不渲染抽卡数行 —— 服务端 lib/settings.js
+								   只枚举 outpaintCount / ttsCount，没有 inpaintCount，渲染了会往
+								   settings POST 里塞一个未知键。T5 加上那个键之后，这里放行并把
+								   "inpaint" 加进 :6181 一带的 kindKey 循环即可。 */
+								: tab === "inpaint"
+									? null
+									: h(CountRow, { key: `${tab}-count`, kind: tab, value: counts[tab], save, status }),
 							tab === "image" || tab === "edit" || tab === "video"
 								? h(PixelDefaults, {
 										key: `pixels-${tab}`,
@@ -14614,6 +14944,2224 @@ window.__ModuleLoader__.load({
 							// effective.passthroughZh，写入复用同一个 settings POST 通道（整表替换）。
 							h(WorkflowPanel, { key: tab, kind: tab, zhMap, zhStatus, saveZh: saveZhEntry }),
 						),
+			);
+		}
+
+		/* ==================================================================================================
+		   0.9.6 需求②（T7/C2）：局部重绘蒙版编辑器 —— comfy_inpaint 的 A2 卡片
+		   ------------------------------------------------------------------------------------------------
+		   用户原文（钉死，逐条对应）：
+		     ① 调用 comfy_inpaint 后，对话框内出现蒙版编辑器 ⇒ 这份 A2（kind comfyui-inpaint-form / 工具名
+		       comfy_inpaint），与扩图表同一机制，锚点 = 本回合【第一条 preview=true 的】comfy_inpaint call。
+		     ② 顶部：画笔 / 橡皮擦的图案滑块（图案切换，不是文字）+ 清空蒙版按钮。
+		     ③ 第二行：画笔半径、画笔边缘羽化（默认 0）、蒙版不透明度（默认 100%）三条滑条。
+		     ④ 第三行：红 / 绿 / 蓝 / 黄四枚圆形颜色按钮（默认红，切换后编辑区蒙版颜色变）
+		       + 预览蒙版最大不透明度滑条（默认 80%）。
+		     ⑤ 下方网格画布（像扩图预览表）：拖空白处平移预览位置、缩放 / 重置视图；点击落在原图上，
+		       按当前画笔 / 橡皮状态涂上或清除蒙版。
+		     ⑥ 编辑器内不得有任何【文字引导说明】⇒ 可见文字只有按钮名（清空蒙版 / 提交修改）与数值读数；
+		       解释一律进 title / aria-label（读屏与悬浮能读到，屏幕上不印说明句）。
+		     ⑦ 底部「提交修改」⇒ 插件上传原图与蒙版到对应工作流。
+		     ⑧ 交互状态持久化，跨会话 / 刷新不丢 ⇒ 本地快照（localStorage）+ 服务端蒙版库（GET/POST
+		       /comfyui/inpaint/mask，粒度 = 条目 × 原图）两层，见下面 inpaintCardPrefsOf 那段注释。
+		   服务端契约照 docs/0.9.6-recon.md §3.3 / §3.4 / §3.6 与 docs/0.9.6-captain-rulings.md 裁定 2、3：
+		     · 蒙版导出 = 逐原图像素的黑白 PNG（白 = 要重绘，R 通道 255，不带 alpha）：编辑器里那份 master
+		       只把「覆盖度」存进 alpha，提交前逐像素把 alpha>=128 摊成不透明白、其余摊成不透明黑。
+		       ComfyUI 的 LoadImage 对 MASK 取 1-alpha、无 alpha 时退成 64×64 全 0（nodes.py:1772 / :1795-1799），
+		       所以极性只能靠 LoadImageMask 的 channel:"red" 读 —— 黑白 + R 通道这份口径不能改。
+		     · 提交路：先 POST /comfyui/inpaint/mask 落盘（{workflow,image,pngBase64,sessionId,overwrite}）
+		       拿到 path，再 POST /comfyui/inpaint/run（体 = INPAINT_RUN_FIELDS：sessionId,cwd,workflow,
+		       image,mask,prompt,negative,seed,count,strict,cardRun,mp,width,height ＋ 裁定 3 的 image2..image8
+		       参考插槽透传）。run 体上限 32 KiB ⇒ 蒙版绝不塞进 run 体，只带盘上路径。
+		     · mask 必填：没有笔迹就不提交（提交前挡下，回执中文），不发送 mask 缺失的 run（服务端也会 400）。
+		     · v1 不吃条目百万像素 ⇒ 卡片不渲染 mp / 张数档的编辑控件；mp/width/height 只在【那次工具调用
+		       自己带了】的时候原样透传，不替用户测算。
+		     · 不吃扩图几何：卡片里没有 mode / pads / ratio / 画板那批控件（recon §3.8 明确列为越界）。
+		   卡片里没有提示词输入框（用户规格的三行控件 + 画布 + 提交按钮里没有），prompt / negative 从那次
+		   工具调用原样透传，读得到但不给改（要改请在会话里让模型重发一次 comfy_inpaint）。
+		   ================================================================================================== */
+
+		/* ---- 常量：这一段【无 DOM、无网络、无 window】，tests/verify-0.9.6-inpaint-editor.mjs 整段求值 ---- */
+		const INPAINT_FORM_NODE_KIND = "comfyui-inpaint-form";
+		const INPAINT_FORM_TOOL_NAME = "comfy_inpaint";
+		/* 偏移排在扩图表 0.03 之后：扩图表是「要不要往外补一层」，蒙版编辑器是「在这层里改哪一块」，
+		   同回合两张表都在时，蒙版编辑器落在下面读着顺（0.02 画廊 / 0.025 / 0.03 / 0.035 互不撞）。 */
+		const INPAINT_FORM_ANCHOR_OFFSET = 0.035;
+		const INPAINT_FORM_BOARD_ROUTE = "/comfyui/inpaint/board";
+		const INPAINT_FORM_RUN_ROUTE = "/comfyui/inpaint/run";
+		const INPAINT_FORM_MASK_ROUTE = "/comfyui/inpaint/mask";
+		const INPAINT_FORM_TOOL_DEFAULT = "brush";
+		const INPAINT_FORM_TOOLS = ["brush", "eraser"];
+		/* 四色圆形按钮（用户规格：红 / 绿 / 蓝 / 黄，默认红）。rgb 只服务【显示】—— 提交前一律二值化到
+		   白/黑，色相不参与提交（recon §3.3：编辑器 UI 层用半透明色叠加显示，色相不参与提交）。 */
+		const INPAINT_FORM_COLORS = [
+			/* label 只进 title / aria-label：编辑器里【不印任何引导文字】（用户规格），但纯图标的按钮
+			   在无障碍树里得有名字，读屏才知道这四枚是红绿蓝黄。 */
+			{ key: "red", css: "rgb(240,72,72)", label: "红色" },
+			{ key: "green", css: "rgb(56,190,110)", label: "绿色" },
+			{ key: "blue", css: "rgb(64,134,255)", label: "蓝色" },
+			{ key: "yellow", css: "rgb(244,196,48)", label: "黄色" },
+		];
+		const INPAINT_FORM_COLOR_DEFAULT = "red";
+		const INPAINT_FORM_RADIUS_MIN = 1;
+		const INPAINT_FORM_RADIUS_MAX = 256;
+		const INPAINT_FORM_RADIUS_DEFAULT = 24;
+		const INPAINT_FORM_FEATHER_MIN = 0;
+		const INPAINT_FORM_FEATHER_MAX = 128;
+		const INPAINT_FORM_FEATHER_DEFAULT = 0; // 用户规格：画笔边缘羽化默认 0
+		const INPAINT_FORM_OPACITY_MIN = 1;
+		const INPAINT_FORM_OPACITY_MAX = 100;
+		const INPAINT_FORM_MASK_OPACITY_DEFAULT = 100; // 用户规格：蒙版不透明度默认 100%
+		const INPAINT_FORM_PREVIEW_OPACITY_DEFAULT = 80; // 用户规格：预览蒙版最大不透明度默认 80%
+		const INPAINT_FORM_VIEWPORT_H = 320;
+		const INPAINT_FORM_ZOOM_MIN = 0.2;
+		const INPAINT_FORM_ZOOM_MAX = 8;
+		const INPAINT_FORM_ZOOM_STEP = 1.25;
+		/* zoom === 0 是「适配窗口」哨兵：真实倍率由视口实测尺寸算（跟扩图同一手法，宽度随卡片走，
+		   不在 JS 里硬编像素）。重置视图 = 退回这份哨兵 + 清零平移。 */
+		const INPAINT_FORM_VIEW_RESET = { zoom: 0, panX: 0, panY: 0 };
+		const INPAINT_FORM_PAN_KEEP_PX = 48;
+		/* 二值化阈值：master 的 alpha >= 这个值就算「要重绘」。取 128 = 8 位的中点，
+		   于是「蒙版不透明度 50% 涂一笔」留下 alpha=128 → 仍然算笔迹（用户把不透明度调低只是让预览淡，
+		   不该悄悄把这一笔丢掉）。 */
+		const INPAINT_MASK_ALPHA_CUT = 128;
+		const INPAINT_FORM_MULTI_SLOTS = [2, 3, 4, 5, 6, 7, 8]; // 裁定 3：image2..image8 参考插槽透传
+		const INPAINT_CARD_RUN_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
+		const INPAINT_CARD_PREFS_PREFIX = "comfyui.inpaint.card.";
+		const INPAINT_CARD_PREFS_KEEP = 8;
+		const INPAINT_CARD_PREFS_CHARS = 420000; // 单卡快照 JSON 的字符闸（超了先丢笔、再丢回捡层）
+		const INPAINT_CARD_STROKE_CAP = 3000; // 单卡记多少笔（点序列），超出的新笔不再记
+		/* 0.9.7 ⑦：撤销栈深度 —— 每步存的是一份「改动前」的内容快照（笔 + 回捡层 + 清空标记 + 蒙版路径），
+		   所以「清空蒙版」也能被撤销回来。与上面那份 INPAINT_CARD_STROKE_CAP 各管各的：那个管落盘快照的笔数，
+		   这个管内存里可回退的步数。 */
+		const INPAINT_FORM_HISTORY_CAP = 30;
+		const INPAINT_CARD_FILES_KEEP = 12; // 卡内记住的成片张数（只为刷新后仍有缩略图）
+
+		/* ---- 布尔词表：照内核 lib/outpaint.js 的 outpaintFlag(:123-135) 逐步归一 —— 布尔原样、
+		   null/undefined/空串按 false、String(value) trim+toLowerCase 后查真值词/假值词，
+		   两张表【之外】的写法一律 false（服务端那句是「没有替你猜」，:135）。词表逐字取自
+		   OUTPAINT_FLAG_TRUE_WORDS(:94) / OUTPAINT_FLAG_FALSE_WORDS(:95)：真 true/1/yes/on、
+		   假 false/0/no/off，不新增「y」这类服务端不认的写法。
+		   ⚠️ 与卡片侧那枚窄口径 outpaintPreviewFlagOf(:10633) 有意不同：那枚只管【展示语义】，
+		   非字符串一律 false；这枚还要喂 run 体里的 strict（服务端会把 String(1) 当 true），
+		   所以这边保留 String 归一，好让「卡片认为的 strict」与「服务端认为的 strict」同一口径。
+		   两枚的 preview 词表在 T5/T7 对账时与 INPAINT 的 preview 词表一并核定（探针是下面那枚
+		   inpaintFormPreviewCallOf，它把这把尺子喂给 argsRaw 的 preview 键）。 ---- */
+		const INPAINT_FORM_FLAG_TRUE_WORDS = Object.freeze(["true", "1", "yes", "on"]);
+		const INPAINT_FORM_FLAG_FALSE_WORDS = Object.freeze(["false", "0", "no", "off"]);
+		const inpaintFlagOf = (value) => {
+			if (typeof value === "boolean") return value;
+			if (value === null || value === undefined) return false;
+			// 数字走 String 归一，与内核同一把尺子：1 ⇒ "1" ⇒ true；2 ⇒ "2" ⇒ 表外 ⇒ false。
+			const text = String(value).trim().toLowerCase();
+			if (text === "") return false;
+			if (INPAINT_FORM_FLAG_TRUE_WORDS.includes(text)) return true;
+			if (INPAINT_FORM_FLAG_FALSE_WORDS.includes(text)) return false;
+			return false; // 表外写法不猜（内核 :135 同口径；它还会在 notes 里点名字段，那是服务端的事）
+		};
+		/* 只探 preview 键（名称无关）：argsRaw 是宿主流式记下的参数原文，可能被截断或非法 JSON。
+		   parse 不动就退一条正则，探不到就当【不是预览】⇒ 不挂编辑器（保守：绝不把直跑那次当成待填的表，
+		   同扩图 0.9.2 ② 那条真机结论）。 */
+		const inpaintFormPreviewCallOf = (argsRaw) => {
+			const text = typeof argsRaw === "string" ? argsRaw.trim() : "";
+			if (text === "" || !text.includes("preview")) return false;
+			try {
+				const parsed = JSON.parse(text);
+				return inpaintFlagOf(parsed && typeof parsed === "object" && parsed !== null ? parsed.preview : undefined) === true;
+			} catch {
+				return /"preview"\s*:\s*(?:true|"true"|"1"|"yes"|"on")\b/iu.test(text);
+			}
+		};
+
+		/* ---- 回合折叠态（A2）：一个回合里调多次 comfy_inpaint 就按 callId 记成一张 list，
+		   每个 call 一张独立编辑器（各自画蒙版、各自提交、各自一份「已提交」态）。失败谓辞【复用】扩图
+		   那一份（outpaintResultTextOf / outpaintPayloadFailedText / outpaintResultFailedOf /
+		   outpaintResultCallIdOf，本文件 :714-756）—— 两条路吃的是宿主同一形状的事件流，不另起一份判定。 ---- */
+		const inpaintFormInit = () => ({ turn: null, anchorSeq: null, calls: [] });
+		function inpaintFormFold(state, event) {
+			const base = state ?? inpaintFormInit();
+			const turn = galleryEventTurn(event);
+			if (turn === null) return base;
+			// 锚点取第一条 comfy_inpaint 的 tool/call seq（跟 TTS / 扩图同一处修正）：turn/start 排在
+			// 用户发言前面，会把编辑器顶到会话顶端。
+			const next = base.turn === null ? { ...base, turn } : base;
+			if (event && event.type === "tool/result") {
+				if (!outpaintResultFailedOf(event)) return next;
+				const callId = outpaintResultCallIdOf(event);
+				const name = event.data && typeof event.data.name === "string" ? event.data.name : "";
+				const hit = (call) =>
+					callId !== "" ? call.callId === callId : call.callId === "" && name === INPAINT_FORM_TOOL_NAME;
+				if (!next.calls.some(hit)) return next;
+				return { ...next, calls: next.calls.map((call) => (hit(call) ? { ...call, failed: true } : call)) };
+			}
+			if (!event || event.type !== "tool/call") return next;
+			const name = event.data && typeof event.data.name === "string" ? event.data.name : "";
+			if (name !== INPAINT_FORM_TOOL_NAME) return next;
+			const rawCallId = event.data ? event.data.callId : undefined;
+			const callId = rawCallId === undefined || rawCallId === null ? "" : String(rawCallId);
+			if (callId !== "" && next.calls.some((call) => call.callId === callId)) return next;
+			const argsRaw = typeof event.data.arguments === "string" ? event.data.arguments : "";
+			// 不是 preview 的那一次（缺省 / false / 读不出来）根本不进这份 fold ⇒ 走通用结果视图 + 画廊格。
+			if (inpaintFormPreviewCallOf(argsRaw) !== true) return next;
+			const anchorSeq = next.anchorSeq === null && Number.isFinite(Number(event.seq)) ? Number(event.seq) : next.anchorSeq;
+			return { ...next, anchorSeq, calls: [...next.calls, { callId, argsRaw }] };
+		}
+		const inpaintFormNodeValue = (state) => {
+			if (state === null || state === undefined || state.turn === null) return null;
+			const calls = state.calls.filter((call) => call.failed !== true);
+			if (calls.length === 0) return null;
+			return {
+				turn: state.turn,
+				anchorSeq: Number.isFinite(state.anchorSeq) ? state.anchorSeq : 0,
+				calls,
+			};
+		};
+		const inpaintFormMaterialized = new WeakMap();
+		function comfyInpaintFormDefinition() {
+			const match = (event) => {
+				const type = event ? event.type : "";
+				// 必须从 turn/start 就认领这个回合，否则 Context 的 start.location 落在 step 上
+				// （tool/call 是 step 级事件）⇒ buildLocationData 的 scope 不是 "turn" ⇒ 返回 null ⇒
+				// 节点根本不 materialize。tool/result 不带工具名，先收下、由 inpaintFormFold 按 callId 落。
+				if (type !== "turn/start" && type !== "turn/end" && type !== "tool/call" && type !== "tool/result") return null;
+				if (type === "tool/call") {
+					const name = event.data && typeof event.data.name === "string" ? event.data.name : "";
+					if (name !== INPAINT_FORM_TOOL_NAME) return null;
+				}
+				const turn = galleryEventTurn(event);
+				if (turn === null) return null;
+				try {
+					window.__dshComfyInpaintFormMatch = (window.__dshComfyInpaintFormMatch ?? 0) + 1;
+					window.__dshComfyInpaintFormLastMatchType = type;
+				} catch {
+					// 诊断写入失败不影响匹配
+				}
+				return { id: String(turn), role: "start" };
+			};
+			return {
+				kind: INPAINT_FORM_NODE_KIND,
+				target: "chat",
+				match,
+				start: (_context, matched) => inpaintFormFold(inpaintFormInit(), matched.event),
+				update: (context, matched) => inpaintFormFold(context.state, matched.event),
+				buildLocationData: (context, scope) => {
+					if (scope !== "turn") return null;
+					const value = inpaintFormNodeValue(context.state);
+					return value === null ? null : { kind: "turn", turn: value.turn, key: INPAINT_FORM_NODE_KIND, value };
+				},
+				buildViewNode: (context) => {
+					try {
+						window.__dshComfyInpaintFormBuild = (window.__dshComfyInpaintFormBuild ?? 0) + 1;
+					} catch {
+						// 诊断写入失败不影响构建
+					}
+					const { location, store } = turnDataOf(context);
+					const published = store ? store.get(INPAINT_FORM_NODE_KIND) : undefined;
+					const value = published === undefined || published === null ? null : published;
+					if (value === null) {
+						if (inpaintFormMaterialized.get(context) !== true) return null;
+						return {
+							key: context.key,
+							kind: INPAINT_FORM_NODE_KIND,
+							id: context.id,
+							target: "chat",
+							anchorSeq: INPAINT_FORM_ANCHOR_OFFSET,
+							location: location ?? { kind: "unresolved" },
+							visibility: "hidden",
+							groupTree: "turn",
+							data: null,
+						};
+					}
+					inpaintFormMaterialized.set(context, true);
+					return {
+						key: context.key,
+						kind: INPAINT_FORM_NODE_KIND,
+						id: context.id,
+						target: "chat",
+						anchorSeq: value.anchorSeq + INPAINT_FORM_ANCHOR_OFFSET,
+						location,
+						visibility: "visible",
+						groupTree: "turn",
+						data: value,
+					};
+				},
+			};
+		}
+
+		/* ---- 那次工具调用的参数读法（名称无关的通用小函数；卡片只读自己那一条 call 的参数）---- */
+		const inpaintToolArgsOf = (block) => {
+			try {
+				const raw = block && block.call && typeof block.call.argsRaw === "string" ? block.call.argsRaw : "";
+				if (raw === "") return {};
+				const parsed = JSON.parse(raw);
+				return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+			} catch {
+				return {};
+			}
+		};
+		const inpaintTextArgOf = (args, key) => (args && typeof args[key] === "string" ? args[key].trim() : "");
+		/* 0.9.7 ⑬：卡片侧「这条调用到底带没带提示词」的唯一判据。服务端内核门用的是 lib/inpaint.js 的
+		   inpaintPromptSubmitted（同一个式子）；客户端这份不能 import 服务端模块，所以两边各写一遍、必须同形。
+		   卡片上没有提示词输入框 ⇒ 真值只有工具调用带进来的 promptArg：不回落条目 defaults、
+		   不回落工作流图里挂着的字面默认词、也不为这事多发一个请求。 */
+		const inpaintPromptSubmittedOf = (value) => typeof value === "string" && value.trim() !== "";
+		const inpaintPromptEchoTextOf = (value) => (inpaintPromptSubmittedOf(value) ? value.trim() : "");
+		/* 0.9.7 ⑥：画廊那一格蒙版预览的取数。优先用插件已经铸好的那张票（落盘回执 / 回捡里的 url），
+		   没票才退回 assetRawSrcOf(盘上路径)——同 0.8.0 那两条先例：数据源只有路径时走 raw。绝不自己拼第三条 URL。 */
+		const inpaintMaskTileSrcOf = (tile) => {
+			if (!tile || typeof tile !== "object") return "";
+			if (typeof tile.url === "string" && tile.url !== "") return tile.url;
+			if (typeof tile.path === "string" && tile.path !== "") return assetRawSrcOf(tile.path);
+			return "";
+		};
+		const inpaintMaskTileSizeOf = (tile) => {
+			const wide = tile && Number.isFinite(Number(tile.width)) && Number(tile.width) > 0 ? Number(tile.width) : 0;
+			const high = tile && Number.isFinite(Number(tile.height)) && Number(tile.height) > 0 ? Number(tile.height) : 0;
+			return wide > 0 && high > 0 ? `${wide}×${high}` : "";
+		};
+		/* 刷新 / 跨会话恢复时给那一格兜底：快照里的 maskPath 与回捡层的 url 指的就是盘上那张。 */
+		const inpaintMaskTileSeedOf = (applied) => {
+			const layers = applied && Array.isArray(applied.layers) ? applied.layers : [];
+			const last = layers.length > 0 ? layers[layers.length - 1] : null;
+			const savedPath = applied && typeof applied.maskPath === "string" ? applied.maskPath : "";
+			const layerUrl = last && typeof last.url === "string" ? last.url : "";
+			if (savedPath === "" && layerUrl === "") return null;
+			return { url: layerUrl, path: savedPath, width: 0, height: 0 };
+		};
+		/* {{prompt}} 这类「运行期由绑定填进图里」的占位符字面量不是用户能读的提示词 ⇒ 当空处理，
+		   卡片只把它原样带回 run 体（见 inpaintRunBodyOf：透传用的是那份未 trim 的原值）。 */
+		const inpaintPromptEchoOf = (args) => {
+			const t = inpaintTextArgOf(args, "prompt");
+			return t === "{{prompt}}" ? "" : t;
+		};
+		const inpaintIntArgOf = (args, key) => {
+			const raw = args ? args[key] : undefined;
+			if (raw === undefined || raw === null || raw === "") return undefined;
+			const n = Number(raw);
+			return Number.isFinite(n) ? Math.trunc(n) : undefined;
+		};
+		const inpaintNumArgOf = (args, key) => {
+			const raw = args ? args[key] : undefined;
+			if (raw === undefined || raw === null || raw === "") return undefined;
+			const n = Number(raw);
+			return Number.isFinite(n) ? n : undefined;
+		};
+		/* 裁定 3：image2..image8 参考插槽。客户端只把【那次调用自己带的】槽位原样透传，
+		   不渲染额外的选图控件 —— 用户原文把编辑器的三行控件 + 画布 + 提交按钮钉死了，
+		   再加一排「参考图」按钮就偏离规格；槽位的落点在服务端（multi-image-slots 步放开 inpaint）。 */
+		const inpaintRefSlotsOf = (args) => {
+			const out = {};
+			for (const index of INPAINT_FORM_MULTI_SLOTS) {
+				const value = inpaintTextArgOf(args, `image${index}`);
+				if (value !== "") out[`image${index}`] = value;
+			}
+			return out;
+		};
+		const inpaintRefSlotKeysOf = (refs) =>
+			Object.keys(refs || {})
+				.map((key) => Number(String(key).replace("image", "")))
+				.filter((n) => Number.isFinite(n))
+				.sort((a, b) => a - b);
+
+		/* ---- 卡内幂等键与本地快照（形状沿用扩图那份，前缀另起一份，两张卡互不覆盖）---- */
+		const inpaintCardRunOf = (callId, seq, stamp) => {
+			const base = `${String(callId || "call").replace(/[^A-Za-z0-9_-]/g, "")}-${String(seq ?? 0).replace(/[^A-Za-z0-9_-]/g, "")}-${String(stamp).replace(/[^A-Za-z0-9_-]/g, "")}`;
+			const trimmed = base.slice(0, 64);
+			return trimmed.length >= 8 ? trimmed : `${trimmed}${"x".repeat(8 - trimmed.length)}`;
+		};
+		const inpaintCardPrefKeyOf = (sessionId, callId) => {
+			const sid = sessionId === undefined || sessionId === null ? "" : String(sessionId);
+			const cid = callId === undefined || callId === null ? "" : String(callId);
+			if (sid === "" || cid === "") return "";
+			return `${INPAINT_CARD_PREFS_PREFIX}${sid}.${cid}`;
+		};
+		const inpaintCardPrefKeysOf = (storage) => {
+			const keys = [];
+			if (!storage) return keys;
+			try {
+				for (let i = 0; i < storage.length; i += 1) {
+					const key = storage.key(i);
+					if (typeof key === "string" && key.startsWith(INPAINT_CARD_PREFS_PREFIX)) keys.push(key);
+				}
+			} catch {
+				// 隐私模式 / 配额异常：当作没有历史卡
+			}
+			return keys;
+		};
+		const inpaintCardPrefsReadOf = (storage, key) => {
+			if (!storage || key === "") return null;
+			try {
+				const raw = storage.getItem(key);
+				if (typeof raw !== "string" || raw === "") return null;
+				const parsed = JSON.parse(raw);
+				return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+			} catch {
+				return null;
+			}
+		};
+		const inpaintCardPrefsPruneOf = (storage, keep) => {
+			const keys = inpaintCardPrefKeysOf(storage);
+			if (keys.length <= keep) return;
+			const rows = [];
+			for (const key of keys) {
+				const snapshot = inpaintCardPrefsReadOf(storage, key);
+				rows.push({ key, savedAt: snapshot && Number.isFinite(Number(snapshot.savedAt)) ? Number(snapshot.savedAt) : 0 });
+			}
+			rows.sort((a, b) => b.savedAt - a.savedAt);
+			for (const row of rows.slice(keep)) {
+				try {
+					storage.removeItem(row.key);
+				} catch {
+					// 删不动就算了，下一次写入再试
+				}
+			}
+		};
+		/* 快照字符闸：超了先砍最旧的笔（笔是本卡的编辑历史，砍了还有服务端蒙版兜底），再砍回捡层，
+		   最后砍成片列表；控件参数与视图状态永远保留（那是「刷新不丢」的最小集合）。 */
+		const inpaintCardPrefsFitOf = (snapshot) => {
+			const out = { ...snapshot };
+			const fits = () => {
+				try {
+					return JSON.stringify(out).length <= INPAINT_CARD_PREFS_CHARS;
+				} catch {
+					return false;
+				}
+			};
+			if (fits()) return out;
+			while (Array.isArray(out.strokes) && out.strokes.length > 0 && !fits()) {
+				out.strokes = out.strokes.slice(Math.ceil(out.strokes.length / 2));
+				out.strokesTrimmed = true;
+			}
+			if (fits()) return out;
+			if (Array.isArray(out.layers) && out.layers.length > 0) {
+				out.layers = [];
+				out.layersTrimmed = true;
+			}
+			if (fits()) return out;
+			out.files = [];
+			return out;
+		};
+		const inpaintCardPrefsWriteOf = (storage, key, snapshot) => {
+			if (!storage || key === "" || !snapshot) return false;
+			try {
+				storage.setItem(key, JSON.stringify(inpaintCardPrefsFitOf({ ...snapshot, savedAt: Date.now() })));
+				inpaintCardPrefsPruneOf(storage, INPAINT_CARD_PREFS_KEEP);
+				return true;
+			} catch {
+				return false;
+			}
+		};
+
+		/* ---- 请求载荷（逐键按 recon §3.4）---- */
+		const inpaintBoardQueryOf = ({ sessionId, cwd, workflow, image, mask }) => {
+			const query = new window.URLSearchParams();
+			if (workflow) query.set("workflow", workflow);
+			if (image) query.set("image", image);
+			if (mask) query.set("mask", mask);
+			if (sessionId) query.set("sessionId", sessionId);
+			if (cwd) query.set("cwd", cwd);
+			return query.toString();
+		};
+		const inpaintMaskQueryOf = ({ sessionId, cwd, workflow, image }) => inpaintBoardQueryOf({ sessionId, cwd, workflow, image, mask: "" });
+		const inpaintMaskSaveBodyOf = ({ sessionId, workflow, image }, pngDataUrl) => {
+			const base64 = typeof pngDataUrl === "string" ? pngDataUrl.replace(/^data:image\/png;base64,/, "") : "";
+			const body = { workflow, image, pngBase64: base64, overwrite: true };
+			if (sessionId) body.sessionId = sessionId;
+			return body;
+		};
+		/* run 体：INPAINT_RUN_FIELDS 那批键 + 裁定 3 的 image2..8。可选键（seed/count/strict/mp/width/height）
+		   只在【那次调用带了值】时才带，不带 = 让服务端走条目/全局默认（纪律：客户端从不替用户测算）。 */
+		const inpaintRunBodyOf = ({ sessionId, cwd, workflow, image }, draft, refs, cardRun) => {
+			const body = { sessionId, cwd, workflow, image, mask: draft.maskPath };
+			if (typeof draft.prompt === "string" && draft.prompt !== "") body.prompt = draft.prompt;
+			if (typeof draft.negative === "string" && draft.negative !== "") body.negative = draft.negative;
+			for (const key of ["seed", "count", "mp", "width", "height"]) {
+				if (draft[key] !== undefined && draft[key] !== null && Number.isFinite(Number(draft[key]))) body[key] = Number(draft[key]);
+			}
+			if (draft.strict === true) body.strict = true;
+			if (INPAINT_CARD_RUN_PATTERN.test(String(cardRun || ""))) body.cardRun = cardRun;
+			for (const key of inpaintRefSlotKeysOf(refs).map((n) => `image${n}`)) {
+				if (typeof refs[key] === "string" && refs[key] !== "") body[key] = refs[key];
+			}
+			return body;
+		};
+		const inpaintRunOptionalDraftOf = (args) => {
+			const draft = { strict: inpaintFlagOf(args ? args.strict : undefined) };
+			for (const key of ["seed", "count", "width", "height"]) {
+				const n = inpaintIntArgOf(args, key);
+				if (n !== undefined) draft[key] = n;
+			}
+			const mp = inpaintNumArgOf(args, "mp");
+			if (mp !== undefined) draft.mp = mp;
+			return draft;
+		};
+		const inpaintFormErrorOf = (status, data) => {
+			if (data && typeof data === "object") {
+				const error = typeof data.error === "string" && data.error !== "" ? data.error : "";
+				const note = typeof data.note === "string" && data.note !== "" ? data.note : "";
+				const detail = [error, note].filter((t) => t !== "").join("；");
+				if (detail !== "") return detail;
+			}
+			return `HTTP ${status}`;
+		};
+		/* board / mask 回执里的原图尺寸：服务端按原图量好的那两份（卡片不自己重算）。 */
+		const inpaintBoardSizeOf = (payload) => {
+			const source = payload && payload.source && typeof payload.source === "object" ? payload.source : {};
+			const width = Number(source.width);
+			const height = Number(source.height);
+			return Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0 ? { width, height } : null;
+		};
+		const inpaintBoardImageSrcOf = (payload) => {
+			const source = payload && payload.source && typeof payload.source === "object" ? payload.source : {};
+			for (const key of ["url", "raw", "asset"]) {
+				if (typeof source[key] === "string" && source[key] !== "") return source[key];
+			}
+			return "";
+		};
+		const inpaintBoardNotesOf = (payload) => (Array.isArray(payload && payload.notes) ? payload.notes.filter((t) => typeof t === "string" && t !== "") : []);
+		/* 0.9.7 ⑪：编辑表下面不再念用户逐字点名的那三句技术说明（蒙版落点戳记 / 带 alpha 通道 / 没点名 workflow
+		   用了哪条条目，见 docs/0.9.x-backlog.md §0.9.7 需求⑪）。服务端 notes、日志与回执一个字都没少，
+		   只是卡片不念这几句；会出事的那几句仍然保留（没有蒙版落点、尺寸不一致、strict 闸、
+		   原图或蒙版读不回来）—— 新夹具按这几句逐条钉，删错一句就红。
+		   0.9.7 反馈轮 ③：「蒙版或原图的尺寸量不出来…」这一行也不再念给用户（用户点名不想知道）。
+		   服务端 maskSizeAudit 与 strict 尺寸闸【一字未动】：核对结果照旧进 notes / 日志 / 回执，只是卡片
+		   这一层不显示；尺寸不一致那句（「蒙版是 W×H、原图是 …」）仍然显示，别顺手删掉。
+		   「原图的尺寸读不出来」「这张原图不在盘上」「查询里带的 mask 路径在盘上找不到」是不同文案，也仍保留。 */
+		const INPAINT_FORM_NOTE_DROP = ["蒙版走插件注入的", "带 alpha 通道", "没有点名 workflow", "原边来自 LoadImage", "蒙版或原图的尺寸量不出来"];
+		const inpaintFormNoteKeepOf = (notes) =>
+			(Array.isArray(notes) ? notes : []).filter((t) => typeof t === "string" && t !== "" && !INPAINT_FORM_NOTE_DROP.some((drop) => t.includes(drop)));
+		/* 蒙版落点念给用户（recon §3.6 的 landing）：没有蒙版入口的条目【不该】被 comfy_inpaint 用，
+		   但真撞上了就把话说清，不假装能提交。 */
+		const inpaintBoardLandingNoteOf = (payload) => {
+			const landing = payload && payload.landing && typeof payload.landing === "object" ? payload.landing : null;
+			if (!landing) return "";
+			if (landing.detected === true) return "";
+			const none = landing.source === "none" || landing.node === undefined || landing.node === null;
+			return none ? "这条图里没有任何吃蒙版的节点，局部重绘无法注入" : "";
+		};
+		const inpaintServerMaskOf = (payload) => {
+			const mask = payload && payload.mask && typeof payload.mask === "object" ? payload.mask : null;
+			if (!mask || mask.missing === true) return null;
+			const url = typeof mask.url === "string" ? mask.url : "";
+			const path = typeof mask.path === "string" ? mask.path : "";
+			if (url === "" && path === "") return null;
+			/* 0.9.7 ⑨：把服务端量好的宽高与那份三态审计一起带回来（老写法只留 url/path，回捡时尺寸信息
+			   当场丢掉 ⇒ 后面只能盲画）。sizeMatch 三态：true / false / null（服务端量不出来）。 */
+			const sizeMatch = mask.sizeMatch === true ? true : mask.sizeMatch === false ? false : null;
+			return { url, path, width: Number(mask.width) || 0, height: Number(mask.height) || 0, sizeMatch };
+		};
+		const inpaintMaskHasPathOf = (mask) => Boolean(mask && typeof mask.path === "string" && mask.path !== "");
+
+		/* ---- 视图几何（纯函数，不读 DOM）：zoom===0 = 适配窗口；平移以中心为原点。
+		   0.9.7 ④：平移余量的口径改成与本文件 outpaintPanClampOf 里那份 limit() 逐字同口径。老写法
+		   lim = max(0,(内容−视口)/2) 在「内容比视口小」那一侧被钉成 0：竖屏原图（1125×2436）适配窗口时
+		   几何宽 ≈148px、视口 ≈736px ⇒ limX 恒 0 ⇒ 横向拖空白一动不动，只有纵向能拖（真机反馈）。 ---- */
+		const inpaintFitZoomOf = (frame, size) => {
+			if (!frame || !size) return 1;
+			const fw = Number(frame.width);
+			const fh = Number(frame.height);
+			if (!(fw > 0) || !(fh > 0) || !(size.width > 0) || !(size.height > 0)) return 1;
+			const fit = Math.min(fw / size.width, fh / size.height);
+			return Math.min(INPAINT_FORM_ZOOM_MAX, Math.max(INPAINT_FORM_ZOOM_MIN, fit));
+		};
+		const inpaintZoomOf = (view, frame, size) => {
+			const zoom = Number(view && view.zoom);
+			if (Number.isFinite(zoom) && zoom > 0) return Math.min(INPAINT_FORM_ZOOM_MAX, Math.max(INPAINT_FORM_ZOOM_MIN, zoom));
+			return inpaintFitZoomOf(frame, size);
+		};
+		const inpaintViewGeomOf = (view, frame, size) => {
+			const zoom = inpaintZoomOf(view, frame, size);
+			const width = size.width * zoom;
+			const height = size.height * zoom;
+			const panX = Number(view && view.panX);
+			const panY = Number(view && view.panY);
+			const cx = (Number(frame && frame.width) || 0) / 2 + (Number.isFinite(panX) ? panX : 0);
+			const cy = (Number(frame && frame.height) || 0) / 2 + (Number.isFinite(panY) ? panY : 0);
+			return { zoom, width, height, x: cx - width / 2, y: cy - height / 2 };
+		};
+		const inpaintPanClampOf = (pan, frame, size, zoom) => {
+			const geomW = size.width * zoom;
+			const geomH = size.height * zoom;
+			/* 内容超出视口 → ±(内容−视口)/2（口径一字不改）；内容比视口小 → 允许在视口里自由放，
+			   底线是这一轴至少还有 INPAINT_FORM_PAN_KEEP_PX 像素留在画面里，不许整块推出去
+			   （那颗常量 0.9.2 给扩图接上了、inpaint 这边 0.9.6 声明了却没接上）。 */
+			const limit = (extent, viewport) => {
+				const e = Number(extent) > 0 ? Number(extent) : 0;
+				const vp = Number(viewport) > 0 ? Number(viewport) : 0;
+				const over = (e - vp) / 2;
+				if (over > 0) return over;
+				return (vp - e) / 2 + Math.max(0, e - INPAINT_FORM_PAN_KEEP_PX);
+			};
+			const limX = limit(geomW, Number(frame.width) || 0);
+			const limY = limit(geomH, Number(frame.height) || 0);
+			const clamp = (value, lim) => {
+				const n = Number(value);
+				if (!Number.isFinite(n)) return 0;
+				if (lim === 0) return 0;
+				return Math.min(lim, Math.max(-lim, n));
+			};
+			return { x: clamp(pan && pan.x, limX), y: clamp(pan && pan.y, limY) };
+		};
+		const inpaintZoomStepOf = (view, frame, size, direction) => {
+			const current = inpaintZoomOf(view, frame, size);
+			const next = direction > 0 ? current * INPAINT_FORM_ZOOM_STEP : current / INPAINT_FORM_ZOOM_STEP;
+			return Math.min(INPAINT_FORM_ZOOM_MAX, Math.max(INPAINT_FORM_ZOOM_MIN, next));
+		};
+		const inpaintPointInGeomOf = (point, geom) =>
+			!!point && !!geom && point.x >= geom.x && point.x <= geom.x + geom.width && point.y >= geom.y && point.y <= geom.y + geom.height;
+		/* 画布坐标 → 原图像素坐标（落点算在原图里，蒙版画布按原图像素尺寸建，导出就是逐像素）。
+		   落在原图之外 ⇒ null ⇒ 那一下是「拖空白平移」，不涂蒙版（用户规格）。 */
+		const inpaintSourcePointOf = (point, geom) => {
+			if (!inpaintPointInGeomOf(point, geom) || !(geom.zoom > 0)) return null;
+			return { x: (point.x - geom.x) / geom.zoom, y: (point.y - geom.y) / geom.zoom };
+		};
+		/* 两笔之间的插值：拖得快时两点相距几十像素，直接连线会断成虚线 ⇒ 按 1/4 笔宽采样补点。
+		   纯函数，夹具逐条钉（补点数、零长度笔不炸）。 */
+		const inpaintStrokePointsOf = (from, to, diameter) => {
+			if (!to) return [];
+			if (!from) return [to];
+			const dx = to.x - from.x;
+			const dy = to.y - from.y;
+			const distance = Math.sqrt(dx * dx + dy * dy);
+			const stepLen = Math.max(0.5, (Number(diameter) || 1) / 4);
+			const steps = Math.min(400, Math.max(1, Math.ceil(distance / stepLen)));
+			const points = [];
+			for (let i = 1; i <= steps; i += 1) points.push({ x: from.x + (dx * i) / steps, y: from.y + (dy * i) / steps });
+			return points;
+		};
+		/* 画笔半径以【原图像素】计（导出就是逐像素，半径口径必须与蒙版像素一致，否则缩放窗口时
+		   同一笔会留下粗细不同的痕）。屏显直径 = 半径×2×倍率。 */
+		const inpaintStrokeGeomOf = (radius, zoom) => {
+			const r = Math.min(INPAINT_FORM_RADIUS_MAX, Math.max(INPAINT_FORM_RADIUS_MIN, Number(radius) || INPAINT_FORM_RADIUS_DEFAULT));
+			const z = Number(zoom) > 0 ? Number(zoom) : 1;
+			return { radius: r, diameter: r * 2, screenDiameter: r * 2 * z };
+		};
+		/* 0.9.7 ③（光标形状，纯函数，夹具钉）：没按下时按「指针在原图上 / 在空白网格上」给 none / grab
+		   （老写法整个视口恒定 crosshair，空白处没有手形，用户看不出那里可以拖）；按下之后（正在绘制或正在
+		   平移）形状锁在按下那一刻，跨原图与空白移动期间不换形，否则一笔拖到边界上光标会跳一下。
+		   返回值就是 CSS cursor 值，调用方写进视口元素的 style.cursor。
+		   0.9.7 反馈轮 ①：原图上不再给 crosshair —— 用户点名那个十字准星多余，画笔圆圈
+		   （data-inpaint-brush-ring，直径 = 半径×2×倍率）已经把落点和笔锋粗细说清楚了，两套标记叠在
+		   一起反而碍事。原图区现在给 cursor:"none"（什么都不显示，只剩圆圈）；空白区仍是手形 grab
+		   （那里能平移），按下 / 平移期间照旧锁形——只是原图侧锁的那一把现在叫 "none"。 */
+		const inpaintCursorOf = (overSource, lockedCursor) => {
+			const locked = typeof lockedCursor === "string" && lockedCursor !== "" ? lockedCursor : "";
+			if (locked !== "") return locked;
+			return overSource === true ? "none" : "grab";
+		};
+		/* 光标圈的屏显直径 = 半径×2×当前倍率（与落笔粗细同一份 inpaintStrokeGeomOf，于是「圈多大」与
+		   「那一笔涂多大」永远对得上）；至少 1px，免得缩到很小时圈塌成看不见。 */
+		const inpaintBrushRingDiameterOf = (radius, zoom) => Math.max(1, Math.round(inpaintStrokeGeomOf(radius, zoom).screenDiameter));
+		/* 0.9.7 ⑧：视口里的控件（右下角 +/−/重置）不该吃视口的 pointerdown。根因：beginPan 里的
+		   setPointerCapture 把 pointerup 与随后派生的 click 重定向到【视口】⇒ 按钮 onClick 永远不触发
+		   （真机反馈「视图按钮点了不生效」）；而且按钮压在原图上时，同一下 pointerdown 还先落进 beginStroke
+		   ⇒ 顺手在原图上涂一个点。这里自己走 parentNode 链，不调 target.closest()：测试桩没有 closest，
+		   真实 DOM 有，两种都能走（夹具另有 closest 版元素与「不挡控件子树就复现 bug」的负对照）。 */
+		const INPAINT_FORM_UI_ATTR = "data-inpaint-ui";
+		const inpaintControlHostOf = (target) => {
+			let node = target;
+			for (let depth = 0; node && depth < 16; depth += 1) {
+				if (typeof node.getAttribute === "function") {
+					if (node.getAttribute(INPAINT_FORM_UI_ATTR) !== null) return node;
+				} else if (node[INPAINT_FORM_UI_ATTR] !== undefined && node[INPAINT_FORM_UI_ATTR] !== null) {
+					return node;
+				}
+				const next = node.parentNode;
+				if (!next || next === node) break;
+				node = next;
+			}
+			return null;
+		};
+		/* 一笔 = 工具 + 半径 + 羽化 + 原图像素点列。两份不透明度【不进这一笔】：按用户规格与 recon §3.3
+		   （「编辑器 UI 层用半透明色叠加显示……提交前把笔迹二值化到 255」），蒙版不透明度与预览最大不透明度
+		   都只是显示口径，导出永远是逐像素黑白 —— 所以调不透明度既不改笔、也不改提交结果。 */
+		const inpaintStrokeOf = (tool, state, points) => ({
+			tool: tool === "eraser" ? "eraser" : "brush",
+			radius: Math.min(INPAINT_FORM_RADIUS_MAX, Math.max(INPAINT_FORM_RADIUS_MIN, Math.round(Number(state.radius) || INPAINT_FORM_RADIUS_DEFAULT))),
+			feather: Math.min(INPAINT_FORM_FEATHER_MAX, Math.max(INPAINT_FORM_FEATHER_MIN, Math.round(Number(state.feather) || 0))),
+			points: (points || []).map((p) => ({ x: Math.round(p.x * 10) / 10, y: Math.round(p.y * 10) / 10 })),
+		});
+		/* 快照里的笔要能被重放 ⇒ 只存上面那四个数 + 点列；读回来时逐键夹紧（用户手改 localStorage 也不炸）。 */
+		const inpaintStrokeRestoreOf = (raw) => {
+			if (!raw || typeof raw !== "object") return null;
+			const points = Array.isArray(raw.points)
+				? raw.points
+						.filter((p) => p && typeof p === "object" && Number.isFinite(Number(p.x)) && Number.isFinite(Number(p.y)))
+						.map((p) => ({ x: Number(p.x), y: Number(p.y) }))
+				: [];
+			if (points.length === 0) return null;
+			return inpaintStrokeOf(raw.tool, { radius: raw.radius, feather: raw.feather, maskOpacity: raw.opacity }, points);
+		};
+		const inpaintControlStateOf = (snapshot) => {
+			const src = snapshot && typeof snapshot === "object" ? snapshot : {};
+			const clampInt = (value, lo, hi, fallback) => {
+				const n = Number(value);
+				return Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.round(n))) : fallback;
+			};
+			const color = INPAINT_FORM_COLORS.some((c) => c.key === src.color) ? src.color : INPAINT_FORM_COLOR_DEFAULT;
+			return {
+				tool: INPAINT_FORM_TOOLS.includes(src.tool) ? src.tool : INPAINT_FORM_TOOL_DEFAULT,
+				color,
+				radius: clampInt(src.radius, INPAINT_FORM_RADIUS_MIN, INPAINT_FORM_RADIUS_MAX, INPAINT_FORM_RADIUS_DEFAULT),
+				feather: clampInt(src.feather, INPAINT_FORM_FEATHER_MIN, INPAINT_FORM_FEATHER_MAX, INPAINT_FORM_FEATHER_DEFAULT),
+				maskOpacity: clampInt(src.maskOpacity, INPAINT_FORM_OPACITY_MIN, INPAINT_FORM_OPACITY_MAX, INPAINT_FORM_MASK_OPACITY_DEFAULT),
+				previewOpacity: clampInt(src.previewOpacity, INPAINT_FORM_OPACITY_MIN, INPAINT_FORM_OPACITY_MAX, INPAINT_FORM_PREVIEW_OPACITY_DEFAULT),
+				view: {
+					zoom: Number.isFinite(Number(src.view && src.view.zoom)) && Number(src.view.zoom) >= 0 ? Number(src.view.zoom) : INPAINT_FORM_VIEW_RESET.zoom,
+					panX: Number.isFinite(Number(src.view && src.view.panX)) ? Number(src.view.panX) : 0,
+					panY: Number.isFinite(Number(src.view && src.view.panY)) ? Number(src.view.panY) : 0,
+				},
+			};
+		};
+		/* 提交前的蒙版二值化：master 的 alpha（覆盖度，笔的不透明度已经摊在里面）>= INPAINT_MASK_ALPHA_CUT
+		   → 不透明白，其余 → 不透明黑；不带 alpha（recon §3.3：带 alpha 反而引入 1-alpha 那套语义）。
+		   纯算法（ImageData 由调用方给），夹具直接喂假 ImageData 钉死。 */
+		const inpaintBinaryPixelsOf = (sourceData, targetData) => {
+			const src = sourceData && sourceData.data;
+			const dst = targetData && targetData.data;
+			if (!src || !dst || src.length !== dst.length) return false;
+			for (let i = 0; i < src.length; i += 4) {
+				const covered = src[i + 3] >= INPAINT_MASK_ALPHA_CUT;
+				const v = covered ? 255 : 0;
+				dst[i] = v;
+				dst[i + 1] = v;
+				dst[i + 2] = v;
+				dst[i + 3] = 255;
+			}
+			return true;
+		};
+		/* 回捡服务端蒙版（黑白 PNG）→ master 的覆盖度：R 通道（>=128）当「要重绘」，写黑 + alpha=255。
+		   与提交口径互逆，夹具同样喂假 ImageData 钉。 */
+		const inpaintCoveragePixelsOf = (sourceData, targetData) => {
+			const src = sourceData && sourceData.data;
+			const dst = targetData && targetData.data;
+			if (!src || !dst || src.length !== dst.length) return false;
+			for (let i = 0; i < src.length; i += 4) {
+				const red = src[i];
+				const alpha = red >= INPAINT_MASK_ALPHA_CUT ? 255 : 0;
+				dst[i] = 0;
+				dst[i + 1] = 0;
+				dst[i + 2] = 0;
+				dst[i + 3] = alpha;
+			}
+			return true;
+		};
+		/* 有没有笔迹：只看 alpha（扫描按行跨采样，够快够准）。mask 必填 ⇒ 没笔迹不提交。
+		   ⚠️ 喂进来的是【master 那份覆盖度像素】，不是 inpaintBinaryPixelsOf 之后的那份 —— 后者的
+		   alpha 恒为 255（黑白蒙版不带透明），拿它判 ink 会永远判成「有笔迹」，空蒙版就悄悄提交了。
+		   夹具 §2 专门钉这一条（空画布导出 ink === false）。 */
+		const inpaintPixelsHaveInkOf = (imageData) => {
+			const data = imageData && imageData.data;
+			if (!data || data.length === 0) return false;
+			const stride = 4 * Math.max(1, Math.floor(Math.sqrt(data.length / 4)) || 1);
+			for (let i = 3; i < data.length; i += stride) {
+				if (data[i] >= INPAINT_MASK_ALPHA_CUT) return true;
+			}
+			for (let i = 3; i < data.length; i += 4) {
+				if (data[i] >= INPAINT_MASK_ALPHA_CUT) return true;
+			}
+			return false;
+		};
+		/* 本地快照的组成（刷新 / 跨会话恢复的最小完备集）：控件参数 + 视图 + 笔 + 回捡层 + 提交态。
+		   layers 只存【服务端蒙版 url】（一张票，不存 base64）⇒ 快照小、且票失效时就只剩笔迹。 */
+		const inpaintSnapshotOf = (state) => {
+			const out = {
+				v: 1,
+				tool: state.tool,
+				color: state.color,
+				radius: state.radius,
+				feather: state.feather,
+				maskOpacity: state.maskOpacity,
+				previewOpacity: state.previewOpacity,
+				view: { zoom: state.view.zoom, panX: state.view.panX, panY: state.view.panY },
+				cleared: state.cleared === true,
+				layers: Array.isArray(state.layers) ? state.layers.filter((l) => l && typeof l.url === "string" && l.url !== "").map((l) => ({ url: l.url })) : [],
+				strokes: Array.isArray(state.strokes) ? state.strokes.slice(-INPAINT_CARD_STROKE_CAP) : [],
+			};
+			if (typeof state.maskPath === "string" && state.maskPath !== "") out.maskPath = state.maskPath;
+			if (Array.isArray(state.files) && state.files.length > 0) out.files = state.files.slice(0, INPAINT_CARD_FILES_KEEP);
+			if (typeof state.note === "string" && state.note !== "") out.note = state.note;
+			return out;
+		};
+		const inpaintSnapshotApplyOf = (snapshot) => {
+			const base = inpaintControlStateOf(snapshot);
+			const src = snapshot && typeof snapshot === "object" ? snapshot : {};
+			return {
+				...base,
+				cleared: src.cleared === true,
+				layers: Array.isArray(src.layers) ? src.layers.filter((l) => l && typeof l.url === "string" && l.url !== "").map((l) => ({ url: l.url })) : [],
+				strokes: Array.isArray(src.strokes) ? src.strokes.map(inpaintStrokeRestoreOf).filter((s) => s !== null) : [],
+				maskPath: typeof src.maskPath === "string" ? src.maskPath : "",
+				files: Array.isArray(src.files) ? src.files.filter((f) => typeof f === "string" && f !== "").slice(0, INPAINT_CARD_FILES_KEEP) : [],
+				note: typeof src.note === "string" ? src.note : "",
+			};
+		};
+
+
+		/* ---- 0.9.6 需求②：编辑器样式（沿用扩图预览表那套 token，视觉与扩图表同族）---- */
+		const INPAINT_FORM_CARD_STYLE = {
+			display: "flex",
+			flexDirection: "column",
+			gap: "8px",
+			maxWidth: "min(760px, 100%)",
+			padding: "10px 12px",
+			borderRadius: "10px",
+			border: "1px solid var(--dsw-alias-border-l1)",
+			background: "var(--dsw-alias-bg-layer-1)",
+			color: "var(--dsw-alias-label-primary)",
+			fontSize: "12px",
+			boxSizing: "border-box",
+		};
+		const INPAINT_FORM_ROW_STYLE = { display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" };
+		const INPAINT_FORM_CELL_STYLE = { display: "inline-flex", alignItems: "center", gap: "6px" };
+		const INPAINT_FORM_NOTE_STYLE = { color: "var(--dsw-alias-label-secondary)", whiteSpace: "pre-wrap", wordBreak: "break-word" };
+		const INPAINT_FORM_BUTTON_STYLE = {
+			border: "1px solid var(--dsw-alias-border-l2)",
+			borderRadius: "8px",
+			background: "var(--dsw-alias-bg-layer-2)",
+			color: "var(--dsw-alias-label-primary)",
+			cursor: "pointer",
+			fontSize: "12px",
+			padding: "4px 10px",
+		};
+		const INPAINT_FORM_SUBMIT_STYLE = {
+			border: "1px solid var(--dsw-alias-brand-primary)",
+			borderRadius: "8px",
+			background: "var(--dsw-alias-brand-primary)",
+			color: "var(--dsw-alias-label-primary-inverse, #fff)",
+			cursor: "pointer",
+			fontSize: "12px",
+			fontWeight: 600,
+			padding: "6px 14px",
+		};
+		const INPAINT_FORM_DISABLED_STYLE = { opacity: 0.45, cursor: "default" };
+		/* 顶部那枚「画笔 / 橡皮擦图案滑块」：两段 + 一枚随选择滑动的滑块（图案不是文字）。 */
+		const INPAINT_FORM_SWITCH_STYLE = {
+			position: "relative",
+			display: "inline-flex",
+			alignItems: "center",
+			gap: "0",
+			border: "1px solid var(--dsw-alias-border-l2)",
+			borderRadius: "999px",
+			background: "var(--dsw-alias-bg-layer-2)",
+			padding: "2px",
+			overflow: "hidden",
+		};
+		const INPAINT_FORM_SWITCH_KNOB_STYLE = {
+			position: "absolute",
+			top: "2px",
+			left: "2px",
+			width: "calc(50% - 2px)",
+			height: "calc(100% - 4px)",
+			borderRadius: "999px",
+			background: "var(--dsw-alias-brand-primary)",
+			transition: "transform 120ms ease-out",
+			pointerEvents: "none",
+		};
+		const INPAINT_FORM_SWITCH_ITEM_STYLE = {
+			position: "relative",
+			display: "inline-flex",
+			alignItems: "center",
+			justifyContent: "center",
+			width: "34px",
+			height: "26px",
+			border: "none",
+			background: "transparent",
+			color: "var(--dsw-alias-label-secondary)",
+			cursor: "pointer",
+			padding: "0",
+		};
+		const INPAINT_FORM_SWITCH_ITEM_ACTIVE_STYLE = { color: "var(--dsw-alias-label-primary-inverse, #fff)" };
+		const INPAINT_FORM_COLOR_BTN_STYLE = {
+			width: "22px",
+			height: "22px",
+			borderRadius: "50%",
+			border: "1px solid var(--dsw-alias-border-l2)",
+			cursor: "pointer",
+			padding: "0",
+		};
+		const INPAINT_FORM_COLOR_BTN_ACTIVE_STYLE = { boxShadow: "0 0 0 2px var(--dsw-alias-brand-primary)" };
+		const INPAINT_FORM_SLIDER_STYLE = { width: "108px", accentColor: "var(--dsw-alias-brand-primary)" };
+		const INPAINT_FORM_READOUT_STYLE = { color: "var(--dsw-alias-label-secondary)", minWidth: "34px", textAlign: "right", fontVariantNumeric: "tabular-nums" };
+		const INPAINT_FORM_VIEWPORT_STYLE = {
+			position: "relative",
+			height: `${INPAINT_FORM_VIEWPORT_H}px`,
+			borderRadius: "8px",
+			border: "1px solid var(--dsw-alias-border-l1)",
+			overflow: "hidden",
+			/* 0.9.7 反馈轮 ①：这里【不能】写死 crosshair —— 原图上的十字准星是用户点名要去掉的，
+			   基础值给空白区的手形（刚进视口、还没移动过的那一下也先看着像「能拖」），原图上的
+			   cursor:"none" 由 inpaintCursorOf 在 pointermove 里给（见上面那条纯函数的注释）。 */
+			cursor: "grab",
+			touchAction: "none",
+			userSelect: "none",
+		};
+		/* 0.9.7 ③：画笔光标圈。直径在 render 里按 半径×当前倍率 给（跟着 radius/zoom 走，夹具在树上读得到），
+		   位置在 pointermove 里命令式写 left/top（不给每次移动都触发一次重渲染）；pointerEvents:none 保证它
+		   永远不吃 pointerdown（否则它自己就变成 ⑧ 那个 bug）。默认 hidden，进画即显。 */
+		const INPAINT_FORM_BRUSH_RING_STYLE = {
+			position: "absolute",
+			left: "0",
+			top: "0",
+			transform: "translate(-50%, -50%)",
+			borderRadius: "50%",
+			border: "1px solid rgba(255,255,255,0.9)",
+			pointerEvents: "none",
+			visibility: "hidden",
+			boxSizing: "border-box",
+		};
+		/* 0.9.7 ⑩：滑条前面的可见文字标签（0.9.6 只有 title/aria-label：读屏够，肉眼看不出哪根是哪根）。 */
+		const INPAINT_FORM_LABEL_STYLE = { color: "var(--dsw-alias-label-secondary)", whiteSpace: "nowrap" };
+		const INPAINT_FORM_LAYER_STYLE = { position: "absolute", left: "0", top: "0", width: "100%", height: "100%", pointerEvents: "none" };
+		const INPAINT_FORM_VIEW_BTN_ROW_STYLE = { position: "absolute", right: "6px", bottom: "6px", display: "flex", gap: "4px", alignItems: "center" };
+		const INPAINT_FORM_VIEW_BTN_STYLE = {
+			width: "26px",
+			height: "24px",
+			lineHeight: "1",
+			border: "1px solid var(--dsw-alias-border-l2)",
+			borderRadius: "6px",
+			background: "var(--dsw-alias-bg-layer-2)",
+			color: "var(--dsw-alias-label-primary)",
+			cursor: "pointer",
+			padding: "0",
+		};
+		/* 0.9.7 ⑦：撤销那枚图案按钮（与视口里的视图按钮同一族尺寸，不带文字）。声明在 VIEW_BTN_STYLE 之后：
+		   这一片都是普通 const，先引用会踩 TDZ（切片求值当场炸）。 */
+		const INPAINT_FORM_GLYPH_BTN_STYLE = { ...INPAINT_FORM_VIEW_BTN_STYLE, width: "30px", height: "26px" };
+		const INPAINT_FORM_GALLERY_ROW_STYLE = { display: "flex", gap: "6px", flexWrap: "wrap" };
+		const INPAINT_FORM_THUMB_STYLE = { width: "84px", height: "84px", objectFit: "cover", borderRadius: "6px", border: "1px solid var(--dsw-alias-border-l1)" };
+		/* 0.9.7 ⑥：画廊里那一格蒙版预览。蒙版是黑底白笔，缩略图上大片黑很容易和「取不到」混起来 ⇒
+		   给它一层棋盘底（contain 不裁像素）+ 一行尺寸读数，用户一眼确认自己编辑的那张真提交出去了。 */
+		const INPAINT_FORM_MASK_TILE_STYLE = { display: "flex", flexDirection: "column", gap: "2px", alignItems: "center" };
+		const INPAINT_FORM_MASK_THUMB_STYLE = { ...INPAINT_FORM_THUMB_STYLE, objectFit: "contain", background: "repeating-conic-gradient(#c8c8c8 0% 25%, #f2f2f2 0% 50%) 50% / 12px 12px" };
+		const INPAINT_FORM_MASK_CAPTION_STYLE = { color: "var(--dsw-alias-label-secondary)", fontSize: "11px", whiteSpace: "nowrap" };
+		const INPAINT_FORM_GALLERY_BROKEN_STYLE = { color: "var(--dsw-alias-state-error-primary)", fontSize: "11px", whiteSpace: "nowrap" };
+		/* 0.9.7 反馈轮 ②：蒙版格「取不到」时不再打一行红字（用户点名不想知道这类内部故障提示）。
+		   这一格改成一块和缩略图同尺寸的虚线空位：尺寸不跳、位置还在（data-inpaint-mask-broken 仍是
+		   状态标记，夹具与排查都靠它），下面那行「蒙版 W×H」的 caption 照旧 —— 用户看得见蒙版尺寸，
+		   只是看不到「取不到蒙版」那句话。产物格那句「取不到这张」【保留】：那是用户要点的图，不报
+		   出来他会以为图本来就没有。 */
+		const INPAINT_FORM_MASK_BROKEN_STYLE = { width: "84px", height: "84px", borderRadius: "6px", border: "1px dashed var(--dsw-alias-border-l1)", background: "repeating-conic-gradient(#c8c8c8 0% 25%, #f2f2f2 0% 50%) 50% / 12px 12px" };
+		/* 0.9.7 ⑫：只读回显本次提交给 ComfyUI 的 prompt（唯一真值 = 那条工具调用带进来的 promptArg）。 */
+		const INPAINT_FORM_PROMPT_ROW_STYLE = { display: "flex", gap: "6px", alignItems: "baseline", flexWrap: "wrap" };
+		const INPAINT_FORM_PROMPT_TEXT_STYLE = { color: "var(--dsw-alias-label-primary)", whiteSpace: "pre-wrap", wordBreak: "break-word", fontStyle: "italic" };
+		/* 网格画布底：与扩图预览表同一份斜纹 + 双档网格（细 20px / 粗 100px），蒙版画布透明叠在上面，
+		   所以画出来的网格就是「空白处」的视觉信号，用户一眼能看出「这块不是原图」。 */
+		const INPAINT_FORM_CANVAS_BG = "rgb(52,52,52)";
+		const INPAINT_FORM_GRID_PX = 20;
+		const inpaintGridBackgroundOf = (finePx, coarsePx, lineColor) => {
+			const fine = finePx || INPAINT_FORM_GRID_PX;
+			const coarse = coarsePx || INPAINT_FORM_GRID_PX * 5;
+			const line = (size) =>
+				`linear-gradient(to right, ${lineColor} 1px, transparent 1px), linear-gradient(to bottom, ${lineColor} 1px, transparent 1px)`;
+			return `${line(fine)}, ${line(coarse)}`;
+		};
+		const INPAINT_FORM_GRID_IMAGE = inpaintGridBackgroundOf(INPAINT_FORM_GRID_PX, INPAINT_FORM_GRID_PX * 5, "rgba(255,255,255,0.07)");
+
+		const inpaintCardStorageOf = () => {
+			try {
+				return window.localStorage ?? null;
+			} catch {
+				return null;
+			}
+		};
+		const inpaintCanvasOf = (width, height) => {
+			const canvas = window.document.createElement("canvas");
+			canvas.width = Math.max(1, Math.round(width));
+			canvas.height = Math.max(1, Math.round(height));
+			return canvas;
+		};
+		const inpaintContextOf = (canvas) => {
+			try {
+				return canvas && typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
+			} catch {
+				return null;
+			}
+		};
+		const inpaintColorCssOf = (colorKey) => {
+			const hit = INPAINT_FORM_COLORS.find((c) => c.key === colorKey);
+			return hit ? hit.css : INPAINT_FORM_COLORS[0].css;
+		};
+		/* 笔迹画进 master（原图像素尺寸，黑色 + alpha 存覆盖度）。feather 用 shadowBlur 近似软边，
+		   导出口径取 alpha 的中点（INPAINT_MASK_ALPHA_CUT），于是羽化就是「把选区边界软化一圈」。 */
+		const inpaintPaintStroke = (ctx, stroke, size) => {
+			if (!ctx || !stroke || !Array.isArray(stroke.points) || stroke.points.length === 0) return;
+			const r = stroke.radius;
+			ctx.save();
+			ctx.globalCompositeOperation = stroke.tool === "eraser" ? "destination-out" : "source-over";
+			ctx.fillStyle = "#000";
+			ctx.lineCap = "round";
+			ctx.lineJoin = "round";
+			if (stroke.feather > 0) {
+				ctx.shadowBlur = stroke.feather;
+				ctx.shadowColor = "#000";
+			}
+			for (const point of stroke.points) {
+				if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) continue;
+				if (size && (point.x < -r * 4 || point.y < -r * 4 || point.x > size.width + r * 4 || point.y > size.height + r * 4)) continue;
+				ctx.beginPath();
+				ctx.arc(point.x, point.y, r, 0, Math.PI * 2);
+				ctx.fill();
+			}
+			ctx.restore();
+		};
+		/* 0.9.7 ⑨：回捡层贴进 master 之前先对尺寸（纯函数，夹具钉）。true = 与原图逐像素一致；
+		   false = 不一致（这一层不能用）；null = 这一层自己量不出宽高（交给下面的绘制闸去判）。 */
+		const inpaintLayerFitsOf = (layer, size) => {
+			if (!layer || !size) return null;
+			const w = Number(layer.width);
+			const h = Number(layer.height);
+			if (!Number.isFinite(w) || !Number.isFinite(h) || !(w > 0) || !(h > 0)) return null;
+			return w === Number(size.width) && h === Number(size.height);
+		};
+		/* 尺寸不一致这一层没法用：话术跟服务端 maskSizeAudit 同一族（「插件不替你缩放」），不另编第二套口径，
+		   免得卡片与回执两处数字对不上（⑪ 的保留名单也认这句）。 */
+		const inpaintLayerSizeNoteOf = (layer, size) =>
+			`历史蒙版是 ${Number(layer && layer.width) || "?"}×${Number(layer && layer.height) || "?"}、原图是 ${size ? size.width : "?"}×${size ? size.height : "?"}，插件不替你缩放：这一层没有铺进画布（免得看着一套、提交另一套）。`;
+		/* 回捡层（盘上那张黑白 PNG）贴进 master 之前先摊成覆盖度：黑底 + alpha（R>=128 → alpha 255）。
+		   直接 drawImage 会把整张【不透明】黑白图盖满 master ⇒ 全图都算「要重绘」，这是必须避开的一步，
+		   所以这里过一遍 inpaintCoveragePixelsOf（与提交口径 inpaintBinaryPixelsOf 互逆，夹具各钉一条）。 */
+		const inpaintPaintLayerImage = (ctx, img, size) => {
+			if (!ctx || !img || !size) return false;
+			/* 0.9.7 ⑨：老写法 lctx.drawImage(img, 0, 0, size.width, size.height) 把历史蒙版【静默拉伸】到当前
+			   原图尺寸 —— 尺寸不一致时用户看到的是「按原图比例摊开的一份蒙版」，提交出去的却是另一套像素，
+			   整张错位。现在：量得出尺寸且不一致 ⇒ 这一层不铺（返回 false，调用方负责把 audit 话术端出来）；
+			   一致才画，并且只按它自己的尺寸画（drawImage 三参，绝不拿 size 去拉伸）。 */
+			const iw = Number(img.width);
+			const ih = Number(img.height);
+			if (Number.isFinite(iw) && Number.isFinite(ih) && iw > 0 && ih > 0 && (iw !== Number(size.width) || ih !== Number(size.height))) return false;
+			const layer = inpaintCanvasOf(size.width, size.height);
+			const lctx = inpaintContextOf(layer);
+			if (!lctx) return false;
+			try {
+				lctx.drawImage(img, 0, 0);
+				const src = lctx.getImageData(0, 0, size.width, size.height);
+				const dst = lctx.createImageData(size.width, size.height);
+				if (inpaintCoveragePixelsOf(src, dst) !== true) return false;
+				lctx.clearRect(0, 0, size.width, size.height);
+				lctx.putImageData(dst, 0, 0);
+				ctx.drawImage(layer, 0, 0);
+				return true;
+			} catch {
+				// 取不到像素（跨源被挡 / 票过期）就跳过这一层，不炸编辑器
+				return false;
+			}
+		};
+		/* master = 回捡层（盘上那张黑白蒙版，按原图像素铺满）→ 再重放本地笔迹。
+		   顺序写死：先层后笔，于是「刷新后捡回服务端蒙版 + 继续画」与刷新前看到的是同一份。 */
+		const inpaintRebuildMaster = (master, size, layers, strokes, layerImages) => {
+			const ctx = inpaintContextOf(master);
+			if (!ctx || !size) return [];
+			const skipped = [];
+			ctx.save();
+			ctx.globalCompositeOperation = "source-over";
+			ctx.clearRect(0, 0, size.width, size.height);
+			for (const layer of layers || []) {
+				const img = layerImages && layerImages.get ? layerImages.get(layer.url) : null;
+				if (!img) continue;
+				if (inpaintPaintLayerImage(ctx, img, size) !== true) skipped.push(layer);
+			}
+			ctx.restore();
+			for (const stroke of strokes || []) inpaintPaintStroke(ctx, stroke, size);
+			/* 0.9.7 ⑨：把「哪几层因为尺寸对不上没铺上」交回调用方去说（调用方不接也不炸）。 */
+			return skipped;
+		};
+		/* 把 master（黑 + alpha）染成当前颜色：source-in 只染已有覆盖度，不动 alpha ⇒ 换颜色不重画笔迹。 */
+		const inpaintColorize = (master, colorKey) => {
+			const out = inpaintCanvasOf(master.width, master.height);
+			const ctx = inpaintContextOf(out);
+			if (!ctx) return out;
+			ctx.drawImage(master, 0, 0);
+			ctx.globalCompositeOperation = "source-in";
+			ctx.fillStyle = inpaintColorCssOf(colorKey);
+			ctx.fillRect(0, 0, out.width, out.height);
+			ctx.globalCompositeOperation = "source-over";
+			return out;
+		};
+		/* 提交前的导出：逐像素二值化（白 = 要重绘），不带 alpha。 */
+		const inpaintExportMaskOf = (master, size) => {
+			const out = inpaintCanvasOf(size.width, size.height);
+			const ctx = inpaintContextOf(out);
+			const srcCtx = inpaintContextOf(master);
+			if (!ctx || !srcCtx) return { canvas: out, dataUrl: "", ink: false };
+			let src = null;
+			let dst = null;
+			try {
+				src = srcCtx.getImageData(0, 0, size.width, size.height);
+				dst = ctx.createImageData(size.width, size.height);
+			} catch {
+				return { canvas: out, dataUrl: "", ink: false };
+			}
+			if (inpaintBinaryPixelsOf(src, dst) !== true) return { canvas: out, dataUrl: "", ink: false };
+			try {
+				ctx.putImageData(dst, 0, 0);
+			} catch {
+				return { canvas: out, dataUrl: "", ink: false };
+			}
+			const ink = inpaintPixelsHaveInkOf(src);
+			let dataUrl = "";
+			try {
+				dataUrl = typeof out.toDataURL === "function" ? out.toDataURL("image/png") : "";
+			} catch {
+				dataUrl = "";
+			}
+			return { canvas: out, dataUrl, ink };
+		};
+
+		/* ---- 图标（SVG，全部不带文字）---- */
+		const ComfyInpaintToolGlyph = (tool) =>
+			h(
+				"svg",
+				{ viewBox: "0 0 20 20", width: "16", height: "16", fill: "none", stroke: "currentColor", strokeWidth: "1.6", "aria-hidden": "true" },
+				tool === "eraser"
+					? h(
+							"path",
+							{
+								d: "M4 14.5 L9.5 9 L14.5 14 L11 17 H6 Z M9.5 9 L13.5 5 L17 8.5 L14.5 11",
+								strokeLinecap: "round",
+								strokeLinejoin: "round",
+							},
+						)
+					: h(
+							"path",
+							{
+								d: "M4 16 C6 16 6.5 14.5 8 13 L13.5 7.5 C14.6 6.4 16 6.9 16.6 7.5 C17.2 8.1 17.6 9.4 16.5 10.5 L11 16 C10 17 8.5 17.4 7 17 Z M12.5 6.5 L15 9",
+								strokeLinecap: "round",
+								strokeLinejoin: "round",
+							},
+						),
+			);
+				const ComfyInpaintViewGlyph = (kind) =>
+					h(
+						"svg",
+						{ viewBox: "0 0 20 20", width: "14", height: "14", fill: "none", stroke: "currentColor", strokeWidth: "1.6", "aria-hidden": "true" },
+						kind === "retry"
+							? h("path", { d: "M16 10 A6 6 0 1 1 10.5 4.2 M13.5 2.6 L10.8 4.3 L13.2 6.6", strokeLinecap: "round", strokeLinejoin: "round" })
+							: kind === "reset"
+							? h("path", { d: "M4 8 V4 H8 M16 8 V4 H12 M4 12 V16 H8 M16 12 V16 H12", strokeLinecap: "round", strokeLinejoin: "round" })
+							: h("path", { d: kind === "in" ? "M4 10 H16 M10 4 V16" : "M4 10 H16", strokeLinecap: "round" }),
+					);
+		/* 0.9.7 ⑦：撤销图案（逆时针回勾）。用户只要「撤销」这一枚按钮，重做仍走 Ctrl+Y —— 不摆第二枚按钮。 */
+		const ComfyInpaintUndoGlyph = () =>
+			h(
+				"svg",
+				{ viewBox: "0 0 20 20", width: "16", height: "16", fill: "none", stroke: "currentColor", strokeWidth: "1.6", "aria-hidden": "true" },
+				h("path", { d: "M4.5 9.5 H13 A4 4 0 0 1 13 17.5 H8.5 M7.2 6.2 L4.2 9.5 L7.2 12.6", strokeLinecap: "round", strokeLinejoin: "round" }),
+			);
+
+		function ComfyInpaintFormCardSafe(props) {
+			return h(ComfyInpaintFormBoundary, null, h(ComfyInpaintFormCard, props));
+		}
+
+		class ComfyInpaintFormBoundary extends ComfyBoundaryBase {
+			constructor(props) {
+				super(props);
+				this.state = { error: null };
+			}
+			static getDerivedStateFromError(error) {
+				return { error: error || new Error("inpaint form render failed") };
+			}
+			componentDidCatch(error) {
+				try {
+					window.__dshComfyInpaintCardError = error;
+				} catch {
+					// 诊断写入失败不影响聊天
+				}
+			}
+			render() {
+				const error = this.state ? this.state.error : null;
+				if (!error) return this.props.children;
+				return h(
+					"div",
+					{ style: { ...INPAINT_FORM_CARD_STYLE, borderColor: "var(--dsw-alias-state-error-primary)" } },
+					h("div", { style: { fontWeight: 600, color: "var(--dsw-alias-state-error-primary)" } }, "局部重绘编辑器渲染失败（已隔离，不影响对话）"),
+					h("div", null, String((error && error.message) || error)),
+					h("div", { style: { opacity: 0.7 } }, "完整堆栈见 Console：__dshComfyInpaintCardError"),
+				);
+			}
+		}
+
+		/* A2 渲染器：node.data = { turn, anchorSeq, calls:[{callId,argsRaw}] }，每个 call 一张独立编辑器。 */
+		function ComfyInpaintFormNode(props) {
+			const node = props && props.node ? props.node : null;
+			const value = node && node.data ? node.data : null;
+			const calls = value && Array.isArray(value.calls) ? value.calls : [];
+			const sessionId = props && typeof props.sessionId === "string" ? props.sessionId : "";
+			const cwd = props && typeof props.cwd === "string" ? props.cwd : "";
+			if (calls.length === 0) return null;
+			return h(
+				"div",
+				{ "data-comfyui-inpaint-form": value.turn, style: { display: "flex", flexDirection: "column", gap: "10px", maxWidth: "min(760px, 100%)", boxSizing: "border-box" } },
+				calls.map((call, index) =>
+					h(ComfyInpaintFormCardSafe, {
+						key: call.callId || `inpaint-form-${index}`,
+						phase: "result",
+						callId: call.callId || "",
+						block: { kind: "tool-result", call: { name: INPAINT_FORM_TOOL_NAME, argsRaw: call.argsRaw }, content: [] },
+						sessionId,
+						cwd,
+					}),
+				),
+			);
+		}
+
+		function ComfyInpaintFormCard(props) {
+			const { useCallback, useEffect, useMemo, useRef, useState } = React;
+			const args = useMemo(() => inpaintToolArgsOf(props && props.block), [props && props.block]);
+			const blockCall = props && props.block && props.block.call ? props.block.call : null;
+			const argCallId = blockCall && typeof blockCall.id === "string" ? blockCall.id : "";
+			const callId = props && typeof props.callId === "string" && props.callId !== "" ? props.callId : argCallId;
+			const sessionId = props && typeof props.sessionId === "string" ? props.sessionId : "";
+			const cwd = props && typeof props.cwd === "string" ? props.cwd : "";
+			const image = inpaintTextArgOf(args, "image");
+			const workflowArg = inpaintTextArgOf(args, "workflow");
+			const argsMask = inpaintTextArgOf(args, "mask");
+			const promptArg = inpaintTextArgOf(args, "prompt");
+			const negativeArg = inpaintTextArgOf(args, "negative");
+			const refs = useMemo(() => inpaintRefSlotsOf(args), [args]);
+			const optional = useMemo(() => inpaintRunOptionalDraftOf(args), [args]);
+			const refCount = inpaintRefSlotKeysOf(refs).length;
+			const cardKey = inpaintCardPrefKeyOf(sessionId, callId);
+
+			/* 快照只读一次（刷新 / 跨会话恢复的入口）。读不到 = null ⇒ 下面全部退回默认值，
+			   默认值就是用户规格写死的那几个：红、画笔、半径 24、羽化 0、蒙版不透明度 100%、预览 80%。 */
+			const restoredRef = useRef(null);
+			if (restoredRef.current === null) {
+				const snapshot = inpaintCardPrefsReadOf(inpaintCardStorageOf(), cardKey);
+				restoredRef.current = { snapshot, applied: inpaintSnapshotApplyOf(snapshot) };
+			}
+			const applied = restoredRef.current.applied;
+
+			const [tool, setTool] = useState(applied.tool);
+			const [color, setColor] = useState(applied.color);
+			const [radius, setRadius] = useState(applied.radius);
+			const [feather, setFeather] = useState(applied.feather);
+			const [maskOpacity, setMaskOpacity] = useState(applied.maskOpacity);
+			const [previewOpacity, setPreviewOpacity] = useState(applied.previewOpacity);
+			const [view, setView] = useState(applied.view);
+			const [board, setBoard] = useState({ loading: Boolean(image), error: "", payload: null });
+			const [boardTick, setBoardTick] = useState(0);
+			const [size, setSize] = useState(null);
+			const [sourceSrc, setSourceSrc] = useState("");
+			const [sourceReady, setSourceReady] = useState(false);
+			const [note, setNote] = useState(applied.note);
+			const [files, setFiles] = useState(applied.files);
+			const [busy, setBusy] = useState(false);
+			const [maskSavedAt, setMaskSavedAt] = useState(0);
+			/* 0.9.7 ⑤：画廊某一格取不到图时（票过期 / 文件被移走）就地标 broken，别让整排缩略图一起没。 */
+			const [galleryBroken, setGalleryBroken] = useState({});
+			/* 0.9.7 ⑥：内联画廊里那一格蒙版预览。真值只有两个来源：这次 submit 的落盘回执，
+			   以及刷新后回捡到的那份历史蒙版 / 快照里的 maskPath。不为此新发请求。 */
+			const [maskTile, setMaskTile] = useState(inpaintMaskTileSeedOf(applied));
+			const [frame, setFrame] = useState({ width: 0, height: INPAINT_FORM_VIEWPORT_H });
+			/* masterBuild：只在【尺寸变了】或【回捡层增减】时整张重建 master；笔迹走增量上画（下面
+			   beginStroke / extendStroke 直接画），displayTick 只负责让绘制 effect 重画一次视口。
+			   不这么分的话，每一次 pointermove 都要重放全部历史笔 —— 大原图会卡。 */
+			const [masterBuild, setMasterBuild] = useState(0);
+			const [displayTick, setDisplayTick] = useState(0);
+
+			const viewportRef = useRef(null);
+			const sourceImageRef = useRef(null);
+			const maskCanvasRef = useRef(null);
+			const masterRef = useRef(null);
+			const tintRef = useRef(null);
+			const layerImagesRef = useRef(new Map());
+			const strokesRef = useRef(applied.strokes);
+			const layersRef = useRef(applied.layers);
+			const redoRef = useRef([]);
+			/* 0.9.7 反馈轮 ④：这一份只给撤销读数用，别把它当撤销栈的副本 ——
+			   X = 【连续】撤销了几步（撤销 +1、重做 −1、新笔或清空归零），historyRef 的语义一个字没动。
+			   Y = 现在栈深 + X（也就是「本来能撤的总步数」，封顶 INPAINT_FORM_HISTORY_CAP）。
+			   渲染点只有第一行末位那一枚「已撤销X/Y步」；X=0 时整枚不渲染。 */
+			const undoneRef = useRef(0);
+			const clearedRef = useRef(applied.cleared);
+			const maskPathRef = useRef(applied.maskPath);
+			const drawingRef = useRef(null);
+			const panRef = useRef(null);
+			const prefsTimerRef = useRef(0);
+			const seqRef = useRef(0);
+			/* 0.9.7 ⑦③⑧：撤销栈（内存里的，不落盘）+ 按下期锁定的光标形状 + 光标圈那一层 DOM。
+			   historyTick 只为让「撤销按钮该不该灰着」跟着栈深走（ref 自己不会触发重渲染）。 */
+			const historyRef = useRef([]);
+			const cursorLockRef = useRef("");
+			const brushRingRef = useRef(null);
+			const [historyTick, setHistoryTick] = useState(0);
+
+			/* ---- 快照落盘（防抖 + 提交前 flush）---- */
+			const writePrefs = useCallback(
+				(extra) => {
+					if (cardKey === "") return;
+					const snapshot = inpaintSnapshotOf({
+						tool,
+						color,
+						radius,
+						feather,
+						maskOpacity,
+						previewOpacity,
+						view,
+						cleared: clearedRef.current,
+						layers: layersRef.current,
+						strokes: strokesRef.current,
+						maskPath: maskPathRef.current,
+						files,
+						note,
+						...(extra && typeof extra === "object" ? extra : {}),
+					});
+					inpaintCardPrefsWriteOf(inpaintCardStorageOf(), cardKey, snapshot);
+				},
+				[cardKey, tool, color, radius, feather, maskOpacity, previewOpacity, view, files, note],
+			);
+			useEffect(() => {
+				if (cardKey === "") return undefined;
+				if (prefsTimerRef.current) window.clearTimeout(prefsTimerRef.current);
+				prefsTimerRef.current = window.setTimeout(() => writePrefs(), 400);
+				return () => {
+					if (prefsTimerRef.current) window.clearTimeout(prefsTimerRef.current);
+					prefsTimerRef.current = 0;
+				};
+			}, [cardKey, writePrefs]);
+			/* 卸载前把最后一批改动落盘（防抖计时器不能等）：writePrefsRef 只为了在 []-deps 的
+			   卸载 effect 里拿到最新的 writePrefs，不改变落盘条件。 */
+			const writePrefsRef = useRef(writePrefs);
+			writePrefsRef.current = writePrefs;
+			/* 0.9.7 ⑦：每一步「改动之前」的内容四件套（笔 + 回捡层 + 清空标记 + 蒙版路径）进栈，撤销 = 弹出并
+			   整份还原。于是「清空蒙版」也只是一步普通改动 ⇒ 撤得回来（0.9.6 的 undo 只摘最后一笔，清空当场
+			   把 redoRef 也清了，清空之后就再也回不去）。栈深封顶 INPAINT_FORM_HISTORY_CAP，只占内存。 */
+			const pushHistory = (label) => {
+				historyRef.current = [
+					...historyRef.current,
+					{
+						label: label === "clear" ? "clear" : "edit",
+						strokes: strokesRef.current.map((s) => ({ ...s, points: Array.isArray(s.points) ? s.points.slice() : [] })),
+						layers: layersRef.current.map((l) => ({ ...l })),
+						cleared: clearedRef.current === true,
+						maskPath: maskPathRef.current,
+					},
+				].slice(-INPAINT_FORM_HISTORY_CAP);
+				setHistoryTick((n) => n + 1);
+			};
+			useEffect(
+				() => () => {
+					if (prefsTimerRef.current) {
+						window.clearTimeout(prefsTimerRef.current);
+						prefsTimerRef.current = 0;
+					}
+					writePrefsRef.current();
+				},
+				[],
+			);
+
+			/* ---- 打开时拉一次 board（原图尺寸 / 取图 url / 落点），并拉一次 mask（盘上那张）---- */
+			useEffect(() => {
+				if (image === "") {
+					setBoard({ loading: false, error: "这次调用没带原图路径（image），编辑器无法按原图像素建蒙版", payload: null });
+					return undefined;
+				}
+				let cancelled = false;
+				setBoard({ loading: true, error: "", payload: null });
+				const query = inpaintBoardQueryOf({ sessionId, cwd, workflow: workflowArg, image, mask: argsMask });
+				window
+					.fetch(`${INPAINT_FORM_BOARD_ROUTE}?${query}`, { cache: "no-store" })
+					.then((response) => response.json().then((body) => ({ status: response && response.status, body })))
+					.then(({ status, body }) => {
+						if (cancelled) return;
+						const okStatus = status === undefined || (status >= 200 && status < 300);
+						if (!okStatus || !body || typeof body !== "object") {
+							setBoard({ loading: false, error: inpaintFormErrorOf(status, body), payload: null });
+							return;
+						}
+						setBoard({ loading: false, error: "", payload: body });
+						const landing = inpaintBoardLandingNoteOf(body);
+						/* 0.9.7 ⑪：board 那份 notes 里三句技术说明（落点戳记 / alpha / 没点名 workflow）不在编辑表
+						   下面念；会出事的那几句照旧念（落点缺失、尺寸不一致、strict、原图或蒙版读不回）。 */
+						const notes = inpaintFormNoteKeepOf(inpaintBoardNotesOf(body));
+						if (landing !== "") setNote(landing);
+						else if (notes.length > 0) setNote(notes.join("；"));
+						setSize(inpaintBoardSizeOf(body));
+						setSourceSrc(inpaintBoardImageSrcOf(body));
+					})
+					.catch((error) => {
+						if (cancelled) return;
+						setBoard({ loading: false, error: `读不到这条工作流的局部重绘信息：${(error && error.message) || error}`, payload: null });
+					});
+				return () => {
+					cancelled = true;
+				};
+			}, [image, workflowArg, argsMask, sessionId, cwd, boardTick]);
+
+			/* 原图取回来当底图（按原图像素，与蒙版一一对应）。 */
+			useEffect(() => {
+				if (sourceSrc === "") return undefined;
+				let cancelled = false;
+				setSourceReady(false);
+				const img = new window.Image();
+				img.onload = () => {
+					if (cancelled) return;
+					sourceImageRef.current = img;
+					setSourceReady(true);
+				};
+				img.onerror = () => {
+					if (cancelled) return;
+					sourceImageRef.current = null;
+					setSourceReady(false);
+					setNote("原图取不回来（取图票过期或文件已移动），可以重开这张卡重试");
+				};
+				img.src = sourceSrc;
+				return () => {
+					cancelled = true;
+				};
+			}, [sourceSrc]);
+
+			/* 把盘上那张蒙版取回来铺成回捡层（loadMaskLayer 必须先于下面的回捡 effect 声明）。 */
+			const loadMaskLayer = useCallback((url) => {
+				if (typeof url !== "string" || url === "") return;
+				if (layerImagesRef.current.get(url)) {
+					setMasterBuild((n) => n + 1);
+					return;
+				}
+				const img = new window.Image();
+				img.onload = () => {
+					layerImagesRef.current.set(url, img);
+					setMasterBuild((n) => n + 1);
+				};
+				img.onerror = () => {
+					layersRef.current = layersRef.current.filter((layer) => layer.url !== url);
+					setMasterBuild((n) => n + 1);
+				};
+				img.src = url;
+			}, []);
+
+			/* 本地快照里没有笔迹、也没被清空过 ⇒ 从盘上那张蒙版回捡（这就是「持久化」的语义：
+			   同一条目 + 同一张原图，重开卡片捡回上次画的）。 */
+			useEffect(() => {
+				if (image === "" || workflowArg === "") return undefined;
+				if (strokesRef.current.length > 0 || layersRef.current.length > 0 || clearedRef.current === true) return undefined;
+				let cancelled = false;
+				const query = inpaintMaskQueryOf({ sessionId, cwd, workflow: workflowArg, image });
+				window
+					.fetch(`${INPAINT_FORM_MASK_ROUTE}?${query}`, { cache: "no-store" })
+					.then((response) => response.json().then((body) => ({ status: response && response.status, body })))
+					.then(({ status, body }) => {
+						if (cancelled) return;
+						const okStatus = status === undefined || (status >= 200 && status < 300);
+						if (!okStatus || !body || typeof body !== "object") return;
+						const mask = inpaintServerMaskOf(body);
+						if (mask === null || mask.url === "") return;
+						/* 0.9.7 ⑨：回捡之前先对尺寸（服务端 maskSizeAudit 那份三态审计 + 卡片自己量的原图宽高）。
+						   不一致 ⇒ 这一层【不铺】：0.9.6 在这里只留 url/path，宽高与审计当场丢掉，随后
+						   inpaintPaintLayerImage 按当前原图尺寸把那张历史蒙版拉伸铺上 ⇒ 画看到的是一套像素、
+						   提交出去的是另一套。不一致时把服务端那句话端出来（没有就用同族那句），并留下路径
+						   让用户至少知道盘上那张是谁的。 */
+						if (inpaintLayerFitsOf(mask, size) === false) {
+							const auditNotes = inpaintFormNoteKeepOf(inpaintBoardNotesOf(body));
+							setNote(auditNotes.length > 0 ? auditNotes.join("；") : inpaintLayerSizeNoteOf(mask, size));
+							return;
+						}
+						maskPathRef.current = mask.path || "";
+						layersRef.current = [{ url: mask.url, width: mask.width, height: mask.height, sizeMatch: mask.sizeMatch }];
+						setMaskTile({ url: mask.url, path: mask.path, width: mask.width, height: mask.height });
+						loadMaskLayer(mask.url);
+					})
+					.catch(() => {
+						// 读不到就当没有历史蒙版，空着让用户画
+					});
+				return () => {
+					cancelled = true;
+				};
+			}, [image, workflowArg, sessionId, cwd, loadMaskLayer, size]);
+
+			/* ---- 视口尺寸实测（宽度随卡片走，不在 JS 里硬编像素）---- */
+			useEffect(() => {
+				const el = viewportRef.current;
+				if (!el) return undefined;
+				const measure = () => {
+					const width = Number(el.clientWidth) || Number(el.getBoundingClientRect().width) || 0;
+					const height = Number(el.clientHeight) || INPAINT_FORM_VIEWPORT_H;
+					setFrame((prev) => (Math.abs(prev.width - width) < 1 && Math.abs(prev.height - height) < 1 ? prev : { width, height }));
+				};
+				measure();
+				if (typeof window.ResizeObserver !== "function") return undefined;
+				const observer = new window.ResizeObserver(measure);
+				observer.observe(el);
+				return () => {
+					try {
+						observer.disconnect();
+					} catch {
+						// 断不开就算了
+					}
+				};
+			}, []);
+
+			/* ---- master 画布：按原图像素尺寸建一份；只在尺寸或回捡层变化时整张重建（笔迹增量上画）---- */
+			useEffect(() => {
+				if (!size) {
+					masterRef.current = null;
+					tintRef.current = null;
+					return;
+				}
+				const current = masterRef.current;
+				if (!current || current.width !== size.width || current.height !== size.height) {
+					masterRef.current = inpaintCanvasOf(size.width, size.height);
+				}
+				const skipped = inpaintRebuildMaster(masterRef.current, size, layersRef.current, strokesRef.current, layerImagesRef.current);
+				tintRef.current = null;
+				/* 0.9.7 ⑨：有回捡层因为尺寸对不上没铺上 ⇒ 当场把话说出来（不静默跳过，也不去拉伸它）。 */
+				if (skipped.length > 0) setNote(inpaintLayerSizeNoteOf(skipped[0], size));
+				setDisplayTick((n) => n + 1);
+			}, [size, masterBuild]);
+
+			/* ---- 绘制：网格底（CSS 背景）→ 原图 → 蒙版（染当前颜色）。
+			   显示不透明度 = min(蒙版不透明度, 预览蒙版最大不透明度)：前者是「这一层画布压多实」，
+			   后者是「叠在原图上的上限」，两者都只影响看，不参与提交（提交按逐像素黑白）。 ---- */
+			useEffect(() => {
+				const maskCanvas = maskCanvasRef.current;
+				if (!maskCanvas) return;
+				const ctx = inpaintContextOf(maskCanvas);
+				if (!ctx) return;
+				const width = Math.max(1, Math.round(frame.width) || maskCanvas.width || 1);
+				const height = Math.max(1, Math.round(frame.height) || INPAINT_FORM_VIEWPORT_H);
+				if (maskCanvas.width !== width || maskCanvas.height !== height) {
+					maskCanvas.width = width;
+					maskCanvas.height = height;
+				}
+				ctx.clearRect(0, 0, width, height);
+				const geom = inpaintViewGeomOf(view, { width, height }, size || { width: 1, height: 1 });
+				const sourceImage = sourceImageRef.current;
+				if (sourceImage && size) {
+					try {
+						ctx.drawImage(sourceImage, geom.x, geom.y, geom.width, geom.height);
+					} catch {
+						// 原图取不到就不画底图，网格照常
+					}
+				}
+				const master = masterRef.current;
+				if (master && size) {
+					if (!tintRef.current || tintRef.current.width !== master.width || tintRef.current.height !== master.height) {
+						tintRef.current = inpaintColorize(master, color);
+					}
+					const layerOpacity = Math.max(INPAINT_FORM_OPACITY_MIN, Math.min(INPAINT_FORM_OPACITY_MAX, Number(maskOpacity) || INPAINT_FORM_MASK_OPACITY_DEFAULT));
+					const previewCap = Math.max(INPAINT_FORM_OPACITY_MIN, Math.min(INPAINT_FORM_OPACITY_MAX, Number(previewOpacity) || INPAINT_FORM_PREVIEW_OPACITY_DEFAULT));
+					ctx.save();
+					ctx.globalAlpha = Math.min(layerOpacity, previewCap) / 100;
+					try {
+						ctx.drawImage(tintRef.current, geom.x, geom.y, geom.width, geom.height);
+					} catch {
+						// 染色层画不动就算了（下一笔会重建）
+					}
+					ctx.restore();
+				}
+			}, [frame, view, size, color, maskOpacity, previewOpacity, displayTick, sourceReady]);
+
+			/* 颜色变了只重染色层（换色不改笔迹）。 */
+			useEffect(() => {
+				tintRef.current = null;
+				setDisplayTick((n) => n + 1);
+			}, [color]);
+
+			/* ---- 交互 ---- */
+			const pointOfEvent = (event) => {
+				const el = viewportRef.current;
+				if (!el || typeof el.getBoundingClientRect !== "function") return null;
+				const rect = el.getBoundingClientRect();
+				return { x: Number(event.clientX) - rect.left, y: Number(event.clientY) - rect.top };
+			};
+			const currentGeom = () => inpaintViewGeomOf(view, { width: frame.width, height: frame.height }, size || { width: 1, height: 1 });
+			/* 0.9.7 ③：光标形状与光标圈的位置都命令式写 —— pointermove 每帧都走这条路，不该每下都触发一次
+			   重渲染。假 DOM 的元素桩可能没有 style，所以全部判空（真浏览器里 style 恒在）。 */
+			const setViewportCursor = (cursor) => {
+				const el = viewportRef.current;
+				if (el && el.style) el.style.cursor = cursor;
+			};
+			/* 光标圈只在【指针落在原图上】时显（空白网格上是手形，不画圈）；直径由 render 按 半径×倍率 给。 */
+			const setBrushRing = (point, geom) => {
+				const el = brushRingRef.current;
+				if (!el || !el.style) return;
+				if (!point || !geom || inpaintPointInGeomOf(point, geom) !== true) {
+					el.style.visibility = "hidden";
+					return;
+				}
+				el.style.left = `${Math.round(point.x)}px`;
+				el.style.top = `${Math.round(point.y)}px`;
+				el.style.visibility = "visible";
+			};
+			const flushPrefs = () => {
+				if (prefsTimerRef.current) {
+					window.clearTimeout(prefsTimerRef.current);
+					prefsTimerRef.current = 0;
+				}
+				writePrefs();
+			};
+			const beginStroke = (event) => {
+				/* 0.9.7 ⑧：视口里的控件子树（右下角那三枚视图按钮）不该落成一笔 —— 老写法按钮压在原图上，
+				   点一下 = 在原图上涂一个点。挡在函数开头，不从 onClick 那边补（captain 裁的口径）。 */
+				if (inpaintControlHostOf(event && event.target) !== null) return false;
+				if (!size || !masterRef.current) return false;
+				const point = pointOfEvent(event);
+				const geom = currentGeom();
+				const sourcePoint = inpaintSourcePointOf(point, geom);
+				if (sourcePoint === null) return false;
+				/* 0.9.7 ⑦：一笔落笔前先把「落笔之前」的状态压进撤销栈 —— 撤销就是把这一整笔去掉。
+				   落在空白网格上（sourcePoint === null）的按下不占一步，栈里不会攒一堆空步子。 */
+				pushHistory("edit");
+				const stroke = inpaintStrokeOf(tool, { radius, feather }, [sourcePoint]);
+				strokesRef.current = [...strokesRef.current, stroke];
+				redoRef.current = [];
+				// 0.9.7 反馈轮 ④：新的一步（一笔下去 / 一次清空）落地 ⇒ 连续撤销计数归零，第一行那枚「已撤销 X/Y 步」随之消失。
+				undoneRef.current = 0;
+				drawingRef.current = { index: strokesRef.current.length - 1, last: sourcePoint, geom };
+				inpaintPaintStroke(inpaintContextOf(masterRef.current), stroke, size);
+				tintRef.current = null;
+				setDisplayTick((n) => n + 1);
+				return true;
+			};
+			const extendStroke = (event) => {
+				const active = drawingRef.current;
+				if (!active) return false;
+				const point = pointOfEvent(event);
+				const sourcePoint = inpaintSourcePointOf(point, active.geom);
+				if (sourcePoint === null) return true;
+				const stroke = strokesRef.current[active.index];
+				if (!stroke) return false;
+				const step = inpaintStrokeGeomOf(stroke.radius, active.geom.zoom);
+				const extra = inpaintStrokePointsOf(active.last, sourcePoint, step.diameter);
+				if (extra.length === 0) return true;
+				const merged = [...stroke.points, ...extra];
+				strokesRef.current[active.index] = { ...stroke, points: merged.length > 20000 ? merged.slice(merged.length - 20000) : merged };
+				inpaintPaintStroke(
+					inpaintContextOf(masterRef.current),
+					{ ...stroke, points: [{ x: active.last.x, y: active.last.y }, ...extra] },
+					size,
+				);
+				active.last = sourcePoint;
+				tintRef.current = null;
+				setDisplayTick((n) => n + 1);
+				return true;
+			};
+			const endStroke = () => {
+				if (!drawingRef.current) return;
+				drawingRef.current = null;
+				if (strokesRef.current.length > INPAINT_CARD_STROKE_CAP) {
+					// 笔数超过快照闸：把最旧的笔【烤进】master 已经做过了（master 一直在画），只是不再进快照
+					strokesRef.current = strokesRef.current.slice(-INPAINT_CARD_STROKE_CAP);
+				}
+				flushPrefs();
+			};
+			const beginPan = (event) => {
+				/* 0.9.7 ⑧：同上，控件子树也不进平移 —— 老写法这里 setPointerCapture 之后，pointerup 与随后
+				   派生的 click 全被重定向到视口，按钮 onClick 一辈子不触发（+ / − / 重置点了没反应）。 */
+				if (inpaintControlHostOf(event && event.target) !== null) return;
+				const point = pointOfEvent(event);
+				if (point === null) return;
+				panRef.current = { pointerId: event.pointerId, startX: point.x, startY: point.y, panX: Number(view.panX) || 0, panY: Number(view.panY) || 0 };
+				try {
+					if (viewportRef.current && typeof viewportRef.current.setPointerCapture === "function" && event.pointerId !== undefined) {
+						viewportRef.current.setPointerCapture(event.pointerId);
+					}
+				} catch {
+					// 抓不住指针不影响平移
+				}
+			};
+			const movePan = (event) => {
+				const active = panRef.current;
+				if (!active) return;
+				const point = pointOfEvent(event);
+				if (point === null) return;
+				const zoom = inpaintZoomOf(view, { width: frame.width, height: frame.height }, size || { width: 1, height: 1 });
+				const clamped = inpaintPanClampOf({ x: active.panX + (point.x - active.startX), y: active.panY + (point.y - active.startY) }, { width: frame.width, height: frame.height }, size || { width: 1, height: 1 }, zoom);
+				setView({ zoom, panX: clamped.x, panY: clamped.y });
+			};
+			const endPan = () => {
+				if (!panRef.current) return;
+				panRef.current = null;
+				flushPrefs();
+			};
+			const onPointerDown = (event) => {
+				/* 0.9.7 ⑧：三处挡控件子树（beginStroke / beginPan / 这里），一处漏了都算没修。 */
+				if (inpaintControlHostOf(event && event.target) !== null) return;
+				/* 0.9.7 ③：按下那一刻把光标形状锁住（在原图上 = 反馈轮 ① 之后的 none，空白处 = grabbing 手形）：
+				   整段拖拽期间跨原图与空白移动都不换形，抬手才解。 */
+				const pressPoint = pointOfEvent(event);
+				// 0.9.7 反馈轮 ①：原图侧那把「锁」从 "crosshair" 换成 "none"（圆圈在原图上照样跟着走），空白侧仍是 grabbing。
+				cursorLockRef.current = inpaintCursorOf(inpaintPointInGeomOf(pressPoint, currentGeom()) === true, "") === "none" ? "none" : "grabbing";
+				setViewportCursor(cursorLockRef.current);
+				if (event && event.button === 2) {
+					beginPan(event);
+					return;
+				}
+				if (beginStroke(event)) return;
+				beginPan(event);
+			};
+			const onPointerMove = (event) => {
+				if (drawingRef.current) {
+					extendStroke(event);
+					/* 0.9.7 ③：正在落笔时光标圈跟着走（形状已经锁住，这里只管圈）。 */
+					setBrushRing(pointOfEvent(event), drawingRef.current.geom);
+					return;
+				}
+				if (panRef.current) {
+					movePan(event);
+					/* ③：平移期间形状锁在按下那一刻 —— 哪怕指针从空白拖进原图也不换成十字。 */
+					setViewportCursor(inpaintCursorOf(null, cursorLockRef.current));
+					return;
+				}
+				/* ③：没按下 = 悬停取样：原图上 → 十字 + 圈，空白网格上 → 手形（用户要的就是这个区别）。 */
+				const point = pointOfEvent(event);
+				const geom = currentGeom();
+				const overSource = inpaintPointInGeomOf(point, geom) === true;
+				setViewportCursor(inpaintCursorOf(overSource, cursorLockRef.current));
+				setBrushRing(point, geom);
+			};
+			const onPointerUp = (event) => {
+				/* 0.9.7 ③：抬手解锁光标，并按落点重新给一次形状（下一次移动会继续跟）。 */
+				cursorLockRef.current = "";
+				setViewportCursor(inpaintCursorOf(inpaintPointInGeomOf(pointOfEvent(event), currentGeom()) === true, ""));
+				endStroke();
+				try {
+					if (viewportRef.current && typeof viewportRef.current.releasePointerCapture === "function" && event && event.pointerId !== undefined) {
+						viewportRef.current.releasePointerCapture(event.pointerId);
+					}
+				} catch {
+					// 释放失败无所谓
+				}
+				endPan();
+			};
+			/* 0.9.7 ③：指针离开视口 → 光标圈收掉（不然圈会留在边缘上骗人）。 */
+			const onPointerLeave = (event) => {
+				if (drawingRef.current || panRef.current) return;
+				setBrushRing(null, null);
+				setViewportCursor(inpaintCursorOf(false, ""));
+			};
+			const onWheel = (event) => {
+				const direction = Number(event.deltaY) > 0 ? -1 : 1;
+				const zoom = inpaintZoomStepOf(view, { width: frame.width, height: frame.height }, size || { width: 1, height: 1 }, direction);
+				const clamped = inpaintPanClampOf({ x: Number(view.panX) || 0, y: Number(view.panY) || 0 }, { width: frame.width, height: frame.height }, size || { width: 1, height: 1 }, zoom);
+				setView({ zoom, panX: clamped.x, panY: clamped.y });
+				if (prefsTimerRef.current) window.clearTimeout(prefsTimerRef.current);
+				prefsTimerRef.current = window.setTimeout(() => writePrefs(), 400);
+			};
+			const zoomBy = (direction) => {
+				const zoom = inpaintZoomStepOf(view, { width: frame.width, height: frame.height }, size || { width: 1, height: 1 }, direction);
+				const clamped = inpaintPanClampOf({ x: Number(view.panX) || 0, y: Number(view.panY) || 0 }, { width: frame.width, height: frame.height }, size || { width: 1, height: 1 }, zoom);
+				setView({ zoom, panX: clamped.x, panY: clamped.y });
+			};
+			const resetView = () => {
+				setView({ ...INPAINT_FORM_VIEW_RESET });
+				flushPrefs();
+			};
+			const clearMask = () => {
+				pushHistory("clear");
+				strokesRef.current = [];
+				layersRef.current = [];
+				redoRef.current = [];
+				// 0.9.7 反馈轮 ④：新的一步（一笔下去 / 一次清空）落地 ⇒ 连续撤销计数归零，第一行那枚「已撤销 X/Y 步」随之消失。
+				undoneRef.current = 0;
+				clearedRef.current = true;
+				drawingRef.current = null;
+				panRef.current = null;
+				/* 清空 = 与盘上那张脱钩（只清引用，不写盘：写盘只在提交时发生），下一次提交会覆盖它。 */
+				maskPathRef.current = "";
+				if (masterRef.current && size) {
+					const ctx = inpaintContextOf(masterRef.current);
+					if (ctx) ctx.clearRect(0, 0, size.width, size.height);
+				}
+				tintRef.current = null;
+				setMaskSavedAt(0);
+				setNote("蒙版已清空（画布上没有笔迹）");
+				setDisplayTick((n) => n + 1);
+				writePrefs({ cleared: true, strokes: [], layers: [], maskPath: "" });
+			};
+			const undo = () => {
+				/* 0.9.7 ⑦：撤销按【步】走 —— 一笔是一步，「清空蒙版」也是一步（连同那之前捡回的回捡层一起还原）。
+				   栈空时点撤销：一个请求都不发、盘上一个字节都不写（撤销只在内存里走），只把话说明白。 */
+				if (historyRef.current.length === 0) {
+					setNote("没有可撤销的编辑（撤销栈是空的；撤销不往盘上写东西，也不动盘上那份蒙版）");
+					return;
+				}
+				const step = historyRef.current[historyRef.current.length - 1];
+				historyRef.current = historyRef.current.slice(0, -1);
+				/* 重做没有按钮（captain 裁的），Ctrl+Y 仍可用：把撤销前那批笔原样放进 redoRef。 */
+				redoRef.current = strokesRef.current.slice();
+				strokesRef.current = step.strokes;
+				layersRef.current = step.layers;
+				clearedRef.current = step.cleared === true;
+				maskPathRef.current = step.maskPath;
+				drawingRef.current = null;
+				if (masterRef.current && size) inpaintRebuildMaster(masterRef.current, size, layersRef.current, strokesRef.current, layerImagesRef.current);
+				tintRef.current = null;
+				setMaskSavedAt(0);
+				/* 0.9.7 反馈轮 ④：撤销不再打一行长文案 —— 「已撤销一步（还能再撤 N 步；重做走 Ctrl+Y）」和
+				   「已撤销「清空蒙版」：笔迹和捡回的蒙版都回来了」都不再出现（用户点名要简洁）。撤了几步由
+				   第一行末位那枚「已撤销X/Y步」读数说；撤掉的是笔还是清空，画布上本来就看得见。
+				   这里只把上一条遗留的提示清掉，免得上一句（比如「蒙版已清空」）挂着像是刚发生的事。
+				   栈空那句「没有可撤销的编辑…」照旧保留（见 undo 开头那个 return）。 */
+				undoneRef.current += 1;
+				setNote("");
+				setDisplayTick((n) => n + 1);
+				setHistoryTick((n) => n + 1);
+				flushPrefs();
+			};
+			const redo = () => {
+				if (redoRef.current.length === 0) return;
+				/* 0.9.7 ⑦：重做也记一步，undo → redo → undo 才不会撤到栈空却回不去。 */
+				pushHistory("edit");
+				// 0.9.7 反馈轮 ④：重做一步 = 少撤一步（撤销读数 X 往回走；走到 0 就不渲染了）。
+				if (undoneRef.current > 0) undoneRef.current -= 1;
+				const last = redoRef.current[redoRef.current.length - 1];
+				redoRef.current = redoRef.current.slice(0, -1);
+				strokesRef.current = [...strokesRef.current, last];
+				clearedRef.current = false;
+				if (masterRef.current && size) inpaintRebuildMaster(masterRef.current, size, layersRef.current, strokesRef.current, layerImagesRef.current);
+				tintRef.current = null;
+				setDisplayTick((n) => n + 1);
+				flushPrefs();
+			};
+			const onKeyDown = (event) => {
+				const key = typeof event.key === "string" ? event.key.toLowerCase() : "";
+				const modifier = event.ctrlKey === true || event.metaKey === true;
+				if (!modifier || key === "") return;
+				if (key === "z" && event.shiftKey !== true) {
+					event.preventDefault();
+					undo();
+				} else if ((key === "y" && event.shiftKey !== true) || (key === "z" && event.shiftKey === true)) {
+					event.preventDefault();
+					redo();
+				}
+			};
+
+			/* ---- 提交：先 POST /comfyui/inpaint/mask 落盘，拿到 path，再 POST /comfyui/inpaint/run。
+			   蒙版绝不进 run 体（体上限 32 KiB）；run 体只带盘上路径。 ---- */
+			const ready = Boolean(size) && sourceReady === true && board.loading === false && board.error === "" && busy === false;
+			const submit = async () => {
+				if (busy) return;
+				/* 0.9.7 ⑬：这一发没有提示词就不提交，而且早退在导出与落盘【之前】⇒ 蒙版一次都没往盘上写、
+				   run 一次都没 POST（真机要的是「插件不替用户造一句他没写过的话」）。
+				   按钮不禁用（recon §4.1⑥：钉住 disabled 仍是 false），挡在 submit 最前，点了当场把原因写在表上。 */
+				if (!inpaintPromptSubmittedOf(promptArg)) {
+					setNote("这条卡片没有提示词（那条工具调用里的 prompt 是空的），没有提交：插件不替你填一句，也不拿工作流图里挂着的字面默认词当你的指令。要跑这一发，请让模型带着 prompt 重新发起。");
+					return;
+				}
+				if (!size || !masterRef.current) {
+					setNote("原图信息还没读回来（尺寸未知），没有提交");
+					return;
+				}
+				const exported = inpaintExportMaskOf(masterRef.current, size);
+				if (exported.ink !== true || exported.dataUrl === "") {
+					setNote("蒙版是空的（没有笔迹），没有提交");
+					return;
+				}
+				/* 0.9.7 ⑨：提交前最后一道尺寸一致性闸（客户端侧的自证）：master 与导出画布都必须逐原图像素。
+				   正常路径永远相等（master 就是按 /board 那份原图宽高建的）；不相等说明中间哪一层把尺寸弄歪了
+				   ⇒ 不提交，两端数字都报出来（插件不替你缩放）。 */
+				if (!exported.canvas || exported.canvas.width !== size.width || exported.canvas.height !== size.height) {
+					setNote(
+						`蒙版导出是 ${exported.canvas ? exported.canvas.width : "?"}×${exported.canvas ? exported.canvas.height : "?"}、原图是 ${size.width}×${size.height}，插件不替你缩放：没有提交（导出尺寸与原图不一致）`,
+					);
+					return;
+				}
+				setBusy(true);
+				flushPrefs();
+				try {
+					const maskBody = inpaintMaskSaveBodyOf({ sessionId, workflow: workflowArg, image }, exported.dataUrl);
+					const maskSaved = await jsonPostStatus(INPAINT_FORM_MASK_ROUTE, maskBody);
+					const maskPath = maskSaved && maskSaved.data && typeof maskSaved.data.path === "string" ? maskSaved.data.path : "";
+					if (!maskSaved || maskSaved.ok !== true || maskPath === "") {
+						setNote(`蒙版落盘失败（HTTP ${maskSaved ? maskSaved.status : "?"}）：${inpaintFormErrorOf(maskSaved ? maskSaved.status : 0, maskSaved ? maskSaved.data : null)}`);
+						setBusy(false);
+						return;
+					}
+					maskPathRef.current = maskPath;
+					/* 0.9.7 ⑥：这一发的蒙版刚落盘，回执里带着 path/宽高和（能铸票时的）url ⇒ 画廊当场多一格。
+					   0.9.7 ⑤：产物换了 ⇒ 上一轮的「取不到」标记跟着清掉，不然新产物会被旧标记压住。 */
+					setMaskTile({
+						url: maskSaved.data && typeof maskSaved.data.url === "string" ? maskSaved.data.url : "",
+						path: maskPath,
+						width: maskSaved.data && Number.isFinite(Number(maskSaved.data.width)) ? Number(maskSaved.data.width) : 0,
+						height: maskSaved.data && Number.isFinite(Number(maskSaved.data.height)) ? Number(maskSaved.data.height) : 0,
+					});
+					setGalleryBroken({});
+					seqRef.current += 1;
+					const cardRun = inpaintCardRunOf(callId, seqRef.current, Date.now());
+					const draft = {
+						maskPath,
+						prompt: promptArg,
+						negative: negativeArg,
+						...optional,
+					};
+					const body = inpaintRunBodyOf({ sessionId, cwd, workflow: workflowArg, image }, draft, refs, cardRun);
+					const run = await jsonPostStatus(INPAINT_FORM_RUN_ROUTE, body);
+					const payload = run && run.data ? run.data : null;
+					if (!run || run.ok !== true) {
+						setNote(`提交失败（HTTP ${run ? run.status : "?"}）：${inpaintFormErrorOf(run ? run.status : 0, payload)}`);
+						setBusy(false);
+						return;
+					}
+					/* 0.9.7 真机验收补丁：run 回执的 files 是 lib/runtime.js 落盘后 push 进来的【路径字符串数组】
+					   （lib/runtime.js 的 files.push(savedPath)），不是 { path } 行对象。0.9.7 初版按 file.path 取，
+					   真实回执每项都取成空串 ⇒ nextFiles 恒为 []，画廊只剩蒙版那一格、产物一格都不出。
+					   对象行仅在旧夹具里出现，这里两种形状都收；字符串形状才是服务端契约。 */
+					const nextFiles =
+						payload && Array.isArray(payload.files)
+							? payload.files
+									.map((file) => (typeof file === "string" ? file : file && typeof file.path === "string" ? file.path : ""))
+									.filter((p) => p !== "")
+							: [];
+					setFiles(nextFiles);
+					setMaskSavedAt(Date.now());
+					/* 0.9.7 ⑪：提交回执里的三句技术说明同样不在编辑表下面念（服务端 notes 与日志一个字没少）。 */
+					const notes = inpaintFormNoteKeepOf(payload && Array.isArray(payload.notes) ? payload.notes : []);
+					setNote(notes.length > 0 ? notes.join("；") : `已提交（蒙版 ${exported.canvas.width}×${exported.canvas.height}）`);
+					clearedRef.current = false;
+					writePrefs({ maskPath, files: nextFiles });
+				} catch (error) {
+					setNote(`提交出错：${(error && error.message) || error}`);
+				}
+				setBusy(false);
+			};
+
+			const shownZoom = inpaintZoomOf(view, { width: frame.width, height: frame.height }, size || { width: 1, height: 1 });
+			/* 0.9.7 ③：光标圈的直径按 半径×当前倍率 现算（与落笔粗细同一份 inpaintStrokeGeomOf）：直径写在
+			   render 里 ⇒ 改半径、滚轮缩放都跟着变（夹具就在树上读这个数）；位置由 pointermove 命令式写。
+			   橡皮擦那圈白描边、画笔那圈跟着当前编辑色走，一眼看得出手里是哪把、圈多大。 */
+			const ringPx = inpaintBrushRingDiameterOf(radius, shownZoom);
+			const ringBorderCss = tool === "eraser" ? "rgba(255,255,255,0.9)" : inpaintColorCssOf(color);
+			/* 0.9.7 ⑦：撤销按钮灰不灰看栈深。栈深在 ref 里（ref 不触发渲染），historyTick 就是那一下渲染；
+			   顺手把深度挂到 data-inpaint-undo-depth 上，夹具直接读数，不用猜。 */
+			const undoDepth = historyTick >= 0 ? historyRef.current.length : 0;
+			/* 0.9.7 反馈轮 ④：撤销读数（第一行末位那枚「已撤销X/Y步」）。X = 连续撤销的步数
+			   （撤销 +1 / 重做 −1 / 新笔或清空归零），Y = 本来能撤的总步数 = 现栈深 + 已撤的，封顶
+			   INPAINT_FORM_HISTORY_CAP（30）—— 也就是 Y 永远不超过栈深上限，撤到底时 X 与 Y 相等。
+			   X=0（没撤过，或撤完又画了新东西）⇒ 整枚【不渲染】：不显示「0/0」，也不给空位撑着。 */
+			const undoneSteps = historyTick >= 0 ? undoneRef.current : 0;
+			const undoTotal = Math.min(INPAINT_FORM_HISTORY_CAP, undoDepth + undoneSteps);
+			const maskNote = maskSavedAt > 0 ? "蒙版已存" : inpaintMaskHasPathOf({ path: maskPathRef.current }) ? "已捡回上次蒙版" : "";
+			/* 0.9.7 ⑥⑫：画廊那一格蒙版的取数与尺寸读数、⑫ 的提示词回显（都只读现成的数，不新发请求）。 */
+			const maskTileBrokenKey = maskTile === null ? "" : maskTile.url || maskTile.path;
+			const maskTileSrc = inpaintMaskTileSrcOf(maskTile);
+			const maskTileDims = inpaintMaskTileSizeOf(maskTile);
+			const promptEcho = inpaintPromptEchoTextOf(promptArg);
+
+			return h(
+				"div",
+				{ "data-comfyui-inpaint-card": callId || "call", style: INPAINT_FORM_CARD_STYLE },
+				/* 第一行：画笔 / 橡皮擦图案滑块 + 清空蒙版 */
+				h(
+					"div",
+					{ "data-inpaint-row": "tools", style: INPAINT_FORM_ROW_STYLE },
+					h(
+						"div",
+						{ "data-inpaint-tool-switch": tool, role: "radiogroup", title: "画笔 / 橡皮擦", style: INPAINT_FORM_SWITCH_STYLE },
+						h("span", {
+							"data-inpaint-switch-knob": tool,
+							style: { ...INPAINT_FORM_SWITCH_KNOB_STYLE, transform: tool === "brush" ? "translateX(0)" : "translateX(100%)" },
+						}),
+						INPAINT_FORM_TOOLS.map((name) =>
+							h(
+								"button",
+								{
+									key: name,
+									"data-inpaint-tool": name,
+									type: "button",
+									role: "radio",
+									"aria-checked": tool === name,
+									title: name === "brush" ? "画笔" : "橡皮擦",
+									onClick: () => {
+										setTool(name);
+										writePrefs({ tool: name });
+									},
+									style: { ...INPAINT_FORM_SWITCH_ITEM_STYLE, ...(tool === name ? INPAINT_FORM_SWITCH_ITEM_ACTIVE_STYLE : null) },
+								},
+								ComfyInpaintToolGlyph(name),
+							),
+						),
+					),
+					h(
+						"button",
+						{
+							/* 0.9.7 ⑦：撤销（图案按钮），按用户规格放在「清空蒙版」之前；重做不摆按钮，仍走 Ctrl+Y。 */
+							"data-inpaint-undo": "1",
+							"data-inpaint-undo-depth": String(undoDepth),
+							type: "button",
+							disabled: undoDepth === 0,
+							title: "撤销上一步编辑（Ctrl+Z；清空蒙版也算一步，撤得回来）",
+							"aria-label": "撤销",
+							onClick: undo,
+							style: { ...INPAINT_FORM_GLYPH_BTN_STYLE, ...(undoDepth === 0 ? INPAINT_FORM_DISABLED_STYLE : null) },
+						},
+						ComfyInpaintUndoGlyph(),
+					),
+					h(
+						"button",
+						{
+							"data-inpaint-clear": "1",
+							type: "button",
+							title: "清空画布上的全部笔迹",
+							onClick: clearMask,
+							style: INPAINT_FORM_BUTTON_STYLE,
+						},
+						"清空蒙版",
+					),
+					maskNote === "" ? null : h("span", { "data-inpaint-mask-note": maskNote, style: INPAINT_FORM_NOTE_STYLE }, maskNote),
+					/* 0.9.7 反馈轮 ④：撤销读数放在第一行【末位】（清空蒙版按钮之后），一句话讲完撤销进度：
+					   「已撤销X/Y步」。撤销 / 重做 / 新笔都只动这一枚，不再在别处打一行长文案。 */
+					undoneSteps === 0 ? null : h("span", { "data-inpaint-undo-readout": `${undoneSteps}/${undoTotal}`, style: INPAINT_FORM_READOUT_STYLE }, `已撤销${undoneSteps}/${undoTotal}步`),
+				),
+				/* 第二行：画笔半径 / 边缘羽化（默认 0）/ 蒙版不透明度（默认 100%） */
+				h(
+					"div",
+					{ "data-inpaint-row": "brush", style: INPAINT_FORM_ROW_STYLE },
+					h(
+						"span",
+						{ "data-inpaint-cell": "radius", style: INPAINT_FORM_CELL_STYLE },
+						h("span", { "data-inpaint-label": "radius", style: INPAINT_FORM_LABEL_STYLE }, "画笔半径"),
+						h("input", {
+							"data-inpaint-slider": "radius",
+							type: "range",
+							min: String(INPAINT_FORM_RADIUS_MIN),
+							max: String(INPAINT_FORM_RADIUS_MAX),
+							step: "1",
+							value: String(radius),
+							title: "画笔半径（按原图像素）",
+							"aria-label": "画笔半径",
+							style: INPAINT_FORM_SLIDER_STYLE,
+							onChange: (event) => setRadius(inpaintControlStateOf({ radius: event && event.target ? event.target.value : radius }).radius),
+							onPointerUp: flushPrefs,
+						}),
+						h("span", { "data-inpaint-readout": "radius", style: INPAINT_FORM_READOUT_STYLE }, String(radius)),
+					),
+					h(
+						"span",
+						{ "data-inpaint-cell": "feather", style: INPAINT_FORM_CELL_STYLE },
+						h("span", { "data-inpaint-label": "feather", style: INPAINT_FORM_LABEL_STYLE }, "羽化"),
+						h("input", {
+							"data-inpaint-slider": "feather",
+							type: "range",
+							min: String(INPAINT_FORM_FEATHER_MIN),
+							max: String(INPAINT_FORM_FEATHER_MAX),
+							step: "1",
+							value: String(feather),
+							title: "画笔边缘羽化（0 = 硬边）",
+							"aria-label": "画笔边缘羽化",
+							style: INPAINT_FORM_SLIDER_STYLE,
+							onChange: (event) => setFeather(inpaintControlStateOf({ feather: event && event.target ? event.target.value : feather }).feather),
+							onPointerUp: flushPrefs,
+						}),
+						h("span", { "data-inpaint-readout": "feather", style: INPAINT_FORM_READOUT_STYLE }, String(feather)),
+					),
+					h(
+						"span",
+						{ "data-inpaint-cell": "maskOpacity", style: INPAINT_FORM_CELL_STYLE },
+						h("span", { "data-inpaint-label": "maskOpacity", style: INPAINT_FORM_LABEL_STYLE }, "蒙版不透明度"),
+						h("input", {
+							"data-inpaint-slider": "maskOpacity",
+							type: "range",
+							min: String(INPAINT_FORM_OPACITY_MIN),
+							max: String(INPAINT_FORM_OPACITY_MAX),
+							step: "1",
+							value: String(maskOpacity),
+							title: "蒙版不透明度（只影响编辑区显示，提交按逐像素黑白）",
+							"aria-label": "蒙版不透明度",
+							style: INPAINT_FORM_SLIDER_STYLE,
+							onChange: (event) => setMaskOpacity(inpaintControlStateOf({ maskOpacity: event && event.target ? event.target.value : maskOpacity }).maskOpacity),
+							onPointerUp: flushPrefs,
+						}),
+						h("span", { "data-inpaint-readout": "maskOpacity", style: INPAINT_FORM_READOUT_STYLE }, `${maskOpacity}%`),
+					),
+				),
+				/* 第三行：红 / 绿 / 蓝 / 黄圆形颜色按钮（默认红）+ 预览蒙版最大不透明度（默认 80%） */
+				h(
+					"div",
+					{ "data-inpaint-row": "color", style: INPAINT_FORM_ROW_STYLE },
+					h(
+						"span",
+						{
+							"data-inpaint-color-group": color,
+							role: "radiogroup",
+							"aria-label": "蒙版编辑色",
+							style: INPAINT_FORM_CELL_STYLE,
+						},
+						INPAINT_FORM_COLORS.map((entry) =>
+							h("button", {
+								key: entry.key,
+								"data-inpaint-color": entry.key,
+								type: "button",
+								role: "radio",
+								"aria-checked": color === entry.key,
+								"aria-label": entry.label,
+								title: entry.label,
+								onClick: () => {
+									setColor(entry.key);
+									writePrefs({ color: entry.key });
+								},
+								style: { ...INPAINT_FORM_COLOR_BTN_STYLE, background: entry.css, ...(color === entry.key ? INPAINT_FORM_COLOR_BTN_ACTIVE_STYLE : null) },
+							}),
+						),
+					),
+					h(
+						"span",
+						{ "data-inpaint-cell": "previewOpacity", style: INPAINT_FORM_CELL_STYLE },
+						h("span", { "data-inpaint-label": "previewOpacity", style: INPAINT_FORM_LABEL_STYLE }, "预览蒙版不透明度"),
+						h("input", {
+							"data-inpaint-slider": "previewOpacity",
+							type: "range",
+							min: String(INPAINT_FORM_OPACITY_MIN),
+							max: String(INPAINT_FORM_OPACITY_MAX),
+							step: "1",
+							value: String(previewOpacity),
+							title: "预览蒙版最大不透明度（蒙版叠在原图上的上限）",
+							"aria-label": "预览蒙版最大不透明度",
+							style: INPAINT_FORM_SLIDER_STYLE,
+							onChange: (event) => setPreviewOpacity(inpaintControlStateOf({ previewOpacity: event && event.target ? event.target.value : previewOpacity }).previewOpacity),
+							onPointerUp: flushPrefs,
+						}),
+						h("span", { "data-inpaint-readout": "previewOpacity", style: INPAINT_FORM_READOUT_STYLE }, `${previewOpacity}%`),
+					),
+				),
+				/* 网格画布：拖空白处 / 右键拖 = 平移；滚轮或角上按钮 = 缩放；⤢ = 重置视图。
+				   点在原图上 = 按当前画笔 / 橡皮状态涂上或清除。整个视口不印任何说明文字。 */
+				h(
+					"div",
+					{
+						"data-inpaint-viewport": "1",
+						ref: viewportRef,
+						tabIndex: 0,
+						role: "group",
+						"aria-label": "局部重绘蒙版画布",
+						title: `原图 ${size ? `${size.width}×${size.height}` : "尺寸未读"} · 蒙版逐像素一致`,
+						style: { ...INPAINT_FORM_VIEWPORT_STYLE, background: `${INPAINT_FORM_GRID_IMAGE}, ${INPAINT_FORM_CANVAS_BG}`, backgroundSize: `${INPAINT_FORM_GRID_PX}px ${INPAINT_FORM_GRID_PX}px, ${INPAINT_FORM_GRID_PX * 5}px ${INPAINT_FORM_GRID_PX * 5}px` },
+						onPointerDown: onPointerDown,
+						onPointerMove: onPointerMove,
+						onPointerUp: onPointerUp,
+						onPointerCancel: onPointerUp,
+						onPointerLeave: onPointerLeave,
+						onWheel: onWheel,
+						onContextMenu: (event) => event.preventDefault(),
+						onKeyDown,
+					},
+					h("canvas", { "data-inpaint-canvas": "mask", ref: maskCanvasRef, style: INPAINT_FORM_LAYER_STYLE }),
+					/* 0.9.7 ③：光标圈（不是文字、不吃事件）。data-inpaint-brush-ring 的值 = 当前屏显直径 px，
+					   夹具按它钉「圈随 半径×缩放 变」；left/top 由 pointermove 写，不在这份 style 里。 */
+					h("span", {
+						"data-inpaint-brush-ring": `${ringPx}px`,
+						"aria-hidden": "true",
+						ref: brushRingRef,
+						style: { ...INPAINT_FORM_BRUSH_RING_STYLE, width: `${ringPx}px`, height: `${ringPx}px`, borderColor: ringBorderCss },
+					}),
+					h(
+						"div",
+						{ "data-inpaint-view-row": "1", "data-inpaint-ui": "1", style: INPAINT_FORM_VIEW_BTN_ROW_STYLE },
+						h("span", { "data-inpaint-view-readout": `${Math.round(shownZoom * 100)}%`, style: INPAINT_FORM_READOUT_STYLE }, `${Math.round(shownZoom * 100)}%`),
+						/* 0.9.7 ⑧：三枚按钮各带 onPointerDown → stopPropagation（再加 beginStroke / beginPan / onPointerDown
+						   三处挡控件子树）：视口那条 onPointerDown 再也接不住这一下，click 才落得回按钮。 */
+						h("button", { "data-inpaint-view": "out", type: "button", title: "缩小", onPointerDown: (event) => event.stopPropagation(), onClick: () => zoomBy(-1), style: INPAINT_FORM_VIEW_BTN_STYLE }, ComfyInpaintViewGlyph("out")),
+						h("button", { "data-inpaint-view": "in", type: "button", title: "放大", onPointerDown: (event) => event.stopPropagation(), onClick: () => zoomBy(1), style: INPAINT_FORM_VIEW_BTN_STYLE }, ComfyInpaintViewGlyph("in")),
+						h("button", { "data-inpaint-view": "reset", type: "button", title: "重置视图（适配窗口）", onPointerDown: (event) => event.stopPropagation(), onClick: resetView, style: INPAINT_FORM_VIEW_BTN_STYLE }, ComfyInpaintViewGlyph("reset")),
+					),
+				),
+				refCount > 0 ? h("div", { "data-inpaint-refs": String(refCount), title: `这条调用带了 ${refCount} 张参考图（image2..image8），提交时一并交给工作流`, style: INPAINT_FORM_NOTE_STYLE }) : null,
+				files.length > 0 || maskTile !== null
+					? h(
+							"div",
+							{ "data-inpaint-files": String(files.length), style: INPAINT_FORM_GALLERY_ROW_STYLE },
+							/* 0.9.7 ⑥：第一格是这一发提交出去的蒙版本身（不进 data-inpaint-files 的计数：
+							   那个数说的是产物，蒙版格是编辑结果的自证）。 */
+							maskTile === null
+								? null
+								: h(
+										"div",
+										{
+											key: "mask-tile",
+											"data-inpaint-mask-tile": "1",
+											"data-inpaint-mask-size": maskTileDims,
+											title: `本次提交给 ComfyUI 的蒙版${maskTileDims === "" ? "" : `（${maskTileDims}）`}：白=要重绘的那块`,
+											style: INPAINT_FORM_MASK_TILE_STYLE,
+										},
+										maskTileSrc === "" || galleryBroken[maskTileBrokenKey] === true
+											? h("span", { key: "mask-broken", "data-inpaint-mask-broken": "1", style: INPAINT_FORM_MASK_BROKEN_STYLE }) // 0.9.7 反馈轮 ②：虚线空位，一个字都不打（broken 状态仍在属性上，排查靠它）
+											: h("img", {
+													key: "mask-thumb",
+													"data-inpaint-mask-thumb": "1",
+													src: maskTileSrc,
+													alt: "蒙版",
+													loading: "lazy",
+													style: INPAINT_FORM_MASK_THUMB_STYLE,
+													onError: () => setGalleryBroken((current) => (current[maskTileBrokenKey] === true ? current : { ...current, [maskTileBrokenKey]: true })),
+												}),
+										h("span", { key: "mask-caption", "data-inpaint-mask-caption": "1", style: INPAINT_FORM_MASK_CAPTION_STYLE }, maskTileDims === "" ? "蒙版" : `蒙版 ${maskTileDims}`),
+									),
+							/* 0.9.7 ⑤：这一排的数据源是回执里的路径（不是资产行）⇒ 走 assetRawSrcOf，
+							   0.9.6 在这里喂给 assetDisplaySrcOf 一个字符串，取回来的是空 path，缩略图一格都不出。
+							   取不到就在那一格原位标出来，不整排消失。 */
+							files.map((path, index) =>
+								galleryBroken[path] === true
+									? h("span", { key: `${path}-${index}`, "data-inpaint-gallery-broken": "1", style: INPAINT_FORM_GALLERY_BROKEN_STYLE }, "取不到这张")
+									: h("img", {
+											key: `${path}-${index}`,
+											"data-inpaint-gallery-thumb": "1",
+											src: assetRawSrcOf(path),
+											alt: "",
+											loading: "lazy",
+											style: INPAINT_FORM_THUMB_STYLE,
+											onError: () => setGalleryBroken((current) => (current[path] === true ? current : { ...current, [path]: true })),
+										}),
+							),
+						)
+					: null,
+				note === "" ? null : h("div", { "data-inpaint-note": "1", style: INPAINT_FORM_NOTE_STYLE }, note),
+				/* board 读失败时给一枚重试图标（无文字），点一下重拉一次原图信息。 */
+				board.error === ""
+					? null
+					: h(
+							"button",
+							{
+								"data-inpaint-board-retry": "1",
+								type: "button",
+								title: "重新读取原图信息",
+								"aria-label": "重试",
+								onClick: () => setBoardTick((n) => n + 1),
+								style: INPAINT_FORM_BUTTON_STYLE,
+							},
+							ComfyInpaintViewGlyph("retry"),
+						),
+				/* 0.9.7 ⑫：本次提交给 ComfyUI 的提示词，只读回显。真值只有 promptArg：卡片上没有输入框、
+				   不回落 defaults、不回落图里挂着的字面词，也不为此多发一个请求。空的时候把「这一发会被 ⑬ 挡下」
+				   写在脸上，而不是让用户按下提交去撞错误。 */
+				h(
+					"div",
+					{
+						"data-inpaint-prompt-echo": "1",
+						"data-inpaint-prompt-state": promptEcho === "" ? "empty" : "ok",
+						"data-inpaint-prompt-length": String(promptEcho.length),
+						title: promptEcho === "" ? "这条卡片没有提示词：提交会被插件挡下（0.9.7 ⑬），插件不替你填一句" : "本次提交给 ComfyUI 的 prompt（只读，来自那条工具调用）",
+						style: INPAINT_FORM_PROMPT_ROW_STYLE,
+					},
+					h("span", { "data-inpaint-prompt-label": "1", style: INPAINT_FORM_LABEL_STYLE }, "已提交提示词"),
+					h(
+						"span",
+						{
+							"data-inpaint-prompt-text": "1",
+							style: promptEcho === "" ? { ...INPAINT_FORM_GALLERY_BROKEN_STYLE, whiteSpace: "pre-wrap", wordBreak: "break-word" } : INPAINT_FORM_PROMPT_TEXT_STYLE,
+						},
+						promptEcho === "" ? "（没有：提交会被挡下，插件不替你填）" : promptEcho,
+					),
+				),
+				/* 底部：提交修改（插件把原图与蒙版交给对应工作流） */
+				h(
+					"div",
+					{ "data-inpaint-row": "submit", style: INPAINT_FORM_ROW_STYLE },
+					h(
+						"button",
+						{
+							"data-inpaint-submit": "1",
+							type: "button",
+							disabled: !ready,
+							title: ready ? "上传原图与蒙版并提交到对应工作流" : board.error !== "" ? board.error : "原图信息读取中",
+							"aria-label": "提交修改",
+							onClick: submit,
+							style: { ...INPAINT_FORM_SUBMIT_STYLE, ...(ready ? null : INPAINT_FORM_DISABLED_STYLE) },
+						},
+						busy === true ? "…" : "提交修改",
+					),
+				),
 			);
 		}
 
@@ -14919,9 +17467,41 @@ window.__ModuleLoader__.load({
 								);
 								return unregister;
 							});
+							/* 0.9.6 需求②（T7/C2）：局部重绘蒙版编辑器的 A2 两半，与扩图表同款但独立 kind/key。
+							   编辑器只在带 preview=true 的 comfy_inpaint 调用下面出现；提交走 POST /comfyui/inpaint/run。 */
+							const inpaintDefinition = comfyInpaintFormDefinition();
+							const disposeInpaintDefinition = uiConversation.events.register({
+								kind: inpaintDefinition.kind,
+								target: inpaintDefinition.target,
+								match: {
+									"turn/start": inpaintDefinition.match,
+									"turn/end": inpaintDefinition.match,
+									"tool/call": inpaintDefinition.match,
+									// 报错的那次调用标 failed ⇒ 不出编辑器（与扩图同一条闸）
+									"tool/result": inpaintDefinition.match,
+								},
+								start: inpaintDefinition.start,
+								update: inpaintDefinition.update,
+								buildLocationData: inpaintDefinition.buildLocationData,
+								buildViewNode: inpaintDefinition.buildViewNode,
+							});
+							const disposeInpaintRenderer = slots.inject("conversation.chat.node", () => {
+								const unregister = slots.register(
+									{
+										name: "conversation.chat.node",
+										key: INPAINT_FORM_NODE_KIND,
+										inject: (sessionId) => (typeof sessionId === "string" && sessionId !== "" ? { sessionId } : {}),
+									},
+									ComfyInpaintFormNode,
+								);
+								return unregister;
+							});
 							setInlineGalleryRegistered(true);
 							return () => {
 								setInlineGalleryRegistered(false);
+								// 逆序拆：后装的局部重绘编辑器先退，别把别人的订阅链打断
+								if (typeof disposeInpaintRenderer === "function") disposeInpaintRenderer();
+								if (typeof disposeInpaintDefinition === "function") disposeInpaintDefinition();
 								if (typeof disposeOutpaintRenderer === "function") disposeOutpaintRenderer();
 								if (typeof disposeOutpaintDefinition === "function") disposeOutpaintDefinition();
 								if (typeof disposeTtsRenderer === "function") disposeTtsRenderer();

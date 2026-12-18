@@ -35,6 +35,8 @@ const twopassSrc = readFileSync(new URL("../lib/twopass.js", import.meta.url), "
    t14 的贯通断言再加三件：聚合求和 + 唯一措辞 + 顺手计数（T2-A/T2-B），以及 index.js 的回执与片段
    （drawSummary / 目录段 / comfy_inspect 渲染行都 import 真实现，不手抄字符串）。 */
 const { collectOutputs, countOutputs, countRawOutputs, previewNodeIdsFromGraph, previewDropNote, aggregatePreviewDrops, rawOutputsCountOf } = await import("../lib/runtime.js");
+/* 0.9.7 真机反馈 ⑥：出口名单 + 两类丢弃的计数把手（同一份实现，测试不另造判定）。 */
+const { deliverySinkNodeIdsFromGraph, previewDropsOf, nonSinkDropsOf } = await import("../lib/runtime.js");
 const { drawSummary, outpaintFactNote, workflowsCatalogSection, entrySettingsMarkFragment } = await import("../index.js");
 const { inspectWorkflows } = await import("../lib/inspect.js");
 const { createWorkflowStore, MAIN_IMAGE_SIZE_MARK } = await import("../lib/workflows.js");
@@ -129,8 +131,40 @@ ok(runtimeSrc.includes("successSeen && entry?.outputs !== undefined)) return ent
 		"3": { class_type: "Preview", inputs: {} },
 		"4": { class_type: "SaveImage", inputs: {} },
 	} });
-	deepEq(names(neighbours), ["keep1.png", "keep2.png", "keep4.png"], "名字里含 Preview 但不以 Preview 开头的类别不受影响；类名前缀就是规则（Preview 裸名也挡）");
+	/* 0.9.7 真机反馈 ⑥ 翻转了这一条：0.9.6 只挡 Preview*，于是「名字里含 Preview 但不以 Preview 开头」的
+	   那两枚中间节点也算产物 —— 真机上就是 rgthree 的 Image Comparer 把【原图】当产物送回资产托盘。
+	   现在只认交付出口 ⇒ 四枚里只剩带保存类的 keep4.png。类名前缀那条规则本身没动（下面分账钉）。 */
+	deepEq(names(neighbours), ["keep4.png"], "名字里含 Preview 但不以 Preview 开头的类别不被预览规则误伤（类名前缀就是规则，Preview 裸名也挡）；但它们也不是交付出口 ⇒ 0.9.7 ⑥ 起不再当产物");
 }
+
+/* ── 2b. 0.9.7 真机反馈 ⑥：两类丢弃分账 + 两道护栏（只认交付出口之后不能误杀）────── */
+{
+		const g = {
+			"1": { class_type: "PreprocessImage", inputs: {} },
+			"2": { class_type: "ImagePreprocessor", inputs: {} },
+			"3": { class_type: "Preview", inputs: {} },
+			"4": { class_type: "SaveImage", inputs: {} },
+		};
+		const found = collectOutputs(history({
+			"1": { images: [img("keep1.png")] },
+			"2": { images: [img("keep2.png")] },
+			"3": { images: [img("keep3.png")] },
+			"4": { images: [img("keep4.png")] },
+		}), { graph: g });
+		eq(previewDropsOf(found), 1, "⑥ 类名以 Preview 开头的那枚按预览丢（previewDrops 只算它）");
+		eq(nonSinkDropsOf(found), 2, "⑥ 两枚中间节点按「不是交付出口」丢（nonSinkDrops 与 previewDrops 分家）");
+		eq(rawOutputsCountOf(found), 4, "⑥ rawCount 照旧是未过滤口径（两类丢弃都不改这个数，零产出判定与 note 里的数字不漂）");
+		const noExit = collectOutputs(history({
+			"1": { images: [img("keep1.png")] },
+			"3": { images: [img("keep3.png")] },
+		}), { graph: { "1": { class_type: "PreprocessImage", inputs: {} }, "3": { class_type: "Preview", inputs: {} } } });
+		deepEq(names(noExit), ["keep1.png"], "⑥ 护栏：图里认不出任何交付出口 ⇒ 不设闸，退回 0.6.0 的只挡 Preview*（不认识的第三方保存节点绝不能让用户白跑一趟）");
+		eq(nonSinkDropsOf(noExit), 0, "⑥ 护栏那条不记 nonSinkDrops（没设闸就没有「按出口丢」这回事）");
+		const ghost = collectOutputs(history({ "999": { images: [img("unknown_node.png")], a_images: [img("weird.png")] } }),
+			{ graph: { "1": { class_type: "PreprocessImage", inputs: {} }, "4": { class_type: "SaveImage", inputs: {} } } });
+		deepEq(names(ghost), ["unknown_node.png"], "⑥ 护栏：history 里的节点号在提交图上不存在 ⇒ 不丢（认不出类别 ≠ 判定为野产物）");
+		eq(nonSinkDropsOf(ghost), 0, "⑥ 图上不存在的节点号不记 nonSinkDrops（同上）");
+	}
 
 /* ── 3. 判定只看 class_type，绝不看 title（队长钉的口径）────────────────────── */
 {
@@ -399,7 +433,11 @@ ok(runtimeSrc.includes("successSeen && entry?.outputs !== undefined)) return ent
 	includes(runtimeSrc, 'const RAW_OUTPUT_COUNT = Symbol("rawOutputCount");', "用 Symbol 而非字符串键：任何 Object.keys/entries/values 消费方都不会把它当第五个通道");
 	/* t2 起 collectOutputs 先把节点号转成一次 `const id = String(nodeId);`（debug 分支与预览分支共用同一个键），
 	   所以这里钉的是等价形状：预览判定仍只有一处、仍按字符串节点号，且计数在跳过之前（raw 口径不受跳过影响）。 */
-	eq((runtimeSrc.match(/const droppedNode = previewNodeIds\.has\(id\);/g) ?? []).length, 1, "预览判定仍是唯一一处、按字符串节点号（t2 起 id = String(nodeId) 与 debug 分支共用）");
+	/* 0.9.7 反馈⑥ 之后丢弃判定拆成两半（预览 / 非交付出口），但「一处、按字符串节点号」这条纪律不变：
+	   两个 .has(id) 各只许出现一次，且都吃同一个 `const id = String(nodeId)`。 */
+	eq((runtimeSrc.match(/const droppedPreview = previewNodeIds\.has\(id\);/g) ?? []).length, 1, "预览判定仍是唯一一处、按字符串节点号（t2 起 id = String(nodeId) 与 debug 分支共用）");
+	eq((runtimeSrc.match(/const droppedNonSink = !droppedPreview && sinkGate && !sinkNodeIds\.has\(id\) && graphHas\(id\);/g) ?? []).length, 1, "⑥ 出口判定也只有一处：预览之外再看交付出口，且带上「图上看不见就不丢」那道护栏");
+	eq((runtimeSrc.match(/previewNodeIds\.has\(id\)/g) ?? []).length, 1, "⑥ 没有第二处预览判定（拆两半不等于复制一份）");
 	eq((runtimeSrc.match(/const id = String\(nodeId\);/g) ?? []).length, 1, "节点号只转一次字符串，两条通道共用同一个键（不出现第二套 id 口径）");
 	ok((runtimeSrc.match(/rawCount \+= 1;[\s\S]{0,200}?if \(droppedNode\) continue;/) ?? []).length === 1, "先计数再跳过：跳过与否不改变 raw 口径（这条纪律在 t2 的改动后仍然成立）");
 	ok(!/for \(const key of wanted\)[\s\S]{0,400}?\brawCount \+= 1;[\s\S]{0,200}?collectOutputs\(/.test(runtimeSrc.slice(0, runtimeSrc.indexOf("export async function downloadView"))), "计数路径里没有再调一次 collectOutputs（不为求和重复走一遍）");
@@ -418,9 +456,34 @@ ok(runtimeSrc.includes("successSeen && entry?.outputs !== undefined)) return ent
 	const counters = inner.slice(0, dropAt);
 	eq(counters.includes("previewDropped"), false, "求和挂在交付计数器之后，且不参与 files/artifacts/produced 的累加（3/3 仍是 3/3）");
 	eq((inner.slice(dropAt, returnAt).match(/artifacts\.push|produced \+=|files\.push/g) ?? []).length, 0, "求和段落不推文件、不加 produced（不会把预览产物重新算成交付）");
-	includes(runtimeSrc, "note: previewDropNote(previewDropped, 1),", "单抽分支也用同一个措辞函数（作业视图与回执不会漂）");
+	/* 0.9.7 反馈⑥：这一支现在多带第三个参数（这一发丢了几个「不是交付出口」的产物），
+	   措辞仍然只有 previewDropNote 一个生成处 —— 钉的是「同一个函数 + 同一处调用」，不是钉旧签名。 */
+	includes(runtimeSrc, "note: previewDropNote(previewDropped, 1, nonSinkDropped),", "⑥ 单抽分支也用同一个措辞函数，并把非出口丢弃一起报（作业视图与回执不会漂）");
+	includes(runtimeSrc, "const nonSinkDropped = nonSinkDropsOf(found) ?? 0;", "⑥ 这一发的两类丢弃在同一处取数（不在 note 里现算）");
+	includes(runtimeSrc, "...(nonSinkDropped > 0 ? { nonSinkDropped } : {}),", "⑥ F-36 纪律同一条：只有真丢过才多这一把键（正常那几轮的回执字节一个不变）");
 	eq((runtimeSrc.match(/previewDropNote\(/g) ?? []).length, 3, "previewDropNote( 在 lib/runtime.js 只出现 3 次：定义 + aggregatePreviewDrops 内 + 单抽分支（文本只此一处生成，两处消费）");
 	eq((runtimeSrc.match(/aggregatePreviewDrops\(/g) ?? []).length, 2, "aggregatePreviewDrops( 只出现 2 次：定义 + 聚合层调用（求和逻辑不分叉）");
+	/* 措辞本身：nonSinkDropped=0 时【原句一字不动】（0.9.6 的断言与所有正常轮次回执都靠这点）；
+	   >0 时换成把两类分开点名的那句 —— 「输出节点全是 Preview*」在只丢比对/中间节点时是假陈述。 */
+	{
+		const oldSentence = previewDropNote(2, 1);
+		includes(oldSentence, "此工作流的输出节点全是 Preview*", "⑥ 没有非出口丢弃时仍走 0.9.6 那句（旧文案一字未改）");
+		eq(previewDropNote(2, 1, 0), oldSentence, "⑥ 第三参显式给 0 与省略第三参完全同句（旧调用方零风险）");
+		const mixed = previewDropNote(4, 1, 3);
+		ok(!mixed.includes("全是 Preview*"), "⑥ 丢过非出口节点 ⇒ 不再说「输出节点全是 Preview*」（那句是假陈述）");
+		includes(mixed, "其中 3 个来自图上【不是交付出口】的节点", "⑥ 那句把两类丢弃分开点名（用户能看出该去加保存节点）");
+		includes(mixed, "Image Comparer", "⑥ 真机那个罪魁（rgthree 的比图节点）在文案里点名，用户对着自己的图能对号");
+		eq((previewDropNote(4, 3, 3).match(/本次 3 次抽卡累计/g) ?? []).length, 1, "⑥ 抽卡次数那份括号沿用 0.6.0 的写法（新句不多一套口径）");
+		// 聚合层：多抽里每抽各丢 1 个非出口产物 ⇒ 累计 3，措辞跟着走（求和不分叉）
+		const agg = aggregatePreviewDrops([{ previewDropped: 2, nonSinkDropped: 1 }, { previewDropped: 2, nonSinkDropped: 2 }]);
+		eq(agg.previewDropped, 4, "⑥ 聚合仍是「各抽相加」的旧口径（新键不改老账）");
+		eq(agg.nonSinkDropped, 3, "⑥ 非出口丢弃也累计（否则三抽里那句『其中 2 个』到回执就丢了）");
+		includes(agg.previewNote, "其中 3 个来自图上【不是交付出口】的节点", "⑥ 聚合出来的那句用同一个措辞函数（不多一份文案）");
+		const aggPreviewOnly = aggregatePreviewDrops([{ previewDropped: 1 }, { previewDropped: 1 }]);
+		eq(aggPreviewOnly.nonSinkDropped, 0, "⑥ 没有非出口丢弃 ⇒ 聚合里这把计数是 0（result 上不多那把键，见聚合层那道 >0 的闸）");
+		includes(aggPreviewOnly.previewNote, "全是 Preview*", "⑥ 那种情形仍走 0.9.6 那句");
+		eq(aggregatePreviewDrops([{ previewDropped: 0 }]), null, "⑥ 什么都没丢仍返回 null（正常轮次的 result 形状一字不变）");
+	}
 
 	/* 回执落位：drawSummary 是真实现，值手工搭（全仓库套件都不联网，见文件头说明）。 */
 	const note = previewDropNote(3, 3);

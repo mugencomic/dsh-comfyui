@@ -216,8 +216,8 @@ ok(
 	`切出来的 assetRawSrcOf 行为正确（真身可用，不是空壳）：${ASSET_RAW_SRC_OF("C:/w/out/a b.png")}`,
 );
 
-/* 把一个源码切片求值成一个模块实例（每个用例一份，互不串味）。 */
-const instantiate = (regionSrc, opts = {}) => {
+	/* 把一个源码切片求值成一个模块实例（每个用例一份，互不串味）。 */
+	const instantiate = (regionSrc, opts = {}) => {
 	const harness = makeHarness(opts);
 	const postCalls = [];
 	/* 一张卡上连做两次提交时要按次序发不同回执（t7 F-05 要钉「本次产物」是一次提交一换，不是累加）：
@@ -237,7 +237,9 @@ const instantiate = (regionSrc, opts = {}) => {
 		"assetLightbox",
 		"jsonPostStatus",
 		"OUTPAINT_FORM_TOOL_NAME",
-		`${BASE_SRC}\n${regionSrc}\nreturn { ComfyOutpaintFormCard, ComfyOutpaintFormCardSafe, ComfyOutpaintFormBoundary, ComfyOutpaintFormNode, OUTPAINT_FORM_BOARD_ROUTE, OUTPAINT_FORM_RUN_ROUTE, outpaintFormToolArgs, outpaintPreviewFlagOf, outpaintPreviewOf, getNoteStyle: () => OUTPAINT_FORM_NOTE_STYLE };`,
+		/* 0.9.6 t27（需求① 的「出路」那一半）：卡上那颗「增链为扩图」要能被 §14 打到，
+		   所以这条链的路由常量与三枚纯 helper 也得从同一次求值里递出来 —— 不在测试里抄第二份。 */
+		`${BASE_SRC}\n${regionSrc}\nreturn { ComfyOutpaintFormCard, ComfyOutpaintFormCardSafe, ComfyOutpaintFormBoundary, ComfyOutpaintFormNode, OUTPAINT_FORM_BOARD_ROUTE, OUTPAINT_FORM_RUN_ROUTE, OUTPAINT_FORM_CHAIN_ROUTE, outpaintChainAddBodyOf, outpaintChainOutcomeOf, outpaintChainNoteOf, outpaintFormToolArgs, outpaintPreviewFlagOf, outpaintPreviewOf, getNoteStyle: () => OUTPAINT_FORM_NOTE_STYLE };`,
 	);
 	const api = factory(
 		harness.ReactStub,
@@ -1780,6 +1782,124 @@ section("13. 0.9.2 ⑥：左/上/左上角与右/下/右下角一样可拖（DOM
 	}
 	eq(handles.instance.postCalls.length, 0, "0.9.2 ⑥) 只是渲染一遍就把六枚都挂上了，没有任何一次提交");
 	eq(handles.instance.harness.errors.length, 0, "0.9.2 ⑥) 这一路没有错误落进边界");
+}
+
+/* ---------- §14 0.9.6 t27（需求① 的出路）：缺链的预览表上那颗「增链为扩图」 ----------------
+   这条测试要回答的是 t27 的原始抱怨：0.9.5 及以前，一条没有外补链的 kind=outpaint 条目打开预览表，
+   界面只说「外补链：未命中 …（请换一条带外补画板的工作流）」—— 用户既换不了（条目已经存下了）、也没有别的地方能补链。
+   现在同一张卡上就地给一颗按钮，点了发 POST /comfyui/workflows/outpaint-chain {name, action:"add"}。
+   这里全部是【行为】断言：真求值那段切片、真点 onClick、真看 postCalls 里那一发的体和重渲出来的回执。 */
+section("14. 0.9.6 t27：kit.detected=false 的预览表就地给「增链为扩图」；点一次一发 add；busy 防重；回执说实话；命中态不给按钮");
+{
+	/* 现场：一条「待在扩图分类里但没有外补画板」的旧条目（board 读到 kit.detected=false）。
+	   这份 payload 与 §3b 那份的区别只有 workflow 名字与 notes：这里故意不带 notes，
+	   免得回执文案与 board notes 混在一句话里难以分辨。 */
+	const MISSING_BOARD = {
+		...BOARD_PAYLOAD,
+		workflow: "legacy-outpaint",
+		kit: { detected: false, level: "none" },
+		notes: [],
+	};
+	const CHAIN_ARGS = { image: "assets/in.png", workflow: "legacy-outpaint", preview: true, mode: "pixels", padsPx: { left: 128, right: 128, top: 64, bottom: 64 } };
+	const chainProps = { block: blockOf(CHAIN_ARGS), sessionId: "sess-1", cwd: "" };
+	const mountChainCard = async (opts) => {
+		const instance = instantiate(opts.regionSrc ?? REGION_SRC, {
+			fetch: () => Promise.resolve({ ok: true, status: 200, json: async () => MISSING_BOARD }),
+			postResponses: opts.postResponses,
+		});
+		const first = instance.harness.pass(h(instance.api.ComfyOutpaintFormCardSafe, chainProps));
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		const second = instance.harness.pass(h(instance.api.ComfyOutpaintFormCardSafe, chainProps));
+		const again = () => instance.harness.pass(h(instance.api.ComfyOutpaintFormCardSafe, chainProps));
+		return { instance, first, second, again };
+	};
+
+	/* ---- 14.1 缺链现场：按钮在、事实文案在、旧那句死路文案没了 ---- */
+	const scene = await mountChainCard({
+		postResponses: [{ ok: true, status: 200, data: { alreadyChained: false, outpaintChain: { addedAt: "2026-12-17T02:00:00.000Z", board: { kind: "goohai-board" } }, board: { kind: "goohai-board", class: "OutpaintBoard", node: "12" }, notes: ["已把 #7 的 four corners 改接到 #12 的 four corners"] } }],
+	});
+	const chainButtons = withAttr(scene.second, "data-outpaint-add-chain");
+	eq(chainButtons.length, 1, "14.1) 缺链的预览表上【恰有一枚】「增链为扩图」（多了就是重复入口，少了就是 t27 之前那个死局）");
+	eq(chainButtons[0] ? chainButtons[0].props["data-outpaint-add-chain"] : undefined, "idle", "14.1) 按钮初始是 idle 态（还没点过）");
+	eq(chainButtons[0] ? chainButtons[0].props.disabled : undefined, false, "14.1) 初始不 disabled（否则用户点了没反应，等于没有入口）");
+	ok(textOf(scene.second).includes("外补链：未命中"), "14.1) 「外补链：未命中」那句事实文案原样保留（acceptance 要求保留事实）");
+	/* 0.9.7 ②（backlog 375-378）：缺链那句收成「当前工作流无外补蒙版节点组，点击卡片下方【增链】按钮以正常使用」，
+	   按钮可见文字也跟着收成「增链」。⇒ 这条钉改成【文案点到那枚按钮 + 那枚按钮确实叫增链】两半，
+	   「文案可操作，不是一句判决」这个语义一个字没松。 */
+	ok(textOf(scene.second).includes("【增链】"), "14.1) 缺链文案本身点名下面那颗按钮 ⇒ 文案可操作，不是一句判决");
+	ok(chainButtons.length === 1 && textOf(chainButtons[0]).includes("增链"), `14.1) 那枚按钮的可见文字就是「增链」（② 之后不再拖长）：${chainButtons.length === 1 ? textOf(chainButtons[0]) : "（没有按钮）"}`);
+	ok(textOf(scene.second).includes("当前工作流无外补蒙版节点组"), "14.1) 缺链那句用的是 backlog 点名的措辞（不是我们自造的第二套话）");
+	ok(!textOf(scene.second).includes("请换一条"), "14.1) 0.9.5 那句「请换一条带外补画板的工作流」不再出现（条目已经存下了，换不了 ⇒ 那句话是死路）");
+	eq(withAttr(scene.second, "data-outpaint-chain-note").length, 0, "14.1) 没点之前不凭空渲一行回执");
+	ok(chainButtons[0] && styleOk(chainButtons[0].props.style), "14.1) 按钮 style 合法（没有 undefined 值混进去）");
+	eq(scene.instance.harness.errors.length, 0, "14.1) 这一路没有任何错误落进边界");
+
+	/* 路由对账：客户端那条常量必须等于服务端注册的那条（读 lib/http.js:11 的 ROUTE_BASE 与
+	   lib/routes/workflows.js:1004 的路径后缀，两边都在【服务端现势源码】里，测试不抄第二份）。 */
+	const HTTP_MODULE = await import(pathToFileURL(join(import.meta.dirname, "..", "lib", "http.js")).href);
+	const libWorkflowsSrc = readFileSync(join(import.meta.dirname, "..", "lib", "routes", "workflows.js"), "utf8");
+	ok(/path:\s*`\$\{ROUTE_BASE\}\/workflows\/outpaint-chain`/.test(libWorkflowsSrc), "14.1) 服务端确实注册了 ${ROUTE_BASE}/workflows/outpaint-chain 这一条（lib/routes/workflows.js:1004）");
+	eq(scene.instance.api.OUTPAINT_FORM_CHAIN_ROUTE, `${HTTP_MODULE.ROUTE_BASE}/workflows/outpaint-chain`, `14.1) 卡片打的路由与服务端同源：${scene.instance.api.OUTPAINT_FORM_CHAIN_ROUTE}`);
+
+	/* ---- 14.2 点一次：一发、体是 {name, action:"add"}、busy 挡住连点、成功回执 + 重拉 board ---- */
+	chainButtons[0].props.onClick();
+	eq(scene.instance.postCalls.length, 1, "14.2) 点一次只发一发请求");
+	eq(scene.instance.postCalls[0].path, scene.instance.api.OUTPAINT_FORM_CHAIN_ROUTE, "14.2) 打的就是那条增链路由（不是 run、不是 save）");
+	eq(JSON.stringify(scene.instance.postCalls[0].body), JSON.stringify({ name: "legacy-outpaint", action: "add" }), `14.2) 请求体就是 {name, action:"add"}：${JSON.stringify(scene.instance.postCalls[0].body)}`);
+	const busyTree = scene.again();
+	const busyButtons = withAttr(busyTree, "data-outpaint-add-chain");
+	eq(busyButtons.length, 1, "14.2) 请求在途时按钮还在（不是点完就整枚消失）");
+	eq(busyButtons[0].props["data-outpaint-add-chain"], "busy", `14.2) 在途标成 busy（实得 ${busyButtons[0].props["data-outpaint-add-chain"]}）`);
+	eq(busyButtons[0].props.disabled, true, "14.2) 在途 disabled（连点两下＝两次写盘，服务端那条路幂等但也多刷一次图）");
+	ok(textOf(busyButtons[0]).includes("增链中"), `14.2) 在途时按钮上的字换成进行态：${textOf(busyButtons[0])}`);
+	busyButtons[0].props.onClick();
+	eq(scene.instance.postCalls.length, 1, "14.2) busy 期间再点【不发第二发】（防重入这条不只是 disabled 属性，处理器自己也得挡住）");
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	const doneTree = scene.again();
+	const noteNodes = withAttr(doneTree, "data-outpaint-chain-note");
+	eq(noteNodes.length, 1, "14.2) 点完之后渲出一行回执");
+	ok(textOf(doneTree).includes("已完成补链"), `14.2) 成功回执（0.9.7 ② 收敛后的那句）：${textOf(noteNodes[0])}`);
+	/* 档位与服务端 notes 没有消失，只是从主句挪到这一行的 title（鼠标停上去就读得到；同一份内容也进诊断）。
+	   两条钉照原语义读 title，不再读可见文本 —— 读错位置会让 ② 的收敛看起来像「把信息删了」。 */
+	ok(String(noteNodes[0].props.title).includes("孤海外补画板"), "14.2) 画板档仍在回执上（服务端 board.kind 走 KIT_LEVEL_LABELS 换人话）—— 现在写在 title");
+	ok(String(noteNodes[0].props.title).includes("已把 #7 的 four corners 改接到 #12 的 four corners"), "14.2) 服务端 notes 原样在回执上（改的是哪条边，用户能核对）—— 现在写在 title");
+	ok(!textOf(noteNodes[0]).includes("孤海外补画板"), "14.2) 可见那一行不再念档位（② 的收敛本身，另一侧也钉住）");
+	eq(scene.instance.harness.fetchCalls.length, 2, "14.2) 成功之后重拉一次 board（预览表刷新，不然用户看到的还是那张没链的表）");
+	const doneButtons = withAttr(doneTree, "data-outpaint-add-chain");
+	eq(doneButtons.length ? doneButtons[0].props["data-outpaint-add-chain"] : undefined, "idle", "14.2) 回执落定后按钮回到 idle（桩那份 board 仍然缺链 ⇒ 入口不消失，可以再点）");
+	ok(textOf(doneTree).includes("延展") || withAttr(doneTree, "data-outpaint-mode").length === 4, "14.2) 回执没把表单本身挤掉（四档模式还在）");
+	eq(scene.instance.harness.errors.length, 0, "14.2) 成功这一路没有任何错误落进边界");
+
+	/* ---- 14.3 服务端 400：回执落「增链失败：<原因>」，不谎报成功、不刷 board ---- */
+	const failReason = "这条 API 图里认不出可以换成外补画板的落点（没有任何 MASK/画板输入接着上游图像）";
+	const failScene = await mountChainCard({ postResponses: [{ ok: false, status: 400, data: { problems: [failReason] } }] });
+	withAttr(failScene.second, "data-outpaint-add-chain")[0].props.onClick();
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	const failTree = failScene.again();
+	eq(withAttr(failTree, "data-outpaint-chain-note").length, 1, "14.3) 失败也渲一行回执（不是静默失败）");
+	ok(textOf(failTree).includes(failReason), `14.3) 服务端那句中文原因原样到达：${textOf(withAttr(failTree, "data-outpaint-chain-note")[0])}`);
+	ok(/增链失败/.test(textOf(withAttr(failTree, "data-outpaint-chain-note")[0])), "14.3) 回执开头是「增链失败」⇒ 颜色走 error（用户不会以为已经补上了）");
+	ok(!textOf(withAttr(failTree, "data-outpaint-chain-note")[0]).includes("已完成补链"), "14.3) 失败回执里不出现成功措辞（0.9.7 ② 换了措辞，这条护栏一个字没松）");
+	eq(failScene.instance.harness.fetchCalls.length, 1, "14.3) 失败不重拉 board（没改成就装作改过 ⇒ 刷新只会误导）");
+	eq(failScene.instance.postCalls.length, 1, "14.3) 失败也只发那一发（不自动重试）");
+
+	/* ---- 14.4 幂等分支：服务端说「本来就有」⇒ 回执不能声称改动 ---- */
+	const alreadyScene = await mountChainCard({ postResponses: [{ ok: true, status: 200, data: { alreadyChained: true, outpaintChain: null, notes: ["这条图自带外补画板，插件没有改动"] } }] });
+	withAttr(alreadyScene.second, "data-outpaint-add-chain")[0].props.onClick();
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	const alreadyTree = alreadyScene.again();
+	const alreadyNote = textOf(withAttr(alreadyTree, "data-outpaint-chain-note")[0] ?? null);
+	ok(alreadyNote.includes("本来就有"), `14.4) 幂等分支说清「本来就有」：${alreadyNote}`);
+	ok(!alreadyNote.includes("已完成补链"), "14.4) 本来就有的那条【不】说「已完成补链」（服务端一个字节都没改 ⇒ 客户端不能冒领）");
+	eq(alreadyScene.instance.postCalls.length, 1, "14.4) 幂等也只发一发");
+
+	/* ---- 14.5 命中态（已增链 / 作者自带链条）：不给按钮，也不凭空渲回执（需求④） ---- */
+	const detectedScene = await renderFullCard(REGION_SRC); // BOARD_PAYLOAD：kit.detected=true
+	eq(withAttr(detectedScene.second, "data-outpaint-kit")[0].props["data-outpaint-kit"], "detected", "14.5) 这条卡的 board 是命中态");
+	eq(withAttr(detectedScene.second, "data-outpaint-add-chain").length, 0, "14.5) 命中态【不给】增链按钮（已增链/自带链的条目不误导）");
+	eq(withAttr(detectedScene.second, "data-outpaint-chain-note").length, 0, "14.5) 命中态也不渲回执行");
+	eq(detectedScene.instance.postCalls.length, 0, "14.5) 只是打开表单就把链写盘：一次请求都没有（acceptance：不自动打开表单即写盘）");
+	eq(detectedScene.instance.harness.errors.length, 0, "14.5) 命中态这一路没有任何错误落进边界");
 }
 
 console.log(`\n${assertions - failed}/${assertions} assertions passed`);

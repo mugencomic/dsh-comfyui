@@ -987,7 +987,7 @@ ok(kBlock.length > 1500, "§K 能切出 comfy_outpaint 的工具块（下面每�
    宿主按声明 schema 在工具执行**之前**验参，`type:"boolean"` 会把 `preview:"True"` 直接打死在宿主
    （用户验收⑦ 的 ToolArgsError）。现在三个开关声明成 exact-one oneOf（dsh-tools 不允许 type 与
    oneOf 同写，也不允许 enum 做 oneOf 的兄弟键），语义归一在 lib/outpaint.js:outpaintFlag。 */
-eq((kBlock.match(/oneOf: \[\{ type: "boolean" \}, \{ type: "string", enum: OUTPAINT_FLAG_STRING_WORDS \}\]/g) ?? []).length, 4, "§K+t40 preview/translated/strict 三个开关 + 0.9.1 t2 的 debug 都声明成「布尔 + 八个白名单字符串」的 oneOf（宿主 exact-one，type 不能与 oneOf 同写）");
+eq((kBlock.match(/oneOf: \[\{ type: "boolean" \}, \{ type: "string", enum: OUTPAINT_FLAG_STRING_WORDS \}\]/g) ?? []).length, 6, "§K+t40 preview/translated/strict 三个开关 + 0.9.1 t2 的 debug + 0.9.6 需求② 局部重绘的 preview/strict（两个都复用同一形状，不另造一套旗标）都声明成「布尔 + 八个白名单字符串」的 oneOf（宿主 exact-one，type 不能与 oneOf 同写）");
 ok(!kBlock.includes('preview: { type: "boolean"'), "§K+t40 旧的纯布尔声明已消失（那条正是把 preview:\"True\" 打死在宿主的形状）");
 has(kBlock, 'keepKit: { type: "boolean"', "§K+t40 keepKit 仍是纯布尔：它缺省是 true，归一成 false 会静默摘掉 GH_CropRestore 守恒，不能顺手容错");
 has(kBlock, "if (previewFlag.value === true) return outpaintPreviewCall(args, exec, previewFlag);", "§K+t40 execute 里 preview 早退在 runComfyUI 之前，且用的是归一后的开关（字符串写法也能预览）");
@@ -1573,7 +1573,7 @@ for (const word of mNormMatch[2].split("/")) {
 has(kBlock, "${OUTPAINT_FLAG_WORDS_HINT}", "§M preview 描述里那段清单是插值来的（词表只住在 lib/outpaint.js，改一处三处跟着变）");
 has(kIdx, "OUTPAINT_FLAG_WORDS_HINT,", "§M index.js 真的 import 了那份文案常量（不 import 就插不进描述）");
 ok(!kBlock.includes("字符串只有"), "§M 旧的自相矛盾句「字符串只有 true/1/yes/on」已删（它承诺的词 enum 不收，模型照描述写就死在宿主）");
-eq((kBlock.match(/enum: OUTPAINT_FLAG_STRING_WORDS/g) ?? []).length, 4, "§M preview/translated/strict 三个开关 + 0.9.1 t2 的 debug 共用同一份 enum 常量（不各写一份拼写清单）");
+eq((kBlock.match(/enum: OUTPAINT_FLAG_STRING_WORDS/g) ?? []).length, 6, "§M preview/translated/strict 三个开关 + 0.9.1 t2 的 debug + 0.9.6 需求② 局部重绘的 preview/strict 共用同一份 enum 常量（不各写一份拼写清单）");
 ok(!/enum: \[[^\]]*"[Tt]rue"/.test(kBlock), "§M 工具块里没有内联的拼写清单（那就是第四份词表，漂移的起点）");
 eq((kIdx.match(/写法与 preview 那个开关完全相同/g) ?? []).length, 3, "§M translated/strict/debug 三处都指回 preview 那一份说明，不再各列一份词表（恰好三处）");
 has(kIdx, "keepKit: { type: \"boolean\"", "§M keepKit 仍是纯布尔：它缺省 true，若也走归一，缺席会被归成 false = 静默改掉守恒语义");

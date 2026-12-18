@@ -54,7 +54,9 @@ const PIN = 'oneOf: [{ type: "boolean" }, { type: "string", enum: OUTPAINT_FLAG_
 
 /* ── A. 参数声明 + 归一 + 绝不进 run body（验收①）──────────────────────── */
 {
-	countOf(SRC.index, PIN, "comfy_outpaint 四个布尔开关（preview / translated / strict / debug）共用同一形状：恰一个 oneOf，不与 type 并存，enum 不并列", 4);
+// 0.9.6 需求②：comfy_inpaint 的 preview / strict 两个开关也走同一形状（+2 = 6）。
+// 这条闸钉的是「同一种旗标只写一种形状、enum 不各写一份」，新增工具复用它正是这条闸要的结果。
+countOf(SRC.index, PIN, "comfy_outpaint 四个布尔开关（preview / translated / strict / debug）+ comfy_inpaint 两个（preview / strict）共用同一形状：恰一个 oneOf，不与 type 并存，enum 不并列", 6);
 	has(SRC.index, 'const debugFlag = outpaintFlag(args.debug, "debug");', "index.js：debug 走 outpaintFlag 归一（与 preview 同族写法）");
 	has(SRC.index, "const flagNotes = [previewFlag, trFlag, stFlag, debugFlag]", "index.js：debug 的拼写 note 与 preview 同一套上收（拼不出不猜、也不静默当 false）");
 	has(SRC.index, "outpaintDebug: debugFlag.value === true,", "index.js：debug 以 runComfyUI 的【配置键】下去（不是 params 成员）");

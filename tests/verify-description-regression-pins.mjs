@@ -24,6 +24,9 @@ prompt/参数入队之前，但图片此前已经上传，所以措辞里不许�
 false、previewOnly 只有生产处 + 收款处），第 8 节按 comfy_outpaint 块切片钉「描述里不再要求先问用户 /
 先出空表让用户填」。两节沿用上面的钉法（存在性 + 次数 + 内核行为），措辞再润也不会误伤，但改判点必须连
 段首标记和这里的 needle 一起改。
+  0.9.6 t31（t28 复审 L1）追加第 11 节：局部重绘「谁负责 mask 路径」的四处选型指引 —— 旧「画完再把 mask
+带回来」口径归零，新「插件按条目 + 原图自动取回 / 绝不自己拼蒙版文件名」五处齐，并与 lib/inpaint.js 的蒙版库
+函数签名 + 8 位摘要长度跨源对表。同样只断存在性 / 次数 / 出处，不锁措辞。
 */
 
 import { readFileSync } from "node:fs";
@@ -106,13 +109,19 @@ ok(countOf(IDX_SRC, EMPTY_PREVIEW_NEEDLE) === 1, `comfy_outpaint 的「空参照
 
 // 7) 0.9.2 t2（backlog 0.9.2 待办②）：服务端 preview 只有一种语义 —— 显式 true 才早退，缺省 false。
 //    勘探已证、这里钉住：run 路只在 previewFlag.value === true 时走 outpaintPreviewCall；
-//    previewOnly 全仓只有「生产处 + 收款处」两处真代码，没有别的隐式预览入口。
+//    previewOnly 全仓只有「生产处 + 收款处」这一族真代码，没有别的隐式预览入口。
+//    0.9.6 需求②：生产处从一处变两处 —— comfy_outpaint 的 outpaintPreviewCall 与 comfy_inpaint 的
+//    inpaintPreviewCall，两者同一族语义（previewFlag.value === true 才早退、不提交、不产文件、没有 runId），
+//    收款处仍然只有一处（早退结果不进 runId/产物那套）。所以这里的计数按「每个带 preview 的工具一处」钉。
 const OUTPAINT_GATE = "if (previewFlag.value === true) return outpaintPreviewCall(args, exec, previewFlag);";
 ok(countOf(IDX_SRC, OUTPAINT_GATE) === 1, `② 预览早退那一句在 index.js 里恰好一处 —— 实得 ${countOf(IDX_SRC, OUTPAINT_GATE)}`);
 ok(countOf(IDX_SRC, "outpaintPreviewCall(") === 1, `② 预览载荷的唯一生产者全仓只被那一处早退调用（定义行写作 const outpaintPreviewCall = …，不计入括号计数）—— 实得 ${countOf(IDX_SRC, "outpaintPreviewCall(")}`);
 ok(countOf(IDX_SRC, "const outpaintPreviewCall") === 1, "② 预览载荷定义只有一个（两份定义 = 两份可能互相矛盾的预览载荷）");
-ok(countOf(IDX_SRC, "previewOnly: true") === 1, `② previewOnly 载荷的生产处恰好一处 —— 实得 ${countOf(IDX_SRC, "previewOnly: true")}`);
-ok(countOf(IDX_SRC, "value.previewOnly === true") === 1, `② previewOnly 的收款处恰好一处（早退结果不进 runId/产物那套）—— 实得 ${countOf(IDX_SRC, "value.previewOnly === true")}`);
+// 扩图 + 局部重绘各一处，别的就是多出来的隐式预览入口。
+ok(countOf(IDX_SRC, "previewOnly: true") === 2, `② previewOnly 载荷的生产处恰是「扩图一处 + 局部重绘一处」—— 实得 ${countOf(IDX_SRC, "previewOnly: true")}`);
+ok(countOf(IDX_SRC, "if (previewFlag.value === true) return inpaintPreviewCall(args, exec, previewFlag);") === 1, "② 局部重绘的预览早退也只有这一处，且走的是同一个 flag 归一内核（outpaintFlag）");
+ok(countOf(IDX_SRC, "const inpaintPreviewCall") === 1, "② 局部重绘的预览载荷定义只有一个（两份定义 = 两份可能互相矛盾的预览载荷）");
+	ok(countOf(IDX_SRC, "value.previewOnly === true") === 1, `② previewOnly 的收款处恰好一处（早退结果不进 runId/产物那套）—— 实得 ${countOf(IDX_SRC, "value.previewOnly === true")}`);
 // 语义本体走内核函数，不抄文案：不带 preview 就是 false ⇒ 早退条件不成立 ⇒ 那次调用是提交跑图，
 // 不会返回 previewOnly（这正是契约要的「不带 preview 的调用不返回 previewOnly」的可证形式）。
 for (const missing of [undefined, null]) {
@@ -213,6 +222,33 @@ ok(countOf(OUTPAINT_LIB_SRC, "snapMax: 20,") === 0, "⑨ 旧上限字面量不�
 		ok(VIDEO_BLOCK.includes(`temp|output/${prefix[1]}/video/`), `⑩ comfy_video 描述里的服务端目录必须等于 runtime 的 SAVE_PREFIX_ROOT（${prefix[1]}）+ video —— 改一侧必然另一侧红，两侧不会各写一套`);
 	}
 	ok(RUNTIME_SRC.includes("serverDir: `temp|output/${SAVE_PREFIX_ROOT}/${kind}/`,"), "⑩ 超时回执念的目录确实由 runtime 那一处算出（描述的承诺有出处，不是描述自己造的一套）");
+}
+
+/* 11. 0.9.6 t31（t28 复审 L1）：局部重绘的「谁负责 mask 路径」这句选型指引。
+ *     旧文案写「用户画好之后再带 mask 调 comfy_inpaint」，可蒙版是卡片存进插件蒙版库的，文件名带
+ *     sha1 前 8 位（lib/inpaint.js:52 INPAINT_MASK_HASH_LEN = 8），模型既拿不到也不该猜 ⇒ 那句是把
+ *     插件知道的事推给模型去编。本节钉三件：旧口径归零、新口径四处齐（中英各一 + 三处描述）、
+ *     以及新口径那句「按条目 + 原图自动取回」在内核里有出处（跨源对表，同第 10 节 SAVE_PREFIX_ROOT 那套）。
+ *     沿用本文件的钉法：只断存在性 / 次数 / 出处，不锁措辞。 */
+{
+	const INPAINT_LIB_SRC = readFileSync(join(ROOT, "lib", "inpaint.js"), "utf8");
+	// 负向：两句旧口径一句都不许复活（并存 = 判点漂移，模型会以为路径是自己该交的东西）。
+	for (const phrase of ["再带 mask 调 comfy_inpaint", "之后再带 mask 回来", "needs BOTH image and mask", "mask is an absolute path"]) {
+		ok(countOf(IDX_SRC, phrase) === 0, `⑪ 旧口径「${phrase}」不得残留 —— 实得 ${countOf(IDX_SRC, phrase)} 处`);
+	}
+	// 正向：自动取回 + 绝不自己拼路径 各五处（常驻纪律中英各 1、comfy_inspect、comfy_edit、comfy_inpaint）。
+	ok(countOf(IDX_SRC, "按「这条条目 + 这张原图」从插件蒙版库自动取回") === 5, `⑪ 「按条目 + 原图自动取回」恰好五处 —— 实得 ${countOf(IDX_SRC, "按「这条条目 + 这张原图」从插件蒙版库自动取回")}`);
+	ok(countOf(IDX_SRC, "绝不自己拼蒙版文件名") === 5, `⑪ 「绝不自己拼蒙版文件名」恰好五处 —— 实得 ${countOf(IDX_SRC, "绝不自己拼蒙版文件名")}`);
+	// 每处都写了正反两面：不带 mask（默认）/ 什么时候才传 mask（用户另给路径或已上传 image_name）。
+	ok(countOf(IDX_SRC, "不带 mask") === 4 && countOf(IDX_SRC, "才传 mask") === 4, `⑪ 四处调用指引都同时写了「不带 mask」与「才传 mask」（4/4）—— 实得 ${countOf(IDX_SRC, "不带 mask")}/${countOf(IDX_SRC, "才传 mask")}`);
+	// 跨源对表①：文案承诺的取回键 = 条目 + 原图；内核的库路径函数正是这两个参数。
+	ok(INPAINT_LIB_SRC.includes("export function inpaintMaskPathFor(storeDir, entryName, imagePath)"), "⑪ lib/inpaint.js 的库路径函数确实按 (storeDir, entryName, imagePath) 定位（文案那句「按条目 + 原图取回」有出处）");
+	ok(INPAINT_LIB_SRC.includes("export async function readInpaintMask({ storeDir, entryName, imagePath }"), "⑪ readInpaintMask 的入参形状与文案一致（不是文案自己编的一套键）");
+	// 跨源对表②：工具路自己会读库，模型不交 mask 也拿得到 —— 生产调用点两处（预览 + 提交）。
+	ok(countOf(IDX_SRC, "readInpaintMask(") === 2, `⑪ index.js 预览与提交两处各自去蒙版库取回 —— 实得 ${countOf(IDX_SRC, "readInpaintMask(")}`);
+	// 跨源对表③：文案说「库文件名带 sha8」，内核确实把 8 位摘要拼进文件名（这条不许是编的）。
+	ok(/export const INPAINT_MASK_HASH_LEN = 8;/.test(INPAINT_LIB_SRC), "⑪ 内核里蒙版文件名的摘要长度就是 8（文案那句 sha8 与内核对表）");
+	ok(countOf(IDX_SRC, "sha8") >= 1, `⑪ 模型可见面至少一处解释了文件名带 sha8（所以别猜）—— 实得 ${countOf(IDX_SRC, "sha8")}`);
 }
 
 console.log(`verify-description-regression-pins: ${checks} 项检查，失败 ${failed} 项`);

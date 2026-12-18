@@ -411,7 +411,10 @@ const IMAGE_SLOTS_5_8 = ["image_name5", "image_name6", "image_name7", "image_nam
 for (const ph of IMAGE_SLOTS_5_8) ok(PH_VOCAB_CLIENT.includes(ph), `客户端 PH_VOCAB 含 ${ph}`);
 eq(PH_VOCAB_CLIENT.slice(PH_VOCAB_CLIENT.indexOf("image_name"), PH_VOCAB_CLIENT.indexOf("image_name4") + 1), IMAGE_SLOTS_1_4, "1..4 的名字与顺序一字不动");
 eq(PH_VOCAB_CLIENT.slice(PH_VOCAB_CLIENT.indexOf("image_name4") + 1, PH_VOCAB_CLIENT.indexOf("image_name4") + 5), IMAGE_SLOTS_5_8, "5..8 紧接 image_name4，按 5→8 顺序（与服务端 IMAGE_SLOT_PH 同源）");
-eq(PH_VOCAB_CLIENT.length, 33, "词表从 29 项长到 33 项（只多这四枚）");
+/* 0.9.6 需求②（T7/C2）：词表末尾再加 mask_name ⇒ 34 项（29 + image_name5..8 四枚 + mask_name）。
+   image_name5..8 的位置与顺序仍按上一条逐字钉，mask_name 只追加在末尾，不挪任何旧项。 */
+eq(PH_VOCAB_CLIENT.length, 34, "词表从 29 项长到 34 项（image_name5..8 四枚 + 0.9.6 的 mask_name）");
+eq(PH_VOCAB_CLIENT[PH_VOCAB_CLIENT.length - 1], "mask_name", "mask_name 追加在词表末尾（旧项一位没挪）");
 ok(IMAGE_SLOTS_5_8.every((ph) => !PH_VOCAB_TTS_CLIENT.includes(ph)), "tts 那份表不含 image_name5..8（一个字符都没动）");
 
 console.log(`OK: verify-per-entry-ui.mjs 全绿（${assertions} 条断言）`);

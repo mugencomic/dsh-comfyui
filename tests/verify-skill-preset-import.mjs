@@ -82,7 +82,9 @@ const SETTINGS_SRC = readFileSync(join(ROOT, "lib", "settings.js"), "utf8");
 
 /* ---------- 0. 源码头：路由形状与超时上限 ---------- */
 {
-	eq(countOf(WF_ROUTE_SRC, "guardedRegister(webServer, {"), 12, "workflows 路由族共 12 条注册（新增 preset 探测 + import-preset 两条）");
+	/* 0.9.6 T3：workflows 族多了一条 POST /comfyui/workflows/outpaint-chain（普通编辑图增链为扩图），
+	   12 → 13。T5/T7 再加局部重绘那几条时要跟 tests/verify-stream-safety.mjs 的条数钉一起再 +1。 */
+	eq(countOf(WF_ROUTE_SRC, "guardedRegister(webServer, {"), 13, "workflows 路由族共 13 条注册（0.8.6 的 preset 探测 + import-preset 两条，0.9.6 再加 POST /comfyui/workflows/outpaint-chain 一条）");
 	eq(countOf(WF_ROUTE_SRC, "webServer.register("), 0, "没有一处直连 webServer.register（都走 guardedRegister 的崩溃边界）");
 	includes(WF_ROUTE_SRC, "AbortSignal.timeout(", "拉取用 AbortSignal.timeout，没有裸 fetch 挂死主进程");
 	includes(WF_ROUTE_SRC, "15_000", "超时上限写死 15s（契约：HTTP 超时 ≤15s）");

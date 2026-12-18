@@ -4,6 +4,7 @@
 
 - `comfy_generate` — 文生图（kind `image`）
 - `comfy_edit` — 图像编辑（kind `edit`）
+- `comfy_inpaint` — 局部重绘（kind `inpaint`；作为图像编辑的候选，由用户自行编辑蒙版，模型提供提示词）
 - `comfy_outpaint` — 扩图（kind `outpaint`）
 - `comfy_tts_form` — 只读：取 TTS 音色名单与表单默认值（GUI 渲染勾选卡，音色 × 重抽矩阵由插件提交；kind `tts`，0.5.0 起取代已删除的 `comfy_tts`）
 - `comfy_video` — 生视频（kind `video`，支持二采/放大流程）
