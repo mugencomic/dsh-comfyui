@@ -151,7 +151,7 @@ function mkGate(options = {}) {
 
 // 0.9.6 需求②：名单多了一件 —— comfy_inpaint（局部重绘）。顺序跟着 lib/workflows.js 的 KIND_TOOL_NAME
 // 与 WORKFLOW_KINDS（inpaint 排在 edit 之后），这条钉就是防着「新 kind 加进表里却忘了进遮罩名单」。
-eq([...COMFY_GENERATION_TOOLS], ["comfy_generate", "comfy_edit", "comfy_inpaint", "comfy_outpaint", "comfy_video"], "被遮的生成工具名单就是那五个，顺序也钉住");
+eq([...COMFY_GENERATION_TOOLS], ["comfy_generate", "comfy_edit", "comfy_inpaint", "comfy_outpaint", "comfy_video", "comfy_upscale"], "被遮的生成工具名单就是那六件，顺序也钉住（0.9.9 需求② 多一件 comfy_upscale）");
 eq(COMFY_TTS_FORM_TOOL, "comfy_tts_form", "comfy_tts_form 的名字常量");
 ok(typeof TOOL_VISIBILITY_DENY_REASON === "string" && TOOL_VISIBILITY_DENY_REASON.includes("comfy_inspect") && TOOL_VISIBILITY_DENY_REASON.includes("下一步"), "guard 兜底的拒绝理由点名了 comfy_inspect 与「下一步」这层时序");
 
@@ -162,7 +162,7 @@ eq(countOf(IDX_SRC, 'name: "comfy_edit",'), 1, "comfy_edit 仍注册 1 次");
 eq(countOf(IDX_SRC, 'name: "comfy_outpaint",'), 1, "comfy_outpaint 仍注册 1 次");
 eq(countOf(IDX_SRC, 'name: "comfy_video",'), 1, "comfy_video 仍注册 1 次");
 eq(countOf(IDX_SRC, "ctx.tools.register("), 3, "注册点仍是三处（registerComfyTool 里一处 + 两个只读工具各一处）：可见性靠遮罩不靠摘注册");
-eq(countOf(IDX_SRC, "registerComfyTool("), 7, "registerComfyTool 的定义 + 五次调用（0.9.6 需求② 加了 comfy_inpaint）+ 注释里那处提及都未变（五个生成工具仍走同一条注册路径）");
+eq(countOf(IDX_SRC, "registerComfyTool("), 8, "registerComfyTool 的定义 + 六次调用（0.9.6 需求② 加 comfy_inpaint、0.9.9 需求② 加 comfy_upscale）+ 注释里那处提及都未变（六件生成工具仍走同一条注册路径）");
 eq(countOf(IDX_SRC, "ctx.tools.guard("), 2, "guard 两处：present 资产守卫 + 本次的可见性兜底通道");
 ok(IDX_SRC.includes('if (exec.name !== "present") return undefined;'), "present 守卫本体未被本次改动挪走");
 eq(countOf(IDX_SRC, 'export const inject = ["llm", "attachments", "tools"];'), 1, "static inject 清单未动（本次不需要 agents 能力，遮罩走事件载荷里的 agent.ctx）");
@@ -226,7 +226,7 @@ eq(countOf(IDX_SRC, 'ctx.inject(["systemPrompt"], (scope) => registerPromptSecti
 	const { agent, state } = fakeAgent("sess-a");
 	eq(gate.armAgent(agent), "restrict", "有 restrict ⇒ 走 agent-scope 遮罩");
 	eq(state.restrictCalls.length, 2, "一个 agent 装两把遮罩（生成工具一把、comfy_tts_form 一把，好分开放）");
-	eq(state.restrictCalls[0].deny, [...COMFY_GENERATION_TOOLS], "第一把遮罩的 deny 名单恰是那五个生成工具");
+	eq(state.restrictCalls[0].deny, [...COMFY_GENERATION_TOOLS], "第一把遮罩的 deny 名单恰是那六件生成工具");
 	eq(state.restrictCalls[1].deny, [COMFY_TTS_FORM_TOOL], "第二把遮罩只遮 comfy_tts_form");
 	eq(gate.modeOf(agent), "restrict", "modeOf 报 restrict");
 	eq(gate.ledgerSize(), 1, "账本记了一个 agent");
@@ -238,7 +238,7 @@ eq(countOf(IDX_SRC, 'ctx.inject(["systemPrompt"], (scope) => registerPromptSecti
 	eq(gate.gateFor({ name: "read_image" }), undefined, "非 comfy 名字（也没有 agent）不判");
 
 	const first = gate.releaseOnInspect(agent, "image");
-	eq(first.released, [...COMFY_GENERATION_TOOLS], "kind=image 的 inspect 放掉四个生成工具");
+	eq(first.released, [...COMFY_GENERATION_TOOLS], "kind=image 的 inspect 放掉那六件生成工具");
 	eq(state[`dispose:${COMFY_GENERATION_TOOLS.join("|")}`], 1, "生成那把 disposer 调了一次");
 	eq(state[`dispose:${COMFY_TTS_FORM_TOOL}`], undefined, "kind=image 不放 comfy_tts_form（语种纪律没读到 languages 守不住）");
 	eq(gate.ledgerSize(), 1, "只放一把 ⇒ 账还在（tts 还没放）");
@@ -254,11 +254,11 @@ eq(countOf(IDX_SRC, 'ctx.inject(["systemPrompt"], (scope) => registerPromptSecti
 
 	/* 0.9.5 #3（F1）：清账之后再 inspect 不再「什么都不放」，而是按目录门同一口径自愈补装再放开。
 	   原钉（released = [] / disposer 总数恰 2）钉的是「没有账可放」这个旧实现细节；这条场景真正要保的
-	   原意是【清单不会因此变短、不会叠层解不开、账本不泄漏】，所以换成下面五条：放出的仍是那六件
+	   原意是【清单不会因此变短、不会叠层解不开、账本不泄漏】，所以换成下面五条：放出的仍是那七件
 	   （自愈补的账照样放开）、via 写明是补出来的、装了几层就解几层、账本回到 0。
 	   旧口径那个「空放」恰恰是 0.9.0 真机故障的形状（docs/0.9.4-visibility-regression.md §B3 / §E F1）。 */
 	const third = gate.releaseOnInspect(agent, "");
-	eq(third.released, [...COMFY_GENERATION_TOOLS, COMFY_TTS_FORM_TOOL], "0.9.5 #3：清账之后再 inspect ⇒ 自愈补装并放出那六件");
+	eq(third.released, [...COMFY_GENERATION_TOOLS, COMFY_TTS_FORM_TOOL], "0.9.5 #3：清账之后再 inspect ⇒ 自愈补装并放出那七件");
 	ok(String(third.via).includes("自愈补装"), `0.9.5 #3：via 写明这次是自愈补出来的（实得 ${JSON.stringify(third.via)}）`);
 	eq(state.restrictCalls.length, 4, "自愈补装又装了两把遮罩（restrict 调用累计四次）");
 	eq(state.disposeCalls, 4, "装了几层就解几层（disposer 也是四次）：restrict 是 intersect 的，留下一层就等于永远解不开");
@@ -271,7 +271,7 @@ eq(countOf(IDX_SRC, 'ctx.inject(["systemPrompt"], (scope) => registerPromptSecti
 	const { gate } = mkGate();
 	const { agent, state } = fakeAgent("sess-all");
 	gate.armAgent(agent);
-	eq(gate.releaseOnInspect(agent, "").released, [...COMFY_GENERATION_TOOLS, COMFY_TTS_FORM_TOOL], "不带 kind 的 inspect 一次放五个工具");
+	eq(gate.releaseOnInspect(agent, "").released, [...COMFY_GENERATION_TOOLS, COMFY_TTS_FORM_TOOL], "不带 kind 的 inspect 一次放两把（六件生成工具 + comfy_tts_form）");
 	eq(state.disposeCalls, 2, "两把各解一次");
 	eq(gate.ledgerSize(), 0, "放完清账");
 }
@@ -281,7 +281,7 @@ eq(countOf(IDX_SRC, 'ctx.inject(["systemPrompt"], (scope) => registerPromptSecti
 	   旧写法（只 delete、不调 disposer）留下的形状是「账没了、层还挂在一次 agent 上」—— 探针 S2
 	   （tmp/probe-0.9.4-visibility-asym.mjs）证明这个形状与真机故障同形：此后每次 inspect 都找不到账，
 	   两把遮罩就永远解不开（restrict 是 intersect 的）。于是两条判据一起钉：forget 之后两把 disposer
-	   各被调一次（层真撤了），且 inspect 仍能放出六件（自愈）。旧口径那两条
+	   各被调一次（层真撤了），且 inspect 仍能放出七件（自愈）。旧口径那两条
 	   （「清账不调 disposer」「清账后空放」）是旧实现的描述，不是需求 —— 保留原意的写法见下面。 */
 	const { gate, lines } = mkGate();
 	const { agent, state } = fakeAgent("sess-gone");
@@ -294,7 +294,7 @@ eq(countOf(IDX_SRC, 'ctx.inject(["systemPrompt"], (scope) => registerPromptSecti
 	eq(gate.modeOf(agent), "none", "清账之后 modeOf 报 none：账与层一起没了");
 	ok(lines.some((line) => line.includes("tool visibility ledger cleared for agent session:sess-gone") && line.includes("agent/disposed")), "清账日志点名 agent/disposed");
 	const healed = gate.releaseOnInspect(agent, "tts");
-	eq(healed.released, [...COMFY_GENERATION_TOOLS, COMFY_TTS_FORM_TOOL], "0.9.5 #3（F1）：清账之后的 inspect 自愈补装并放出六件（旧口径的「空放」正是那次故障的形状）");
+	eq(healed.released, [...COMFY_GENERATION_TOOLS, COMFY_TTS_FORM_TOOL], "0.9.5 #3（F1）：清账之后的 inspect 自愈补装并放出七件（旧口径的「空放」正是那次故障的形状）");
 	eq(state.restrictCalls.length, 4, "自愈补装重装两把（restrict 累计四次）");
 	eq(state.disposeCalls, 4, "补出来的两把随即也解开（disposer 累计四次）：自愈不留解不开的层");
 	eq(gate.ledgerSize(), 0, "自愈补出来的账照常清掉");
@@ -323,7 +323,7 @@ eq(countOf(IDX_SRC, 'ctx.inject(["systemPrompt"], (scope) => registerPromptSecti
    所以那两条的期望在这里以套件判据固化，每次回归都会跑。新判据一律是「离线假宿主」，不起真宿主。 */
 {
 	/* T1（= 探针 S2 的翻面）：arm → agent/disposed → 再 inspect。
-	   旧写法留下的形状：层还挂在 agent 上、账却没了 ⇒ 之后每次 inspect 都是空放，那六件永久缺席。
+	   旧写法留下的形状：层还挂在 agent 上、账却没了 ⇒ 之后每次 inspect 都是空放，那七件永久缺席。
 	   现在：forget 先把层撤掉（net 归零），inspect 再自愈补装并放开，且不留解不开的层。 */
 	const { gate } = mkGate();
 	const { agent, state } = fakeAgent("sess-t1");
@@ -333,10 +333,10 @@ eq(countOf(IDX_SRC, 'ctx.inject(["systemPrompt"], (scope) => registerPromptSecti
 	eq(gate.forgetAgent(agent), true, "T1：agent/disposed 清账");
 	eq(state.restrictCalls.length - state.disposeCalls, 0, "0.9.5 #3（F2）：forget 之后 net 层数归零 —— 「账不在 ⇒ 层也不在」，这正是目录门一直在做的顺序");
 	const r1 = gate.releaseOnInspect(agent, "");
-	eq(r1.released.length, 6, "T1：清账之后再 inspect ⇒ 六件放出（旧写法在这里永远空放）");
+	eq(r1.released.length, 7, "T1：清账之后再 inspect ⇒ 七件放出（旧写法在这里永远空放）");
 	eq(state.restrictCalls.length - state.disposeCalls, 0, "T1：自愈补上的两把当场也解开 ⇒ 不留解不开的层（restrict 是 intersect 的，留一层等于全遮）");
 	const r2 = gate.releaseOnInspect(agent, "");
-	eq(r2.released.length, 6, "T1：连着再 inspect 照样放得开（自愈可重复，不是「第一次侥幸」）");
+	eq(r2.released.length, 7, "T1：连着再 inspect 照样放得开（自愈可重复，不是「第一次侥幸」）");
 	eq(state.restrictCalls.length, state.disposeCalls, "T1：跑完这段 restrict 与 dispose 计数相等 ⇒ 没有任何一层被落下");
 	eq(gate.ledgerSize(), 0, "T1：账本不泄漏（自愈补的账按既有规则清掉）");
 }
@@ -350,14 +350,14 @@ eq(countOf(IDX_SRC, 'ctx.inject(["systemPrompt"], (scope) => registerPromptSecti
 	const { gate: gateB } = mkGate({ instanceId: "gate-B" });
 	const { agent, state } = fakeAgent("sess-t2");
 	gateA.armAgent(agent, "startup");
-	eq(gateA.releaseOnInspect(agent, "").released.length, 6, "T2：A 这台门正常走完 inspect ⇒ 六件放出");
+	eq(gateA.releaseOnInspect(agent, "").released.length, 7, "T2：A 这台门正常走完 inspect ⇒ 七件放出");
 	const viewA = visibilityDiagnosticPayload({ getGate: () => gateA, debugEnabled: false, debugPath: null, pluginVersion: "9.9.9-test" });
 	const viewB = visibilityDiagnosticPayload({ getGate: () => gateB, debugEnabled: false, debugPath: null, pluginVersion: "9.9.9-test" });
 	eq(viewA.instanceId, "gate-A", "T2：A 的载荷报自己的 instanceId");
 	ok(viewB.instanceId === "gate-B" && viewB.instanceId !== viewA.instanceId, `0.9.5 #3（F3②）：B 的载荷报的是 B 自己（实得 ${JSON.stringify(viewB.instanceId)} vs ${JSON.stringify(viewA.instanceId)}）⇒ 「问错了门」这件事在载荷里看得见`);
 	eq(viewB.ledgerSize, 0, "T2：B 的账本本来就是空的（它没 arm 过这个 agent）");
 	const rB = gateB.releaseOnInspect(agent, "");
-	eq(rB.released.length, 6, "T2：B 视角的 inspect 不再只留一行 miss ⇒ 自愈补装并放出六件（旧写法这一步就是那次故障的形状）");
+	eq(rB.released.length, 7, "T2：B 视角的 inspect 不再只留一行 miss ⇒ 自愈补装并放出七件（旧写法这一步就是那次故障的形状）");
 	const viewB2 = visibilityDiagnosticPayload({ getGate: () => gateB, debugEnabled: false, debugPath: null, pluginVersion: "9.9.9-test" });
 	eq(viewB2.events[0].kind, "release", "T2：B 的环里现在看得见那次放开（新→旧第一条就是 release）");
 	ok(viewB2.events.some((row) => row.kind === "miss"), "T2：那次 miss 仍在环里 ⇒ 自愈不抹痕迹");
@@ -369,12 +369,12 @@ eq(countOf(IDX_SRC, 'ctx.inject(["systemPrompt"], (scope) => registerPromptSecti
 {
 	/* T3：guardAll（订不到 agent/created 的退化模式）下的同形场景。验收第 1 条要求自愈覆盖这条路，
 	   但这条路上【不能装 restrict】：guardAll 没有 arm 事件源，万一补上一把解不开的层（disposer 缺席
-	   或 disposer 抛错），那六件会从清单里永久消失，比懒拦更糟 ⇒ 补一条与 gateFor 懒建同形的 guard 账。 */
+	   或 disposer 抛错），那七件会从清单里永久消失，比懒拦更糟 ⇒ 补一条与 gateFor 懒建同形的 guard 账。 */
 	const { gate } = mkGate({ guardAll: true });
 	const { agent, state } = fakeAgent("sess-t3");
 	eq(gate.modeOf(agent), "none", "T3：guardAll 下这个 agent 从没被记过账");
 	const r = gate.releaseOnInspect(agent, "");
-	eq(r.released.length, 6, "T3：guardAll 下的 inspect 照样自愈放开六件（旧写法要先让 gateFor 懒建一条账才放得开）");
+	eq(r.released.length, 7, "T3：guardAll 下的 inspect 照样自愈放开七件（旧写法要先让 gateFor 懒建一条账才放得开）");
 	eq(state.restrictCalls.length, 0, "0.9.5 #3：guardAll 的自愈【不装 restrict】——这条路上没有可靠的 disposer，装一把解不开的层比懒拦更糟");
 	eq(gate.gateFor({ name: "comfy_generate", agent }), undefined, "T3：放开之后 guard 不再拦这个 agent");
 	eq(gate.gateFor({ name: COMFY_TTS_FORM_TOOL, agent }), undefined, "T3：comfy_tts_form 也不再被拦（它跟着这次查询放开过）");
@@ -395,7 +395,7 @@ eq(countOf(IDX_SRC, 'ctx.inject(["systemPrompt"], (scope) => registerPromptSecti
 	eq(gate.armAgent(agent), "guard", "agent scope 没有 restrict ⇒ 落 guard 兜底");
 	eq(warns.length, 0, "restrict 缺席是合法形态，不告警也不抛");
 	eq(gate.modeOf(agent), "guard", "modeOf 报 guard");
-	eq(gate.gateFor({ name: "comfy_generate", agent }), TOOL_VISIBILITY_DENY_REASON, "guard 兜底：inspect 之前四个生成工具都拒");
+	eq(gate.gateFor({ name: "comfy_generate", agent }), TOOL_VISIBILITY_DENY_REASON, "guard 兜底：inspect 之前六件生成工具都拒");
 	eq(gate.gateFor({ name: "comfy_video", agent }), TOOL_VISIBILITY_DENY_REASON, "guard 兜底：comfy_video 同样拒");
 	eq(gate.gateFor({ name: COMFY_TTS_FORM_TOOL, agent }), TOOL_VISIBILITY_DENY_REASON, "guard 兜底：comfy_tts_form 也拒（要 tts 查询）");
 	eq(gate.releaseOnInspect(agent, "image").released, [...COMFY_GENERATION_TOOLS], "guard 模式照样记账放行（放的是标志位，不是全局遮罩）");
@@ -453,7 +453,7 @@ eq(countOf(IDX_SRC, 'ctx.inject(["systemPrompt"], (scope) => registerPromptSecti
 	eq(gate.gateFor({ name: "comfy_generate", agent }), TOOL_VISIBILITY_DENY_REASON, "guardAll：inspect 之前先拦");
 	eq(gate.releaseOnInspect(agent, "").released, [...COMFY_GENERATION_TOOLS, COMFY_TTS_FORM_TOOL], "guardAll：不带 kind ⇒ 一次放两把");
 	eq(gate.gateFor({ name: "comfy_generate", agent }), undefined, "t13-f1：终态之后不得把生成工具重新拒（旧行为：清账 ⇒ 懒补一条拦人的账 ⇒ 这里又被拒）");
-	eq(gate.gateFor({ name: "comfy_video", agent }), undefined, "t13-f1：四个生成工具都不再被拒");
+	eq(gate.gateFor({ name: "comfy_video", agent }), undefined, "t13-f1：六件生成工具都不再被拒");
 	eq(gate.gateFor({ name: COMFY_TTS_FORM_TOOL, agent }), undefined, "t13-f1：comfy_tts_form 也不再被拒（它放开过）");
 	eq(gate.releaseOnInspect(agent, "").released, [], "终态之后再 inspect 是空放（不谎报第二次释放）");
 	eq(gate.modeOf(agent), "guard", "modeOf 报的是机制：这条记账仍是 guard 形态（两把都已开 ⇒ 什么都不拒）");
@@ -469,7 +469,7 @@ eq(countOf(IDX_SRC, 'ctx.inject(["systemPrompt"], (scope) => registerPromptSecti
 	const { gate } = mkGate({ guardAll: true });
 	const { agent } = fakeAgent("sess-guardall-two-step");
 	eq(gate.gateFor({ name: "comfy_generate", agent }), TOOL_VISIBILITY_DENY_REASON, "guardAll：第一次 inspect 之前拦着");
-	eq(gate.releaseOnInspect(agent, "image").released, [...COMFY_GENERATION_TOOLS], "第一步只放四个生成工具");
+	eq(gate.releaseOnInspect(agent, "image").released, [...COMFY_GENERATION_TOOLS], "第一步只放那六件生成工具");
 	eq(gate.gateFor({ name: "comfy_generate", agent }), undefined, "第一步之后生成工具可见");
 	eq(gate.gateFor({ name: COMFY_TTS_FORM_TOOL, agent }), TOOL_VISIBILITY_DENY_REASON, "第一步之后 comfy_tts_form 仍拦（没拿到 languages 守不住语种纪律）");
 	eq(gate.ledgerSize(), 1, "只放一把 ⇒ 账还在");
@@ -619,7 +619,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 	gate.armAgent(one);
 	gate.armAgent(two);
 	one.session = { id: "sess-one" };
-	eq(gate.releaseOnInspect(one, "").released.length, 6, "t12：按引用只命中 one 那条账");
+	eq(gate.releaseOnInspect(one, "").released.length, 7, "t12：按引用只命中 one 那条账");
 	eq(gate.modeOf(two), "restrict", "t12：另一个 agent（不同对象、不同 ctx）不受影响 —— 跨会话解锁是明确禁止的形态");
 	eq(gate.ledgerSize(), 1, "t12：账上只剩 two 那一条");
 }
@@ -634,7 +634,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 	eq(gate.agentKey(byId), "session:sess-i", "t12 键容错：宿主注册时强制 agent.id === agent.session.id ⇒ 认 id 与认 session.id 同键");
 	ok(gate.agentKey({ session: { id: "a" }, sessionId: "b", id: "c" }) === "session:a", "t12 键容错：三处都在时优先 session.id（口径唯一，不猜）");
 	eq(gate.armAgent(bySessionId), "restrict", "t12：sessionId 形态照样记账");
-	eq(gate.releaseOnInspect({ sessionId: "sess-s", ctx: bySessionId.ctx }, "").released.length, 6, "t12：arm / release 两侧同一个容错键 ⇒ 不用引用兜底也对得上");
+	eq(gate.releaseOnInspect({ sessionId: "sess-s", ctx: bySessionId.ctx }, "").released.length, 7, "t12：arm / release 两侧同一个容错键 ⇒ 不用引用兜底也对得上");
 	eq(gate.armAgent(byId), "restrict", "t12：agent.id 形态照样记账");
 	eq(gate.modeOf({ id: "sess-i" }), "restrict", "t12：modeOf 也走同一个容错键");
 
@@ -646,7 +646,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 	eq(mig.ledgerSize(), 1, "t12：旧键那条账被迁走，不翻倍（两条 restrict 叠着 = 只放一把等于没放）");
 	ok(drift.state.disposeCalls >= 2, "t12：迁移先撤旧遮罩（dispose 先于重装）");
 	ok(!migLines.some((line) => line.includes("arm 迁移旧账")), "t12：迁移只写进落盘诊断，不污染 console.log（默认关 ⇒ 一个字都不多）");
-	eq(mig.releaseOnInspect(drift.agent, "").released.length, 6, "t12：迁移之后一次 inspect 仍能全放");
+	eq(mig.releaseOnInspect(drift.agent, "").released.length, 7, "t12：迁移之后一次 inspect 仍能全放");
 }
 
 /* 5.5 开发模式判定（默认关）+ settings.json 那个键的捞法。 */
@@ -696,8 +696,8 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 	ok(lines.some((line) => line.includes(diag.note)), "t12：arm 那行 console.log 带上了日志路径（用户不用猜开关到底生效没有）");
 	const ghost = fakeAgent("sess-ghost").agent;
 	const ghostOut = gate.releaseOnInspect(ghost, "");
-	eq(ghostOut.released.length, 6, "0.9.5 #3（F1）：没装过遮罩的 agent ⇒ 就地自愈补装并放出六件（旧口径是空放，那正是 0.9.0 故障的形状；miss 仍照旧落盘一行）");
-	eq(gate.releaseOnInspect(armed, "").released.length, 6, "t12：正常释放两把");
+	eq(ghostOut.released.length, 7, "0.9.5 #3（F1）：没装过遮罩的 agent ⇒ 就地自愈补装并放出七件（旧口径是空放，那正是 0.9.0 故障的形状；miss 仍照旧落盘一行）");
+	eq(gate.releaseOnInspect(armed, "").released.length, 7, "t12：正常释放两把");
 	await sleep(250);
 	const text = readFileSync(diag.path, "utf8");
 	ok(text.includes("arm key=session:sess-vis mode=restrict"), "t12：落盘里有 arm 行（带模式）");

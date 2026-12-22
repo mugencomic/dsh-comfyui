@@ -58,17 +58,20 @@ const graphOf = (...parts) => JSON.parse(read(...parts));
 	const bound = autoBind(graph, "edit");
 	eq(promptRows(bound).length, 1, "exactly one prompt binding — R18 never double-claims the ph");
 	eqJson(promptRows(bound)[0], { node: "279", input: "value", ph: "prompt" }, "R18: #178.prompt ← #279.value");
-	ok(!bound.some((row) => row.node === "178"), "the wired target itself is never bound (that would cut the wire)");
+	/* 0.9.8 需求① flipped this one: the wired target used to be untouchable (binding it would cut a wire the
+	   plugin needed). For kind=edit the width/height wires are exactly what must be cut, so R21 binds them and
+	   leaves every other input of #178 alone. */
+	eqJson(bound.filter((row) => row.node === "178").map((row) => `${row.node}.${row.input}->${row.ph}`), ["178.width->width", "178.height->height"], "0.9.8 需求①: #178 IS bound now — width/height only, which is the wire that gets cut");
 	eqJson(
 		phs(bound),
-		["40.image->image_name", "41.image->image_name2", "280.image->image_name3", "281.image->image_name4", "279.value->prompt", "12.noise_seed->seed", "14.steps->steps", "14.denoise->denoise"],
-		"R1's image ladder + R5/R6/R7 still fire next to R18 — nothing else was invented",
+		["40.image->image_name", "41.image->image_name2", "280.image->image_name3", "281.image->image_name4", "279.value->prompt", "12.noise_seed->seed", "14.steps->steps", "14.denoise->denoise", "178.width->width", "178.height->height"],
+		"R1's image ladder + R5/R6/R7 still fire next to R18 — and the forced size rows land last, nothing else was invented",
 	);
-	ok(!bound.some((row) => row.ph === "width" || row.ph === "height"), "width/height stay wired from easy imageSize (主图尺寸) — R8/R9/R10 guess nothing, which is what t6's 「基于主图尺寸」 marker reads");
+	eqJson(bound.filter((row) => row.ph === "width" || row.ph === "height").map((row) => `${row.node}.${row.input}->${row.ph}`), ["178.width->width", "178.height->height"], "R8/R9/R10 still guess nothing on this graph (no scalar size carrier) — the only size rows are the forced ones, which is what replaced t6's 「基于主图尺寸」 marker");
 	eqJson(
 		phs(autoBind(graph, "video")),
 		["40.image->image_name", "41.image->image_name2", "280.image->image_name3", "281.image->image_name4", "279.value->prompt", "12.noise_seed->seed", "14.steps->steps"],
-		"kind=video traces the same wire (denoise is the only edit-only rule here)",
+		"kind=video traces the same wire (denoise and the forced size rows are the edit-only rules here; video gets no size row)",
 	);
 	ok(promptRows(autoBind(graph, "image")).length === 1 && promptRows(autoBind(graph, "tts")).length === 1, "the traced prompt is offered for every kind, not just edit/video");
 
@@ -79,8 +82,10 @@ const graphOf = (...parts) => JSON.parse(read(...parts));
 		store.save({ name: "minimax-h3-edit", kind: "edit", graph, bindings: bound, defaults: {}, tags: [], order: 10 });
 		eqJson(
 			slotNames(deriveSlots(store.graphOf("minimax-h3-edit"), store.get("minimax-h3-edit").bindings)),
-			["image_name", "image_name2", "image_name3", "image_name4", "prompt", "seed", "steps", "denoise"],
-			"deriveSlots 把回溯来的 prompt 当成正式槽位上报（面板/comfy_inspect 同一个口径）",
+			["image_name", "image_name2", "image_name3", "image_name4", "prompt", "seed", "steps", "denoise", "width", "height"],
+			/* 0.9.8 需求①：edit 条目强制注入的 width/height 也是正式绑定，所以它们跟着变成正式槽位 ——
+			   面板与 comfy_inspect 从此看得见这个条目的宽高旋钮（旧契约里这两个槽位根本不存在，因为宽高只能来自图）。 */
+			"deriveSlots 把回溯来的 prompt 当成正式槽位上报（面板/comfy_inspect 同一个口径）；forced width/height 同样升为槽位",
 		);
 		eqJson(store.get("minimax-h3-edit").bindings.find((row) => row.ph === "prompt"), { node: "279", input: "value", ph: "prompt" }, "存盘的绑定行就是回溯来的那一条（重启后仍然指向 #279.value）");
 	} finally {
@@ -231,7 +236,11 @@ const graphOf = (...parts) => JSON.parse(read(...parts));
 	   t1 baseline (the 22-green run registered before R18 landed) and re-measured after it: byte-identical.
 	   R18 may only ever ADD a prompt where none existed, so any drift in these rows is a rule regression,
 	   not an example update. The prompt CSV is identical under all five kinds for every graph, which is
-	   what the guard buys: a graph that already has a prompt never grows a second claimant. */
+	   what the guard buys: a graph that already has a prompt never grows a second claimant.
+	   0.9.8 需求① changed exactly one thing here: the kind=edit rows grow `,width,height` at the END when the
+	   graph had no size claimant of its own (R21's forced binding). Everything else is byte-identical — the
+	   four non-edit kinds never inject, and an edit graph whose size already has an owner (krea2-t2i, qwen2.1,
+	   both qwen edit graphs) gains nothing, because R21 never re-binds a ph someone already holds. */
 	const phCsv = (list) => list.map((row) => row.ph).join(",");
 	const promptCsv = (list) => promptRows(list).map((row) => `${row.node}.${row.input}`).join("|");
 	const shipped = {
@@ -249,7 +258,7 @@ const graphOf = (...parts) => JSON.parse(read(...parts));
 			prompt: "8.positive",
 			kinds: {
 				image: "prompt,seed,steps,cfg,megapixel,multiple,aspect_ratio",
-				edit: "prompt,seed,steps,cfg,megapixel,multiple,aspect_ratio",
+				edit: "prompt,seed,steps,cfg,megapixel,multiple,aspect_ratio,width,height",
 				outpaint: "prompt,seed,steps,cfg,megapixel,multiple,aspect_ratio",
 				video: "prompt,seed,steps,cfg,megapixel,multiple,aspect_ratio",
 				tts: "prompt,seed,steps,cfg,megapixel,multiple,aspect_ratio",
@@ -293,7 +302,7 @@ const graphOf = (...parts) => JSON.parse(read(...parts));
 			prompt: "263.text",
 			kinds: {
 				image: "image_name,prompt,seed,steps,megapixel,multiple,aspect_ratio",
-				edit: "image_name,image_name2,image_name3,image_name4,prompt,seed,steps,denoise,megapixel,multiple,aspect_ratio",
+				edit: "image_name,image_name2,image_name3,image_name4,prompt,seed,steps,denoise,megapixel,multiple,aspect_ratio,width,height",
 				outpaint: "image_name,prompt,seed,steps,megapixel,multiple,aspect_ratio",
 				video: "image_name,image_name2,image_name3,image_name4,prompt,seed,steps,stage1_steps,megapixel,multiple,aspect_ratio,duration,video_name,video_name2,audio_name,audio_name2,upscale",
 				tts: "image_name,prompt,seed,steps,megapixel,multiple,aspect_ratio",
@@ -319,7 +328,7 @@ const graphOf = (...parts) => JSON.parse(read(...parts));
 			prompt: "279.value",
 			kinds: {
 				image: "image_name,prompt,seed,steps",
-				edit: "image_name,image_name2,image_name3,image_name4,prompt,seed,steps,denoise",
+				edit: "image_name,image_name2,image_name3,image_name4,prompt,seed,steps,denoise,width,height",
 				outpaint: "image_name,prompt,seed,steps",
 				video: "image_name,image_name2,image_name3,image_name4,prompt,seed,steps",
 				tts: "image_name,prompt,seed,steps",

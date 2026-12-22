@@ -25,7 +25,7 @@ false、previewOnly 只有生产处 + 收款处），第 8 节按 comfy_outpaint
 先出空表让用户填」。两节沿用上面的钉法（存在性 + 次数 + 内核行为），措辞再润也不会误伤，但改判点必须连
 段首标记和这里的 needle 一起改。
   0.9.6 t31（t28 复审 L1）追加第 11 节：局部重绘「谁负责 mask 路径」的四处选型指引 —— 旧「画完再把 mask
-带回来」口径归零，新「插件按条目 + 原图自动取回 / 绝不自己拼蒙版文件名」五处齐，并与 lib/inpaint.js 的蒙版库
+带回来」口径归零，新「插件按条目 + 原图自动取回 / 绝不自己拼蒙版文件名」三处齐（0.9.8 需求③：comfy_edit 描述里的选型长段撤走、选型归 comfy_inspect，所以从五处收成三处），并与 lib/inpaint.js 的蒙版库
 函数签名 + 8 位摘要长度跨源对表。同样只断存在性 / 次数 / 出处，不锁措辞。
 */
 
@@ -227,7 +227,7 @@ ok(countOf(OUTPAINT_LIB_SRC, "snapMax: 20,") === 0, "⑨ 旧上限字面量不�
 /* 11. 0.9.6 t31（t28 复审 L1）：局部重绘的「谁负责 mask 路径」这句选型指引。
  *     旧文案写「用户画好之后再带 mask 调 comfy_inpaint」，可蒙版是卡片存进插件蒙版库的，文件名带
  *     sha1 前 8 位（lib/inpaint.js:52 INPAINT_MASK_HASH_LEN = 8），模型既拿不到也不该猜 ⇒ 那句是把
- *     插件知道的事推给模型去编。本节钉三件：旧口径归零、新口径四处齐（中英各一 + 三处描述）、
+ *     插件知道的事推给模型去编。本节钉三件：旧口径归零、新口径三处齐（常驻英文段 + comfy_inspect + comfy_inpaint；
  *     以及新口径那句「按条目 + 原图自动取回」在内核里有出处（跨源对表，同第 10 节 SAVE_PREFIX_ROOT 那套）。
  *     沿用本文件的钉法：只断存在性 / 次数 / 出处，不锁措辞。 */
 {
@@ -236,11 +236,15 @@ ok(countOf(OUTPAINT_LIB_SRC, "snapMax: 20,") === 0, "⑨ 旧上限字面量不�
 	for (const phrase of ["再带 mask 调 comfy_inpaint", "之后再带 mask 回来", "needs BOTH image and mask", "mask is an absolute path"]) {
 		ok(countOf(IDX_SRC, phrase) === 0, `⑪ 旧口径「${phrase}」不得残留 —— 实得 ${countOf(IDX_SRC, phrase)} 处`);
 	}
-	// 正向：自动取回 + 绝不自己拼路径 各五处（常驻纪律中英各 1、comfy_inspect、comfy_edit、comfy_inpaint）。
-	ok(countOf(IDX_SRC, "按「这条条目 + 这张原图」从插件蒙版库自动取回") === 5, `⑪ 「按条目 + 原图自动取回」恰好五处 —— 实得 ${countOf(IDX_SRC, "按「这条条目 + 这张原图」从插件蒙版库自动取回")}`);
-	ok(countOf(IDX_SRC, "绝不自己拼蒙版文件名") === 5, `⑪ 「绝不自己拼蒙版文件名」恰好五处 —— 实得 ${countOf(IDX_SRC, "绝不自己拼蒙版文件名")}`);
+	// 正向：自动取回 + 绝不自己拼路径 各三处（常驻纪律英文段、comfy_inspect、comfy_inpaint）。
+	// 0.9.8 需求③ 起这是三而不是五：「全图编辑 vs 局部重绘」的选型逻辑从 comfy_edit 描述里撤走（选型由
+	// comfy_inspect 承担），常驻纪律里那段中文选型复述也换成「判点在 comfy_inspect」的指针 —— 同一句口径
+	// 写五遍本来就是漂移的温床（0.9.6 那轮钉 5 处时没人想到 0.9.8 要精简）。建议句仍是 4 处（见
+	// tests/verify-0.9.6-inpaint-tool.mjs §4），因为「给用户端出这个选项」是每条路都要说的动作。
+	ok(countOf(IDX_SRC, "按「这条条目 + 这张原图」从插件蒙版库自动取回") === 3, `⑪ 「按条目 + 原图自动取回」恰好三处（常驻英文段 / inspect / inpaint）—— 实得 ${countOf(IDX_SRC, "按「这条条目 + 这张原图」从插件蒙版库自动取回")}`);
+	ok(countOf(IDX_SRC, "绝不自己拼蒙版文件名") === 3, `⑪ 「绝不自己拼蒙版文件名」恰好三处 —— 实得 ${countOf(IDX_SRC, "绝不自己拼蒙版文件名")}`);
 	// 每处都写了正反两面：不带 mask（默认）/ 什么时候才传 mask（用户另给路径或已上传 image_name）。
-	ok(countOf(IDX_SRC, "不带 mask") === 4 && countOf(IDX_SRC, "才传 mask") === 4, `⑪ 四处调用指引都同时写了「不带 mask」与「才传 mask」（4/4）—— 实得 ${countOf(IDX_SRC, "不带 mask")}/${countOf(IDX_SRC, "才传 mask")}`);
+	ok(countOf(IDX_SRC, "不带 mask") === 2 && countOf(IDX_SRC, "才传 mask") === 2, `⑪ 两处调用指引（inspect + inpaint）都同时写了「不带 mask」与「才传 mask」（2/2）—— 实得 ${countOf(IDX_SRC, "不带 mask")}/${countOf(IDX_SRC, "才传 mask")}`);
 	// 跨源对表①：文案承诺的取回键 = 条目 + 原图；内核的库路径函数正是这两个参数。
 	ok(INPAINT_LIB_SRC.includes("export function inpaintMaskPathFor(storeDir, entryName, imagePath)"), "⑪ lib/inpaint.js 的库路径函数确实按 (storeDir, entryName, imagePath) 定位（文案那句「按条目 + 原图取回」有出处）");
 	ok(INPAINT_LIB_SRC.includes("export async function readInpaintMask({ storeDir, entryName, imagePath }"), "⑪ readInpaintMask 的入参形状与文案一致（不是文案自己编的一套键）");

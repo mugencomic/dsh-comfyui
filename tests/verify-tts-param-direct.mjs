@@ -356,8 +356,11 @@ ok(/state\.ttsParamDirectives = applied\.written\.map\(\(row\) => `#\$\{row\.nod
 ok(rtSrc.includes("const skipped = Object.keys(directives).filter((key) => !landed.has(key));"), "部分写成的那半也要点名（不许只报写成的）");
 const attemptRegion = sliceInner(rtSrc, "const RUN_ATTEMPT_STEPS = [", "\n];", "attempt 链整块");
 ok(/const injected = injectPlaceholders\(structuredClone\(graph\), fullParams, seen\);/.test(attemptRegion), "attempt 链第一棒对 structuredClone(graph) 注占位符 ⇒ 准备期写进 state.graph 的值会随克隆进提交体");
-ok(attemptRegion.indexOf('"inject-placeholders"') < attemptRegion.indexOf('"apply-bindings"'), "inject-placeholders 排在 apply-bindings 之前（直注的值不会被占位符那一步抹掉）");
-ok(attemptRegion.includes("applyBindings(injected, entry.bindings ?? [], fullParams)"), "绑定那条路写在 injected 上（与直注互不覆盖，两条路各写各的落点）");
+	ok(attemptRegion.indexOf('"inject-placeholders"') < attemptRegion.indexOf('"apply-bindings"'), "inject-placeholders 排在 apply-bindings 之前（直注的值不会被占位符那一步抹掉）");
+	ok(
+		/applyBindings\(\s*injected,\s*withRequiredEditSizeBindings\(injected, kind, entry\.bindings \?\? \[\]\),\s*fullParams\)/.test(attemptRegion),
+		"绑定那条路写在 injected 上（与直注互不覆盖，两条路各写各的落点）；0.9.8 需求①起那份绑定先过一次强制宽高合并 —— 条目本来就带宽高行时 withRequiredEditSizeBindings 原样返回同一引用，落点没变",
+	);
 
 /* ---------- §7 index.js 的说明与可见面边界 ---------- */
 const formAt = idxSrc.indexOf(`name: "comfy_tts_form"`);
@@ -393,7 +396,7 @@ ok(idxSrc.includes("result.ttsParamDirect / ttsParamDirectSkipped / ttsParamNote
 ok(idxSrc.includes("client/index.js 不在本任务范围"), "注释写明显示那一跳属 client（elite 的文件），本腿刻意不做");
 ok(idxSrc.includes("client/index.js 不在本任务范围"), "代码注释里写明可见面缺口的边界（面板显示属另一条腿，别悄悄越界）");
 const extrasLine = sliceInner(idxSrc, "const extras = [pickNote, aspectNote,", "];", "drawSummary 的 extras 段");
-ok(extrasLine.startsWith("const extras = [pickNote, aspectNote, drawn, failed, previewNote, editNote, outpaintFactNote(value), note, delivery, passthroughZhNote"), "extras 段的槽位与顺序逐字与 0.9.0 C1 之后的形态一致（非 TTS 与无直注的回执字节不变；outpaintFactNote 对非 outpaint 恒空串）");
+ok(extrasLine.startsWith("const extras = [pickNote, aspectNote, drawn, failed, previewNote, editNote, outpaintFactNote(value), upscaleFactNote(value), note, delivery, passthroughZhNote"), "extras 段的槽位与顺序逐字与 0.9.0 C1 之后、0.9.9 需求② 多一枚 upscaleFactNote 的形态一致（非 TTS 与无直注的回执字节不变；outpaintFactNote 对非 outpaint、upscaleFactNote 对非 upscale 恒空串）");
 ok(!extrasLine.includes("ttsParamNote") && !extrasLine.includes("ttsParamDirect"), "extras 段里没有 TTS 直注说明：TTS 不经 drawSummary 渲染（勾选卡提交），加进去只会把 0.6.5 的槽位数钉挤红");
 
 /* ---------- §8 闸门没被绕过：越界与未知键仍然点名，直注不成为后门 ---------- */

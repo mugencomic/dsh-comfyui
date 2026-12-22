@@ -21,7 +21,7 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { MP_MAX, MP_MIN, MULT_MAX, MULT_MIN, NODE_MP_MAX, NODE_MP_MIN, NODE_MULT_MAX, NODE_MULT_MIN, defaultWH, resolveSizeDefaults } from "../lib/pixels.js";
+import { MP_MAX, MP_MIN, MULT_MAX, MULT_MIN, NODE_MP_MAX, NODE_MP_MIN, NODE_MULT_MAX, NODE_MULT_MIN, UPSCALE_DEFAULT_MP, UPSCALE_MAX_MP, UPSCALE_MIN_MP, defaultWH, resolveSizeDefaults } from "../lib/pixels.js";
 import { COUNT_MAX, COUNT_MIN, SIZE_KEYS, SettingsValidationError, VIDEO_KEYS, createSettingsStore, entrySizeCountOverride, normalizeEntrySettings, sanitizeEntrySettings } from "../lib/settings.js";
 import { Config } from "../index.js";
 
@@ -173,6 +173,25 @@ rejectsSettings(() => normalizeEntrySettings({ perWorkflow: true, mp: 16.1 }, "i
 rejectsSettings(() => normalizeEntrySettings({ perWorkflow: true, mp: 0.4 }, "image"), "settings.mp", "条目 mp 低于 0.5 仍被拒（下限与全局共用）");
 rejectsSettings(() => normalizeEntrySettings({ perWorkflow: false, mp: 8 }, "image"), "perWorkflow", "没勾选就带 mp：仍然拒绝（放宽区间不改变「勾选才是明确动作」）");
 rejectsSettings(() => normalizeEntrySettings({ perWorkflow: false, count: 3 }, "edit"), "perWorkflow", "没勾选就带 count：同上");
+/* 0.9.9 需求②：同一处条目校验多出【第三把尺】，只给 kind==="upscale" 用——它的 mp 量的是
+   「放大完成后的目标面积」，下限是 2K（3.6864），上限是那族节点的硬顶（16.777 插件 MP = 16.0 节点 MP）。
+   两把尺不许串：image/edit/outpaint/video 走 0.5–16，upscale 走 3.6864–16.777。 */
+for (const mp of [UPSCALE_MIN_MP, 4, UPSCALE_DEFAULT_MP, 12, UPSCALE_MAX_MP]) {
+	eq(normalizeEntrySettings({ perWorkflow: true, mp }, "upscale").mp, mp, `upscale 条目 mp=${mp} 合法（2K 到 4096×4096 之间全通，放大这一类的尺跟别人不同）`);
+}
+rejectsSettings(() => normalizeEntrySettings({ perWorkflow: true, mp: 2 }, "upscale"), `必须是 ${UPSCALE_MIN_MP}–${UPSCALE_MAX_MP}`, "upscale 条目 mp=2（低于 2K）被拒：放大尺的下限不是 0.5");
+rejectsSettings(() => normalizeEntrySettings({ perWorkflow: true, mp: 16.9 }, "upscale"), `必须是 ${UPSCALE_MIN_MP}–${UPSCALE_MAX_MP}`, "upscale 条目 mp 高于 16.777 被拒（节点硬顶），文案带的是放大尺区间");
+rejectsSettings(() => normalizeEntrySettings({ perWorkflow: true, mp: 4, count: 2 }, "upscale"), "不设抽数", "upscale 条目带 count 直接被拒（这一类根本没有抽数这一项）");
+let upscaleRulerMessage = "";
+try {
+	normalizeEntrySettings({ perWorkflow: true, mp: 2 }, "upscale");
+} catch (error) {
+	upscaleRulerMessage = error instanceof Error ? error.message : String(error);
+}
+ok(
+	upscaleRulerMessage.includes(`${UPSCALE_MIN_MP}–${UPSCALE_MAX_MP}`) && !upscaleRulerMessage.includes(`${MP_MIN}–${NODE_MP_MAX}`),
+	"放大尺的报错只报自己那把区间（3.6864–16.777），没有把条目尺的 0.5–16 串进来（两把尺各归各）",
+);
 eqPairs(
 	Object.entries(entrySizeCountOverride({ perWorkflow: true, mp: 16 }, "image")).map(([k, v]) => [k, v]),
 	[["mp", 16], ["count", null]],
@@ -209,14 +228,31 @@ ok(!clientSrc.includes('max: "2.5"'), '客户端不再有 max="2.5" 的全局滑
 ok(clientSrc.includes('min: "0.5"') && clientSrc.includes('max: "4"'), "全局滑杆的取值域是 min 0.5 / max 4");
 ok(clientSrc.includes("min: String(ENTRY_MP_MIN)") && clientSrc.includes("max: String(ENTRY_MP_MAX)"), "条目数字框的 min/max 由常量派生（0.5 / 16）");
 ok(/百万像素 \$\{ENTRY_MP_MIN\}–\$\{ENTRY_MP_MAX\}/.test(clientSrc), "条目那一栏的说明文案也由常量派生（会显示 0.5–16）");
-ok(/百万像素必须是 \$\{ENTRY_MP_MIN\}–\$\{ENTRY_MP_MAX\}/.test(clientSrc) && /百万像素只能是 \$\{ENTRY_MP_MIN\}–\$\{ENTRY_MP_MAX\}/.test(clientSrc), "条目校验的两条报错文案同样派生自常量（显示 0.5–16）");
+ok(
+	/百万像素必须是 \$\{mpRange\}/.test(clientSrc) && /百万像素只能是 \$\{mpRange\}/.test(clientSrc),
+	"条目校验的两条报错文案仍由区间变量派生（0.9.9 需求② 起那条区间按 kind 取尺，不再是单一日字面量）",
+);
+ok(
+	/const mpMin = k === "upscale" \? ENTRY_UPSCALE_MP_MIN : ENTRY_MP_MIN;/.test(clientSrc) && /const mpMax = k === "upscale" \? ENTRY_UPSCALE_MP_MAX : ENTRY_MP_MAX;/.test(clientSrc),
+	"客户端条目 mp 的区间按 kind 取两把尺：非 upscale 仍是 ENTRY_MP_MIN–ENTRY_MP_MAX（0.5–16），upscale 用自己的那把",
+);
+ok(
+	clientSrc.includes("const ENTRY_UPSCALE_MP_MIN = 3.6864;") && clientSrc.includes("const ENTRY_UPSCALE_MP_MAX = 16.777;") && clientSrc.includes("const mpRange = k === \"upscale\" ? `${mpMin}–${mpMax}"),
+	"客户端放大尺的两个常量是单行字面量（verify-per-entry-ui 按单行取它们），区间文案对 upscale 走 mpRange 且额外点名 2K/4K 口径",
+);
 const indexSrc = read("index.js");
 eq(countOf(indexSrc, ".max(MP_MAX)"), 3, "index.js 里三处 .max(MP_MAX) 都还在（imageMp/editMp/videoMp 共用同一个 import 常量）");
 ok(!indexSrc.includes(".max(2.5)") && !indexSrc.includes("max: 2.5"), "index.js 没有硬编的 2.5 上限");
 ok(countOf(indexSrc, "0.5–4") >= 2, "index.js 的两处描述文案跟着改成 0.5–4（imageMp 与 videoMp；editMp 那句写「同 imageMp」）");
 const settingsSrc = read("lib/settings.js");
-ok(settingsSrc.includes("value > NODE_MP_MAX"), "settings.js 的条目 mp 校验用 NODE_MP_MAX 作上界");
-ok(settingsSrc.includes("${MP_MIN}–${NODE_MP_MAX}"), "settings.js 的条目报错文案带条目尺区间");
+ok(
+	settingsSrc.includes('kind === "upscale" ? UPSCALE_MAX_MP : NODE_MP_MAX') && settingsSrc.includes("value > ceiling"),
+	"settings.js 的条目 mp 上界仍由 NODE_MP_MAX 派生（0.9.9 需求② 起 upscale 那一类换用它自己的尺 UPSCALE_MAX_MP，两把尺各归各）",
+);
+ok(
+	settingsSrc.includes("${floor}–${ceiling}") && settingsSrc.includes('const floor = kind === "upscale" ? UPSCALE_MIN_MP : MP_MIN;') && settingsSrc.includes("${UPSCALE_MIN_MP}–${UPSCALE_MAX_MP}"),
+	"settings.js 的条目报错文案带区间，且区间两端都来自 pixels.js 的常量（非 upscale＝MP_MIN–NODE_MP_MAX，upscale＝UPSCALE_MIN_MP–UPSCALE_MAX_MP）",
+);
 ok(!settingsSrc.includes("0.5–2.5"), "settings.js 的注释与文案里没有旧的 0.5–2.5");
 ok(settingsSrc.includes("{ key: \"imageMp\", min: MP_MIN, max: MP_MAX"), "settings.js 的全局 mp 键仍绑 MP_MIN/MP_MAX（没被顺手换成 NODE_*）");
 const pixelsSrc = read("lib/pixels.js");

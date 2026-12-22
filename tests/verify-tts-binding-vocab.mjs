@@ -299,7 +299,7 @@ function optionsLiteralForTest() {
 ok(SRC.includes("const PH_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;"), "PH_RE 未动");
 // 0.9.6 需求②：白名单加 inpaint（局部重绘）；这张表只服务「读得懂」的地方（aria-label / 占位符 kind 口径），
 // 卡面上的 kind 标签按 0.9.6 需求③ 已经删掉了 ⇒ 这里仍然钉住整行，只是多一枚词条。
-ok(SRC.includes("const KIND_LABELS = { image: \"生图\", edit: \"图片编辑\", video: \"生视频\", tts: \"TTS\", outpaint: \"扩图\", inpaint: \"局部重绘\" };"), "KIND_LABELS 含 tts 与 0.9.6 的 inpaint（词表分发才有的 kind 口径）");
+ok(SRC.includes("const KIND_LABELS = { image: \"生图\", edit: \"图片编辑\", video: \"生视频\", tts: \"TTS\", outpaint: \"扩图\", inpaint: \"局部重绘\", upscale: \"高清放大\" };"), "KIND_LABELS 含 tts 与 0.9.6 的 inpaint（词表分发才有的 kind 口径）");
 eq(SRC.split("gridTemplateColumns: \"repeat(auto-fill, minmax(240px, 1fr))\"").length - 1, 1, "卡片网格那行字面量未动（抽屉/卡片套件的正向钉仍成立）");
 ok(SRC.includes("const visibleAnalyzeCandidatesOf = "), "C6 的候选过滤仍在（本任务没牵连它）");
 ok(SRC.includes("const hiddenNodeIdsOf = "), "C6 的隐藏集合纯函数仍在");

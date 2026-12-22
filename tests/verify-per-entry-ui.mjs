@@ -28,6 +28,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { COUNT_MAX, COUNT_MIN } from "../lib/settings.js";
 import { MP_MAX, MP_MIN, NODE_MP_MAX } from "../lib/pixels.js";
+/* 0.9.9 需求②：高清放大那一档的 mp 尺与 pixels 同源，这里直接比数值，漂移就红。 */
+import { UPSCALE_DEFAULT_MP, UPSCALE_MAX_MP, UPSCALE_MIN_MP } from "../lib/pixels.js";
 
 let assertions = 0;
 let failed = 0;
@@ -97,13 +99,16 @@ const blockFrom = (startNeedle, endNeedle) => {
 /* ---------------- 1) 常量：与服务端同一把【条目尺】 ----------------
    0.7.1 需求④之后有两把尺：全局 MP_MIN/MP_MAX（0.5–4）与条目 MP_MIN/NODE_MP_MAX（0.5–16）。
    这里把客户端的常量直接跟服务端导出的那两个值比，漂移就红，不再抄一遍数字。 */
-const CONST_NEEDLES = ["const ENTRY_MP_MIN =", "const ENTRY_MP_MAX =", "const ENTRY_MP_STEP =", "const ENTRY_COUNT_MIN =", "const ENTRY_COUNT_MAX =", "const ENTRY_COUNT_STEP =", "const ENTRY_SETTINGS_KINDS ="];
+/* 0.9.9 需求②：客户端那份纯函数现在引用了三枚新常量（无抽数 kind 表 + upscale 的 mp 窗）。
+   这套件的取源手法是「按单行needle 抓声明」，新常量不列进来 new Function 里就会 ReferenceError，
+   所以三枚都要显式钉在表里 —— 顺带也就钉住了「它们必须是单行字面量」这个约定。 */
+const CONST_NEEDLES = ["const ENTRY_MP_MIN =", "const ENTRY_MP_MAX =", "const ENTRY_MP_STEP =", "const ENTRY_COUNT_MIN =", "const ENTRY_COUNT_MAX =", "const ENTRY_COUNT_STEP =", "const ENTRY_SETTINGS_KINDS =", "const ENTRY_NO_COUNT_KINDS =", "const ENTRY_UPSCALE_MP_MIN =", "const ENTRY_UPSCALE_MP_MAX ="];
 for (const needle of CONST_NEEDLES) ok(lineWith(needle) >= 0, `常量声明在位：${needle}`);
 const constSrc = CONST_NEEDLES.map((needle) => lines[lineWith(needle)]).join("\n");
 
 const PURE_NEEDLES = ["const perEntryControlsOf = (entryKind, settingsStored, effective) => {", "const perEntrySettingsIssue = (entryKind, mpText, countText, showMp = true) => {", "const perEntrySettingsPayload = (entryKind, draft, stored) => {", "const perEntryReadoutOf = (controls) => {"];
 const pureSrc = PURE_NEEDLES.map((needle) => braceBalance(needle)).join("\n");
-const PURE = new Function(`${constSrc}\n${pureSrc}\nreturn { perEntryControlsOf, perEntrySettingsIssue, perEntrySettingsPayload, perEntryReadoutOf, ENTRY_MP_MIN, ENTRY_MP_MAX, ENTRY_MP_STEP, ENTRY_COUNT_MIN, ENTRY_COUNT_MAX, ENTRY_COUNT_STEP, ENTRY_SETTINGS_KINDS };`)();
+const PURE = new Function(`${constSrc}\n${pureSrc}\nreturn { perEntryControlsOf, perEntrySettingsIssue, perEntrySettingsPayload, perEntryReadoutOf, ENTRY_MP_MIN, ENTRY_MP_MAX, ENTRY_MP_STEP, ENTRY_COUNT_MIN, ENTRY_COUNT_MAX, ENTRY_COUNT_STEP, ENTRY_SETTINGS_KINDS, ENTRY_NO_COUNT_KINDS, ENTRY_UPSCALE_MP_MIN, ENTRY_UPSCALE_MP_MAX };`)();
 const controlsOf = PURE.perEntryControlsOf;
 const issueOf = PURE.perEntrySettingsIssue;
 const payloadOf = PURE.perEntrySettingsPayload;
@@ -117,14 +122,41 @@ eq(PURE.ENTRY_MP_STEP, 0.1, "条目 mp 步进 0.1");
 eq(PURE.ENTRY_COUNT_MIN, COUNT_MIN, "条目 count 下限＝服务端 COUNT_MIN（count 仍只有一把尺）");
 eq(PURE.ENTRY_COUNT_MAX, COUNT_MAX, "条目 count 上限＝服务端 COUNT_MAX（mp 放宽不带动 count）");
 eq(PURE.ENTRY_COUNT_STEP, 1, "条目 count 步进＝整数 1");
-eq(PURE.ENTRY_SETTINGS_KINDS, ["image", "edit", "outpaint", "video"], "只有这四类 kind 有条目级设置");
+eq(PURE.ENTRY_SETTINGS_KINDS, ["image", "edit", "outpaint", "video", "upscale"], "0.9.9 起这五类 kind 有条目级设置（upscale 只放 mp 半侧）");
 ok(!PURE.ENTRY_SETTINGS_KINDS.includes("tts"), "tts 不在条目级设置的 kind 名单里（需求⑦＋服务端 tts 一律拒）");
+ok(!PURE.ENTRY_SETTINGS_KINDS.includes("inpaint"), "inpaint 也不在（0.9.6 起就没有它这一格）");
+eq(PURE.ENTRY_NO_COUNT_KINDS, ["video", "upscale"], "不设抽数的只有 video 与 upscale 两类（客户端那张 mirror 表）");
+eq(PURE.ENTRY_UPSCALE_MP_MIN, UPSCALE_MIN_MP, "upscale 的条目 mp 下限＝服务端 UPSCALE_MIN_MP（2K＝2560×1440）");
+eq(PURE.ENTRY_UPSCALE_MP_MAX, UPSCALE_MAX_MP, "upscale 的条目 mp 上限＝服务端 UPSCALE_MAX_MP（ResizeImageMaskNode 的 16.0 节点口径）");
+ok(UPSCALE_MIN_MP > MP_MIN && UPSCALE_MAX_MP > PURE.ENTRY_MP_MAX, "upscale 那把尺比 0.5–4（全局）与 0.5–16（条目）都高出一截，是独立的一把（4K＝8.2944 会被全局尺夹回 4 MP）");
+ok(MP_MAX < UPSCALE_DEFAULT_MP, "（对照）全局那把尺的上限 4 MP 连这一档的缺省 4K（8.2944）都容不下 ⇒ upscale 必须有自己的一把尺，不能复用 imageMp");
 
 /* ---------------- 2) perEntryControlsOf：出不出、开不开、框里显示什么 ---------------- */
 eq(controlsOf("tts", null, { mp: 1, count: 3 }).show, false, "tts 整块不出（show=false）");
 eq(controlsOf("", null, { mp: 1, count: 3 }).show, false, "未知 kind 整块不出");
 eq(controlsOf(undefined, null, null).show, false, "kind 缺失也不出（脏输入不崩）");
-for (const k of ["image", "edit", "outpaint", "video"]) eq(controlsOf(k, null, { mp: 1, count: 3 }).show, true, `${k} 出这一整块`);
+for (const k of ["image", "edit", "outpaint", "video", "upscale"]) eq(controlsOf(k, null, { mp: 1, count: 3 }).show, true, `${k} 出这一整块`);
+
+/* ---------------- 1b) 0.9.9 需求②：upscale 只有 mp 半侧，抽数那一问整个不存在 ---------------- */
+const up = controlsOf("upscale", null, { mp: 8.2944, count: null, source: "global" });
+eq(up.showCount, false, "upscale 不出抽数控件（服务端 kindTakesEntryCount 不含它）");
+/* count 字段沿用 video 那条老形状：showCount=false 时恒为占位 1（渲染层与 payload 都不看它）。
+   判据是 showCount，不是这个数 —— 这里钉住「库里存的抽数不会渗进来」，见下面那条 count:5。 */
+eq(up.count, 1, "upscale 的 count 字段是 showCount=false 那侧的占位 1（服务端 effective.count 为 null，也不会被读成别的数）");
+eq(up.countFixedText, "该类型不设抽数（恒出 1 张）", "upscale 的回显说「不设抽数」，不借用 video 那句「固定 1 次」");
+eq(controlsOf("video", null, { mp: 1, count: 1, source: "global" }).countFixedText, "视频重抽固定 1 次", "video 那句文案逐字不变（两类的说法不混用）");
+eq(controlsOf("upscale", { perWorkflow: true, mp: 8.2944, count: 5 }, { mp: 8.2944, count: null }).count, 1, "库里就算存了 count:5，upscale 也不采信（仍是占位 1，payload 更不带 count）");
+eq(issueOf("upscale", "8.2944", "").ok, true, "upscale：4K 档（8.2944）是合法目标");
+eq(issueOf("upscale", "3.6864", "").ok, true, "upscale：2K 档（3.6864）是合法目标（下限本身可取）");
+ok(String(issueOf("upscale", "2", "").errors.mp).includes("3.6864"), "upscale：低于 2K 的 mp 在客户端就被挡下，错误句点名下限");
+ok(String(issueOf("upscale", "20", "").errors.mp).includes("16.777"), "upscale：高于 4096² 的 mp 在客户端就被挡下，错误句点名上限");
+eq(issueOf("upscale", "8.2944", "3").errors.count, undefined, "upscale 不校验 count（根本没这格控件，脏 body 也不报错给前端）");
+eq(Object.keys(payloadOf("upscale", { perWorkflow: true, mp: 8.2944, count: 5 }, null)).join(","), "perWorkflow,mp", "upscale 的 payload 不带 count");
+eq(payloadOf("upscale", { perWorkflow: true, mp: 8.2944 }, null).mp, 8.2944, "upscale 的 mp 吸位保留四位小数（8.2944 不能被吸成 8.3）");
+eq(Object.keys(payloadOf("upscale", { perWorkflow: true, mp: null, count: null }, null)).join(","), "perWorkflow", "null 的 mp/count 都不会被 Number(null)=0 变成 0");
+const upRead = readoutOf(controlsOf("upscale", null, { mp: 8.2944, count: null, source: "global" }));
+/* 回显那行的百万像素按老约定吸两位（8.2944 → 8.29，只影响显示；写回服务端的 payload 保留四位，见上面那条）。 */
+ok(upRead.includes("百万像素 8.29 MP") && upRead.includes("该类型不设抽数（恒出 1 张）") && !/重抽 [0-9]+ 次/.test(upRead), `upscale 回显：目标面积在（吸两位）、抽数只说不设 —— 实得 ${JSON.stringify(upRead)}`);
 
 const off = controlsOf("image", null, { mp: 1.5, count: 4, source: "global" });
 eq(off.perWorkflow, false, "没勾（settings 缺省）＝perWorkflow:false");
@@ -367,39 +399,21 @@ eq(step4.schedule, 1, "outpaint：count 改动照常保存");
 eq(Object.keys(step4.saved.settingsPending).join(","), "perWorkflow,count", "outpaint：发出去的补丁不带 mp");
 eq(step4.saved.entrySettings.mp, null, "outpaint：草稿里 mp 保持 null（不是 Number(\"\")=0）");
 
-/* ---------------- 14) 0.8.6 t17（需求⑦ R7）：卡片「主图定尺寸」chip ----------------
-   判据只有服务端列表行的 mainImageSized === true（服务端 mainImageSizeOf 按图结构判的，客户端不重算）；
-   title 优先 mainImageSizeNote，缺失落固定中文；tts 没有图，一律不显示。
-   纯函数在 client/index.js 顶层，与新加的 chips 接线一起按源码现势切片求值。 */
-const chipFallbackLine = lines[lineWith("const MAIN_IMAGE_SIZE_FALLBACK_NOTE =")].trim();
-const CHIP_SRC = braceBalance("const mainImageSizeChipOf = (entry) => {");
-ok(CHIP_SRC.length > 150, `mainImageSizeChipOf 切片完整（${CHIP_SRC.length} 字符）`);
-const CHIP = new Function(`${chipFallbackLine}\n${CHIP_SRC}\nreturn { mainImageSizeChipOf, MAIN_IMAGE_SIZE_FALLBACK_NOTE };`)();
-const chipOf = CHIP.mainImageSizeChipOf;
-
-const note = chipOf({ name: "A", kind: "edit", mainImageSized: true, mainImageSizeNote: "基于主图尺寸：宽高由输入图/缩放链决定，输出尺寸不可自由指定" });
-eq(note.text, "主图定尺寸", "mainImageSized=true 且带 note：chip 文案＝主图定尺寸");
-eq(note.title, "基于主图尺寸：宽高由输入图/缩放链决定，输出尺寸不可自由指定", "title 优先用服务端 mainImageSizeNote（原文，不另拼一句）");
-eq(chipOf({ name: "B", kind: "image", mainImageSized: true }).title, CHIP.MAIN_IMAGE_SIZE_FALLBACK_NOTE, "note 缺失：title 落固定中文「宽高由输入图或缩放链决定，不能自由指定输出尺寸」");
-eq(chipOf({ name: "C", kind: "image", mainImageSized: true, mainImageSizeNote: "   " }).title, CHIP.MAIN_IMAGE_SIZE_FALLBACK_NOTE, "note 是全空白字符串也算缺失（trim 后为空）");
-eq(chipOf({ name: "D", kind: "image", mainImageSized: false }), null, "mainImageSized=false：不显示");
-eq(chipOf({ name: "E", kind: "image" }), null, "字段缺失（老服务端）：不显示，零变化");
-eq(chipOf({ name: "F", kind: "image", mainImageSized: "true" }), null, "只认布尔 true：字符串 \"true\" 不算（不替服务端做类型转换）");
-eq(chipOf(null), null, "脏输入 null 不抛错、不显示");
-eq(chipOf(undefined), null, "脏输入 undefined 同样返回 null");
-eq(chipOf("garbage"), null, "非对象输入（字符串）返回 null");
-eq(chipOf({ name: "T", kind: "tts", mainImageSized: true, mainImageSizeNote: "x" }), null, "tts 条目没有图：哪怕服务端误标 true 也不显示");
-
+/* ---------------- 14) 0.9.8 需求①：卡片上那枚「主图定尺寸」chip 随识别一起撤掉 ----------------
+   0.8.6 这一节钉的是 chip 的文案 / title 优先级 / 脏输入容错——判据是服务端列表行的 mainImageSized。
+   0.9.8 把识别整条撤销了（edit 条目改成 analyze/save 时强行注入 width/height 绑定，尺寸由注入的字面量
+   决定），服务端不再给 mainImageSized / mainImageSizeNote，客户端也就没有任何可判的依据。这里钉的是
+   「那段判定与 chip 在客户端源码里彻底不在」，而技能 chip 与标签仍在原位——撤的是中间那一枚，不是整排。 */
+ok(!CLIENT_SRC.includes("mainImageSizeChipOf("), "client/index.js 里不再调用 mainImageSizeChipOf（判定入口随识别删除）");
+ok(!/const\s+mainImageSizeChipOf\s*=/.test(CLIENT_SRC), "mainImageSizeChipOf 的定义也一并删除（不留一份没人调用的判定）");
+ok(!/entry\.mainImageSized/.test(CLIENT_SRC), "客户端不再消费 entry.mainImageSized（服务端也不再给，见 lib/inspect.js）");
+ok(!CLIENT_SRC.includes('key: "main-size"'), '卡片上不再有 key: "main-size" 那枚 chip');
+ok(!CLIENT_SRC.includes("基于主图尺寸"), "客户端文案里也不留「基于主图尺寸」四个字（不留半个解释性残留）");
 const chipsSrc = blockFrom("const chips = [];", "0.6.1 C4");
-ok(chipsSrc.includes("const sizeChip = mainImageSizeChipOf(entry);"), "chips 组装处调用 mainImageSizeChipOf(entry)（判定只有这一处）");
-ok(chipsSrc.includes('key: "main-size"') && chipsSrc.includes("style: cardChip(CARD_INK_SOFT)") && chipsSrc.includes("title: sizeChip.title"), "chip 用 cardChip(CARD_INK_SOFT) 样式对象（不写裸 style 键）＋ title 来自 sizeChip.title");
+ok(!/mainImageSizeOf|mainImageSized|graph|\.width|\.height/.test(chipsSrc), "chips 这一段既不重算宽高、也不读 graph，更没有尺寸识别的残留");
 const skillIdx = chipsSrc.indexOf('key: "skill"');
-const sizeIdx = chipsSrc.indexOf('key: "main-size"');
 const tagIdx = chipsSrc.indexOf("for (const tag of tags.slice(0, 3))");
-ok(skillIdx >= 0 && sizeIdx > skillIdx && tagIdx > sizeIdx, "chip 插在技能 chip 之后、标签之前（既有 chip 顺序未动）");
-ok(!/mainImageSizeOf|graph|\.width|\.height/.test(chipsSrc), "chips 这一段不重算宽高、不读 graph（只消费服务端字段）");
-eq(SRC_CHIP_DEFS(), 1, "mainImageSizeChipOf 只有一处定义（没有第二份判定）");
-function SRC_CHIP_DEFS() { return CLIENT_SRC.split("const mainImageSizeChipOf =").length - 1; }
+ok(skillIdx >= 0 && tagIdx > skillIdx, "撤掉那枚 chip 之后技能 chip 仍紧邻标签（chip 顺序没有被顺手重排）");
 ok(lines.some((line) => line.trim() === 'const CARD_INK_SOFT = "rgba(34,38,46,0.7)";'), "CARD_INK_SOFT 仍是原来那一枚色（没有为新 chip 改卡面配色常量）");
 ok(lines.some((line) => line.trim() === 'const CARD_INK = "#22262e";') && lines.some((line) => line.trim() === 'const CARD_HALO = "0 1px 0 rgba(255,255,255,0.6)";'), "CARD_INK / CARD_HALO 也一字未动");
 
@@ -417,5 +431,7 @@ eq(PH_VOCAB_CLIENT.length, 34, "词表从 29 项长到 34 项（image_name5..8 �
 eq(PH_VOCAB_CLIENT[PH_VOCAB_CLIENT.length - 1], "mask_name", "mask_name 追加在词表末尾（旧项一位没挪）");
 ok(IMAGE_SLOTS_5_8.every((ph) => !PH_VOCAB_TTS_CLIENT.includes(ph)), "tts 那份表不含 image_name5..8（一个字符都没动）");
 
-console.log(`OK: verify-per-entry-ui.mjs 全绿（${assertions} 条断言）`);
+/* 0.9.9 需求② 顺手修的一处分报：这一行以前无论成败都打「全绿」，只有 exit code 是对的 ⇒
+   批量跑回归时红套会被这行谎报掩盖。断言一条没松，只是把结论说真。 */
+console.log(failed === 0 ? `OK: verify-per-entry-ui.mjs 全绿（${assertions} 条断言）` : `FAIL: verify-per-entry-ui.mjs —— ${failed}/${assertions} 条断言失败`);
 process.exit(failed === 0 ? 0 : 1);

@@ -3,8 +3,11 @@
  *
  * 覆盖(按 t2 契约):comfyui-zh-passthrough 的逐条目 section 文本、passthroughZhNote 的条目门与 kind 门、
  * note 落在 drawSummary 的第 3 行散文区、交付纪律行存在、comfyui-workflows 目录段的 ★ 语义。
- * 与历史版本的偏移(captain 2026-11-18 裁定,store-only 重构已落地):不再断言 yaml 条目 / profileOrder /
- * 3 参 candidatesFor;↑/↓ 用 save({order}) 与 updateMeta(name,{order}) 复刻面板路由
+ * 与历史版本的偏移(captain 2026-11-18 裁定,store-only 重构已落地):不再断言 yaml 条目 / profileOrder。
+ * candidatesFor 的形状随 0.9.8 开发通道轮对齐(captain 2026-12-22 T8 裁定):喂给 systemPrompt 清单的那几处
+ * 必须显式写 { includeDev: false }(开发通道条目不进清单),只有一条「可执行错误点名可用扩图条目」的诊断
+ * 名单按通道口径留 2 参 —— 守卫在下面的「store-only 守卫」与「签名守卫」两段,语义没放宽,只是形状跟着搬家。
+ * ↑/↓ 用 save({order}) 与 updateMeta(name,{order}) 复刻面板路由
  * lib/routes/workflows.js:237 的 (index + 1) * ORDER_STEP。
  * 全部断言打在真实现上:真 createWorkflowStore(mkdtemp) + 真 candidatesFor + 真 createSettingsStore +
  * 真 workflowsCatalogSection / passthroughZhSection / passthroughZhNote / drawSummary。
@@ -64,6 +67,7 @@ const sliceThrough = (src, start, endBefore, what) => {
 
 const IDX_SRC = readFileSync(join(import.meta.dirname, "..", "index.js"), "utf8");
 const SET_SRC = readFileSync(join(import.meta.dirname, "..", "lib", "settings.js"), "utf8");
+const PICK_SRC = readFileSync(join(import.meta.dirname, "..", "lib", "pick.js"), "utf8"); // 签名守卫要读它:显式 includeDev:false 是否承重,取决于导出的默认值
 const IDX_NORM = IDX_SRC.replace(/\s+/g, " "); // 源码里长句会折行,散文 needle 一律先压平空白再比
 const ROUTE_SRC = readFileSync(join(import.meta.dirname, "..", "lib", "routes", "workflows.js"), "utf8");
 const scratchDirs = [];
@@ -80,11 +84,12 @@ const CAT_FN = sliceInner(IDX_SRC, "export function workflowsCatalogSection(", "
 ok(CAT_FN.includes("void configValue;"), "切片自证:目录段函数体里有 void configValue(config 层被显式忽略)");
 /* t12(0.6.0 T5 目录段预算):条目取数从这一段函数体里搬进了 catalogPreparedCandidates —— 预算档位
    要对同一批候选渲染多次,store 索引只能读一次。断言的是同一件事的另一半:目录段整块(公开入口 +
-   候选准备 + 渲染 + 预算判定)里 candidatesFor 仍是 2 参 store-only 形态,且整块只有一个调用点。
-   本文件本来就写过这种"调用点搬家就跟着搬断言"的先例(见文件头 :6-7:store-only 重构后不再断言 3 参
-   candidatesFor),所以这里搬家而不是放松:2 参形态 + 唯一调用点 + 出口同源,三条一起钉。 */
+   候选准备 + 渲染 + 预算判定)里 candidatesFor 走的是 store-only 口径 —— 0.9.8 开发通道轮之后那个口径
+   的形状是三参、显式 { includeDev: false }(更早是两参),且整块只有一个调用点。
+   本文件本来就写过这种"调用点搬家就跟着搬断言"的先例(见文件头),所以这里跟着搬家而不是放松:
+   显式 false + 唯一调用点 + 出口同源,三条一起钉 —— 开发通道条目不进目录文本,这条在 0.9.8 之后仍然成立。 */
 const CAT_REGION = sliceInner(IDX_SRC, "export function workflowsCatalogSection(", "export function passthroughZhSection(", "目录段整块(入口 + 候选准备 + 渲染 + 预算判定)");
-ok(CAT_REGION.includes("candidatesFor(store, kind)"), "切片自证:目录段仍是 2 参 store-only 的 candidatesFor(store, kind)");
+ok(CAT_REGION.includes("candidatesFor(store, kind, { includeDev: false })"), "切片自证:目录段仍是 store-only 口径 —— candidatesFor(store, kind, { includeDev: false })(开发通道条目不进目录文本)");
 eq((CAT_REGION.match(/candidatesFor\(/g) ?? []).length, 1, "切片自证:目录段整块只有一个 candidatesFor 调用点(预算阶梯按同一批候选渲染,不会把索引读五遍)");
 ok(CAT_FN.includes("return catalogBudgetResult(store).text;"), "切片自证:目录段出口就是预算判定那一块(渲染与判定同源,不存在第二份目录文本)");
 const CAT_BODY = CAT_FN.slice(CAT_FN.indexOf(") {") + 3);
@@ -182,16 +187,30 @@ for (const [name, block] of [
 	ok(block.includes("} catch (error)"), `注册切面:${name} 的注册被 try/catch 包住(注册失败不崩插件)`);
 	ok(!/text: \(\) => (workflowSkillsSection|workflowsCatalogSection|passthroughZhSection)\(/.test(block), `注册切面:${name} 的注册块里不再直接挂真清单函数(那会让清单常驻 systemPrompt)`);
 }
-for (const needle of ['"comfyui-workflow-skills": () => workflowSkillsSection(wfStore),', '"comfyui-workflows": () => workflowsCatalogSection(wfStore, config),', '"comfyui-zh-passthrough": () => passthroughZhSection(settings, (kind) => candidatesFor(wfStore, kind)),']) {
+for (const needle of ['"comfyui-workflow-skills": () => workflowSkillsSection(wfStore),', '"comfyui-workflows": () => workflowsCatalogSection(wfStore, config),', '"comfyui-zh-passthrough": () => passthroughZhSection(settings, (kind) => candidatesFor(wfStore, kind, { includeDev: false })),']) {
 	ok(IDX_SRC.includes(needle), `门侧自证:真清单生成器搬进 catalogueGateTexts 且参数链一字不动 —— ${needle}`);
 }
 ok(IDX_SRC.includes("catalogueGate.armAgent(") && IDX_SRC.includes("catalogueGate.releaseOnInspect(") && IDX_SRC.includes("catalogueGate.forgetAgent("), "门侧自证:agent/created 挂监听、comfy_inspect 成功才开门、agent/disposed 清账(与工具可见性同一道门)");
 ok(IDX_SRC.includes('ctx.on("system-prompt/assemble"') || IDX_SRC.includes(".on(\"system-prompt/assemble\""), "门侧自证:开门靠订阅 system-prompt/assemble，不是在注册时把清单塞进全局段(那会污染历史)");
-ok(IDX_SRC.includes("candidatesFor(wfStore, kind)"), "门侧喂给 zh 段的条目仍是 2 参 candidatesFor(wfStore, kind)(store-only)");
+ok(IDX_SRC.includes("candidatesFor(wfStore, kind, { includeDev: false })"), "门侧喂给 zh 段的条目仍是 store-only 口径 candidatesFor(wfStore, kind, { includeDev: false })(开发通道条目不进中文透传清单)");
 eq((IDX_SRC.match(/profileOrder/g) ?? []).length, 0, "store-only 守卫:index.js 里已无 profileOrder");
-for (const call of IDX_SRC.match(/candidatesFor\([^()]*\)/g) ?? []) {
-	eq((call.match(/,/g) ?? []).length, 1, `store-only 守卫:candidatesFor 调用是 2 参 —— ${call}`);
+/* 0.9.8 开发通道轮(captain 2026-12-22 T8 裁定):调用点形状从两参搬到三参带 options,守卫跟着对齐但不放宽 ——
+   清单口径(目录段 + 中文透传)必须显式 includeDev:false;唯一按通道口径留两参的是 index.js:2880 那条
+   「认不出外补画板时,可执行错误要点名当前有哪些扩图条目可用」的诊断名单,它喂的是错误文案里的候选名单、
+   不是 systemPrompt 清单,带上开发通道条目才是对的(白名单写死,新增调用点不会自动放过)。 */
+const CALL_SITES = IDX_SRC.match(/candidatesFor\([^()]*\)/g) ?? [];
+const CHANNEL_CALL_SITES = ['candidatesFor(wfStore, "outpaint")'];
+eq(CALL_SITES.length, 3, "store-only 守卫:index.js 里的 candidatesFor 调用点就是名单这三处(搬家要显式改守卫,别把调用点写成带嵌套括号让正则失去抓手)");
+for (const call of CALL_SITES) {
+	if (CHANNEL_CALL_SITES.includes(call)) {
+		eq((call.match(/,/g) ?? []).length, 1, `通道口径守卫:诊断名单那一条仍按通道口径留 2 参 —— ${call}`);
+		continue;
+	}
+	eq((call.match(/,/g) ?? []).length, 2, `store-only 守卫:candidatesFor 调用是 3 参带 options —— ${call}`);
+	ok(call.includes("includeDev: false"), `store-only 守卫:清单口径必须显式 includeDev:false(缺了就会把开发通道条目读进清单) —— ${call}`);
 }
+ok(PICK_SRC.includes("export function candidatesFor(wfStore, kind, { includeDev = true } = {})"), "签名守卫:lib/pick.js 的 candidatesFor 默认 includeDev:true —— 上面那些显式 false 才是承重的(默认值翻成 false 就等于清单口径白钉)");
+ok(PICK_SRC.includes("if (!includeDev && isDevChannelEntry(wfStore, entry.name)) continue;"), "签名守卫:includeDev 这个开关真在过滤开发通道条目,不是个没人读的装饰参数");
 const REORDER_ROUTE = sliceThrough(ROUTE_SRC, "wfStore.updateMeta(name, { order: ", " });", "面板 ↑/↓ 的 order 写法");
 eq(REORDER_ROUTE, "wfStore.updateMeta(name, { order: (index + 1) * ORDER_STEP", "切片自证:面板 ↑/↓ 就是按 (index+1)*ORDER_STEP 重写 order");
 

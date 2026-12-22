@@ -36,13 +36,13 @@ import {
 	detectRewriteChain,
 	extractPlaceholders,
 	findCandidates,
+	forcedEditSizeBindingOk,
 	isApiGraph,
 	isDeliverySinkNode,
 	isOpaqueNode,
-	mainImageSizeEntryFields,
-	mainImageSizeOf,
 	materializeRewriteBypass,
 	opaqueNodesOf,
+	requiredEditSizeBindings,
 	rewriteSavePaths,
 } from "../lib/workflows.js";
 import { deriveSlots, slotNames } from "../lib/slots.js";
@@ -150,7 +150,7 @@ eq(fixBindings.filter((b) => b.ph === "prompt" && OPAQUE_FIXTURE.includes(b.node
 const shippedEdit = JSON.parse(readFileSync(join(ROOT, "workflows", "minimax-h3-edit.json"), "utf8"));
 const shippedBindings = autoBind(clone(shippedEdit), "edit");
 ok(shippedBindings.some((b) => b.node === "279" && b.input === "value" && b.ph === "prompt"), "随包 minimax-h3-edit 的 279.value → prompt 回溯绑定还在（放宽与 opaque 跳过没吃掉 0.6.0 的 R18）");
-eqJson(checkBindings(shippedEdit, shippedBindings), [], "随包示例的自动绑定逐条通过 checkBindings（放宽守卫之后仍然存得住）");
+eqJson(checkBindings(shippedEdit, shippedBindings, "edit"), [], "随包示例的自动绑定逐条通过 checkBindings（0.9.8 需求①：autoBind 现在给 edit 注入 178.width/height 强制绑定，edit 口径下这条强制绑定合法、其余守卫一条没松——不传 kind 时那两行仍会被判违规，见 verify-edit-size-bindings §3）");
 eq(isDeliverySinkNode(node("SaveImage", { images: ["1", 0] })), true, "SaveImage 是交付出口");
 eq(isDeliverySinkNode({ inputs: { images: ["1", 0], filename_prefix: "ComfyUI" } }), true, "缺 class_type 但带 filename_prefix 也算交付出口（没装的保存节点更要拦）");
 eq(isDeliverySinkNode(node("VHS_VideoCombine", { filename_prefix: "video/ComfyUI" })), true, "第三方出口靠 filename_prefix 认（类名不含 Save）");
@@ -175,31 +175,25 @@ ok(phMixed.includes("note_ph") && phMixed.includes("a_ph"), "不是 API 图形�
 eq(extractPlaceholders(null).length, 0, "非对象输入返回空数组");
 
 /* ---------- §6 判定与改写 ---------- */
-eq(mainImageSizeEntryFields(clone(FIXTURE)).mainImageSized, true, "夹具的 178.width/height ← 191 ← 146 ← 40 全 class-typed ⇒「基于主图尺寸」仍成立（opaque 容忍不改已证的判定）");
+/* 0.9.8 需求①：这一节原来钉的是 mainImageSizeOf / mainImageSizeEntryFields 对 opaque 的保守判定。识别整条
+   撤掉了（edit 条目改成强行注入 width/height 绑定），但「opaque 节点不参与」这条性质搬到了强制绑定上钉：
+   注入必须绕开 opaque 节点（往跑不了的节点上写宽高参数＝造一个假旋钮），也绕开只产出尺寸的那一方。 */
+eqJson(requiredEditSizeBindings(clone(FIXTURE), "edit", []).map((row) => `${row.node}.${row.input}->${row.ph}`), ["178.width->width", "178.height->height"], "夹具的 178.width/height ← 191 ← 146 ← 40 全 class-typed ⇒ 强制绑定落在 #178（旧识别认的那条链，现在是被截断的那条线）");
+const opaqueTarget = clone(FIXTURE);
+delete opaqueTarget["178"].class_type;
+eq(requiredEditSizeBindings(opaqueTarget, "edit", []).length, 0, "宽高所在的节点自己 opaque ⇒ 一行都不注入（不认它当绑定目标，保守方向和旧判定一致）");
 const opaqueUpstream = clone(FIXTURE);
 delete opaqueUpstream["146"].class_type;
-ok(mainImageSizeOf(opaqueUpstream) !== false, "尺寸来源自己 class-typed（#191 easy imageSize 在 hop 1 命中）时，更上游的 #146 变 opaque 不影响已成立的判定 —— 判定根本不需要穿到它");
+eqJson(requiredEditSizeBindings(opaqueUpstream, "edit", []).map((row) => `${row.node}.${row.input}->${row.ph}`), ["178.width->width", "178.height->height"], "更上游的 #146 变 opaque 不影响注入 —— 绑定根本不穿过它（旧判定要穿链，新规则不需要）");
+eq(forcedEditSizeBindingOk(clone(FIXTURE), { node: "191", input: "image", ph: "width" }, "edit"), false, "只产出尺寸的 #191（easy imageSize）不接受宽高绑定 —— 它自己不消费宽高");
 const behindOpaque = {
 	"1": node("SomeSizeConsumer", { width: ["9", 0], height: ["9", 1] }),
 	"9": { inputs: { image: ["10", 0] } },
 	"10": node("ImageSize", { image: ["11", 0] }),
 	"11": node("LoadImage", { image: "x.png" }),
 };
-eq(mainImageSizeOf(behindOpaque), false, "唯一的尺寸来源挂在 opaque 节点另一侧 ⇒ 判 false（BFS 停在 opaque，不穿过去猜）");
-const sameButTyped = {
-	"1": node("SomeSizeConsumer", { width: ["9", 0], height: ["9", 1] }),
-	"9": node("ImagePadForOutpaint", { image: ["10", 0] }),
-	"10": node("ImageSize", { image: ["11", 0] }),
-	"11": node("LoadImage", { image: "x.png" }),
-};
-ok(mainImageSizeOf(sameButTyped) !== false, "同一张图只把 #9 补上 class_type 就判得出来 —— 两处差别只在 opaque，证明是它让判定失效的（不是别的原因）");
-const opaqueAtHead = clone(FIXTURE);
-delete opaqueAtHead["191"].class_type;
-eq(mainImageSizeOf(opaqueAtHead), false, "链上的 #191 变成 opaque ⇒ 同样判 false");
-const opaqueTarget = clone(FIXTURE);
-delete opaqueTarget["178"].class_type;
-eq(mainImageSizeOf(opaqueTarget), false, "宽高所在的节点自己 opaque ⇒ 判 false（不认它当尺寸起点）");
-eq(mainImageSizeOf({ "1": { inputs: { width: ["2", 0], height: ["2", 1] } }, "2": { inputs: { image: ["3", 0] } }, "3": node("LoadImage", { image: "x.png" }) }), false, "整条链都 opaque 时不标（保守：宁可少标也不误标）");
+eqJson(requiredEditSizeBindings(behindOpaque, "edit", []).map((row) => `${row.node}.${row.input}->${row.ph}`), ["1.width->width", "1.height->height"], "唯一的尺寸来源挂在 opaque 节点另一侧也照样注入到消费方 #1 —— 旧判定在这张图上判 false（BFS 停在 opaque），0.9.8 不再需要穿链：截断之后 #9/#10 只是惰性节点，留在图里不再驱动任何东西");
+eq(forcedEditSizeBindingOk({ "1": { inputs: { width: ["2", 0], height: ["2", 1] } }, "2": { inputs: { image: ["3", 0] } }, "3": node("LoadImage", { image: "x.png" }) }, { node: "1", input: "width", ph: "width" }, "edit"), false, "整条链都 opaque 时一格都不接受（保守方向没变：宁可少注入也不误注入）");
 const fixRewrite = rewriteSavePaths(clone(FIXTURE), "dsh-comfyui/tmp");
 eqJson(fixRewrite.rewrites.map((r) => r.node).sort((a, b) => Number(a) - Number(b)), ["228", "229", "230"], "三个真 SaveImage 都被改写（放宽之后它们照旧进得来）");
 eq(FIXTURE["228"].inputs.filename_prefix, "ComfyUI", "原夹具没被就地改写（rewriteSavePaths 改的是克隆）");
@@ -230,15 +224,17 @@ ok(RT_SRC.includes("isDeliverySinkNode(node)"), "运行时的 opaque 剔除也�
 	const meta = store.get("unknown-node-sample");
 	const row = storeRow(store, meta, {});
 	eq(row.name, "unknown-node-sample", "storeRow 对含 opaque 的条目不崩（面板列表能出来）");
-	eq(row.mainImageSized, true, "storeRow 行里 mainImageSized 为 true（编辑器/面板那条说明还在）");
+	eq("mainImageSized" in row, false, "storeRow 行里没有 mainImageSized 字段（0.9.8 需求①：识别撤销，面板那条说明随之失去数据来源）");
+	eq("mainImageSizeNote" in row, false, "storeRow 行里也没有 mainImageSizeNote 字段（两处说明一起撤）");
 	ok(Array.isArray(row.slots) && Array.isArray(row.placeholders), "storeRow 的 slots/placeholders 都是数组（不因为 opaque 变成 undefined）");
 	eq(row.settingsRaw, null, "settingsRaw 仍是 null（本次改动没顺手给条目塞设置）");
 	ok(row.settingsEffective !== undefined && typeof row.settingsEffective === "object", "settingsEffective 仍有值（0.6.1 的每条目读数不被 opaque 打断）");
 	const insp = inspectWorkflows(store, {}, { kind: "edit" });
 	eq(insp.entries.length, 1, "inspectWorkflows（comfy_inspect 的行）不崩且看得到这条目");
-	eq(insp.entries[0].mainImageSized, true, "inspect 行与 storeRow 同判（一处判定两处用）");
+	eq(Object.hasOwn(insp.entries[0], "mainImageSized"), false, "inspect 行与 storeRow 同判——两处都不再产出该字段（0.9.8 需求①，模型侧也读不到「这条按主图尺寸出图」了）");
 	const cat = workflowsCatalogSection(store, {});
 	ok(cat.includes("unknown-node-sample"), "目录段里这条目出现（名字不被 opaque 处理吃掉）");
+	ok(!cat.includes("基于主图尺寸"), "目录段里不出现「基于主图尺寸」标记（含 opaque 节点的条目也一样：标记整条撤销，不是按 opaque 打折）");
 	eq(cat.split(" slots: ").length - 1, 1, "目录段仍只列一次 slots（槽位来自 bindings+ph 两个咽喉，opaque 节点不新增槽位）");
 	ok(!cat.includes("UNKNOWN"), "目录段里不出现 opaque 节点的输入名（槽位不来自跑不了的节点）");
 }
@@ -385,7 +381,6 @@ const realStore = createWorkflowStore(join(ROOT, "store"), { log: quietLog });
 const realMetas = realStore.list();
 ok(realMetas.length >= 1, `真 store 读得出 ${realMetas.length} 个条目（用户增删改名只让这里的期望跟着动，不会让它红）`);
 const realCatalog = workflowsCatalogSection(realStore, {});
-let realSizedCount = 0;
 for (const meta of realMetas) {
 	const graph = realStore.graphOf(meta.name);
 	eq(isApiGraph(graph), true, `真 store 条目 ${meta.name} 仍是合法 API 图（放宽的守卫不被后来的改动收紧）`);
@@ -415,15 +410,20 @@ for (const meta of realMetas) {
 		eqJson([rawRun.dropped, rawRun.blockers], [[], []], `条目 ${meta.name} 没有 opaque 节点 ⇒ 不剔不拦（0.6.1 能跑的图在 0.6.5 一模一样能跑）`);
 		eq(JSON.stringify(rawRun.graph), JSON.stringify(graph), `条目 ${meta.name} 干净图逐字节不被碰（opaque 容忍不给已装条目带来任何改动）`);
 	}
-	/* 一个 verdict 多处用：判定 / store 记录 / 面板行 / comfy_inspect 行必须同判，且都从这张图现算。 */
-	const sized = mainImageSizeOf(graph) !== false;
-	if (sized) realSizedCount += 1;
-	eq(mainImageSizeEntryFields(clone(graph)).mainImageSized, sized, `条目 ${meta.name} 的 store 记录字段与 mainImageSizeOf 现算同判`);
-	eq(storeRow(realStore, meta, {}).mainImageSized, sized, `条目 ${meta.name} 的面板行与判定同判`);
-	eq(inspectWorkflows(realStore, {}, { kind: meta.kind }).entries.find((row) => row.name === meta.name)?.mainImageSized, sized, `条目 ${meta.name} 的 comfy_inspect 行与面板行同判`);
+	/* 0.9.8 需求①：这里原来钉的是「判定 / store 记录 / 面板行 / comfy_inspect 行四处同判」。判定没了，改钉三处
+	   都不带那个字段、目录段一处标记都不出；外加强制宽高绑定在这张真图上的可注入性（只落 edit、不落 opaque）。 */
+	eq("mainImageSized" in storeRow(realStore, meta, {}), false, `条目 ${meta.name} 的面板行不带 mainImageSized 字段（识别撤销后契约行不再给）`);
+	eq("mainImageSizeNote" in storeRow(realStore, meta, {}), false, `条目 ${meta.name} 的面板行不带 mainImageSizeNote 字段`);
+	eq("mainImageSized" in inspectWorkflows(realStore, {}, { kind: meta.kind }).entries.find((row) => row.name === meta.name), false, `条目 ${meta.name} 的 comfy_inspect 行同样不带该字段（模型不会再读到它）`);
+	const forced = requiredEditSizeBindings(graph, meta.kind, meta.bindings ?? []);
+	ok(meta.kind === "edit" || forced.length === 0, `条目 ${meta.name} 非 edit 分类一律不注入强制宽高绑定（这张图给了 ${forced.length} 行）`);
+	for (const row of forced) {
+		ok(isOpaqueNode(graph[row.node]) === false, `条目 ${meta.name} 的注入行 #${row.node} 不是 opaque 节点（往跑不了的节点上写宽高＝假旋钮）`);
+		ok(String(row.ph) === String(row.input).split(/[._]/).pop(), `条目 ${meta.name} 的注入行 ${row.node}.${row.input} 的 ph 与输入名尾段一致（${row.ph}）`);
+	}
 	ok(realCatalog.includes(meta.name), `目录段列得出条目 ${meta.name}（名字永不截断：t12 的预算只吃 slots）`);
 }
-eq(realCatalog.split(" [基于主图尺寸]").length - 1, realSizedCount, `目录段里「基于主图尺寸」标记数 == 现算判真的条目数（${realSizedCount} 个）：标记不凭空出现也不凭空消失`);
+eq(realCatalog.split(" [基于主图尺寸]").length - 1, 0, "目录段对真 store 全表零尺寸标记（旧套件钉的是标记数 == 判真条目数；识别撤掉之后这个数只能是 0）");
 eq(realStore.list().length, realMetas.length, "list() 幂等：这一段全程只读，没有往用户的 store 里写任何东西");
 /* 自钉：上次误报的根源是把用户条目名钉进断言，这一段以后也不许钉回来。 */
 const SELF_SRC = readFileSync(join(import.meta.dirname, "verify-unknown-node-tolerance.mjs"), "utf8");

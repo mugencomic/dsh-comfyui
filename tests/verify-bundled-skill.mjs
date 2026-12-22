@@ -126,7 +126,7 @@ const pkgRaw = read("package.json");
 const pkg = JSON.parse(pkgRaw);
 ok(Array.isArray(pkg.files), "package.json 的 files 必须是数组");
 ok((pkg.files ?? []).includes("skills"), `package.json 的 files 必须含 "skills"（否则 tgz 里没有随包技能），实得 ${JSON.stringify(pkg.files)}`);
-eq(pkg.version, "0.9.7", "package.json 的版本应是 0.9.7（这一处是全仓唯一写死版本号的字面钉 ⇒ 每轮发版要跟着动；逐版改动见 CHANGELOG.md，逐版回归数字见 docs/0.9.3-verify.md；客户端的 CLIENT_DIAG_VERSION / CARD_ART_ASSET_REV 与 README 的 tgz 名都从 package.json 派生或同源钉）");
+eq(pkg.version, "0.9.9", "package.json 的版本应是 0.9.9（这一处是全仓唯一写死版本号的字面钉 ⇒ 每轮发版要跟着动；客户端的 CLIENT_DIAG_VERSION / CARD_ART_ASSET_REV 与 README 的 tgz 名都从 package.json 派生或同源钉）");
 eq(pkg.name, "@mugencomic/dsh-comfyui", "package.json 的包名应是 scoped 的 @mugencomic/dsh-comfyui（npm 上裸名 dsh-comfyui 已被他人占用；改名连带下面三条同源钉）");
 
 // ---------- §7 README 的当前版本段：两个路径 + 挂载用法 ----------

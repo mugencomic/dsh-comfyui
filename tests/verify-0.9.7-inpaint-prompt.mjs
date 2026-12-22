@@ -766,7 +766,7 @@ section("§8 sidecar 的 prompt 键（十键契约 + 空白记 null）");
 section("§8b inpaint 的 sidecar 取证链（0.9.7 反馈⑥）");
 {
 	const runtimeSrc2 = readSrc("lib/runtime.js");
-	has(runtimeSrc2, 'new Set(["image", "edit", "outpaint", "tts", "inpaint"])', "源码钉：SEED_SIDECAR_KINDS 里有 inpaint（取证链补齐，别的 kind 一个不少一个不多）");
+	has(runtimeSrc2, 'new Set(["image", "edit", "outpaint", "tts", "inpaint", "upscale"])', "源码钉：SEED_SIDECAR_KINDS 里有 inpaint 与 upscale（0.9.9 需求② 补齐取证链，别的 kind 一个不少一个不多）");
 	const dir = mkdtempSync(join(tmpdir(), "dsh-inpaint-sidecar-"));
 	tmpDirs.push(dir);
 	const artPath = join(dir, "inpaint", "ComfyUI_temp_harhj_00001_.png");

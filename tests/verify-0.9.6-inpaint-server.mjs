@@ -492,10 +492,15 @@ eq(wfStore.get("route-bad") ?? null, null, "400 之后什么都没写进 store")
    而那种绑定在注入前的图上就已经不成立，所以路由先拒了 —— 守卫留着是给「面板交进来的图已经带着注入节点」那种路。 */
 has(readSrc("lib/routes/workflows.js"), "注入蒙版入口之后这些绑定在这张图上不成立", "注入后绑定再核对的中文文案在源码里（不静默放过对不上的绑定）");
 /* T8 F2：这道注入后的复核读的是【要落盘的那一份】绑定（masked.bindings 已并进去插件那条），
-   不是客户端原样交来的 parsed.bindings —— 并进去的旋钮同样要过 checkBindings。 */
-has(readSrc("lib/routes/workflows.js"), "const maskViolations = masked.graph === graph ? [] : checkBindings(masked.graph, masked.bindings);", "注入后绑定再核对读的是落盘那份（并进去的旋钮也过这一关），且只在看得到注入改动时跑");
+   不是客户端原样交来的 parsed.bindings —— 并进去的旋钮同样要过 checkBindings。
+   0.9.8 需求①（t2）：kind=edit 时强制宽高绑定也在同一条路上先合并，所以这两处锚点从 masked.bindings
+   换成 maskedBindings —— 语义一个字没松：注入后的复核与增链摘绑定读的都还是【要落盘的那一份】，
+   只是那一份现在多了 requiredEditSizeBindings 注入的宽高（别的 kind 下 withRequiredEditSizeBindings
+   原样返回同一引用，行为与 0.9.6 逐字节一致）。masked.bindings 那份仍在锚点里（合并的入参）。 */
+has(readSrc("lib/routes/workflows.js"), "const maskedBindings = withRequiredEditSizeBindings(masked.graph, parsed.kind, masked.bindings);", "0.9.8：注入后的图上也先合并强制宽高绑定，且合并的入参是并进旋钮的那份 masked.bindings（两步不互相覆盖）");
+has(readSrc("lib/routes/workflows.js"), "const maskViolations = masked.graph === graph ? [] : checkBindings(masked.graph, maskedBindings, parsed.kind);", "注入后绑定再核对读的是落盘那份（并进去的旋钮 + 强制宽高都过这一关，kind 也交进去），且只在看得到注入改动时跑");
 has(readSrc("lib/routes/workflows.js"), "function mergeMaskBinding(bindings, binding)", "去重合并有具名 helper（不是散在保存处理器里的一段）");
-has(readSrc("lib/routes/workflows.js"), "chainBindingReconcile(chained.graph, chained.chain, masked.bindings)", "增链那条摘绑定的路也接在合并后的那份上（两步都在时不会丢蒙版旋钮）");
+has(readSrc("lib/routes/workflows.js"), "chainBindingReconcile(chained.graph, chained.chain, maskedBindings)", "增链那条摘绑定的路也接在合并后的那份上（两步都在时不会丢蒙版旋钮，也不会丢宽高绑定）");
 const saveKindTypo = await call("/workflows/save", { name: "route-typo", kind: "inpaintt", graph: clone(H3), bindings: [], defaults: {} });
 eq(saveKindTypo.status, 400, "负控：kind 拼错的图不会被误当 inpaint");
 has(saveKindTypo.body.error, "inpaint", "种类错的 400 文案里列出了合法种类（含 inpaint）");

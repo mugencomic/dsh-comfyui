@@ -82,7 +82,7 @@
 
 ## 工作流面板：分页 / 上传 / 自动绑定（0.1.3+）
 
-插件设置面板按 kind 分页：**通用 | 生图 | 图片编辑 | 生视频 | TTS | 扩图**。每页以玻璃卡片列出该 kind 的全部工作流（`配置文件`=YAML 条目 / `存储`=面板导入，同名时存储条目**覆盖** YAML 条目），卡片按模型家族（qwen / MOSS / flux / krea / z-image / anima / minimax-h3 / LTX / index-tts）配卡面。
+插件设置面板按 kind 分页：**通用 | 生图 | 图片编辑 | 生视频 | TTS | 扩图 | 局部重绘 | 高清放大**。每页以玻璃卡片列出该 kind 的全部工作流（`配置文件`=YAML 条目 / `存储`=面板导入，同名时存储条目**覆盖** YAML 条目），卡片按模型家族（qwen / MOSS / flux / krea / z-image / anima / minimax-h3 / LTX / index-tts / SeedVR＝`seedvr`）配卡面。
 
 - **导入（0.4.0 起无输入框）**：把 ComfyUI「保存 (API 格式)」导出的 JSON 拖进面板，或点「上传」选文件；条目名直接取文件名（去扩展名、非法字符换 `_`、重名自动加 `-2`），随后自动绑定并存进存储。插件**不提供编辑 JSON 的能力**。
 - 自动绑定按启发式识别参数输入（prompt / negative / seed（含 PE 采样 seed 联动）/ steps / cfg / denoise / 宽高（含 INTConstant 中转节点按标题「宽/高/步数」识别）/ 多 LoadImage 按标题数字序映射 `image_name…image_name4` / tts text·voice / outpaint 四边）。**已连线的输入不会被抢绑**；0.6.0 起补了一条「提示词回溯」规则：当 `prompt` / `positive` / `positive_prompt` 这类输入被连线到一个字符串源节点（如 `PrimitiveStringMultiline`，即使标题写着 `Text (System Prompt)`、正文超过 400 字符），插件会沿连线一跳把源节点的 `value` / `text` / `string` / `prompt` 绑成 `{{prompt}}`——MiniMax H3 这类把长 system prompt 放在独立节点的图因此能直接接提示词。其余含 system 的输入与超长文本仍不自动绑，可手动绑。

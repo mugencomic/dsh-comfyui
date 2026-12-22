@@ -139,7 +139,7 @@ for (const [needle, what] of [
 for (const [needle, what] of [
 	["workflowSkillsSection(wfStore)", "技能清单生成器仍读模块级 wfStore 本体"],
 	["workflowsCatalogSection(wfStore, config)", "目录生成器仍同时拿 wfStore 与 apply(ctx, config) 的 config"],
-	["passthroughZhSection(settings, (kind) => candidatesFor(wfStore, kind))", "zh 段仍把 settings 与候选查询函数交给同一个生成器（旗标与面板顺序都是现读）"],
+	["passthroughZhSection(settings, (kind) => candidatesFor(wfStore, kind, { includeDev: false }))", "zh 段仍把 settings 与候选查询函数交给同一个生成器（旗标与面板顺序都是现读，且过滤开发通道条目）"],
 ]) {
 	eq(countOf(IDX_SRC, needle), 1, `${what}：恰一处，且不是复制出的第二份路径`);
 }

@@ -760,7 +760,7 @@ const CORE_BOARD = { id: "2", class: "ImagePadForOutpaint", variant: "core-pad" 
 	ok(err instanceof OutpaintParamError, "§J F5：原图本身就已经超上限 + 边距吸不动 → 可执行错误（不是只留一条 note 让 latent 与画布裂开）");
 	has(err?.message, "4096", "§J F5：错误给出上限");
 	has(err?.message, "scale 降到 ≤", "§J F5：错误给可执行的 scale 范围（原图长边得先缩到编码器上限以内）");
-	has(err?.message, "边距之和降到 ≤", "§J F5：错误同时给可执行的边距范围");
+		has(err?.message, "向外的补边之和降到 ≤", "§J F5：错误同时给可执行的边距范围（0.9.9 D13：向内裁的负边距不参与吸附，所以那句说的是【向外的补边】）");
 }
 {
 	// F5：最大输出长边是画板节点的档位，只抬高不压低，且按它自己的 step128 / INT 上限 8192 对齐。
@@ -783,13 +783,22 @@ const CORE_BOARD = { id: "2", class: "ImagePadForOutpaint", variant: "core-pad" 
 	has(dirErr?.message, "0..3000", "§J F6：错误点名这个节点的取值范围");
 	has(dirErr?.message, "孤海外补画板按方向", "§J F6：错误点名是哪类节点");
 	has(dirErr?.message, "可视化", "§J F6：错误指出去哪条工作流能向内裁");
-	let coreErr = null;
-	try {
-		resolveOutpaintGeometry({ margins: { left: -5, right: 10, top: 0, bottom: 0 }, sourceWidth: 100, sourceHeight: 100, board: CORE_BOARD });
-	} catch (error) {
-		coreErr = error;
-	}
-	ok(coreErr instanceof OutpaintKitError && coreErr.message.includes("ImagePadForOutpaint"), "§J F6：core-pad 的负 padding 也会被点名（节点自己夹 0 是静默的，插件不跟它一起静默）");
+	// §J F6 · 0.9.9 需求①：core-pad 一档从 forbidCrop 改成「插件在画板上游预裁」。
+	// 旧口径在这里抛 OutpaintKitError（卡片则把 -76 静默夹成 0，两头都不兑现裁）；现在参数层放行、
+	// 负边距原样进 geometry、守恒照旧，真正裁原图由 planOutpaintGraph 的 2c) 负责。
+	const coreIn = resolveOutpaintGeometry({ margins: { left: -76, right: 40, top: -120, bottom: 28 }, sourceWidth: 800, sourceHeight: 600, board: CORE_BOARD });
+	eqJson(coreIn.geometry.padsPx, { left: -76, right: 40, top: -120, bottom: 28 }, "§J F6/0.9.9①：core-pad 的负边距原样进 geometry（不再抛、也不再夹 0）");
+	eqJson([coreIn.geometry.canvas.width, coreIn.geometry.canvas.height], [764, 508], "§J F6/0.9.9①：画布 = 原图 + 四边，向内裁也逐像素守恒（800−76+40 × 600−120+28）");
+	ok(!coreIn.notes.join("｜").includes("分摊") && !coreIn.notes.join("｜").includes("夹取"), "§J F6/0.9.9①：参数层没替你改动四边（放行就是不夹、不分摊；真正裁原图在 planOutpaintGraph 的 2c)，那条 note 由新测试钉）");
+	// core-pad 的向内裁上限是【每轴合计】= 这一轴至少留 1px（核心 ImageCrop 的 width/height 最小 1）。
+	const coreTight = resolveOutpaintGeometry({ margins: { left: -500, right: -400, top: 0, bottom: 0 }, sourceWidth: 800, sourceHeight: 600, board: CORE_BOARD });
+	eqJson([coreTight.geometry.padsPx.left, coreTight.geometry.padsPx.right], [-444, -355], "§J F6/0.9.9①：每轴合计 −900 超上限 −799 → 按原比例分摊（floor(799×500/900+0.5)=444），裁到剩 1px 为止");
+	eq(coreTight.geometry.canvas.width, 1, "§J F6/0.9.9①：分摊后这一轴只剩保底 1px，守恒式跟着结清");
+	has(coreTight.notes.join("｜"), "至少留 1px", "§J F6/0.9.9①：分摊不静默，note 点名档名与这一轴的保底");
+	// D13：长边超上限时，吸附只吸这一轴的【向外补边】，向内裁的负边距原样保留。
+	const shrinkIn = resolveOutpaintGeometry({ margins: { left: -500, right: 1600, top: 0, bottom: 0 }, sourceWidth: 3000, sourceHeight: 1000, board: CORE_BOARD, encoderMaxSide: 4096, encoderStrictCrop: false, snap: 8 });
+	eqJson([shrinkIn.geometry.padsPx.left, shrinkIn.geometry.padsPx.right], [-500, 1596], "§J F6/0.9.9① D13：向内裁 −500 不参与吸附，只把 +1600 吸成 +1596（旧口径在这里直接报 400）");
+	eq(shrinkIn.geometry.canvas.width, 4096, "§J F6/0.9.9① D13：吸附照样把长边结到上限");
 	const floor = resolveOutpaintGeometry({ margins: { left: -950, right: 0, top: 0, bottom: 0 }, sourceWidth: 1000, sourceHeight: 800, board: VISUAL_BOARD });
 	eq(floor.geometry.padsPx.left, -900, "§J F6：可视化画板的向内裁按每轴 10% 保底夹住（节点 _limit_crops，recon B1:14-25）");
 	has(floor.notes.join("｜"), "-900", "§J F6：被夹的值进 note");

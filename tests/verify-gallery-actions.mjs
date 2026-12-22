@@ -57,7 +57,7 @@ const L = new Function(`${stripComments(LM.code)}
    回合尾画廊要收、重抽按钮要给（与 comfy_outpaint 同一口径）。带 _form 后缀的编辑器表单【不在】名单里：
    卡片里「提交修改」走 POST /comfyui/inpaint/run，不给 turnId ⇒ 画廊按 origin/callId 证据拒收（同扩图表）。
    ⇒ 白名单恰五枚。 */
-eq("需求①：可重抽的是五个生成类工具（0.9.6 加 comfy_inpaint；这套合就是这条需求的白名单，别混进巡检/表单）", [...L.GALLERY_TOOL_NAMES].sort(), ["comfy_edit", "comfy_generate", "comfy_inpaint", "comfy_outpaint", "comfy_video"]);
+eq("需求①：可重抽的是六个生成类工具（0.9.6 加 comfy_inpaint、0.9.9 加 comfy_upscale；这套合就是这条需求的白名单，别混进巡检/表单）", [...L.GALLERY_TOOL_NAMES].sort(), ["comfy_edit", "comfy_generate", "comfy_inpaint", "comfy_outpaint", "comfy_upscale", "comfy_video"]);
 /* 0.9.3 t21 F-3（t19 复审 low：负例名单缺 comfy_outpaint_form）：
    旧 = 只点名 comfy_inspect / comfy_tts_form / comfy_tts 三枚不在白名单；
    新 = 补上 comfy_outpaint_form（扩图【预览表】本身不是生成类工具，它那一轮出图走的是

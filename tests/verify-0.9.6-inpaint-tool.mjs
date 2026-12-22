@@ -367,18 +367,25 @@ try {
 	   编辑器保存的蒙版只交给卡片（POST /comfyui/inpaint/mask），库文件名带 8 位 sha（模型无从得知），
 	   工具路径本身会按「条目 + 原图」自己取回（index.js 预览/提交两处 readInpaintMask），所以旧口径
 	   「用户画好之后再带 mask 调 comfy_inpaint」是把插件知道的事推给模型去猜。本节钉：旧文案归零 +
-	   新口径四处齐 + 物理口径没被顺手改掉。 */
+	   新口径三处齐（0.9.8 需求③ 后）+ 搬家后的正向锚点 + 物理口径没被顺手改掉。 */
 	eq("§4 t31 前的「再带 mask」说法全档案归零", countOf(idxSrc, "再带 mask"), 0);
 	eq("§4 t31 前的「之后再带 mask 回来」归零", countOf(idxSrc, "之后再带 mask 回来"), 0);
 	eq("§4 t31 前英文 needs BOTH image and mask 归零", countOf(idxSrc, "needs BOTH image and mask"), 0);
 	eq("§4 t31 前英文 mask is an absolute path 归零（不再让模型自证路径形态）", countOf(idxSrc, "mask is an absolute path"), 0);
 	const AUTO = "按「这条条目 + 这张原图」从插件蒙版库自动取回";
 	const NOSELF = "绝不自己拼蒙版文件名";
-	eq("§4 自动取回口径全档案 5 处（常驻中英各 1 + inspect + edit + inpaint）", countOf(idxSrc, AUTO), 5);
-	eq("§4 「绝不自己拼蒙版文件名」同样 5 处（与上一行一一对应）", countOf(idxSrc, NOSELF), 5);
-	eq("§4 自动取回分段计数：常驻 2 / inspect 1 / edit 1 / inpaint 1", [discipline, inspectDesc, editDesc, inpaintDesc].map((s) => countOf(s, AUTO)).join(","), "2,1,1,1");
-	eq("§4 不自己拼路径分段计数：常驻 2 / inspect 1 / edit 1 / inpaint 1", [discipline, inspectDesc, editDesc, inpaintDesc].map((s) => countOf(s, NOSELF)).join(","), "2,1,1,1");
-	eq("§4 「不带 mask」与「才传 mask」各 4 处（四处都写了正反两面）", [countOf(idxSrc, "不带 mask"), countOf(idxSrc, "才传 mask")].join(","), "4,4");
+	/* 0.9.8 需求③（t1）：comfy_edit 描述里那段「全图编辑 vs 局部重绘」选型整段撤走、正典集中写进 comfy_inspect，
+	   所以蒙版口径从 5 处收成 3 处（常驻英文段 + comfy_inspect + comfy_inpaint）。edit 那段当初只是为了把选型讲全，
+	   现在只剩「必填建议句 + 把选型指给 comfy_inspect」—— 口径没丢，是那段话搬家了。下面五条计数按新口径重钉，
+	   并补三条【正向】锚点证明话确实搬到了 comfy_inspect、edit 与常驻段也都把门指了出去：语义面只增不减。 */
+	eq("§4 自动取回口径全档案 3 处（0.9.8 后：常驻英文段 + inspect + inpaint；edit 的选型段已并入 inspect）", countOf(idxSrc, AUTO), 3);
+	eq("§4 「绝不自己拼蒙版文件名」同样 3 处（与上一行一一对应）", countOf(idxSrc, NOSELF), 3);
+	eq("§4 自动取回分段计数：常驻 1 / inspect 1 / edit 0（选型已交出去）/ inpaint 1", [discipline, inspectDesc, editDesc, inpaintDesc].map((s) => countOf(s, AUTO)).join(","), "1,1,0,1");
+	eq("§4 不自己拼路径分段计数：常驻 1 / inspect 1 / edit 0 / inpaint 1", [discipline, inspectDesc, editDesc, inpaintDesc].map((s) => countOf(s, NOSELF)).join(","), "1,1,0,1");
+	eq("§4 「不带 mask」与「才传 mask」各 2 处（只剩 inspect + inpaint 两处还写正反两面）", [countOf(idxSrc, "不带 mask"), countOf(idxSrc, "才传 mask")].join(","), "2,2");
+	has("§4 0.9.8 需求③：comfy_edit 把选型交出去并点名 comfy_inspect（是搬家，不是口径消失）", editDesc, "comfy_inspect");
+	has("§4 0.9.8 需求③：选型正典落在 comfy_inspect 里（kind=inpaint 不是「重绘」的默认入口那条）", inspectDesc, "默认入口");
+	has("§4 0.9.8 需求③：常驻纪律段也把选型指给 comfy_inspect（模型下一轮还在的那道门）", discipline, "comfy_inspect");
 	has("§4 文案改写没带走物理口径：黑白 PNG + 像素尺寸等于原图", discipline, "a black/white PNG whose pixel size equals the main image");
 	has("§4 文案改写没带走物理口径：插件不替你缩放蒙版", discipline, "never scales a mask");
 	has("§4 尺寸不符仍是【报出来】而不是静默缩放", discipline, "reports a mismatch instead of silently resizing");

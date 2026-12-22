@@ -4,7 +4,9 @@
  * 零网络 / 零子进程 / 零写盘：判定表直接从 lib/families.js 与 client/index.js 的源码里
  * 切出真表求值（不手抄副本），图用内联最小 JSON 构造，卡面文件只读不写。
  * 钉住四件事：
- *   ① moss 在 FAMILIES / NAME_RULES 里都排在 qwen 之前，且**其余九族的相对顺序逐字不变**
+ *   ① moss 在 FAMILIES / NAME_RULES 里都排在 qwen 之前，且**其余各族的相对顺序逐字不变**
+ *      （0.9.9 加了 seedvr ⇒ 下面三处「其余」过滤同时排除 moss 与 seedvr，
+ *      保住的是 0.6.0 那八族 + blank 的原顺序，语义没有放宽）
  *      （平手由 FAMILIES 顺序裁决，顺序没变＝行为没变）；
  *   ② 类名路径：签名类名 TextEncodeMOSSImage* 出现即定性（不参与投票），所以 qwen 系节点
  *      更多时 MOSS 的图仍判 moss；纯 qwen 图（没有 MOSS 类名）仍判 qwen；
@@ -59,13 +61,15 @@ const NAME_RULES = literal(FAM_SRC, "const NAME_RULES = [", "];", "NAME_RULES");
 const CLASS_PREFIXES = literal(FAM_SRC, "const CLASS_PREFIXES = [", "];", "CLASS_PREFIXES");
 const DECISIVE = literal(FAM_SRC, "const DECISIVE_CLASS_PREFIXES = [", "];", "DECISIVE_CLASS_PREFIXES");
 
-eq(FAMILIES.length, 10, "FAMILIES 十枚（0.6.2 M1 加了 moss）");
+eq(FAMILIES.length, 11, "FAMILIES 十一枚（0.6.2 M1 加了 moss，0.9.9 加了 seedvr）");
 ok(FAMILIES.includes("moss"), "FAMILIES 含 moss");
 ok(FAMILIES.indexOf("moss") < FAMILIES.indexOf("qwen"), "moss 排在 qwen 之前：含 moss 的平手判给 moss");
-eqJSON(FAMILIES.filter((f) => f !== "moss"), ["qwen", "flux", "krea2", "zimage", "anima", "minimax-h3", "ltx2-3", "index-tts", "blank"], "去掉 moss 后九族顺序与 0.6.0 逐字相同 ⇒ 不含 moss 的平手裁决不变");
+// 0.9.9：seedvr 追加在 blank 之前，因此「去掉 moss 与 seedvr」后的顺序必须与 0.6.0 逐字相同。
+eqJSON(FAMILIES.filter((f) => f !== "moss" && f !== "seedvr"), ["qwen", "flux", "krea2", "zimage", "anima", "minimax-h3", "ltx2-3", "index-tts", "blank"], "去掉 moss 与 seedvr 后其余九项顺序与 0.6.0 逐字相同 ⇒ 不含这两族的平手裁决不变");
+ok(FAMILIES.indexOf("seedvr") < FAMILIES.indexOf("blank"), "0.9.9：seedvr 追加在 blank 之前（blank 仍是末位兜底）");
 
 const ruleFamily = (rule) => rule.family;
-eqJSON(NAME_RULES.map(ruleFamily).filter((f) => f !== "moss"), ["index-tts", "minimax-h3", "zimage", "krea2", "ltx2-3", "qwen", "flux", "anima"], "NAME_RULES 里九族规则的相对顺序与 0.6.0 逐字相同（名字先命中者赢，顺序没变＝判定没变）");
+eqJSON(NAME_RULES.map(ruleFamily).filter((f) => f !== "moss" && f !== "seedvr"), ["index-tts", "minimax-h3", "zimage", "krea2", "ltx2-3", "qwen", "flux", "anima"], "NAME_RULES 里其余八条规则的相对顺序与 0.6.0 逐字相同（名字先命中者赢，顺序没变＝判定没变）");
 const mossRule = NAME_RULES.find((rule) => rule.family === "moss");
 ok(mossRule, "NAME_RULES 里有 moss 规则");
 eqJSON(mossRule.tokens, ["moss"], "moss 的 tokens 是 [\"moss\"]（整段命中，词边界）");
@@ -74,10 +78,10 @@ ok(NAME_RULES.indexOf(mossRule) < NAME_RULES.findIndex((rule) => rule.family ===
 
 const mossPairs = CLASS_PREFIXES.filter(([, family]) => family === "moss");
 eqJSON(mossPairs.map(([token]) => token), ["textencodemossimage", "moss"], "CLASS_PREFIXES 增加 textencodemossimage 与 moss 两条（最具体在前）");
-eqJSON(CLASS_PREFIXES.filter(([, family]) => family !== "moss").map(([token, family]) => [token, family]), [["qwenimage", "qwen"], ["indextts", "index-tts"], ["minimax", "minimax-h3"], ["zimage", "zimage"], ["krea", "krea2"], ["ltxv", "ltx2-3"], ["flux", "flux"], ["anima", "anima"]], "CLASS_PREFIXES 里九族条目与相对顺序逐字不变");
+eqJSON(CLASS_PREFIXES.filter(([, family]) => family !== "moss" && family !== "seedvr").map(([token, family]) => [token, family]), [["qwenimage", "qwen"], ["indextts", "index-tts"], ["minimax", "minimax-h3"], ["zimage", "zimage"], ["krea", "krea2"], ["ltxv", "ltx2-3"], ["flux", "flux"], ["anima", "anima"]], "CLASS_PREFIXES 里其余八条条目与相对顺序逐字不变（0.9.9 的 seedvr 追加在末尾）");
 ok(CLASS_PREFIXES.findIndex(([token]) => token === "textencodemossimage") < CLASS_PREFIXES.findIndex(([token]) => token === "qwenimage"), "textencodemossimage 排在 qwenimage 之前：同一枚节点的类名里两者都出现时先归 MOSS");
 
-eqJSON(DECISIVE, [["textencodemossimage", "moss"]], "签名类名名单只有 MOSS 一条 ⇒ 其余九族走原投票路径，判定不可能变");
+eqJSON(DECISIVE, [["textencodemossimage", "moss"]], "签名类名名单只有 MOSS 一条（0.9.9 的 seedvr 故意不进这张表）⇒ 其余各族走原投票路径，判定不可能变");
 for (const [token, family] of DECISIVE) {
 	ok(FAMILIES.includes(family), `签名类名 ${token} 的家族 ${family} 在 FAMILIES 白名单里`);
 	ok(CLASS_PREFIXES.some(([t, f]) => t === token && f === family), `签名类名 ${token} 也在 CLASS_PREFIXES 里有同家族条目（两张表不漂移）`);
@@ -100,7 +104,7 @@ const NAME_CASES = [
 	["almanac-mossy", "blank", "反例：moss 不在开头且不是整段 ⇒ 不吸入（词边界）"],
 	["most-love", "blank", "反例：moss/most 不同形 ⇒ 不吸入"],
 	["animation-helper", "blank", "既有盲区不变：anima 的 joinedPrefixes 为空"],
-	["seedvr2-postprocess", "blank", "无关名字仍是 blank"],
+	["seedvr2-postprocess", "seedvr", "0.9.9：seedvr2 命中 token「seedvr」的数字尾巴 ⇒ SeedVR 族"],
 	["", "blank", "空名字 ⇒ blank"],
 ];
 for (const [name, want, why] of NAME_CASES) eq(detectFamily({ name }), want, `名字 ${JSON.stringify(name)} ⇒ ${want}（${why}）`);

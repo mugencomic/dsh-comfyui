@@ -97,10 +97,14 @@ const callRoute = async (method, url, handler = route.handler) => {
 	return { status: res.statusCode, headers: res.headers ?? {}, body, json };
 };
 
-/* ---------- 2. 九个 family:200 + image/webp + 缓存头 + 真字节 ---------- */
+/* ---------- 2. 全部 family:200 + image/webp + 缓存头 + 真字节 ---------- */
 const cardsDir = join(BUNDLE_DIR, "cards");
 const onDisk = readdirSync(cardsDir).filter((f) => f.endsWith(".webp")).map((f) => f.slice(0, -".webp".length)).sort();
-eq(FAMILIES.length, 10, "FAMILIES 是十枚 family(与 cards/ 一套图对齐)");
+/* 0.9.9：加 seedvr（SeedVR 高清放大族，卡面 cards/seedvr.webp）⇒ 族数钉 10 → 11。
+   下面两条双向 for 循环本来就把「FAMILIES ⇄ cards/」当集合双向对齐钉着，
+   这条数字钉只是防「加了 key 忘了配图」与「配了图忘了加 key」之外的整表漂移。 */
+eq(FAMILIES.length, 11, "FAMILIES 是十一枚 family(0.9.9 加了 seedvr；与 cards/ 一套图对齐)");
+ok(onDisk.includes("seedvr") && FAMILIES.includes("seedvr"), "0.9.9：seedvr 族与 cards/seedvr.webp 同时存在（识别到 SeedVR 工作流就用这张图）");
 for (const key of FAMILIES) ok(onDisk.includes(key), `family ${key} 在 cards/ 里有同名 .webp(路由才不会 404)`);
 for (const key of onDisk) ok(FAMILIES.includes(key), `cards/${key}.webp 有对应 family(打包的图都能被取到)`);
 
@@ -204,7 +208,7 @@ const serverRules = new Function(`return ${sliceBalanced(FAM_SRC, "const NAME_RU
 const clientRules = new Function(`return ${sliceBalanced(CLIENT_SRC, "const FAMILY_RULES = ", "client/index.js FAMILY_RULES")};`)();
 ok(Array.isArray(serverRules) && serverRules.length >= 8, `lib/families.js 的 NAME_RULES 切出来是 ${serverRules?.length} 条规则`);
 eq(clientRules.length, serverRules.length, "F-10：客户端 FAMILY_RULES 跟服务端 NAME_RULES 条数一致");
-eq(JSON.stringify(clientRules.map((rule) => rule.family)), JSON.stringify(serverRules.map((rule) => rule.family)), "F-10：family 顺序逐条一致（先 index-tts…最后 anima；顺序变了 flux-krea-distill 这类名字就会换个家族）");
+eq(JSON.stringify(clientRules.map((rule) => rule.family)), JSON.stringify(serverRules.map((rule) => rule.family)), "F-10：family 顺序逐条一致（先 index-tts…最后 seedvr；顺序变了 flux-krea-distill 这类名字就会换个家族）");
 eq(JSON.stringify(clientRules.map((rule) => rule.tokens)), JSON.stringify(serverRules.map((rule) => rule.tokens)), "F-10：tokens 逐条一致");
 eq(JSON.stringify(clientRules.map((rule) => rule.joinedPrefixes ?? null)), JSON.stringify(serverRules.map((rule) => rule.joinedPrefixes ?? null)), "F-10：joinedPrefixes 逐条一致");
 for (const rule of serverRules) ok(FAMILIES.includes(rule.family), `规则里的家族 ${rule.family} 在 FAMILIES 白名单里（否则卡面路由会 404）`);
@@ -243,6 +247,10 @@ const corpus = [
 	"index-tts-1",
 	"indextts-v2",
 	"seedvr2-postprocess",
+	// 0.9.9：SeedVR 高清放大族的名字形状（随包两份范例名 + 连写名）
+	"utility_seedvr2_7b_int8_upscale_image_home",
+	"seedvr2_videoupscaler_4k_home",
+	"seedvr2video",
 	"moss-image-qwen", // 0.6.2 M1：复合名里 moss 排在 qwen 之前，两边都该判 moss
 	"MOSS 图像编辑", // 中文名段落切出 moss 段，两边同源
 	"",

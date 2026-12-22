@@ -6,14 +6,18 @@
  * 语义背景（2026-11-18 用户决定）：cordis.patch.yml 里的 workflows: 列表是 dev 时代的逃生口，
  * store/index.json 从此是唯一注册表；启动时把列表里 store 还没有的条目一次性迁进 store，迁移条目
  * 继承 kind 内首位优先级 (kind内position+1)*ORDER_STEP，并拿到面板「分析」同款 autoBind 绑定。
+ * 0.9.8 需求④ 改的是【谁去调它】：apply() 启动路径上那段调用整段删掉（用户删掉的 qwen2.1 / qwen2.1-edit
+ * 每次启动都被重新灌回来），migrateYamlWorkflows 本身照旧导出、下面这些用例照旧【直接】单测它；
+ * 新增的 §4 用真 apply() 钉「带 config.workflows 不再触发 store 写入」，并跑一份定点回退副本证明该断言不空。
  * 这套件用**真捆绑图**（workflows/*.json）跑假 yaml 列表，写盘全部落在 mkdtemp 的隔离副本上，
  * 绝不碰仓库 store/ 与用户的 settings.json。
  * 运行: node tests/verify-yaml-migration.mjs → 末行 ALL PASS
  */
 
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { DEFAULT_ORDER_BASE, ORDER_STEP, autoBind, createWorkflowStore } from "../lib/workflows.js";
 import { migrateYamlWorkflows, seedZhMapFromLegacy } from "../lib/workflow-migrate.js";
@@ -131,9 +135,78 @@ try {
 	eq(brokenSeed, null, "换算过程抛错 → 只 warn，不炸启动（返回 null）");
 	ok(warned.includes("中文透传旧开关换算失败"), "抛错时的 warn 文案给出可操作提示（面板里逐条目勾选即可）");
 
-	console.log(`verify-yaml-migration: ${assertions} assertions, ${failed} failed`);
-	if (failed > 0) process.exit(1);
-	console.log("ALL PASS — yaml→store 一次性迁移 + legacy 中文透传换算");
+	/* ---------------- 0.9.8 需求④：apply() 启动时不再把 profile workflows 灌进 store ---------
+	 * 根因（m00896 之后的实测）：apply() 里那段 `for (const row of migrateYamlWorkflows(wfStore,
+	 * config.workflows ?? []))` 每次启动都把 cordis.patch.yml 里剩下的 qwen2.1 / qwen2.1-edit 重新
+	 * 写回 store —— 用户在面板删掉，下次启动又复活（实测 store/image/qwen2.1.json 09:21 又出现）。
+	 * 上面那些用例继续【直接】单测 migrateYamlWorkflows 本身（函数保留、导出不删），这一节钉的是
+	 * 【启动路径不再调它】。做法同 tests/verify-0.9.6-inpaint-tool.mjs §0/§3：把 index.js + package.json
+	 * + lib/ + client/ 复制进仓库内的副本包（副本必须在仓库里，ESM 才能沿父目录解到
+	 * node_modules/@deepseek-ai/schemastery），把 DSH_COMFYUI_DATA_DIR 指到 mkdtemp 的隔离数据目录，
+	 * 然后真跑 mod.apply(ctx, { workflows: [...] })。副本包落在 .t098-scratch/，用后即删，绝不碰仓库 store/。 */
+	const scratch = join(ROOT, ".t098-scratch");
+	mkdirSync(scratch, { recursive: true });
+	const bundle = join(scratch, `bundle-${process.pid}-${Date.now().toString(36)}`);
+	mkdirSync(bundle, { recursive: true });
+	try {
+		copyFileSync(join(ROOT, "index.js"), join(bundle, "index.js"));
+		copyFileSync(join(ROOT, "package.json"), join(bundle, "package.json"));
+		cpSync(join(ROOT, "lib"), join(bundle, "lib"), { recursive: true });
+		cpSync(join(ROOT, "client"), join(bundle, "client"), { recursive: true });
+		ok("§4 副本包解得到 @deepseek-ai/schemastery（副本在仓库内，沿父目录向上找）", existsSync(join(ROOT, "node_modules", "@deepseek-ai", "schemastery", "lib", "index.mjs")));
+		ok("§4 副本包带齐 lib/ 与 lib/routes/（apply() 会 import 它们）", existsSync(join(bundle, "lib", "routes", "workflows.js")) && existsSync(join(bundle, "lib", "runtime.js")));
+
+		/* 静态：启动路径上不再有调用点（注释里提到函数名可以，调用语法不行）。 */
+		const indexSrc = readFileSync(join(ROOT, "index.js"), "utf8");
+		eq(indexSrc.split("migrateYamlWorkflows(").length - 1, 0, "index.js 里没有任何 migrateYamlWorkflows( 调用（0.9.8 需求④）");
+		ok(!/for \(const row of migrateYamlWorkflows/.test(indexSrc), "apply() 里那段启动迁移循环已删除");
+
+		const quiet = { log: () => {}, warn: () => {}, info: () => {}, error: () => {}, debug: () => {} };
+		const fakeHost = () => {
+			const registered = [];
+			return {
+				ctx: { logger: quiet, tools: { guard: (fn) => registered.push(fn), register: (tool) => registered.push(tool) }, on: () => {}, inject: () => {}, effect: (fn) => fn() },
+				registered,
+			};
+		};
+		const dataDir = mkTemp("dsh-098-apply-data-");
+		process.env.DSH_COMFYUI_DATA_DIR = dataDir;
+		const { storeDirFor } = await import(pathToFileURL(join(bundle, "lib", "data-dir.js")).href);
+		const storeRoot = storeDirFor(dataDir);
+		const profileEntries = [{ name: "qwen2.1", kind: "image", json: JSON.stringify(inlineGraph) }, { name: "qwen2.1-edit", kind: "edit", json: JSON.stringify(inlineGraph) }];
+
+		const mod = await import(pathToFileURL(join(bundle, "index.js")).href);
+		const host = fakeHost();
+		mod.apply(host.ctx, { workflows: profileEntries });
+		const afterStore = createWorkflowStore(storeRoot, { log: silentLog });
+		eq(afterStore.list().filter((row) => row && (row.name === "qwen2.1" || row.name === "qwen2.1-edit")).length, 0, "apply(ctx, {workflows:[qwen2.1, qwen2.1-edit]}) 之后 store 里【没有】这两条（启动不再自动迁移）");
+		eq(existsSync(join(storeRoot, "image", "qwen2.1.json")) || existsSync(join(storeRoot, "edit", "qwen2.1-edit.json")), false, "对应条目文件也没被写出来（不是只藏进 index.json）");
+		ok(host.registered.some((t) => t && t.name === "comfy_edit"), "同一次 apply() 照常注册出工具（迁移停掉不影响装配）");
+
+		/* 定点回退：把删掉的那段塞回副本（两处替换，命中数钉死），同一次 apply() 就必须【会】写出条目
+		 * —— 证明上面那两条断言不是空跑（副本包里的 index.js 被改，仓库那份一个字没动）。 */
+		const patchedSrc = readFileSync(join(bundle, "index.js"), "utf8")
+			.replace('import { seedZhMapFromLegacy } from "./lib/workflow-migrate.js";', 'import { migrateYamlWorkflows, seedZhMapFromLegacy } from "./lib/workflow-migrate.js";')
+			.replace("setWorkflowStore(wfStore);", "setWorkflowStore(wfStore);\n\t\tfor (const row of migrateYamlWorkflows(wfStore, config.workflows ?? [])) ctx.logger?.info?.(`migrated yaml workflow ${row.name} (${row.status})`);");
+		ok(patchedSrc.includes('import { migrateYamlWorkflows, seedZhMapFromLegacy } from "./lib/workflow-migrate.js";'), "定点回退第一处命中：启动迁移的 import 又接回来了");
+		ok(patchedSrc.includes("for (const row of migrateYamlWorkflows(wfStore, config.workflows ?? []))"), "定点回退第二处命中：apply() 里那段循环回来了（锚点 setWorkflowStore(wfStore); 还在）");
+		writeFileSync(join(bundle, "index-legacy-startup.mjs"), patchedSrc);
+		const legacyDataDir = mkTemp("dsh-098-legacy-data-");
+		process.env.DSH_COMFYUI_DATA_DIR = legacyDataDir;
+		const legacyMod = await import(pathToFileURL(join(bundle, "index-legacy-startup.mjs")).href);
+		legacyMod.apply(fakeHost().ctx, { workflows: profileEntries });
+		const legacyStore = createWorkflowStore(storeDirFor(legacyDataDir), { log: silentLog });
+		eq(legacyStore.list().filter((row) => row && row.name === "qwen2.1").length, 1, "回退副本同样跑 apply()：qwen2.1【被写进】store（旧行为可复现 ⇒ 上面那两条断言有效）");
+
+		console.log(`verify-yaml-migration: ${assertions} assertions, ${failed} failed`);
+		if (failed > 0) process.exit(1);
+		console.log("ALL PASS — yaml→store 一次性迁移 + legacy 中文透传换算 + 0.9.8 需求④（启动不再自动迁移）");
+	} finally {
+		delete process.env.DSH_COMFYUI_DATA_DIR;
+		rmSync(bundle, { recursive: true, force: true });
+		rmSync(scratch, { recursive: true, force: true });
+	}
+
 } finally {
 	// every mkTemp() dir goes, not just the two named ones
 	for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });

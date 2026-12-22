@@ -518,7 +518,7 @@ ok(clientSrc.includes("saveResultToSession") && clientSrc.includes("saveResultAs
 // 真机第 49 轮修正（用户 m01879 四条）：comfy_tts 仍在名单之外（模型若无视表单自己跑，音频不再以画廊格顶在表格上方）。
 // 0.9.6 需求②（T7/C2）：名单加 comfy_inpaint —— 模型带着 image+mask 直跑局部重绘那一轮出了媒体文件，画廊要收；
 // 局部重绘【编辑器】表单（comfy_inpaint_form）不在名单里：卡片内「提交修改」走 POST /comfyui/inpaint/run，不给 turnId。
-ok(/const GALLERY_TOOL_NAMES = new Set\(\["comfy_generate", "comfy_edit", "comfy_outpaint", "comfy_inpaint", "comfy_video"\]\);/.test(clientSrc), "名单是四枚生成类工具 + 0.9.6 的 comfy_inpaint，comfy_tts 仍在名单之外");
+ok(/const GALLERY_TOOL_NAMES = new Set\(\["comfy_generate", "comfy_edit", "comfy_outpaint", "comfy_inpaint", "comfy_video", "comfy_upscale"\]\);/.test(clientSrc), "名单是四枚生成类工具 + 0.9.6 的 comfy_inpaint + 0.9.9 的 comfy_upscale，comfy_tts 仍在名单之外");
 ok(/return namedVoice !== "" && pathSet\.has\(namedVoice\) \? \[namedVoice\] : \[\];/.test(clientSrc) && !/const pool = wanted\.length > 0 \? wanted : voicePaths\.slice\(0, 3\)/.test(clientSrc), "表单不再预勾选：suggested / 前 3 个都不自动勾（只有用户点名 voice 时勾那一个）");
 ok(clientSrc.includes("new window.Audio(ttsSampleSrc(path))") && !clientSrc.includes("src: ttsSampleSrc(row.path)"), "试听改为点一下播一遍（Audio() 一次性），表里不再挂常驻 <audio controls> 抽屉");
 ok(clientSrc.includes("Array.isArray(parsed.runs)") && clientSrc.includes("...prevRuns].slice(0, 12)") && clientSrc.includes("第 ${batchCount - runIndex} 批"), "同一张表多次开始生成：结果区按「第 N 批」追加，不覆盖上一批");

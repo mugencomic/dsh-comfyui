@@ -640,6 +640,9 @@ if (start > 0 && end > start) {
 		"outpaintResIntOf", "outpaintRatioPxOf", "outpaintDistributeOf", "outpaintRatioCanvasOf",
 		// t16（X1 落地）后内核只剩一种吸附口径（snapCanvas 只 ceil），客户端跟着删掉取最近的旧 outpaintSnapOf。
 		"outpaintSnapCeilOf", "outpaintCanvasFromPadsOf", "outpaintPadFloorOf", "outpaintFitPadsOf", "outpaintShrinkPadsOf",
+		/* 0.9.9 需求①：向内裁的上限改成**每轴合计**（内核 axisCropBudget / PAD_AXES）—— 这两个镜像件
+		   必须同样能被夹具现势求值，否则「卡片预览的数 == 提交的数」这条对拍就只剩半边。 */
+		"outpaintCropBudgetOf", "outpaintPadAxesOf",
 		"OUTPAINT_FORM_CROP_TOL",
 		// t5 交互层的纯函数：落点吸附、预览矩形换算、三种拖动的换算。
 		"outpaintSnapStepOf", "outpaintFitOf", "outpaintFrameGeomOf", "outpaintBodyDragOf", "outpaintScaleDragOf", "outpaintFrameDragOf",
@@ -990,11 +993,57 @@ if (api !== null) {
 	const visualPreview = api.outpaintPreviewOf(SOURCE_SIZE, draftOf({ mode: "pixels", pads: { left: 0, right: 0, top: -560, bottom: 0 }, snap: 0 }), { padRule: visualRule });
 	eq(visualPreview.pads.top, -540, "向内裁夹到画板保底（−560 → −540）");
 	eq(visualPreview.padsSource, "nodeRule", "被画板口径改过 → 边距来源标记 nodeRule");
-	ok(visualPreview.notes.some((line) => line.includes("向内裁到 -540")), "卡片不静默改数：notes 写明改到哪");
+	/* 0.9.9 需求① D1：孤海节点的保底是**每轴合计**（外补画板（可视化）.py:14-25 budget = size − ceil(size×0.1)），
+	   不是每边 —— notes 因此点名「合计 / 上限 / 分摊后的两条边」，而不是一句「夹到某一边」。 */
+	ok(visualPreview.notes.some((line) => line.includes("向内裁合计 -560px") && line.includes("上限 -540px") && line.includes("每轴保底 10% 原图") && line.includes("-540 / 0")), "卡片不静默改数：notes 写明这一轴的合计、上限与分摊结果");
 	eq(visualPreview.canvas, { width: 800, height: 60 }, "画板口径改过四边后画布随之重算（守恒仍成立）");
 	const resizePreview = api.outpaintPreviewOf(SOURCE_SIZE, draftOf({ mode: "pixels", pads: { left: -100, right: 0, top: 0, bottom: 0 }, snap: 0 }), { padRule: { variant: "target-wh", min: 0, max: 3000, forbidCrop: "resize" } });
 	eq(resizePreview.pads.left, 0, "按目标宽高节点的负边距 → 夹到 0（服务端会等比缩原图，卡片夹边距 + 守恒失效要看得见）");
-	ok(resizePreview.notes.some((line) => line.includes("向内裁到")), "夹到下限时在 notes 里说明（卡片不静默改数）");
+	ok(resizePreview.notes.some((line) => line.includes("已夹到 0") && line.includes("扩比例")), "夹到下限时在 notes 里说明（卡片不静默改数，且点破 target-wh 的 resize 语义）");
+
+	/* ===== 0.9.9 需求①：core-pad（ImagePadKJ / ImagePadForOutpaint 一类）支持负数内扩 =====
+	   用户那条报错文案（「core-pad 画板节点的 bottom 只接受 0..16384（这个节点不接受向内裁）：现在填了 -76px」）
+	   就是下面这条 blocked。内核现在把 core-pad 的档改成「插件预裁」：负边距由 lib/outpaint.js 在画板上游
+	   插核心 ImageCrop 先裁原图，再让画板按 ≥0 补边 ⇒ 卡片这一侧**放行**：不 blocked、不夹 0、画布守恒。 */
+	const corePadRule = { variant: "core-pad", min: -3000, max: 16384, cropKeepMin: 1 };
+	eq(api.outpaintCropBudgetOf(visualRule, 600), 540, "每轴预算（visual）：600 − ceil(600×0.1) = 540（逐式镜像节点 _limit_crops）");
+	eq(api.outpaintCropBudgetOf(corePadRule, 600), 599, "每轴预算（core-pad）：向内裁后这一轴至少留 1px → 599");
+	eq(api.outpaintCropBudgetOf(directionRule, 600), null, "按方向档没有向内裁预算（它真不接受向内裁）");
+	eq(api.outpaintPadFloorOf(corePadRule, 600), -599, "core-pad 的输入窗口下限 = −这一轴预算（不再夹成 0：用户能键入 −76）");
+	eq(api.outpaintInputPadOf("-76", 0, { min: corePadRule.min, max: corePadRule.max }, 0), -76, "core-pad 条目上键入 −76 原样留下（旧口径 padWindow 下限 0 ⇒ 静默夹成 0 = 用户看不到自己填的数）");
+	eq(api.outpaintInputPadLiveOf("-76", { min: corePadRule.min, max: corePadRule.max }, 0), -76, "键入途中也不吞负号（只夹进窗口）");
+	const coreFit = api.outpaintFitPadsOf({ left: -76, right: 40, top: -120, bottom: 28 }, corePadRule, SOURCE_SIZE, []);
+	eq(coreFit.blocked, "", "core-pad 的负边距不再产生 blocked（用户那条报错的正因在此）");
+	eq(coreFit.pads, { left: -76, right: 40, top: -120, bottom: 28 }, "负边距原样提交：不夹 0、不静默丢裁（内核由预裁节点兑现同一批数）");
+	const corePreview = api.outpaintPreviewOf(SOURCE_SIZE, draftOf({ mode: "pixels", pads: { left: -76, right: 40, top: -120, bottom: 28 }, snap: 0 }), { padRule: corePadRule });
+	eq(corePreview.canvas, { width: 764, height: 508 }, "core-pad 内扩的画布 = 原图 + 四边（800−76+40 × 600−120+28，守恒逐像素）");
+	eq(corePreview.padsSource, "asked", "四边没被口径改过 → 来源仍是 asked（卡片显示的就是提交的）");
+	eq(corePreview.blocked, "", "预览不拦（提交前不出现 422 风险，除非这台 ComfyUI 缺预裁节点，那是服务端提交期的事）");
+	// 每轴合计的账（core-pad 档：向内裁后这一轴至少留 1px）
+	const coreOverNotes = [];
+	const coreOverFit = api.outpaintFitPadsOf({ left: -500, right: -400, top: 0, bottom: 0 }, corePadRule, SOURCE_SIZE, coreOverNotes);
+	eq(coreOverFit.pads, { left: -444, right: -355, top: 0, bottom: 0 }, "每轴合计 −900 超上限 −799 → 按原比例分摊（floor(799×500/900+0.5)=444，另一边吃余数）");
+	ok(coreOverNotes.length === 1 && coreOverNotes[0].includes("向内裁合计 -900px") && coreOverNotes[0].includes("至少留 1px"), "分摊不静默：notes 点名合计、上限与档名");
+	eq(api.outpaintCanvasFromPadsOf(SOURCE_SIZE, coreOverFit.pads).width, 1, "分摊后这一轴只剩保底 1px（守恒式跟着结清）");
+	// D13：内扩 + 长边超编码器上限 —— 老口径一见负边距就 impossible（等于禁止内扩），现在只吸向外补边
+	const innerOver = api.outpaintPreviewOf({ width: 3000, height: 1000 }, draftOf({ mode: "pixels", pads: { left: -500, right: 1600, top: 0, bottom: 0 }, snap: 0 }), { padRule: corePadRule });
+	eq(innerOver.blocked, "", "内扩 + 长边 4100 > 上限 4096 不再被禁（向外补边够吸）");
+	eq(innerOver.pads, { left: -500, right: 1596, top: 0, bottom: 0 }, "向内裁的 −500 原样保留，4px 差量全落在向外的 +1600 上");
+	eq(innerOver.canvas, { width: 4096, height: 1000 }, "画布仍 = 原图 + 四边 = 4096（守恒没被吸边破坏）");
+	/* 上限这一侧的账跟着内扩变了：向内裁是**缩**画布的，于是「超一点点」现在总能靠吸向外补边结掉
+	   （grow < delta 在 axisSide ≤ maxSide 时数学上不可能再成立），而「内扩把超限原图裁回上限以内」
+	   是不进吸附的正常路径 —— 旧口径在这里一律 impossible，等于禁止用户用内扩救超限。 */
+	const croppedUnder = api.outpaintPreviewOf({ width: 5000, height: 1000 }, draftOf({ mode: "pixels", pads: { left: -1000, right: 0, top: 0, bottom: 0 }, snap: 0 }), { padRule: corePadRule });
+	eq(croppedUnder.canvas, { width: 4000, height: 1000 }, "内扩把画布裁到上限以内 → 根本不进吸附（4000 ≤ 4096）");
+	eq(croppedUnder.blocked, "", "这条路不 blocked（旧口径：含负边距就 impossible）");
+	const sourceOver = api.outpaintPreviewOf({ width: 5000, height: 1000 }, draftOf({ mode: "pixels", pads: { left: -200, right: 900, top: 0, bottom: 0 }, snap: 0 }), { padRule: corePadRule });
+	ok(sourceOver.blocked !== "" && sourceOver.blocked.includes("原图大小"), "原图裁完仍然超上限 → 仍然 blocked，文案给可执行动作（降 scale / 降向外补边）");
+	// extend-canvas（LayerUtility: ExtendCanvasV2）：节点自己吃负数，卡片同样放行；蒙版那一侧服务端拒绝
+	const extendRule = { variant: "extend-canvas", min: -3000, max: 3000, cropKeepMin: 1 };
+	const extendFit = api.outpaintFitPadsOf({ left: -30, right: 0, top: -20, bottom: 10 }, extendRule, SOURCE_SIZE, []);
+	eq(extendFit.blocked, "", "ExtendCanvasV2 档不 blocked（四边 −99999..99999，负数就是裁）");
+	eq(extendFit.pads, { left: -30, right: 0, top: -20, bottom: 10 }, "负边距原样提交给节点自己裁");
+	eq(api.outpaintPadFloorOf(extendRule, 600), -599, "extend-canvas 的输入窗口下限同样按每轴留 1px");
 
 	// 验收 1：拖原图本体 → 四边实时变；拖动期间不许把原图推出尺寸框（不产生负边距）。
 	const bodyDraft = draftOf({ mode: "pixels", pads: { left: 100, right: 50, top: 20, bottom: 30 }, snap: 5 });
@@ -1106,6 +1155,19 @@ if (api !== null) {
 	eq(framePixels.patch.pads, { left: 100, top: 20, right: 100, bottom: 30 }, "固定像素行拖右边 = 只改这一边的边距（落格 5）");
 	eq([framePixels.patch.pads.left, framePixels.patch.pads.right, framePixels.patch.pads.top, framePixels.patch.pads.bottom], [100, 100, 20, 30], "同一组四边按左/右/上/下读一遍（不依赖键序）");
 	eq(api.outpaintPreviewOf(SOURCE_SIZE, { ...bodyDraft, ...framePixels.patch }).canvas, { width: 1000, height: 650 }, "实时联动：拖框后目标画布 950→1000");
+	/* 0.9.9 需求①（用户那条 bottom = −76）：core-pad 一档的边距窗口现在是 −3000..16384（载荷从内核那份规则带过来），
+	   把目标框的下边推进原图内部就能拖出负边距，提交体也原样把负数交给服务端 —— 旧口径这一发要么被输入窗口静默夹成 0，
+	   要么被卡片 blocked 成「core-pad 画板节点的 bottom 只接受 0..16384（这个节点不接受向内裁）」，两头都不兑现裁（缺陷 D7/D4）。 */
+	const inward = api.outpaintFrameDragOf(bodyPreview, "pixels", "bottom", { x: 0, y: -106 }, 0);
+	eq(inward.patch.pads.bottom, -76, "0.9.9：把下边往原图里推 106px（基线 30）→ 四边写出 bottom = −76，正是用户打的那个数");
+	eq(api.outpaintPreviewOf(SOURCE_SIZE, { ...bodyDraft, ...inward.patch }).canvas, { width: 950, height: 544 }, "0.9.9：预览画布跟着缩（守恒 600 + 上 20 + 下 −76 = 544，宽不变）—— 预览说的就是提交后节点产出的尺寸");
+	const inwardRun = api.outpaintRunBodyOf(target, { ...bodyDraft, ...inward.patch }, SOURCE_SIZE);
+	eq(inwardRun.padsPx.bottom, -76, "0.9.9：提交体把 −76 原样交给服务端（向内扩由插件在画板上游插核心 ImageCrop 兑现，见 verify-0.9.9-outpaint-inner-crop.mjs）");
+	const inwardFit = api.outpaintFitPadsOf(inwardRun.padsPx, { variant: "core-pad", min: -3000, max: 16384, cropKeepMin: 1 }, SOURCE_SIZE, []);
+	eq(inwardFit.blocked, "", "0.9.9：同一组四边按 core-pad 口径不再 blocked（用户那条报错文案从数据里消失了：forbidCrop 已不在这一档）");
+	const dirBlocked = api.outpaintFitPadsOf({ left: 0, right: 0, top: 0, bottom: -76 }, directionRule, SOURCE_SIZE, []);
+	ok(dirBlocked.blocked.includes("0..3000"), "对照：按方向一档仍然 blocked —— 那是这一档真实的窗口（0..3000），不是被屏蔽掉的检查");
+	ok(dirBlocked.blocked.includes("它自己就能向内裁"), "对照：拒绝文案顺带说清哪几档能向内裁（D2：不再推用户去「换工作流」了事）");
 	const trPreview = api.outpaintPreviewOf(SOURCE_SIZE, draftOf({ mode: "targetRatio", ratio: "9:16", mp: 1, snap: 0 }));
 	const trDragged = api.outpaintFrameDragOf(trPreview, "targetRatio", "corner", { x: 32, y: -64 }, 0);
 	eq(trDragged.patch.ratio, "5:8", "拖框后写成拖出来的精确整数比 5:8（不在七档按钮里）");

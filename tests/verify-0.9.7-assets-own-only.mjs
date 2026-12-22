@@ -154,7 +154,7 @@ section("1. 判据：只有插件自己写下的落点形状才放行");
 	for (const kind of Object.keys(KIND_TOOL_NAME)) ok(`白名单含 kind「${kind}」（KIND_TOOL_NAME 的键）`, ASSET_LANDING_SUBDIRS.includes(kind));
 	ok(`白名单含 runtime 的步骤探针目录「${OUTPAINT_DEBUG_SUBDIR}」（0.9.1 需求② 契约要求它出现在侧边栏）`, ASSET_LANDING_SUBDIRS.includes(OUTPAINT_DEBUG_SUBDIR));
 	ok(`白名单含 thumb 目录名（与 THUMB_DIR_NAME 同一个常量）`, ASSET_LANDING_SUBDIRS.includes(THUMB_DIR_NAME));
-	eq("白名单就是这份表，没被别人偷偷加目录（九项：六 kind + audio + outpaint-debug + thumb）", ASSET_LANDING_SUBDIRS.length, 9);
+	eq("白名单就是这份表，没被别人偷偷加目录（十项：七 kind + audio + outpaint-debug + thumb；0.9.9 需求② 多了 upscale）", ASSET_LANDING_SUBDIRS.length, 10);
 	ok("白名单是只读的（Object.freeze）", Object.isFrozen(ASSET_LANDING_SUBDIRS));
 }
 

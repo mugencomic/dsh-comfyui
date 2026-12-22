@@ -136,14 +136,18 @@ const NON_TTS_KINDS = ["image", "edit", "outpaint", "video"];
 /* ---------------------------------------------------------------- 3) 非 TTS 四类：绑定表逐字节不变（固定快照）
    这张 CSV 快照逐字抄自 tests/verify-minimax-prompt-bind.mjs §5 那份自 t1 基线冻结、0.6.4 时仍全绿的表
    （它的注释自己就写着「任何漂移都是规则回归，不是示例更新」）。抄过来而不是现场算，是为了让 R19 一旦
-   漏到别的 kind 上就会红；连 ph 的**顺序**都钉住，因为绑定顺序由 R 规则顺序决定，R19 只在 tts 分支里追加。 */
+   漏到别的 kind 上就会红；连 ph 的**顺序**都钉住，因为绑定顺序由 R 规则顺序决定，R19 只在 tts 分支里追加。
+   0.9.8 需求①给这张表开了一格受控例外：kind=edit 时，只要这张图还没有任何一条绑定拥有 width/height，
+   R21 就在表尾补那两行（krea2-t2i-selector / minimax-h3-edit / minimax-h3-video 三份如此；另外五份要么早就
+   带宽高行、要么图里没有宽高输入，一个字节都没动）。image / outpaint / video 三类仍是原快照，所以「R19 漏到
+   别的 kind」这条红线照旧有效 —— 例外只写在 edit 那一列里。 */
 {
 	const SNAPSHOT = {
 		"f5-tts.json": { image: "seed", edit: "seed", outpaint: "seed", video: "seed" },
 		"krea2-t2i.json": { image: "prompt,seed,steps,cfg,width,height", edit: "prompt,seed,steps,cfg,width,height", outpaint: "prompt,seed,steps,cfg,width,height", video: "prompt,seed,steps,cfg,width,height" },
-		"krea2-t2i-selector.json": { image: "prompt,seed,steps,cfg,megapixel,multiple,aspect_ratio", edit: "prompt,seed,steps,cfg,megapixel,multiple,aspect_ratio", outpaint: "prompt,seed,steps,cfg,megapixel,multiple,aspect_ratio", video: "prompt,seed,steps,cfg,megapixel,multiple,aspect_ratio" },
-		"minimax-h3-edit.json": { image: "image_name,prompt,seed,steps", edit: "image_name,image_name2,image_name3,image_name4,prompt,seed,steps,denoise", outpaint: "image_name,prompt,seed,steps", video: "image_name,image_name2,image_name3,image_name4,prompt,seed,steps" },
-		"minimax-h3-video.json": { image: "image_name,prompt,seed,steps,megapixel,multiple,aspect_ratio", edit: "image_name,image_name2,image_name3,image_name4,prompt,seed,steps,denoise,megapixel,multiple,aspect_ratio", outpaint: "image_name,prompt,seed,steps,megapixel,multiple,aspect_ratio", video: "image_name,image_name2,image_name3,image_name4,prompt,seed,steps,stage1_steps,megapixel,multiple,aspect_ratio,duration,video_name,video_name2,audio_name,audio_name2,upscale" },
+		"krea2-t2i-selector.json": { image: "prompt,seed,steps,cfg,megapixel,multiple,aspect_ratio", edit: "prompt,seed,steps,cfg,megapixel,multiple,aspect_ratio,width,height", outpaint: "prompt,seed,steps,cfg,megapixel,multiple,aspect_ratio", video: "prompt,seed,steps,cfg,megapixel,multiple,aspect_ratio" },
+		"minimax-h3-edit.json": { image: "image_name,prompt,seed,steps", edit: "image_name,image_name2,image_name3,image_name4,prompt,seed,steps,denoise,width,height", outpaint: "image_name,prompt,seed,steps", video: "image_name,image_name2,image_name3,image_name4,prompt,seed,steps" },
+		"minimax-h3-video.json": { image: "image_name,prompt,seed,steps,megapixel,multiple,aspect_ratio", edit: "image_name,image_name2,image_name3,image_name4,prompt,seed,steps,denoise,megapixel,multiple,aspect_ratio,width,height", outpaint: "image_name,prompt,seed,steps,megapixel,multiple,aspect_ratio", video: "image_name,image_name2,image_name3,image_name4,prompt,seed,steps,stage1_steps,megapixel,multiple,aspect_ratio,duration,video_name,video_name2,audio_name,audio_name2,upscale" },
 		"qwen-image-edit-4slot.json": { image: "image_name,prompt,negative,seed,cfg,width,height,steps", edit: "image_name,image_name2,image_name3,image_name4,prompt,negative,seed,cfg,denoise,width,height,steps", outpaint: "image_name,prompt,negative,seed,cfg,width,height,steps", video: "image_name,image_name2,image_name3,image_name4,prompt,negative,seed,cfg,width,height,steps" },
 		"qwen-image-edit-multi.json": { image: "image_name,prompt,prompt,negative,seed,seed,steps,cfg,width,height", edit: "image_name,prompt,prompt,negative,seed,seed,steps,cfg,denoise,width,height", outpaint: "image_name,prompt,prompt,negative,seed,seed,steps,cfg,width,height", video: "image_name,prompt,prompt,negative,seed,seed,steps,cfg,width,height" },
 		"qwen2.1-t2i.json": { image: "prompt,prompt,negative,seed,seed,steps,cfg,width,height", edit: "prompt,prompt,negative,seed,seed,steps,cfg,denoise,width,height", outpaint: "prompt,prompt,negative,seed,seed,steps,cfg,width,height", video: "prompt,prompt,negative,seed,seed,steps,cfg,width,height" },

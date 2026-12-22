@@ -312,7 +312,8 @@ eq(rowPlain.settingsRaw, null, "storeRow：没勾选的条目 settingsRaw 是 nu
 eqJson(rowPlain.settingsEffective, { mp: 1, count: 2, source: "global" }, "storeRow：没勾选也给出 effective（消费端不用自己拼全局）");
 eqJson(rowVid.settingsEffective, { mp: 1.5, count: 1, source: "entry" }, "storeRow：video 行同样按恒 1 报 effective.count");
 eqJson(rowOn.defaults, {}, "storeRow：defaults 语义没被改动（0.5.0 的字段仍是条目默认参数）");
-for (const key of ["name", "kind", "source", "family", "slots", "defaults", "bindings", "placeholders", "updatedAt", "tags", "order", "skill", "twoPass", "mainImageSized"]) {
+/* 0.9.8 需求①：mainImageSized 从面板契约行里撤掉（识别整条撤销，字段跟着没了）；其余字段一个不少。 */
+for (const key of ["name", "kind", "source", "family", "slots", "defaults", "bindings", "placeholders", "updatedAt", "tags", "order", "skill", "twoPass"]) {
 	ok(key in rowPlain, `storeRow 既有字段 ${key} 还在（面板 GET /workflows 的契约行不缩水）`);
 }
 const rowBare = storeRow(wfStore, metaOf("img-plain"), {});
@@ -325,7 +326,8 @@ const insPlain = inspected.entries.find((row) => row.name === "img-plain");
 eqJson(insOn.settingsRaw, { perWorkflow: true, mp: 2, count: 3 }, "comfy_inspect：settingsRaw 与面板行同源");
 eqJson(insOn.settingsEffective, { mp: 2, count: 3, source: "entry" }, "comfy_inspect：settingsEffective 同源（模型据此读数，不用自己猜）");
 eq(insPlain.settingsRaw, null, "comfy_inspect：没勾选的条目也是 null");
-for (const key of ["name", "kind", "family", "slots", "slotNames", "defaults", "order", "tags", "twoPass", "skill", "skillPath", "mainImageSized"]) {
+/* 同上：0.9.8 需求① 之后 comfy_inspect 的行里没有 mainImageSized（lib/inspect.js 不再给这个字段）。 */
+for (const key of ["name", "kind", "family", "slots", "slotNames", "defaults", "order", "tags", "twoPass", "skill", "skillPath"]) {
 	ok(key in insPlain, `comfy_inspect 既有字段 ${key} 保留（0.5.0 的 comfy_inspect 契约不缩水）`);
 }
 const insBare = inspectWorkflows(wfStore, {}, { kind: "image" });

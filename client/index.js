@@ -216,10 +216,13 @@ window.__ModuleLoader__.load({
 		/* 0.9.6 需求②（T7/C2）：comfy_inpaint（局部重绘）也会产出媒体文件 —— 模型带着 mask 参数直跑
 		   （preview=false 那一支）时成片落在资产里，应当顶在回合开头的画廊格里，所以进这份名单。
 		   卡片里「提交修改」那条走 POST /comfyui/inpaint/run，不是工具调用，不进画廊（跟扩图同理）。 */
-		const GALLERY_TOOL_NAMES = new Set(["comfy_generate", "comfy_edit", "comfy_outpaint", "comfy_inpaint", "comfy_video"]);
+		/* 0.9.9 需求②（T4）：comfy_upscale（高清放大）同样只产出图片 —— 一次调用恒一张，成片落在
+		   tmp/<会话>/upscale/ 里，应当顶在回合开头的画廊格里。它没有卡片表单（目标要么在会话里说、
+		   要么在面板那一档设），所以这条只有工具调用一路进画廊。 */
+		const GALLERY_TOOL_NAMES = new Set(["comfy_generate", "comfy_edit", "comfy_outpaint", "comfy_inpaint", "comfy_video", "comfy_upscale"]);
 		/* 0.7.8：客户端自报的版本号，只用于真机诊断（启动时打一行、合成拖动时带上）。
 		   它必须与 package.json 的 version 同步——tests/verify-client-report.mjs 钉着这条。 */
-		const CLIENT_DIAG_VERSION = "0.9.7";
+const CLIENT_DIAG_VERSION = "0.9.9";
 		/* 0.7.7 真机诊断：把「客户端自己看到的事实」（本包版本、拖动时那份 File 的 name/type/size）
 		   记到服务端环形表里（GET /comfyui/client-report 读回）。宿主按 File.type 分桶，而 synthetic
 		   File 的 type 在浏览器侧与宿主侧未必一致，只有把实际塞进 DataTransfer 的那份记下来，才能
@@ -242,8 +245,10 @@ window.__ModuleLoader__.load({
 		// 直跑重抽（POST /comfyui/retry）只能回放这些工具；TTS 走表单矩阵，没有可回放的调用。
 		/* 0.9.6 需求②：comfy_inpaint 也可回放 —— 它的入参里 mask 是本地蒙版路径（服务端 T5 的口径），
 		   回放同一次调用就是把同一张蒙版重贴一遍，语义跟扩图回放同参数一致。 */
-		const REPLAYABLE_TOOL_NAMES = new Set(["comfy_generate", "comfy_edit", "comfy_outpaint", "comfy_inpaint", "comfy_video"]);
-		const GALLERY_TOOL_LABELS = { comfy_generate: "生成", comfy_edit: "编辑", comfy_outpaint: "扩图", comfy_inpaint: "局部重绘", comfy_tts: "语音", comfy_video: "视频" };
+		/* 0.9.9 需求②：comfy_upscale 同样可回放 —— 它的 image 是本地原图路径、targetMp 是这次说的目标，
+		   重放同一发就是「同一张图、同一个目标」再来一次，语义与扩图回放同参数一致。 */
+		const REPLAYABLE_TOOL_NAMES = new Set(["comfy_generate", "comfy_edit", "comfy_outpaint", "comfy_inpaint", "comfy_video", "comfy_upscale"]);
+		const GALLERY_TOOL_LABELS = { comfy_generate: "生成", comfy_edit: "编辑", comfy_outpaint: "扩图", comfy_inpaint: "局部重绘", comfy_tts: "语音", comfy_video: "视频", comfy_upscale: "高清放大" };
 		// 合成节点相对首条 Match（正常就是 turn/start）的 seq 余量。宿主自己那组余量（CHAT:7648-7654）
 		// 用了 -0.9 / -0.8 / -0.1 / +0.05 / +0.1，0.025 谁都不撞，位置正好落在用户输入行之后、助手行之前。
 		const GALLERY_ANCHOR_OFFSET = 0.025;
@@ -2302,7 +2307,7 @@ window.__ModuleLoader__.load({
 		   （卡片无障碍名、抽屉与绑定行的 kind 名）——卡面那颗 kind chip 已按需求③ 摘掉。
 		   0.9.6 需求②（T7/C2）：PH_VOCAB 补 mask_name（局部重绘蒙版占位符，服务端 T5 的 {{mask_name}} 口径），
 		   追加在表尾：image_name..image_name4 的相对顺序是 tests/verify-per-entry-ui.mjs:412 钉死的，不动。 */
-		const KIND_LABELS = { image: "生图", edit: "图片编辑", video: "生视频", tts: "TTS", outpaint: "扩图", inpaint: "局部重绘" };
+		const KIND_LABELS = { image: "生图", edit: "图片编辑", video: "生视频", tts: "TTS", outpaint: "扩图", inpaint: "局部重绘", upscale: "高清放大" };
 		const PH_VOCAB = [
 			"prompt",
 			"negative",
@@ -2344,6 +2349,16 @@ window.__ModuleLoader__.load({
 			// 0.9.6 需求②：局部重绘蒙版占位符（黑白 PNG、白＝要重绘），与服务端 lib/workflows.js 的 mask_name 同源。
 			"mask_name",
 		];
+		/* 0.9.9 需求②：高清放大那一档【另开一张表】，而不是把三枚新占位符塞进上面那张共用表。原因：
+		   上面那张表同时是 image/edit/outpaint/video 与 kind 缺失时的兜底词表，那五档的绑定下拉因此多不出
+		   跟自己无关的选项；tests/verify-tts-binding-vocab.mjs 与 tests/verify-per-entry-ui.mjs 还逐字钉着
+		   它的 34 项与末位 mask_name。三者的【单位各不相同】（拆成三个的理由 —— 绑定是 ph→输入的直写，
+		   不做单位换算）：target_mp＝目标面积（插件口径 1 MP = 1e6 px，落 ResizeImageMaskNode 的
+		   resize_type.megapixels）；target_mult＝每边线性倍率（落 resize_type.multiplier，节点窗 0.01–8）；
+		   target_short＝目标短边像素（落 SeedVR2VideoUpscaler 的 resolution）。三枚的值都由服务端
+		   lib/runtime.js 的 upscale-target 那一步从目标面积换算出来，编辑器里手选只是让作者能把目标槽接上，
+		   实际数值跑图时覆盖。服务端 lib/workflows.js 的 PH_VOCAB 是一张扁表（不分 kind），那边三枚已并入。 */
+		const PH_VOCAB_UPSCALE = [...PH_VOCAB, "target_mp", "target_mult", "target_short"];
 		const PH_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 		/* 0.6.3 C7（需求①客户端）：占位符词表按 kind 分发。PH_VOCAB 一字未改，仍是 image/edit/outpaint/video
 		四类的词表，同时也是 kind 缺失/未知时的兜底——phVocabFor 对这四类返回【同一个数组引用】，
@@ -2371,7 +2386,7 @@ window.__ModuleLoader__.load({
 			"Calm",
 			"Melancholic",
 		];
-		const phVocabFor = (kind) => (kind === "tts" ? PH_VOCAB_TTS : PH_VOCAB);
+		const phVocabFor = (kind) => (kind === "tts" ? PH_VOCAB_TTS : kind === "upscale" ? PH_VOCAB_UPSCALE : PH_VOCAB);
 		/* 下拉的完整选项表：（不绑定）/ 该 kind 的词表 / 旧条目里已绑定但不在词表的 ph / 自定义…。
 		bound 传空串或非字符串时只剩前后三档，跟 0.6.2 的表一致（tts 之外词表本来就没收窄）。 */
 		const phOptionsFor = (kind, bound) => {
@@ -2397,7 +2412,7 @@ window.__ModuleLoader__.load({
 		素材版本号：换图（或改了 cards/*.webp 的内容）就把这里 bump 一次，浏览器自然当新资源取。
 		tests/verify-card-art.mjs 断言它等于 package.json 的 version，等于把「发版时别忘」变成断言。
 		路由只读 family 这个 query key，多带一个 v 对它完全透明（那边没动，也不在本轮改动范围内）。 */
-		const CARD_ART_ASSET_REV = "0.9.7";
+const CARD_ART_ASSET_REV = "0.9.9";
 		const FAMILY_RULES = [
 			{ family: "index-tts", tokens: [], joinedPrefixes: ["indextts"] },
 			{ family: "minimax-h3", tokens: ["minimax", "hailuo"], joinedPrefixes: ["minimax", "hailuo"] },
@@ -2408,6 +2423,9 @@ window.__ModuleLoader__.load({
 			{ family: "qwen", tokens: ["qwen"], joinedPrefixes: ["qwen"] },
 			{ family: "flux", tokens: ["flux"], joinedPrefixes: ["flux"] },
 			{ family: "anima", tokens: ["anima"], joinedPrefixes: [] },
+			// 0.9.9：SeedVR 高清放大一族（lib/families.js 同名条目，逐字同步：
+			// tests/verify-card-art.mjs F-10 与 tests/verify-moss-family.mjs §4 逐条比对）。
+			{ family: "seedvr", tokens: ["seedvr"], joinedPrefixes: ["seedvr"] },
 		];
 		const familyOfName = (text) => {
 			const segments = String(text || "").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
@@ -2675,7 +2693,24 @@ window.__ModuleLoader__.load({
 		const ENTRY_COUNT_MAX = 8;
 		const ENTRY_COUNT_STEP = 1;
 		// 服务端 lib/settings.js 里可吃条目级设置的 kind 同集合。
-		const ENTRY_SETTINGS_KINDS = ["image", "edit", "outpaint", "video"];
+		const ENTRY_SETTINGS_KINDS = ["image", "edit", "outpaint", "video", "upscale"];
+		/* 0.9.9 需求②：这一类【不设抽数】。upscale 与 video 同形 —— 服务端 kindTakesEntryCount 不含
+		upscale，lib/runtime.js 的 UPSCALE_DRAW_COUNT=1 连条目级 count 都不读，所以这一档压根没有
+		count 这个键。以前「无抽数」只有 video 一个例外，散在三处 `k !== "video"`；现在摊成一张表，
+		下一类无抽数 kind 只改这里。 */
+		const ENTRY_NO_COUNT_KINDS = ["video", "upscale"];
+		/* 0.9.9 需求②：upscale 那一档的 mp 不是「生图分辨率」那把尺，而是【放大完成后的面积】，
+		窗口与 lib/pixels.js 的 UPSCALE_MIN_MP/MAX 同源（3.6864 = 2K 2560×1440，16.777 = 4096×4096，
+		即 ResizeImageMaskNode 的 16.0 节点-MP）。服务端 lib/settings.js 的 normalizeEntrySettings 对
+		upscale 条目按这把尺【拒绝】非法值（不夹），这里同步同一把尺，免得存了才被 400 挡回来。 */
+		const ENTRY_UPSCALE_MP_MIN = 3.6864;
+		const ENTRY_UPSCALE_MP_MAX = 16.777;
+		/* 0.9.9 需求②：面板滑杆那把全局尺（settings.upscaleMp）与上面条目尺同一窗口，同源于
+		lib/pixels.js 的 UPSCALE_MIN_MP / UPSCALE_DEFAULT_MP / UPSCALE_MAX_MP。命名刻意与上面二采
+		（生视频那对 UPSCALE_MIN/MAX ＝ 1–4 的 latent 放大器倍率）分开，两回事别混。 */
+		const UPSCALE_TARGET_MP_MIN = 3.6864;
+		const UPSCALE_TARGET_MP_DEFAULT = 8.2944;
+		const UPSCALE_TARGET_MP_MAX = 16.777;
 		/* 控件该不该出现、开不开、框里显示什么数，一个纯函数说完：没勾选时框里显示的是 effective
 		（＝此刻真正生效的全局值），所以「首次勾选」＝把 effective 那份值原样接过来当初始值。
 		video 没有重抽数这一问（服务端 effective.count 恒 1）；tts 整块不渲染，show=false。
@@ -2688,7 +2723,7 @@ window.__ModuleLoader__.load({
 			const stored = settingsStored && typeof settingsStored === "object" ? settingsStored : null;
 			const eff = effective && typeof effective === "object" ? effective : {};
 			const perWorkflow = stored !== null && stored.perWorkflow === true;
-			const showCount = k !== "video";
+			const showCount = !ENTRY_NO_COUNT_KINDS.includes(k);
 			const showMp = eff.mp !== null;
 			const mpPick = showMp ? (perWorkflow && Number.isFinite(Number(stored.mp)) ? Number(stored.mp) : Number(eff.mp)) : null;
 			const countPick = perWorkflow && Number.isFinite(Number(stored.count)) ? Number(stored.count) : Number(eff.count);
@@ -2700,6 +2735,9 @@ window.__ModuleLoader__.load({
 				showMp,
 				mp: Number.isFinite(mpPick) ? mpPick : null,
 				count: showCount ? (Number.isFinite(countPick) ? countPick : 1) : 1,
+				/* 「没有抽数」这一栏在回显里要说清是【这一类不设抽数】还是【视频重抽固定 1 次】——
+				   两句是不同的事实，别把 upscale 念成视频。老服务端/老调用方没这个字段时按视频那句兜底。 */
+				countFixedText: k === "upscale" ? "该类型不设抽数（恒出 1 张）" : "视频重抽固定 1 次",
 				source: eff.source === "entry" ? "entry" : "global",
 			};
 		};
@@ -2712,10 +2750,15 @@ window.__ModuleLoader__.load({
 			const errors = {};
 			if (showMp !== false) {
 				const mp = Number(mpText);
-				if (mpText === null || mpText === undefined || String(mpText).trim() === "" || !Number.isFinite(mp)) errors.mp = `百万像素必须是 ${ENTRY_MP_MIN}–${ENTRY_MP_MAX} 之间的数值`;
-				else if (mp < ENTRY_MP_MIN || mp > ENTRY_MP_MAX) errors.mp = `百万像素只能是 ${ENTRY_MP_MIN}–${ENTRY_MP_MAX}（收到 ${mp}）`;
+				/* upscale 用的是【目标面积】那把尺（2K–4096²），不是条目尺 0.5–16；两把尺的下限差得远，
+				   拿 0.5 去放行 2K 以下的放大目标，等于让服务端在跑图时抛一个本可以当场挡住的错。 */
+				const mpMin = k === "upscale" ? ENTRY_UPSCALE_MP_MIN : ENTRY_MP_MIN;
+				const mpMax = k === "upscale" ? ENTRY_UPSCALE_MP_MAX : ENTRY_MP_MAX;
+				const mpRange = k === "upscale" ? `${mpMin}–${mpMax}（高清放大这一档的量的是【放大完成后的面积】：2K=3.6864 是下限、4K=8.2944 是缺省、16.777 约等于 4096×4096 是上限）` : `${mpMin}–${mpMax}`;
+				if (mpText === null || mpText === undefined || String(mpText).trim() === "" || !Number.isFinite(mp)) errors.mp = `百万像素必须是 ${mpRange} 之间的数值`;
+				else if (mp < mpMin || mp > mpMax) errors.mp = `百万像素只能是 ${mpRange}（收到 ${mp}）`;
 			}
-			if (k !== "video") {
+			if (!ENTRY_NO_COUNT_KINDS.includes(k)) {
 				const count = Number(countText);
 				if (countText === null || countText === undefined || String(countText).trim() === "" || !Number.isInteger(count)) errors.count = `重抽数只能是 ${ENTRY_COUNT_MIN}–${ENTRY_COUNT_MAX} 的整数`;
 				else if (count < ENTRY_COUNT_MIN || count > ENTRY_COUNT_MAX) errors.count = `重抽数只能是 ${ENTRY_COUNT_MIN}–${ENTRY_COUNT_MAX}（收到 ${count}）`;
@@ -2737,8 +2780,10 @@ window.__ModuleLoader__.load({
 				/* C3-B（t17）：不适用那一档时草稿里 mp 就是 null——这里不能 Number(null)＝0 地把它当成
 				一个数字塞进 payload（服务端会照着存 0 或直接 400）。count 同理，null 不算整数。 */
 				const mp = d.mp === null || d.mp === undefined ? Number.NaN : Number(d.mp);
-				if (Number.isFinite(mp)) payload.mp = Math.round(mp * 100) / 100;
-				if (k !== "video") {
+				/* 2 位小数对 0.5–4 那把尺够用（0.1 步进），但 upscale 的精确档位是 4 位小数（4K = 8.2944、
+				   2K = 3.6864）——吸到 8.29 就等于把用户钉的 4K 悄悄改成 8.29 MP。upscale 按 4 位吸。 */
+				if (Number.isFinite(mp)) payload.mp = k === "upscale" ? Math.round(mp * 1e4) / 1e4 : Math.round(mp * 100) / 100;
+				if (!ENTRY_NO_COUNT_KINDS.includes(k)) {
 					const count = d.count === null || d.count === undefined ? Number.NaN : Number(d.count);
 					if (Number.isInteger(count)) payload.count = count;
 				}
@@ -2768,21 +2813,15 @@ window.__ModuleLoader__.load({
 				const altCount = altCountKnown ? String(Number(c.count)) : "未设置";
 				return c.showCount === false ? `该类型不适用百万像素 · 视频重抽固定 1 次${tail}` : `该类型不适用百万像素 · 重抽 ${altCount} 次${tail}`;
 			}
-			if (c.showCount === false) return `百万像素 ${mpText} MP · 视频重抽固定 1 次${tail}`;
+			if (c.showCount === false) return `百万像素 ${mpText} MP · ${typeof c.countFixedText === "string" && c.countFixedText !== "" ? c.countFixedText : "视频重抽固定 1 次"}${tail}`;
 			const countKnown = !(c.count === null || c.count === undefined) && Number.isFinite(Number(c.count));
 			const countText = countKnown ? String(Number(c.count)) : "未设置";
 			return `百万像素 ${mpText} MP · 重抽 ${countText} 次${tail}`;
 		};
-		/* 0.8.6 t17（需求⑦ R7）：卡片第二行那枚「主图定尺寸」chip 的判定与文案，一个纯函数说完：
-		   判据只有服务端列表行给的 mainImageSized === true（lib/workflows.js 的 mainImageSizeOf 按图结构
-		   判的，客户端不重算宽高、不读 graph，也不按 kind 再推一遍）；tts 没有图，一律不显示。
-		   title 优先用服务端同一份 mainImageSizeNote，缺失时落这句固定中文。 */
-		const MAIN_IMAGE_SIZE_FALLBACK_NOTE = "宽高由输入图或缩放链决定，不能自由指定输出尺寸";
-		const mainImageSizeChipOf = (entry) => {
-			if (!entry || typeof entry !== "object" || entry.mainImageSized !== true || entry.kind === "tts") return null;
-			const note = typeof entry.mainImageSizeNote === "string" && entry.mainImageSizeNote.trim() ? entry.mainImageSizeNote : MAIN_IMAGE_SIZE_FALLBACK_NOTE;
-			return { text: "主图定尺寸", title: note };
-		};
+		/* 0.9.8 需求①：卡片第二行原先那枚「主图定尺寸」chip 连同它的判定函数一起删掉 ——
+		   插件不再宣称能按图结构识别「宽高由主图决定」的条目（服务端列表行不再给 mainImageSized /
+		   mainImageSizeNote，目录与 comfy_inspect 里那套标记也撤了），所以这里没有任何可判的依据；
+		   宽高这件事改由 comfy_edit 的 size 参数文案对模型说清楚（index.js 的 EDIT_SIZE_PARAM）。 */
 		const AUTOSAVE_DEBOUNCE_MS = 280;
 		const UPSCALE_MIN = 1;
 		const UPSCALE_MAX = 4;
@@ -4478,12 +4517,10 @@ window.__ModuleLoader__.load({
 				const badges = Array.isArray(entry.badges) && entry.badges.length ? entry.badges : [entry.twoPass ? "二采" : null, entry.latentReserve ? "latent保存" : null].filter(Boolean);
 				const chips = [];
 				if (entry.fileMissing) chips.push(h("span", { key: "missing", style: { ...cardChip("var(--dsw-alias-state-error-primary)"), textShadow: CARD_HALO } }, "文件缺失"));
-				if (entry.source !== "store") chips.push(h("span", { key: "config", style: cardChip() }, "配置文件"));
+				if (entry.source === "dev") chips.push(h("span", { key: "dev", style: cardChip(), title: "仓库内置的开发通道条目（只读，不属于用户 store）" }, "开发通道"));
+				else if (entry.source !== "store") chips.push(h("span", { key: "config", style: cardChip() }, "配置文件"));
 				if (entry.skill) chips.push(h("span", { key: "skill", style: cardChip(), title: entry.skill }, "技能"));
-				/* 0.8.6 t17（需求⑦ R7）：宽高由主图/缩放链决定的条目给一枚中性文字 chip，title 带服务端同一句
-				   note（mainImageSizeChipOf 只在 mainImageSized===true 且非 tts 时返回非空）；标签紧跟其后。 */
-				const sizeChip = mainImageSizeChipOf(entry);
-				if (sizeChip) chips.push(h("span", { key: "main-size", title: sizeChip.title, style: cardChip(CARD_INK_SOFT) }, sizeChip.text));
+				/* 0.9.8 需求①：这里原来还有一枚「主图定尺寸」chip（mainImageSizeChipOf），随那套识别一起撤掉。 */
 				for (const tag of tags.slice(0, 3)) chips.push(h("span", { key: `t:${tag}`, style: cardChip(), title: `#${tag}` }, `#${tag}`));
 				if (tags.length > 3) chips.push(h("span", { key: "more", style: cardChip(), title: tags.slice(3).map((tag) => `#${tag}`).join(" ") }, `+${tags.length - 3}`));
 				/* 0.6.1 C4（需求④再改版）：卡片外面包一层 position:relative 的 wrapper，它就是网格里的那一格。
@@ -4587,8 +4624,9 @@ window.__ModuleLoader__.load({
 							...badges.map((text) => h("span", { key: `b:${text}`, style: cardChip(CARD_INK), title: badgeTitle(text) }, text)),
 							/* 0.9.6 需求③（T7/C3）：这一行原本末尾还有一颗 kind chip（「生图 / 图片编辑 / 扩图 …」）。
 						   工作流卡本来就按 kind 分页签陈列，卡面再印一颗分类标签是重复噪音 ⇒ 摘掉。
-						   只摘卡面这一颗：badges（二采 / latent 保存）、下一行的 tags chips、主图定尺寸 / 技能 / +N
-						   全部原样保留；KIND_LABELS 本身留着，仍喂给卡片的 aria-label（读屏能读出类型）与抽屉、绑定行。 */
+						   只摘卡面这一颗：badges（二采 / latent 保存）、下一行的 tags chips、技能 / +N
+						   全部原样保留（0.9.8 需求① 起，「主图定尺寸」那颗 chip 已随那套识别一起撤掉）；
+						   KIND_LABELS 本身留着，仍喂给卡片的 aria-label（读屏能读出类型）与抽屉、绑定行。 */
 						),
 						h(
 							"div",
@@ -4704,7 +4742,7 @@ window.__ModuleLoader__.load({
 							},
 						},
 						// t18 遗留约束：这里绝不允许出现「前移／后移」这类排序按钮 —— 需求 2 规定重排只有拖拽一条路。
-						h("button", { type: "button", "aria-label": `编辑 ${entry.name}`, title: "编辑（打开参数绑定与默认值）", onClick: () => void editEntry(entry), style: drawerIconButtonStyle, ref: (node) => { drawerActionRef.current = node; } }, drawerIcon(DRAWER_ICON_PATHS.pencil)),
+						entry.source === "store" ? h("button", { type: "button", "aria-label": `编辑 ${entry.name}`, title: "编辑（打开参数绑定与默认值）", onClick: () => void editEntry(entry), style: drawerIconButtonStyle, ref: (node) => { drawerActionRef.current = node; } }, drawerIcon(DRAWER_ICON_PATHS.pencil)) : null,
 						entry.source === "store" ? h("button", { type: "button", "aria-label": `标签 ${entry.name}`, title: "标签：回车加一枚、× 删一枚，改一次存一次", onClick: () => (tagsOpen ? closeTags() : openTags(entry)), style: drawerIconButtonStyle, ref: (node) => { tagAnchorRef.current = node; } }, drawerIcon(DRAWER_ICON_PATHS.tags)) : null,
 						entry.source === "store" ? h("button", { type: "button", "aria-label": `删除 ${entry.name}`, title: "删除该工作流条目", onClick: () => void removeEntry(entry), style: { ...drawerIconButtonStyle, color: "var(--dsw-alias-state-error-primary)" } }, drawerIcon(DRAWER_ICON_PATHS.trash)) : null,
 						/* 0.9.6 t15 需求① · t27：旧扩图条目没有外补链 ⇒ 这一行里多一颗补链图案。按钮整块住在面板末尾的
@@ -4955,9 +4993,12 @@ window.__ModuleLoader__.load({
 			["video", "生视频"],
 			["tts", "TTS"],
 			["outpaint", "扩图"],
-			/* 0.9.6 需求②（T7/C2）：局部重绘条目页签（服务端 T5 的 kind=inpaint 条目管理）。 */
-			["inpaint", "局部重绘"],
-		];
+				/* 0.9.6 需求②（T7/C2）：局部重绘条目页签（服务端 T5 的 kind=inpaint 条目管理）。 */
+				["inpaint", "局部重绘"],
+				/* 0.9.9 需求②（T4）：高清放大条目页签（kind=upscale 的条目管理 + 那一档的全局目标分辨率）。
+				   排在最后，不动既有页签顺序（tests/panel_zh_order_fixture_test.cjs 钉面板中文顺序与标签）。 */
+				["upscale", "高清放大"],
+			];
 
 		/* ---- 0.9.5 #20（用户 m00001）：通用设置里的【两档作业时间窗】，单位＝分钟 ------------------
 		服务端那一半（t2）已经把设置做成两枚整数分钟键（键名见下面那枚 TIMEOUT_BAND_KEYS，只此一处），
@@ -5333,6 +5374,82 @@ window.__ModuleLoader__.load({
 						? h("span", { style: labelStyle }, "已保存 ✓")
 						: status === "error"
 							? h("span", { style: { color: "var(--dsw-alias-state-error-primary)" } }, "保存失败，请检查数值")
+							: null,
+			);
+		}
+
+		/* 0.9.9 需求②（T4）：高清放大那一档的全局【目标分辨率】控件。它复用的是「百万像素」这个单位，
+		但量的是【放大完成后的面积】，所以窗口跟另外三档完全不同：下限 3.6864（2K 2560×1440）、缺省
+		8.2944（4K UHD 3840×2160）、上限 16.777（4096×4096，也就是 ResizeImageMaskNode 那个 megapixels
+		输入的 16.0 节点-MP）。服务端权威有两处：lib/settings.js 的 UPSCALE_KEYS（面板存值窗口，越界 400）
+		与 lib/runtime.js 的 upscale-target 那一步（跑图时换算 + 拒绝非法目标，不夹值）。这里的滑杆只是
+		不让用户存出一个会被挡掉的数；步长 0.1 落不到 8.2944 那种 4 位小数的精确档位，所以旁边给了
+		【按档位直接赋值】的按钮——拖滑杆是估个大概，按按钮才是钉死 2K/4K。这一档没有 multiple 输入
+		（放大节点自己保比例），也没有抽数（恒出 1 张）。 */
+		function UpscaleTargetDefaults({ mp, save, status }) {
+			const { useState, useEffect } = React;
+			const [local, setLocal] = useState(mp);
+			useEffect(() => setLocal(mp), [mp]);
+			const commit = (value) => {
+				const next = Number.isFinite(Number(value)) ? Number(value) : local;
+				if (next < UPSCALE_TARGET_MP_MIN || next > UPSCALE_TARGET_MP_MAX) {
+					setLocal(mp);
+					return;
+				}
+				setLocal(next);
+				if (next !== mp) save({ upscaleMp: next });
+			};
+			const side = Math.round(Math.sqrt(Number(local) * 1e6));
+			return h(
+				"fieldset",
+				{ style: { border: "1px solid var(--dsw-alias-border-l1)", borderRadius: "8px", padding: "8px 12px", display: "flex", flexDirection: "column", gap: "6px" } },
+				h("legend", { style: { ...labelStyle, paddingInline: "4px" } }, "默认目标分辨率（高清放大完成后的面积）"),
+				h(
+					"div",
+					{ style: { display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" } },
+					h("input", {
+						"data-comfyui-upscale-mp-slider": "1",
+						type: "range",
+						min: String(UPSCALE_TARGET_MP_MIN),
+						max: String(UPSCALE_TARGET_MP_MAX),
+						step: "0.1",
+						value: local,
+						onChange: (event) => setLocal(Number(event.target.value)),
+						onPointerUp: () => commit(local),
+						onKeyUp: () => commit(local),
+						style: { flex: "1 1 220px", maxWidth: "360px" },
+					}),
+					h("span", { "data-comfyui-upscale-mp-readout": String(local), style: { color: "var(--dsw-alias-label-primary)", fontSize: "13px", whiteSpace: "nowrap" } }, `${Number(local).toFixed(4).replace(/0+$/, "").replace(/\.$/, "")} MP（≈${side}×${side}）`),
+					h("span", { style: labelStyle }, "目标面积（百万像素）"),
+				),
+				h(
+					"div",
+					{ style: { display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap" }, "data-comfyui-upscale-mp-presets": "1" },
+					...[
+						["2K 2560×1440", UPSCALE_TARGET_MP_MIN],
+						["4K 3840×2160（缺省）", UPSCALE_TARGET_MP_DEFAULT],
+						["上限 4096×4096", UPSCALE_TARGET_MP_MAX],
+					].map(([label, value]) =>
+						h(
+							"button",
+							{
+								key: label,
+								type: "button",
+								"data-comfyui-upscale-mp-preset": String(value),
+								onClick: () => commit(value),
+								style: { ...inputStyle, cursor: "pointer", padding: "3px 8px" },
+							},
+							label,
+						),
+					),
+				),
+				h("span", { style: labelStyle }, "换算规则：这一档说的是【放大完成后的面积】，不是倍数；工作流绑的是每边倍率时，插件按 √(目标面积 ÷ 原图面积) 现算（ResizeImageMaskNode 只接受 0.01–8 倍）；绑的是目标短边时，按目标面积折算成短边像素。最终出图尺寸由节点决定。"),
+				status === "saving"
+					? h("span", { style: labelStyle }, "保存中…")
+					: status === "saved"
+						? h("span", { style: labelStyle }, "已保存 ✓")
+						: status === "error"
+							? h("span", { style: { color: "var(--dsw-alias-state-error-primary)" } }, "保存失败，请检查数值（这一档只收 3.6864–16.777）")
 							: null,
 			);
 		}
@@ -6341,7 +6458,7 @@ window.__ModuleLoader__.load({
 			fields.effectiveBaseUrl = effective.baseUrl || "";
 			fields.position = effective.progressPosition || "below";
 			if (stored && (stored.galleryPosition === "dialog" || stored.galleryPosition === "strip")) fields.galleryPosition = stored.galleryPosition;
-			for (const key of ["saveCopies", "imageMp", "imageMultiple", "editMp", "editMultiple", "videoMp", "videoMultiple", "videoDuration"]) {
+			for (const key of ["saveCopies", "imageMp", "imageMultiple", "editMp", "editMultiple", "videoMp", "videoMultiple", "videoDuration", "upscaleMp"]) {
 				if (effective[key] !== undefined) fields[key] = effective[key];
 			}
 			const counts = {};
@@ -10000,9 +10117,12 @@ window.__ModuleLoader__.load({
 		     0/8/16/32/64 与 latent 的 32 取整两条路，四边原样提交）；
 		   · ratio / resolution 画布是插件选的，允许吸，但**只向上取整**（ceil）——向下取整会把
 		     目标画布压到原图以下 = 凭空多一次向内裁；
-		   · 四边还要过识别到的画板变体自己的口径（内核 :617-666 VARIANT_PAD_RULES：按方向 /
-		     核心补边 / 按比例 / 按目标宽高 只接受 ≥0，可视化向内裁每轴保底 10% 原图）；
-		   · 长边超编码器上限（4096）时按这一轴两条边距的相对比例分摊差量（内核 :673-689）；
+		   · 四边还要过识别到的画板变体自己的口径（内核 VARIANT_PAD_RULES：按比例 / 按方向 只接受 ≥0；
+		     核心补边（ImagePadKJ 一类）与 ExtendCanvasV2 从 0.9.9 需求①起**能向内裁** —— 前者由插件在
+		     画板上游插核心 ImageCrop 先裁原图、后者自己就吃负数；可视化向内裁每轴保底 10% 原图。
+		     向内裁的上限从 0.9.9 起按**每轴合计**算，不是每边）；
+		   · 长边超编码器上限（4096）时按这一轴两条**向外补边**的相对比例分摊差量，向内裁的负边距原样
+		     保留（D13：老代码一见负数就报「吸不下」，等于禁止内扩 + 超上限同时出现）；
 		   · latent 按 32 取整，与画布差超过节点 cover-crop 容差 64px 时服务端会直接报错。
 		   卡片按这份语义画预览，**不在交互层另立第二套几何**；内核再改（t16 之后）就同步改这里，
 		   fixture 的 11 组对拍会立刻变红提醒。 */
@@ -10022,32 +10142,48 @@ window.__ModuleLoader__.load({
 			width: Math.max(1, Math.round(base.width + pads.left + pads.right)),
 			height: Math.max(1, Math.round(base.height + pads.top + pads.bottom)),
 		});
-		/* 画板变体的边距口径（内核 :617-666）。padRule 由 board 路由给（payload.padRule），
-		   认不出变体时是 null。这里镜像的是**夹取**那半边；forbidCrop:true 那半边内核是直接
-		   抛 422（节点会自己把负数夹成 0 = 写的和跑的不是一个数），卡片把它变成 blockedReason，
-		   让用户在点「生成扩图」之前就看得见，而不是等一次 422。 */
-		const outpaintPadFloorOf = (rule, side) => {
+		/* 画板变体的边距口径（内核 VARIANT_PAD_RULES / axisCropBudget / fitPadsToVariantRule）。padRule 由
+		   board 路由给（payload.padRule），认不出变体时是 null。这里镜像的是**夹取**那半边；
+		   forbidCrop:true（按比例 / 按方向）那半边内核直接抛 422（节点会自己把负数夹成 0 = 写的和跑的
+		   不是一个数），卡片把它变成 blockedReason，让用户在点「生成扩图」之前就看得见，而不是等一次 422。 */
+		const outpaintPadAxesOf = [["left", "right", "width"], ["top", "bottom", "height"]];
+		/* axisCropBudget（内核 :818-822）：这一轴**合计**最多能向内裁几像素 —— visual 照节点的
+		   `_limit_crops`（外补画板（可视化）.py:14-25：budget = size − ceil(size×0.1)，每轴保底 10% 原图）；
+		   预裁 / 原生裁档（core-pad、extend-canvas）= 向内裁后这一轴至少留 cropKeepMin px。读不出边长 → null（不猜）。 */
+		const outpaintCropBudgetOf = (rule, side) => {
 			if (!rule) return null;
 			const edge = Number(side);
-			if (rule.cropFloorRatio && Number.isFinite(edge) && edge > 0) return -Math.floor(edge * rule.cropFloorRatio);
+			if (!Number.isFinite(edge) || edge <= 0) return null;
+			if (Number.isFinite(rule.cropFloorRatio)) return edge - Math.ceil(edge * (1 - rule.cropFloorRatio));
+			if (Number.isFinite(rule.cropKeepMin)) return edge - rule.cropKeepMin;
+			return null;
+		};
+		/* 单边**输入窗口**的下限：键入 / 拖拽拿它当闸（单看一边时，这一边的向内裁本来就不可能超过整轴的
+		   预算，所以这里比内核的第 1 步紧一点不影响结果）。内核第 1 步只按 rule.min 夹，每轴合计的账由
+		   outpaintFitPadsOf 的第 2 步按**节点同一分摊写法**结清 ⇒ 卡片预览的数 == 提交 body 的数。 */
+		const outpaintPadFloorOf = (rule, side) => {
+			if (!rule) return null;
+			const budget = outpaintCropBudgetOf(rule, side);
+			if (budget !== null) return Math.max(-budget, Number.isFinite(rule.min) ? rule.min : Number.NEGATIVE_INFINITY);
 			return Number.isFinite(rule.min) ? rule.min : null;
 		};
 		const outpaintFitPadsOf = (pads, rule, base, notes) => {
 			if (!rule || !pads) return { pads, blocked: "" };
 			let next = pads;
 			let blocked = "";
+			// 1) 单边窗口（内核 fitPadsToVariantRule 第 1 步 :838-856：只按 rule.min / rule.max 夹，
+			//    向内裁的「这一轴还能裁多少」不在这里结，留给下面第 2 步按节点的口径结）。
 			for (const key of ["left", "right", "top", "bottom"]) {
-				const side = key === "left" || key === "right" ? base.width : base.height;
-				const floor = outpaintPadFloorOf(rule, side);
+				const floor = Number.isFinite(rule.min) ? rule.min : null;
 				const ceil = Number.isFinite(rule.max) ? rule.max : null;
 				const value = pads[key];
 				if (floor !== null && value < floor) {
 					if (rule.forbidCrop === true) {
-						blocked = `${rule.variant} 画板节点的 ${key} 只接受 ${rule.min}..${rule.max}（这个节点不接受向内裁）：现在填了 ${value}px。把这一边改成 ≥${rule.min}，或换一条用「${"孤海外补画板可视化"}」的工作流（只有它能向内裁）。`;
+						blocked = `${rule.variant} 画板节点的 ${key} 只接受 ${rule.min}..${rule.max}（这个节点不接受向内裁）：现在填了 ${value}px。把这一边改成 ≥${rule.min}，或换一条用「${"孤海外补画板可视化"}」的工作流（它自己就能向内裁；core-pad 与 ExtendCanvasV2 这两档也能向内扩 —— 前者由插件在画板上游预裁原图、后者节点自己吃负数）。`;
 						continue;
 					}
 					next = { ...next, [key]: floor };
-					if (notes) notes.push(`${key} 向内裁到 ${floor}（该节点每轴保底 ${Math.round((1 - (rule.cropFloorRatio || 0)) * 100)}% 原图区）`);
+					if (notes) notes.push(`${key} 超出该画板允许的 ${rule.min}..${rule.max}，已夹到 ${floor}${rule.forbidCrop === "resize" ? "（按目标宽高是「扩比例」口径：目标比原图小时它会先等比缩小原图再按负边距裁，原图区逐像素守恒不成立）" : ""}`);
 					continue;
 				}
 				if (ceil !== null && value > ceil) {
@@ -10055,10 +10191,27 @@ window.__ModuleLoader__.load({
 					if (notes) notes.push(`${key} 超过该节点上限 ${ceil}px，已夹到 ${ceil}`);
 				}
 			}
+			// 2) 每轴的向内裁**合计**（内核 :861-874）：孤海节点限的是每轴合计（不是每边），预裁档是
+			//    「向内裁后至少留 1px」。分摊也照节点的写法（floor(budget×a/(a+b)+0.5)，另一边吃余数），
+			//    否则卡片画的预览、回执的四边和画板实际跑的四边又是三个数（0.9.9 需求① D1 的根因）。
+			for (const [ka, kb, sideKey] of outpaintPadAxesOf) {
+				const budget = outpaintCropBudgetOf(rule, base ? base[sideKey] : null);
+				if (budget === null) continue;
+				const a = Math.min(0, Number(next[ka]) || 0);
+				const b = Math.min(0, Number(next[kb]) || 0);
+				if (a + b >= -budget) continue;
+				const aAbs = -a;
+				const bAbs = -b;
+				const first = Math.floor((budget * aAbs) / (aAbs + bAbs) + 0.5);
+				next = { ...next, [ka]: aAbs > 0 ? -first : next[ka], [kb]: bAbs > 0 ? -(budget - first) : next[kb] };
+				if (notes) notes.push(`${ka}/${kb} 向内裁合计 ${a + b}px，超过这一轴原图 ${base ? base[sideKey] : "?"}px 能裁的上限 -${budget}px（${Number.isFinite(rule.cropFloorRatio) ? "画板节点每轴保底 10% 原图" : `向内裁后这一轴至少留 ${rule.cropKeepMin}px`}）：已按原比例分摊 → ${next[ka]} / ${next[kb]}`);
+			}
 			return { pads: next, blocked };
 		};
-		/* shrinkPadsToMaxSide（内核 :673-689）：长边超上限就把差量按这一轴两条边距的相对比例分摊，
-		   分摊后守恒式仍成立；吸不动（这一轴本来就比上限长，或含向内裁）返回 null = 服务端会 400。 */
+		/* shrinkPadsToMaxSide（内核 :886-…）：长边超上限就把差量按这一轴两条**向外补边**的相对比例分摊，
+		   分摊后守恒式仍成立（画布 = 原图 + 新四边）。0.9.9 需求① D13：向内裁在这一轴上是**缩**画布的，
+		   老代码一见负数就报 impossible ⇒ 「内扩 + 长边超上限」直接被卡片禁掉；现在只吸向外补边，
+		   负边距原样保留，只有向外补边不够吸才是 impossible（服务端同一口径，会 400）。 */
 		const outpaintShrinkPadsOf = (pads, canvas, base, limits) => {
 			const maxSide = Number(limits && limits.maxSide) > 0 ? Number(limits.maxSide) : OUTPAINT_FORM_RES_MAX;
 			const horizontal = canvas.width >= canvas.height;
@@ -10068,13 +10221,18 @@ window.__ModuleLoader__.load({
 			const longSide = horizontal ? canvas.width : canvas.height;
 			const delta = longSide - maxSide;
 			if (delta <= 0) return { pads, canvas, shrank: 0 };
-			if (pads[ka] < 0 || pads[kb] < 0 || axisSide > maxSide) return { pads, canvas, shrank: 0, impossible: `画布长边 ${longSide} 超过编码器上限 ${maxSide}，而${horizontal ? "左右" : "上下"}两条边距吸不下 ${delta}px 的差量：把原图大小降到 ≤ ${(maxSide / Math.max(1, axisSide)).toFixed(3)}，或把${horizontal ? "左右" : "上下"}边距之和降到 ≤ ${Math.max(0, maxSide - (pads[ka] + pads[kb]))}px` };
-			const total = pads[ka] + pads[kb];
-			if (total < delta) return { pads, canvas, shrank: 0, impossible: `画布长边 ${longSide} 超过上限 ${maxSide}：${horizontal ? "左右" : "上下"}边距之和 ${total}px 吸不下 ${delta}px` };
-			const keep = total - delta;
+			if (axisSide > maxSide) return { pads, canvas, shrank: 0, impossible: `原图${horizontal ? "宽" : "高"} ${axisSide}px 本身就超过编码器上限 ${maxSide}：把原图大小降到 ≤ ${(maxSide / Math.max(1, axisSide)).toFixed(3)}（这一条不是边距能救的）` };
+			const grow = Math.max(0, pads[ka]) + Math.max(0, pads[kb]);
+			if (grow < delta) return { pads, canvas, shrank: 0, impossible: `画布长边 ${longSide} 超过编码器上限 ${maxSide}，而${horizontal ? "左右" : "上下"}这一轴的向外补边只有 ${grow}px，吸不下 ${delta}px 的差量：把${horizontal ? "左右" : "上下"}向外的补边之和降到 ≤ ${Math.max(0, grow - delta)}px（向内裁的负边距不参与吸附，原样保留）` };
+			const keep = grow - delta;
 			const next = { ...pads };
-			next[ka] = Math.floor((keep * pads[ka]) / total);
-			next[kb] = keep - next[ka];
+			// 向内裁（负边距）不参与吸附（内核同一写法）：它在这一轴上是缩画布的，动它等于改用户要裁的量。
+			// 只分摊向外补边；某一边本来就是负/零时，差量全落在另一边的正补边上，守恒照旧成立。
+			const posA = Math.max(0, pads[ka]);
+			const posB = Math.max(0, pads[kb]);
+			const newA = posA === 0 ? 0 : Math.floor((keep * posA) / grow);
+			next[ka] = pads[ka] < 0 ? pads[ka] : newA;
+			next[kb] = pads[kb] < 0 ? pads[kb] : keep - newA;
 			return { pads: next, canvas: outpaintCanvasFromPadsOf(base, next), shrank: delta };
 		};
 		/* 一次预览 = 服务端 resolveOutpaintGeometry(:325) 的同一串。
@@ -14696,6 +14854,10 @@ window.__ModuleLoader__.load({
 			const [videoMp, setVideoMp] = useState(0.5);
 			const [videoMultiple, setVideoMultiple] = useState(32);
 			const [videoDuration, setVideoDuration] = useState(5);
+			/* 0.9.9 需求②：高清放大那一档的全局目标面积（settings.upscaleMp，单位百万像素）。
+			   缺省就是 4K UHD 的面积 8.2944；服务端 view().upscaleMp 一定给数（fallback 同源），
+			   这里的首值只在校准信封到之前兜一下 UI。 */
+			const [upscaleMp, setUpscaleMp] = useState(8.2944);
 			const [counts, setCounts] = useState({ image: 1, edit: 1, outpaint: 1, tts: 1 });
 			// 条目级 zh-passthrough：effective.passthroughZh 整表快照（条目名→布尔；没有这一行＝关）。
 			// 面板不再读取任何 legacy kind 级键（每个 kind 一枚布尔）——回退链在服务端。
@@ -14738,6 +14900,7 @@ window.__ModuleLoader__.load({
 							if (payload.effective.videoMp !== undefined) setVideoMp(payload.effective.videoMp);
 							if (payload.effective.videoMultiple !== undefined) setVideoMultiple(payload.effective.videoMultiple);
 							if (payload.effective.videoDuration !== undefined) setVideoDuration(payload.effective.videoDuration);
+							if (payload.effective.upscaleMp !== undefined) setUpscaleMp(payload.effective.upscaleMp);
 							const nextCounts = {};
 							for (const kind of ["image", "edit", "outpaint", "tts"]) {
 								const value = payload.effective[`${kind}Count`];
@@ -14786,6 +14949,7 @@ window.__ModuleLoader__.load({
 							if (payload.effective.videoMp !== undefined) setVideoMp(payload.effective.videoMp);
 							if (payload.effective.videoMultiple !== undefined) setVideoMultiple(payload.effective.videoMultiple);
 							if (payload.effective.videoDuration !== undefined) setVideoDuration(payload.effective.videoDuration);
+							if (payload.effective.upscaleMp !== undefined) setUpscaleMp(payload.effective.upscaleMp);
 							const nextCounts = {};
 							for (const kind of ["image", "edit", "outpaint", "tts"]) {
 								const value = payload.effective[`${kind}Count`];
@@ -14875,6 +15039,7 @@ window.__ModuleLoader__.load({
 							if (fields.videoMp !== undefined) setVideoMp(fields.videoMp);
 							if (fields.videoMultiple !== undefined) setVideoMultiple(fields.videoMultiple);
 							if (fields.videoDuration !== undefined) setVideoDuration(fields.videoDuration);
+							if (fields.upscaleMp !== undefined) setUpscaleMp(fields.upscaleMp);
 							if (fields.counts !== undefined) setCounts((current) => ({ ...current, ...fields.counts }));
 							if (fields.source !== undefined) setSource(fields.source);
 							applyZhEnvelope(payload && payload.effective);
@@ -14927,19 +15092,28 @@ window.__ModuleLoader__.load({
 								   只枚举 outpaintCount / ttsCount，没有 inpaintCount，渲染了会往
 								   settings POST 里塞一个未知键。T5 加上那个键之后，这里放行并把
 								   "inpaint" 加进 :6181 一带的 kindKey 循环即可。 */
-								: tab === "inpaint"
+								/* 0.9.9 需求②：upscale 页签同样不渲染抽卡数行，但理由不同且是【永久】的 ——
+								   这一类不设抽数（服务端 kindTakesEntryCount 不含 upscale、
+								   lib/runtime.js 的 UPSCALE_DRAW_COUNT=1 连条目级 count 都不读），
+								   根本没有 upscaleCount 这个键可存。 */
+								: tab === "inpaint" || tab === "upscale"
 									? null
 									: h(CountRow, { key: `${tab}-count`, kind: tab, value: counts[tab], save, status }),
-							tab === "image" || tab === "edit" || tab === "video"
-								? h(PixelDefaults, {
-										key: `pixels-${tab}`,
-										kind: tab,
-										mp: tab === "image" ? imageMp : tab === "edit" ? editMp : videoMp,
-										multiple: tab === "image" ? imageMultiple : tab === "edit" ? editMultiple : videoMultiple,
-										save,
-										status,
-									})
-								: null,
+							/* 0.9.9 需求②：高清放大那一档渲染的是【目标面积】控件（3.6864–16.777），
+							   不是 PixelDefaults 那把 0.5–4 的生图尺 —— 两者同名不同义，混用会把 4K
+							   夹回 4 MP。这一档也没有 multiple（对齐由放大节点自己保比例决定）。 */
+							tab === "upscale"
+								? h(UpscaleTargetDefaults, { key: "upscale-target", mp: upscaleMp, save, status })
+								: tab === "image" || tab === "edit" || tab === "video"
+									? h(PixelDefaults, {
+											key: `pixels-${tab}`,
+											kind: tab,
+											mp: tab === "image" ? imageMp : tab === "edit" ? editMp : videoMp,
+											multiple: tab === "image" ? imageMultiple : tab === "edit" ? editMultiple : videoMultiple,
+											save,
+											status,
+										})
+									: null,
 							// 条目级「中文透传」勾选框在各条目卡片里：zhMap 取自 settings GET 信封的
 							// effective.passthroughZh，写入复用同一个 settings POST 通道（整表替换）。
 							h(WorkflowPanel, { key: tab, kind: tab, zhMap, zhStatus, saveZh: saveZhEntry }),

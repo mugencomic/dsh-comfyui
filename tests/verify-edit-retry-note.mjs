@@ -302,7 +302,7 @@ eq(countOf(IDX_SRC, EDIT_RETRY_NOTE), 1, "整段措辞在 index.js 里只出现�
 eq(countOf(IDX_SRC, "export function editRetryNote"), 1, "kind 门只有 editRetryNote 一处定义");
 eq(countOf(IDX_SRC, "editRetryNote(value.kind)"), 1, "drawSummary 里只调用一次 kind 门（不在两处各拼各的）");
 eq(countOf(IDX_SRC, 'kind === "edit" ? EDIT_RETRY_NOTE'), 1, "kind 判定只写一次（别的模块不得再判 edit 拼文案）");
-includes(IDX_SRC, "previewNote, editNote, outpaintFactNote(value), note, delivery,", "extras 段序钉死：声明在 previewNote 之后、C1 的 outpaintFactNote 与 note/delivery 之前（契约钉的落点）");
+includes(IDX_SRC, "previewNote, editNote, outpaintFactNote(value), upscaleFactNote(value), note, delivery,", "extras 段序钉死：声明在 previewNote 之后、C1 的 outpaintFactNote、0.9.9 的 upscaleFactNote 与 note/delivery 之前（契约钉的落点）");
 eq(countOf(IDX_SRC, "const extras = [pickNote, aspectNote, drawn, failed, previewNote, editNote,"), 1, "extras 的 0.5.0 前缀段序（pickNote,aspectNote,drawn,failed）未动，只在 previewNote 后插入 editNote");
 includes(IDX_SRC, "T9 (t22) adds one more tail: the edit-retry declaration", "GALLERY CONTRACT 文档点名这条新尾巴（后来人能看到散文区的完整清单）");
 includes(IDX_SRC, 'const previewNote = typeof value.previewNote === "string" ? value.previewNote : "";', "t14 的 previewNote 取法未改（本任务只在其后插一段）");
@@ -312,7 +312,7 @@ includes(IDX_SRC, 'const previewNote = typeof value.previewNote === "string" ? v
 {
 	const editTool = sliceThrough(IDX_SRC, 'name: "comfy_edit",', '\n\t\t\tname: "', "comfy_edit 工具块");
 	includes(editTool, 'output: { schema: { type: "json" }, render: generationResultRender }', "comfy_edit 的 render 是 generationResultRender（声明据此到达模型）");
-eq(countOf(IDX_SRC, "render: generationResultRender"), 4, "generate/edit/outpaint 三个图像类工具 + 0.9.6 需求② 的 inpaint（局部重绘交的也是一批文件，回执口径就该跟编辑一致）共用这一份 render（tts/video 各有自己的 render，不受本任务影响）");
+eq(countOf(IDX_SRC, "render: generationResultRender"), 5, "generate/edit/outpaint 三个图像类工具 + 0.9.6 需求② 的 inpaint + 0.9.9 需求② 的 comfy_upscale（交出去的同样是一批文件，回执口径就该跟编辑一致）共用这一份 render（tts/video 各有自己的 render，不受本任务影响）");
 	includes(IDX_SRC, "function generationResultRender(", "generationResultRender 存在");
 	eq(countOf(IDX_SRC, "text: receiptText("), 2, "两处 comfy_* 结果文本走 receiptText（与 gallery-contract 的既有计数钉一致，本任务没新增第二处）");
 }

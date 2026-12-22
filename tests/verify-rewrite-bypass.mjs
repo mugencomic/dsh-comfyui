@@ -363,19 +363,18 @@ for (const [label, p] of Object.entries({ ...SAMPLES, ...SHIPPED })) graphs[labe
 	const dir = mkdtempSync(join(tmpdir(), "dsh-bypass-cat-"));
 	try {
 		const store = createWorkflowStore(join(dir, "store"), { log: quietLog });
-		store.save({ name: "both-marks", kind: "edit", graph: clone(graphs["minimax-edit"]) }); // 尺寸链 + 改写链
+		store.save({ name: "both-marks", kind: "edit", graph: clone(graphs["minimax-edit"]) }); // 曾经的主图尺寸链 + 改写链
 		store.save({ name: "plain", kind: "image", graph: clone(graphs["krea2-t2i"]) });
 		const cat = workflowsCatalogSection(store, {});
 		const line = (name) => cat.split("\n").find((l) => l.includes(`"${name}"`)) ?? "";
-		ok(line("both-marks").includes(" [基于主图尺寸]"), "both-marks 有尺寸标记（t6 语义不动）");
+		eq(line("both-marks").includes(" [基于主图尺寸]"), false, "both-marks 不再有尺寸标记（0.9.8 需求①：识别整条撤销，edit 条目改由强制 width/height 绑定接管）");
 		ok(line("both-marks").includes(" [含改写链，运行时旁路]"), "both-marks 有改写链标记");
 		ok(!line("plain").includes("含改写链"), "不含链的条目一字不多（未检出条目字节不变）");
 		ok(!line("plain").includes("基于主图尺寸"), "krea2 也不该带尺寸标记");
 		const marked = line("both-marks");
-		const sizeAt = marked.indexOf(" [基于主图尺寸]");
 		const rwAt = marked.indexOf(" [含改写链，运行时旁路]");
 		const slotsAt = marked.indexOf(" slots: ");
-		ok(sizeAt >= 0 && rwAt > sizeAt, "两个标记的先后顺序固定：尺寸在前、改写链在后（模型按这个次序读）");
+		ok(rwAt >= 0, "改写链标记仍在该行里（撤掉的只有它前面那段尺寸标记，t30 那段没被顺手带走）");
 		ok(slotsAt > rwAt, "改写链标记在 slots 之前（T5 阶梯只缩短 slots，绝不吞标记）");
 		ok(slotsAt >= 0, "这一行带 slots（标记不改变 slots 段的存在）");
 		const entries = inspectWorkflows(store, {}, { kind: "edit" }).entries;

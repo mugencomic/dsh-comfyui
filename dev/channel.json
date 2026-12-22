@@ -1,0 +1,153 @@
+{
+  "schema": 1,
+  "note": "开发通道（0.9.8 需求⑤，t6）：只在仓库开发环境存在的【只读】工作流叠加层。这一枚文件存在 = 通道开；生产包不带 dev/（package.json 的 files 白名单里没有它），正式安装里这条通道不存在。分类清单是【显式写死】的：本轮有 edit 一条（用户上传的 minimaxH3 非 _home、可设宽高版）与 upscale 一条（用户真机跑通的 SeedVR2 原生模板范例），其余分类是空数组并注明待用户补充 —— 不要在这里塞任何\"顺手找到的\"替代品，也不要替用户补类别。",
+  "baseUrl": "http://127.0.0.1:8188",
+  "baseUrlNote": "开发通道启用、且用户在 settings.json 里没显式存过 baseUrl 时用它；用户显式存过的值优先（裁决序见 lib/dev-channel.js 的 withDevBaseUrl）。",
+  "entries": [
+    {
+      "name": "image_minimax_h3_image_edit",
+      "kind": "edit",
+      "file": "workflows/edit/image_minimax_h3_image_edit.json",
+      "defaults": {},
+      "bindings": [
+        {
+          "node": "dsh_prompt",
+          "input": "value",
+          "ph": "prompt"
+        },
+        {
+          "node": "45",
+          "input": "image",
+          "ph": "image_name"
+        },
+        {
+          "node": "38",
+          "input": "seed",
+          "ph": "seed"
+        },
+        {
+          "node": "38",
+          "input": "steps",
+          "ph": "steps"
+        },
+        {
+          "node": "38",
+          "input": "cfg",
+          "ph": "cfg"
+        },
+        {
+          "node": "38",
+          "input": "denoise",
+          "ph": "denoise"
+        },
+        {
+          "node": "32",
+          "input": "width",
+          "ph": "width"
+        },
+        {
+          "node": "32",
+          "input": "height",
+          "ph": "height"
+        }
+      ],
+      "updatedAt": "2026-12-21T01:58:47.441Z",
+      "tags": [],
+      "order": 20,
+      "settings": null,
+      "rewriteBypass": {
+        "detected": true,
+        "reason": "rewrite-chain",
+        "targets": [
+          {
+            "node": "32",
+            "input": "prompt",
+            "reason": "rewrite-chain",
+            "injected": "dsh_prompt",
+            "chain": [
+              "34",
+              "35",
+              "36",
+              "37",
+              "39",
+              "40",
+              "41",
+              "43",
+              "44",
+              "61"
+            ]
+          }
+        ],
+        "chain": [
+          "34",
+          "35",
+          "36",
+          "37",
+          "39",
+          "40",
+          "41",
+          "43",
+          "44",
+          "61"
+        ],
+        "injected": [
+          "dsh_prompt"
+        ]
+      },
+      "multiImageInput": true,
+      "imageSlotMax": 8,
+      "skill": null
+    },
+    {
+      "name": "utility_seedvr2_7b_int8_upscale_image_home",
+      "kind": "upscale",
+      "file": "workflows/upscale/utility_seedvr2_7b_int8_upscale_image_home.json",
+      "defaults": {},
+      "bindings": [
+        {
+          "node": "1",
+          "input": "image",
+          "ph": "image_name"
+        },
+        {
+          "node": "66:54",
+          "input": "seed",
+          "ph": "seed"
+        },
+        {
+          "node": "66:57",
+          "input": "resize_type.multiplier",
+          "ph": "target_mult"
+        }
+      ],
+      "updatedAt": "2026-12-22T10:20:00.000Z",
+      "tags": [],
+      "order": 30,
+      "settings": null,
+      "skill": null
+    }
+  ],
+  "kinds": {
+    "image": [],
+    "edit": [
+      "image_minimax_h3_image_edit"
+    ],
+    "inpaint": [],
+    "outpaint": [],
+    "tts": [],
+    "video": [],
+    "upscale": [
+      "utility_seedvr2_7b_int8_upscale_image_home"
+    ]
+  },
+  "kindNotes": {
+    "image": "待用户补充：本卡只裁定了 edit 与 upscale 两条，未搜索工作区、不自造替代。",
+    "edit": "本轮唯一一条 = image_minimax_h3_image_edit（用户 2026-12-21 上传的 minimaxH3 编辑图，非 _home、#32 可设宽高）。",
+    "inpaint": "待用户补充。",
+    "outpaint": "待用户补充。",
+    "tts": "待用户补充。",
+    "video": "待用户补充。",
+    "upscale": "utility_seedvr2_7b_int8_upscale_image_home：用户 2026-12-22 真机跑通的 ComfyUI 原生 SeedVR2 模板范例，移入开发通道；自定义节点版范例不随仓保留。"
+  },
+  "provenance": "entries[0] 的元数据逐字取自本机 store/index.json 的同名条目；图副本 = 同目录 store/workflows/edit/image_minimax_h3_image_edit.json 的字节级复制（44961 B，SHA256 5F00AAC2CA5F4BC48EE5F8232EBD76B606D27F13821E787550B2423429A59879）。entries[1] 的图副本 = 原包根 workflows/utility_seedvr2_7b_int8_upscale_image_home.json 的原样移动（3901 B，SHA256 3B639791294DBC8545EB6431119758AB801BCEE0E2ED947A15D91B14B8150A0F）。"
+}

@@ -39,7 +39,7 @@ const { collectOutputs, countOutputs, countRawOutputs, previewNodeIdsFromGraph, 
 const { deliverySinkNodeIdsFromGraph, previewDropsOf, nonSinkDropsOf } = await import("../lib/runtime.js");
 const { drawSummary, outpaintFactNote, workflowsCatalogSection, entrySettingsMarkFragment } = await import("../index.js");
 const { inspectWorkflows } = await import("../lib/inspect.js");
-const { createWorkflowStore, MAIN_IMAGE_SIZE_MARK } = await import("../lib/workflows.js");
+const { createWorkflowStore } = await import("../lib/workflows.js");
 checks += 1;
 assert.ok(typeof collectOutputs === "function" && typeof countOutputs === "function"
 	&& typeof countRawOutputs === "function" && typeof previewNodeIdsFromGraph === "function", "四个导出都是函数");
@@ -509,10 +509,11 @@ ok(runtimeSrc.includes("successSeen && entry?.outputs !== undefined)) return ent
 	includes(indexSrc, "const extras = [pickNote, aspectNote, drawn, failed, previewNote,", "说明排在 tally/失败段之后（段序钉的前半，与 verify-rebuilt-gallery-contract:323 的前缀钉不冲突）");
 	/* 0.6.1 T22（T9）在同一条 extras 里、previewNote 与 note 之间插了 editNote（comfy_edit 的
 	   「不要同轮重试」声明）；0.9.0 C1 又在它后面插了 outpaintFactNote（根因 C1 的回执可见性）。
+	   0.9.9 需求② 再在它后面插了 upscaleFactNote（高清放大的目标面积与换算事实，只在 kind=upscale 时非空）；
 	   段序钉随代码合法搬家而搬家——搬家后仍然完整盯住「说明在 tally 之后、交付纪律与 zh note 之前」
-	   这条不变量，并要求两者之间只允许这两个固定槽位（不许再塞第三个）。 */
-	includes(indexSrc, "previewNote, editNote, outpaintFactNote(value), note, delivery, passthroughZhNote(", "说明落在 tally 之后、交付纪律与 zh note 之前；previewNote 与 note 之间只有 t22 的 editNote 与 0.9.0 C1 的 outpaintFactNote 两个固定槽位（无第二份散文）");
-	eq((indexSrc.match(/previewNote, editNote, outpaintFactNote\(value\), note, delivery,/g) ?? []).length, 1, "previewNote→note 之间的槽位固定为 editNote + outpaintFactNote 两个有序段（日后再加散文段必须同时更新这里，不能静默插队）");
+	   这条不变量，并要求 previewNote 与 note 之间只允许这三个固定槽位（不许再塞第四个）。 */
+	includes(indexSrc, "previewNote, editNote, outpaintFactNote(value), upscaleFactNote(value), note, delivery, passthroughZhNote(", "说明落在 tally 之后、交付纪律与 zh note 之前；previewNote 与 note 之间只有 t22 的 editNote 与 0.9.0 C1 的 outpaintFactNote 两个固定槽位（无第二份散文）");
+	eq((indexSrc.match(/previewNote, editNote, outpaintFactNote\(value\), upscaleFactNote\(value\), note, delivery,/g) ?? []).length, 1, "previewNote→note 之间的槽位固定为 editNote + outpaintFactNote + upscaleFactNote 三个有序段（日后再加散文段必须同时更新这里，不能静默插队）");
 	eq((indexSrc.match(/value\.previewNote/g) ?? []).length, 2, "index.js 只在 typeof 判定 + 读取里碰 value.previewNote 两次（同一行），别处不再读第二次（不会既进 Saved: 又进散文）");
 	eq((indexSrc.match(/previewNote, /g) ?? []).length, 1, "extras 段里 previewNote 只占一个槽位（只有一处落位）");
 	includes(indexSrc, "const receipt = `ComfyUI workflow \"${value.workflow}\" (${value.kind}) finished. Saved: ${value.files.join(\", \")}`;", "Saved: 行模板原样（未追加任何后缀）");
@@ -651,8 +652,8 @@ ok(runtimeSrc.includes("successSeen && entry?.outputs !== undefined)) return ent
 		store.save({ name: "img-marked", kind: "image", graph, bindings, defaults: {}, tags: [], order: 1, settings: { perWorkflow: true, mp: 2, count: 3 } });
 		store.save({ name: "vid-marked", kind: "video", graph, bindings, defaults: {}, tags: [], order: 2, settings: { perWorkflow: true, mp: 1.5, count: 3 } });
 		store.save({ name: "plain-marked", kind: "image", graph, bindings, defaults: {}, tags: [], order: 3 });
-		/* 再叠一条「同时命中 t6 主图尺寸链 + t7 条目设置」的条目：两段标记必须相邻且顺序固定，
-		   这条也是 MAIN_IMAGE_SIZE_MARK 这个常量在本套件里的落点（t6 的标记路径不被 t7 片段挤掉）。 */
+		/* 再叠一条「曾经命中 t6 主图尺寸链 + t7 条目设置」的条目：0.9.8 需求① 撤掉了尺寸段标记（edit 条目
+		   改成强行注入 width/height 绑定），这条现在钉的是「前半段标记没了、t7 片段一字不动」。 */
 		const sizedGraph = {
 			"178": node("KSampler", { seed: 42, width: ["191", 0], height: ["191", 1] }),
 			"191": node("easy imageSize", { image: ["146", 0] }),
@@ -672,9 +673,10 @@ ok(runtimeSrc.includes("successSeen && entry?.outputs !== undefined)) return ent
 		eq(entrySettingsMarkFragment(rowImg.settingsRaw ?? null, rowImg), " [mp=2 count=3]", "comfy_inspect 渲染片段与目录段逐字一致（同一 helper，两份措辞不会漂）");
 		eq(entrySettingsMarkFragment(rowVid.settingsRaw ?? null, rowVid), " [mp=1.5]", "video 的 inspect 片段也不带 count（同一判定，一处改两处生效）");
 		ok(entryFragment(catalog, "img-marked").includes(entrySettingsMarkFragment(rowImg.settingsRaw ?? null, rowImg)), "两处片段可以直接互相断言相等（不需要各写一遍期望字符串）");
-		includes(entryFragment(catalog, "img-marked"), " [stored] [mp=2 count=3]", "片段紧贴 [stored] 之后（该条目没有主图尺寸链，两段相邻就是目录段的实际形状）");
-		includes(indexSrc, 'catalogMainImageMark(store, candidate.entry) : ""}${candidate.entry ? catalogRewriteMark(store, candidate.entry) : ""}${candidate.entry ? catalogEntrySettingsMark(store, candidate.entry) : ""}', "目录段拼装顺序钉死：[基于主图尺寸] → [含改写链，运行时旁路]（t30 插在中间）→ [mp=… count=…]，再往后才是 slots（t6/t7/t30 三段不互踩、也不会挤掉 slots）");
-		includes(entryFragment(catalog, "both-marked"), `${MAIN_IMAGE_SIZE_MARK} [mp=1.2]`, "同一条目上 t6 的 [基于主图尺寸] 与 t7 的 [mp=…] 相邻且顺序固定（主图链命中 + 勾选设置互不干扰）");
+		includes(entryFragment(catalog, "img-marked"), " [stored] [mp=2 count=3]", "片段紧贴 [stored] 之后（0.9.8 撤掉尺寸段后，两段相邻就是目录段的实际形状）");
+		includes(indexSrc, 'candidate.entry ? catalogRewriteMark(store, candidate.entry) : ""}${candidate.entry ? catalogEntrySettingsMark(store, candidate.entry) : ""}', "目录段拼装顺序钉死：[stored]/[skill] → [含改写链，运行时旁路]（t30）→ [mp=… count=…]（t7）→ 再往后才是 slots（0.9.8 需求① 撤掉了最前那段 [基于主图尺寸]，其余段顺序一字未动）");
+		eq(entryFragment(catalog, "both-marked").includes("基于主图尺寸"), false, "宽高由 GetImageSize / easy imageSize 连线喂的 edit 条目不再带 [基于主图尺寸]（识别整条撤销）");
+		includes(entryFragment(catalog, "both-marked"), " [mp=1.2]", "同一条目的 t7 [mp=…] 片段照旧（撤掉尺寸标记不影响条目设置片段）");
 		eq(entrySettingsMarkFragment(payload.entries.find((row) => row.name === "both-marked").settingsRaw ?? null, payload.entries.find((row) => row.name === "both-marked")), " [mp=1.2]", "只钉 mp 的条目在 inspect 渲染里也只出 mp（count 缺失不出现在片段里）");
 		/* 片段自身的真值表：任何一处放宽都会在回执里冒出来。 */
 		eq(entrySettingsMarkFragment(null, { kind: "image" }), "", "settingsRaw 为 null ⇒ 空串");
@@ -692,7 +694,7 @@ ok(runtimeSrc.includes("successSeen && entry?.outputs !== undefined)) return ent
 		/* 只有一个生成处：目录段与 comfy_inspect 都调它，别处再拼一份字符串就是漂移。 */
 		eq((indexSrc.match(/entrySettingsMarkFragment\(/g) ?? []).length, 3, "entrySettingsMarkFragment( 在 index.js 只出现 3 次：定义 + 目录段包装 + comfy_inspect 渲染行（没有第二处拼装）");
 		eq(indexSrc.split(' [${parts.join(" ")}]').length - 1, 1, "片段字符串只拼一次（字面包含，自证不存在第二处生成）");
-		includes(indexSrc, "${row.mainImageSized ? MAIN_IMAGE_SIZE_MARK : \"\"}${row.rewriteBypass ? REWRITE_BYPASS_MARK : \"\"}${entrySettingsMarkFragment(row.settingsRaw ?? null, row)}", "comfy_inspect 的条目行在 [基于主图尺寸] 之后、[含改写链，运行时旁路]（t30 插在中间）、tags= 之前插片段（与目录段的顺序一致）");
+		includes(indexSrc, '${row.rewriteBypass ? REWRITE_BYPASS_MARK : ""}${entrySettingsMarkFragment(row.settingsRaw ?? null, row)}', "comfy_inspect 的条目行在 [two-pass] 之后、[含改写链，运行时旁路]（t30）与 [mp=…]（t7）、tags= 之前插片段（0.9.8 之后 [基于主图尺寸] 段整段不在，其余顺序与目录段一致）");
 		includes(indexSrc, "return entrySettingsMarkFragment(catalogFacts(store, meta).settingsRaw, meta);", "目录段也走同一个生成器，且读的是缓存里的 settingsRaw（预算阶梯命中缓存时不多读图）");
 		eq((indexSrc.match(/kindTakesEntryCount\(meta\.kind\)/g) ?? []).length, 1, "kind 门也只有一处（t7 的钉仍然成立）");
 	} finally {
