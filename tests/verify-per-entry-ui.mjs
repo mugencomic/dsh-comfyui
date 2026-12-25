@@ -426,9 +426,11 @@ for (const ph of IMAGE_SLOTS_5_8) ok(PH_VOCAB_CLIENT.includes(ph), `客户端 PH
 eq(PH_VOCAB_CLIENT.slice(PH_VOCAB_CLIENT.indexOf("image_name"), PH_VOCAB_CLIENT.indexOf("image_name4") + 1), IMAGE_SLOTS_1_4, "1..4 的名字与顺序一字不动");
 eq(PH_VOCAB_CLIENT.slice(PH_VOCAB_CLIENT.indexOf("image_name4") + 1, PH_VOCAB_CLIENT.indexOf("image_name4") + 5), IMAGE_SLOTS_5_8, "5..8 紧接 image_name4，按 5→8 顺序（与服务端 IMAGE_SLOT_PH 同源）");
 /* 0.9.6 需求②（T7/C2）：词表末尾再加 mask_name ⇒ 34 项（29 + image_name5..8 四枚 + mask_name）。
-   image_name5..8 的位置与顺序仍按上一条逐字钉，mask_name 只追加在末尾，不挪任何旧项。 */
-eq(PH_VOCAB_CLIENT.length, 34, "词表从 29 项长到 34 项（image_name5..8 四枚 + 0.9.6 的 mask_name）");
-eq(PH_VOCAB_CLIENT[PH_VOCAB_CLIENT.length - 1], "mask_name", "mask_name 追加在词表末尾（旧项一位没挪）");
+   image_name5..8 的位置与顺序仍按上一条逐字钉，mask_name 只追加在末尾，不挪任何旧项。
+   0.9.10 需求①（R1，T17）：末尾再接七枚 resize_* ⇒ 41 项（34 + 7），mask_name 的位次一位没挪。 */
+eq(PH_VOCAB_CLIENT.length, 41, "词表从 29 项长到 41 项（image_name5..8 四枚 + 0.9.6 的 mask_name + 0.9.10 的七枚 resize_*）");
+eq(PH_VOCAB_CLIENT[PH_VOCAB_CLIENT.length - 8], "mask_name", "mask_name 仍排在倒数第八位（0.9.10 的七枚追加在它后面，旧项一位没挪）");
+eq(PH_VOCAB_CLIENT.slice(PH_VOCAB_CLIENT.length - 7), ["resize_algorithm", "resize_mode", "resize_width", "resize_height", "resize_scale_value", "resize_scale_side", "resize_multiple_of"], "七枚 resize_* 按服务端 RESIZE_PH 的顺序排在表尾");
 ok(IMAGE_SLOTS_5_8.every((ph) => !PH_VOCAB_TTS_CLIENT.includes(ph)), "tts 那份表不含 image_name5..8（一个字符都没动）");
 
 /* 0.9.9 需求② 顺手修的一处分报：这一行以前无论成败都打「全绿」，只有 exit code 是对的 ⇒

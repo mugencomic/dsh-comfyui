@@ -122,16 +122,21 @@ const SNAPSHOT_062 = [
    上面那份 0.6.2 的 29 项快照【一字不动】——它仍是 tts 交集与历史口径的参照；只在它上面按位插入
    四枚 image 槽位名拼出【当时】的期望表，29 + 4 = 33 项。
    0.9.6 需求②（T7/C2）：词表末尾再加 mask_name（局部重绘蒙版占位符 {{mask_name}}，与服务端
-   lib/workflows.js 同源）⇒ 当前期望表 33 + 1 = 34 项；SNAPSHOT_062 仍旧一字不动。 */
+   lib/workflows.js 同源）⇒ 当时期望表 33 + 1 = 34 项；SNAPSHOT_062 仍旧一字不动。
+   0.9.10 需求①（R1，T17）：表尾再接七枚缩放占位符（{{resize_*}}，名字与顺序和服务端
+   lib/workflows.js:169 的 RESIZE_PH 逐字同源）⇒ 当前期望表 34 + 7 = 41 项；mask_name 的位次
+   一位没挪（它现在是倒数第八枚），SNAPSHOT_062 仍然一字不动。 */
 const IMAGE_SLOT_EXT = ["image_name5", "image_name6", "image_name7", "image_name8"];
 const MASK_SLOT_EXT = ["mask_name"];
+const RESIZE_SLOT_EXT = ["resize_algorithm", "resize_mode", "resize_width", "resize_height", "resize_scale_value", "resize_scale_side", "resize_multiple_of"];
 const EXPECTED_VOCAB = (() => {
 	const at = SNAPSHOT_062.indexOf("image_name4");
-	return [...SNAPSHOT_062.slice(0, at + 1), ...IMAGE_SLOT_EXT, ...SNAPSHOT_062.slice(at + 1), ...MASK_SLOT_EXT];
+	return [...SNAPSHOT_062.slice(0, at + 1), ...IMAGE_SLOT_EXT, ...SNAPSHOT_062.slice(at + 1), ...MASK_SLOT_EXT, ...RESIZE_SLOT_EXT];
 })();
-eq(EXPECTED_VOCAB.length, 34, "期望表 = 0.6.2 的 29 项 + image_name5..8 四枚 + mask_name（34 项）");
+eq(EXPECTED_VOCAB.length, 41, "期望表 = 0.6.2 的 29 项 + image_name5..8 四枚 + mask_name + resize_* 七枚（41 项）");
 eq(EXPECTED_VOCAB.filter((ph) => IMAGE_SLOT_EXT.includes(ph)), IMAGE_SLOT_EXT, "四枚新槽位名在期望表里按 5→8 的顺序出现一次");
-eq(EXPECTED_VOCAB[EXPECTED_VOCAB.length - 1], "mask_name", "mask_name 在期望表末尾（客户端 PH_VOCAB 也是在末尾追加）");
+eq(EXPECTED_VOCAB[EXPECTED_VOCAB.length - 8], "mask_name", "mask_name 的位次一位没挪（0.9.10 的七枚排在它后面，旧项不搬家）");
+eq(EXPECTED_VOCAB.slice(EXPECTED_VOCAB.length - 7), RESIZE_SLOT_EXT, "七枚 resize 槽位名按服务端 RESIZE_PH 的顺序排在表尾，各出现一次");
 /* 契约要求的 tts 词表（顺序也是契约给的顺序；0.6.3 C8 在 voice 之后补 narrator_voice，其余 15 项不动） */
 const TTS_WANT = [
 	"text",
@@ -213,10 +218,10 @@ function PH_RE_OK(ph) {
 }
 
 /* ---------------- §4 非 tts 与当前期望表逐字相等 ---------------- */
-eq(PH_VOCAB, EXPECTED_VOCAB, "PH_VOCAB 源码字面量 = 0.6.2 的 29 项快照按位插入 image_name5..8、末尾追加 mask_name 后的 34 项（快照本体未动）");
-ok(PH_VOCAB.length === 34, `PH_VOCAB 是 34 项（实得 ${PH_VOCAB.length}）`);
+eq(PH_VOCAB, EXPECTED_VOCAB, "PH_VOCAB 源码字面量 = 0.6.2 的 29 项快照按位插入 image_name5..8、末尾追加 mask_name、再接七枚 resize_* 后的 41 项（快照本体未动）");
+ok(PH_VOCAB.length === 41, `PH_VOCAB 是 41 项（0.9.10 之前是 34，本次只在表尾追加七枚 resize_*；实得 ${PH_VOCAB.length}）`);
 /* 0.9.6 需求②：inpaint 这一枚 kind 也走全局词表（没有独立的 inpaint 词表分支）。 */
-for (const kind of ["image", "edit", "outpaint", "video", "inpaint"]) ok(phVocabFor(kind).length === 34, `phVocabFor(${JSON.stringify(kind)}).length === 34`);
+for (const kind of ["image", "edit", "outpaint", "video", "inpaint"]) ok(phVocabFor(kind).length === 41, `phVocabFor(${JSON.stringify(kind)}).length === 41`);
 eq(phVocabFor("inpaint"), EXPECTED_VOCAB, "phVocabFor(\"inpaint\") 与非 tts 全局表逐字相等（含 mask_name）");
 ok(phVocabFor("inpaint").includes("mask_name"), "inpaint 词表里有 mask_name（局部重绘绑定不至于落进「自定义」）");
 /* 0.8.6 t17：1..4 的名字与顺序一字不动，四枚新名紧接 image_name4（不是追加到表尾，也不是另一张表） */

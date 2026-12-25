@@ -30,6 +30,7 @@ import { deflateSync } from "node:zlib";
 import {
 	INPAINT_BOARD_ROUTE_PATH,
 	INPAINT_MASK_ROUTE_PATH,
+	INPAINT_REFINE_ROUTE_PATH,
 	INPAINT_RUN_ROUTE_PATH,
 	registerInpaintRoutes,
 } from "../lib/routes/inpaint.js";
@@ -208,7 +209,8 @@ section("§1 判据与文案（纯函数）");
 	has(base, "既不会用条目 defaults 里的默认提示词", "拒句点名 defaults 不是备胎（真 store 上 defaults 常为空）");
 	has(base, "也不会用工作流图里挂着的字面默认词", "拒句点名图里那句字面词也不是备胎（旧字节就是拿它跑的）");
 	has(base, "（拦在单元测试）", "where 点名拦在哪一层（两条路口径一致，用户能看出是谁拒的）");
-	has(base, "蒙版那块要去掉什么", "拒句给出可执行口径（这条链的提示词是什么）");
+	has(base, "蒙版那块该出现什么", "拒句给出可执行口径（这条链的提示词是什么；0.9.10 需求3 起改成「该出现什么」，不再教「去掉那块」）");
+	ok(!base.includes("要去掉什么"), "负控（0.9.10 需求3）：拒句里不再出现「蒙版那块要去掉什么」这套旧口径");
 	ok(!base.includes("#10.prompt"), "负控：探不到字面默认词时不硬编一个节点号（不写「无」也不猜）");
 
 	const withLiteral = inpaintMissingPromptRejection({ entryName: "H3-image", graphLiteral: { node: "10", input: "prompt", value: "移除蓝色区域，该蓝色区域为红色西服" }, where: "单元测试" });
@@ -492,8 +494,17 @@ section("§4 HTTP 路（POST /comfyui/inpaint/run）");
 			return { files: [{ path: join(storeDir, "out.png"), name: "out.png" }], prompt: args.params?.prompt ?? null, inpaintNotes: [], notes: [], attempts: 1, failures: [] };
 		},
 	});
-	eq(routes.length, 3, "路由照常注册三条（board / mask / run）");
-	eqJson(routes.map((r) => r.path), [INPAINT_BOARD_ROUTE_PATH, INPAINT_MASK_ROUTE_PATH, INPAINT_RUN_ROUTE_PATH], "注册顺序与既有 0.9.6 那三条一致（这一关没有新增或换掉任何路由）");
+	/* 0.9.10 需求③④（R4）：局部重绘多出第 4 条注册 —— refine（卡片上那枚「精确描述」）。
+	   这一关原来钉的是「三条不许变」，现在钉的是「前三条的相对顺序一字没挪 + 新的那条排在 mask 与 run 之间、
+	   且全表没有 path 重复」。run 仍在最后一位：prompt 预检与会话槽那两关的顺序因此不受影响（下面 :579 的
+	   源码钉就是靠这个成立的，refine 那一路的锁也刻意不叫 lockKey）。 */
+	eq(routes.length, 4, "路由注册四条（board / mask / refine / run）");
+	eqJson(
+		routes.map((r) => r.path),
+		[INPAINT_BOARD_ROUTE_PATH, INPAINT_MASK_ROUTE_PATH, INPAINT_REFINE_ROUTE_PATH, INPAINT_RUN_ROUTE_PATH],
+		"注册顺序：0.9.6 那三条的相对位置没动，新增的 refine 排在 mask 与 run 之间，且没有 path 注册两次"
+	);
+	eq(new Set(routes.map((r) => r.path)).size, 4, "四条 (kind,path) 互不重复（宿主会 throw 的那种重复不允许存在）");
 	/* 蒙版走它本来的路：先 POST /comfyui/inpaint/mask 落盘，run 的 body 只带那份 path。
 	   run body 的允许键里没有 mask_path/image_path —— 路由的错误文案就把这份允许清单写着（下面那条断言钉着）。 */
 	const maskRes = fakeRes();
@@ -510,7 +521,9 @@ section("§4 HTTP 路（POST /comfyui/inpaint/run）");
 	const runBody = (extra) => ({ workflow: "card-entry", image: srcPng, mask: landedMask, cwd: "", sessionId: "sess-097", ...extra });
 	const post = (body) => {
 		const res = fakeRes();
-		return { res, done: routes[2].handler(bodyReq("POST", body), res) };
+						/* 0.9.10 R4：不再按下标取处理器 —— 注册表里插进一条新路由就会把下标整体挪位，
+						   那种断言验的是「注册顺序」而不是「run 那一路的行为」。按 path 取才是这一关真正要钉的东西。 */
+						return { res, done: routes.find((r) => r.path === INPAINT_RUN_ROUTE_PATH).handler(bodyReq("POST", body), res) };
 	};
 	const bodies = [
 		["D3 不带 prompt 键", {}],
@@ -559,7 +572,7 @@ section("§4 HTTP 路（POST /comfyui/inpaint/run）");
 		attempts: { hasActiveHold: () => false },
 		runInpaint: async (args) => ({ files: [{ path: join(storeDir, "out2.png"), name: "out2.png" }], prompt: args.params?.prompt ?? null, inpaintNotes: [], notes: [], attempts: 1, failures: [] }),
 	});
-	const flippedHandler = flippedRoutes[2].handler;
+	const flippedHandler = flippedRoutes.find((r) => r.path === INPAINT_RUN_ROUTE_PATH).handler;
 	const src = readSrc("lib/routes/inpaint.js");
 	const flippedSrc = src.replace('if (!inpaintPromptSubmitted(body.prompt)) {', 'if (false) {');
 	ok(flippedSrc !== src, "变异对照：能定位到路由里那一关（找不到就说明这关换了形状，断言得跟着换）");
@@ -674,8 +687,21 @@ section("§6 卡片提交路的顺序（导出 / POST 之前）");
 	const body = src.slice(start, start + 4200);
 	eq(countOf(body, "jsonPostStatus(INPAINT_FORM_MASK_ROUTE"), 1, "定位：这份 body 里确实有局部重绘的蒙版 POST（切片抓对了函数）");
 	eq(countOf(body, "jsonPostStatus(INPAINT_FORM_RUN_ROUTE"), 1, "定位：这份 body 里确实有局部重绘的 run POST");
-	const guard = body.indexOf("if (!inpaintPromptSubmittedOf(promptArg)) {");
-	ok(guard > 0, "定位：submit 开头那道 prompt 门（不是自造判据 —— 与内核门同一份语义，见 §1）");
+	/* 0.9.10 需求③④（R4）：这道门读的值从 promptArg 换成了 effectivePrompt（= 卡片上「精确描述」换出来的那句
+	   优先，否则才是 prompt 参数）。换的只是【读哪个值】，门的语义、位置、文案一个字没动：空提示词照样硬挡、
+	   照样排在导出与两次 POST 之前。这里因此把 needle 跟着换成 effectivePrompt，并补两条钉：门确实读的是那份
+	   合并值，而那份合并值确实以 refinedPrompt 优先 —— 否则「精确描述」换出来的句子会在提交这一关被当成空提示词。 */
+	const guard = body.indexOf("if (!inpaintPromptSubmittedOf(effectivePrompt)) {");
+	ok(guard > 0, "定位：submit 开头那道 prompt 门（0.9.10 R4 之后它读的是 effectivePrompt，语义没变）");
+	ok(src.indexOf("const effectivePrompt = refinedPrompt") > 0 && src.indexOf("const effectivePrompt = refinedPrompt") < start, "定位：effectivePrompt 定义在 submit 之前（不是自造判据：refinedPrompt 优先、否则回落 promptArg）");
+	/* 0.9.11 R1（裁定 D1）之后，这一段里 refinedPrompt 这个【词】出现得比 0.9.10 多了（快照写回两次、
+	   模型原样交回那一支、清空蒙版），原来钉的是「词频 = 2」，而它真正钉的是【合并只此一处】这件事。
+ 	   ⇒ 口径换成直接数那份合并表达式与它的定义各出现一次，外加「提交草稿不直接读 refinedPrompt」。
+	   词频上升是那条裁定的直接后果，不是多出口径。 */
+	const mergeWindow = src.slice(src.indexOf("const effectivePrompt = refinedPrompt"), start);
+	eq(countOf(mergeWindow, 'refinedPrompt !== "" ? refinedPrompt : promptArg'), 1, "那道合并只此一处（回执与提交草稿共用同一个真值，不存在两份口径）");
+	eq(countOf(mergeWindow, "const effectivePrompt"), 1, "…合并值只定义一次，没有第二处各读各的");
+	eq(countOf(mergeWindow, "prompt: refinedPrompt"), 0, "…提交草稿不直接读 refinedPrompt（走 effectivePrompt 那一枚，不留两条路）");
 	const sizeGuard = body.indexOf("插件不替你缩放：没有提交");
 	const exportCall = body.indexOf("inpaintExportMaskOf(");
 	const maskPost = body.indexOf("INPAINT_FORM_MASK_ROUTE");

@@ -163,7 +163,11 @@ eq(countOf(IDX_SRC, 'name: "comfy_outpaint",'), 1, "comfy_outpaint 仍注册 1 �
 eq(countOf(IDX_SRC, 'name: "comfy_video",'), 1, "comfy_video 仍注册 1 次");
 eq(countOf(IDX_SRC, "ctx.tools.register("), 3, "注册点仍是三处（registerComfyTool 里一处 + 两个只读工具各一处）：可见性靠遮罩不靠摘注册");
 eq(countOf(IDX_SRC, "registerComfyTool("), 8, "registerComfyTool 的定义 + 六次调用（0.9.6 需求② 加 comfy_inpaint、0.9.9 需求② 加 comfy_upscale）+ 注释里那处提及都未变（六件生成工具仍走同一条注册路径）");
-eq(countOf(IDX_SRC, "ctx.tools.guard("), 2, "guard 两处：present 资产守卫 + 本次的可见性兜底通道");
+	/* 0.9.10 需求③④（R4）加到三处：第三道 guard 只【记账】—— 把这次工具调用属于哪个 agent 写进 refine 账本
+	   （ctx.on 的 agent/created 事件在宿主走 else 分支时一个都没有，refine 那一路没有账本就只会回答「认不出这次
+	   会话用的模型」，绝不会去猜一个设置里的默认模型）。它不调 visibility.gateFor、不改任何工具可见性，
+	   所以这一关要钉的东西照旧成立：present 资产守卫 + 可见性兜底通道都在，兜底通道那行仍是原样一句。 */
+	eq(countOf(IDX_SRC, "ctx.tools.guard("), 3, "guard 三处：present 资产守卫 + 本次的可见性兜底通道 + 0.9.10 R4 的 refine 账本记录（第三道只记账，不放行也不拦任何工具）");
 ok(IDX_SRC.includes('if (exec.name !== "present") return undefined;'), "present 守卫本体未被本次改动挪走");
 eq(countOf(IDX_SRC, 'export const inject = ["llm", "attachments", "tools"];'), 1, "static inject 清单未动（本次不需要 agents 能力，遮罩走事件载荷里的 agent.ctx）");
 eq(countOf(IDX_SRC, "retryExec(sessionId, cwd, turnId, retryBatch)"), 2, "面板重抽直跑入口未动（定义 + 调用点各一次）");
@@ -722,7 +726,10 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /* 5.7 形态钉：容错口径两处一致；工厂本身仍然不碰磁盘（诊断只是函数钩子）。 */
 {
-	eq(countOf(IDX_SRC, "sid = agent.session?.id ?? agent.sessionId ?? agent.id;"), 2, "t12：两扇门的 agentKey 同一套容错（恰好两处；各写一份不共享是既有决定）");
+	/* 0.9.10 R4 是这套容错的第三个消费者（refineAgentKeyOf：refine 账本要用同一个会话键），不是把两份收成一份的
+	   借口——「各写一份不共享」这个既有决定没动，这里只是把「恰好两处」改成「恰好三处」。三处必须一字不差同口径：
+	   两扇可见性门 + refine 账本认的是同一个会话，否则卡片记账与工具记账会各认各的。 */
+	eq(countOf(IDX_SRC, "sid = agent.session?.id ?? agent.sessionId ?? agent.id;"), 3, "t12：三处 agentKey 同一套容错（两扇门 + 0.9.10 R4 的 refine 账本 refineAgentKeyOf；各写一份不共享是既有决定）");
 	ok(GATE_FN.includes("candidate.agent === agent") && GATE_FN.includes("candidate.ctx === ctx"), "t12：release 未命中 key 时按 agent / ctx 引用扫账本");
 	ok(GATE_FN.includes("const stale = lookupEntry(agent, key)"), "t12：二次进门先按引用找到旧账（旧遮罩不撤就永远解不开）");
 	ok(GATE_FN.includes("agent: exec?.agent ?? null"), "t12：guardAll 懒建的账也存 agent / ctx 引用（否则事后按引用找不到）");

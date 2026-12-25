@@ -510,10 +510,12 @@ ok(runtimeSrc.includes("successSeen && entry?.outputs !== undefined)) return ent
 	/* 0.6.1 T22（T9）在同一条 extras 里、previewNote 与 note 之间插了 editNote（comfy_edit 的
 	   「不要同轮重试」声明）；0.9.0 C1 又在它后面插了 outpaintFactNote（根因 C1 的回执可见性）。
 	   0.9.9 需求② 再在它后面插了 upscaleFactNote（高清放大的目标面积与换算事实，只在 kind=upscale 时非空）；
+	   0.9.10 需求①（R1.e，T17）在最后又插了 resizeFactNote（这一发经手的缩放节点 + 这次真会写值的绑定 +
+	   没被绑走的 resize 值；result 里没有 resize* 字段时恒为空串 ⇒ 与缩放无关的一发回执逐字节不变）。
 	   段序钉随代码合法搬家而搬家——搬家后仍然完整盯住「说明在 tally 之后、交付纪律与 zh note 之前」
-	   这条不变量，并要求 previewNote 与 note 之间只允许这三个固定槽位（不许再塞第四个）。 */
-	includes(indexSrc, "previewNote, editNote, outpaintFactNote(value), upscaleFactNote(value), note, delivery, passthroughZhNote(", "说明落在 tally 之后、交付纪律与 zh note 之前；previewNote 与 note 之间只有 t22 的 editNote 与 0.9.0 C1 的 outpaintFactNote 两个固定槽位（无第二份散文）");
-	eq((indexSrc.match(/previewNote, editNote, outpaintFactNote\(value\), upscaleFactNote\(value\), note, delivery,/g) ?? []).length, 1, "previewNote→note 之间的槽位固定为 editNote + outpaintFactNote + upscaleFactNote 三个有序段（日后再加散文段必须同时更新这里，不能静默插队）");
+	   这条不变量，并要求 previewNote 与 note 之间只允许这四个固定槽位（不许再塞第五个）。 */
+	includes(indexSrc, "previewNote, editNote, outpaintFactNote(value), upscaleFactNote(value), resizeFactNote(value), note, delivery, passthroughZhNote(", "说明落在 tally 之后、交付纪律与 zh note 之前；previewNote 与 note 之间只有 editNote + outpaintFactNote + upscaleFactNote + resizeFactNote 四个固定槽位（无第二份散文）");
+	eq((indexSrc.match(/previewNote, editNote, outpaintFactNote\(value\), upscaleFactNote\(value\), resizeFactNote\(value\), note, delivery,/g) ?? []).length, 1, "previewNote→note 之间的槽位固定为 editNote + outpaintFactNote + upscaleFactNote + resizeFactNote 四个有序段（日后再加散文段必须同时更新这里，不能静默插队）");
 	eq((indexSrc.match(/value\.previewNote/g) ?? []).length, 2, "index.js 只在 typeof 判定 + 读取里碰 value.previewNote 两次（同一行），别处不再读第二次（不会既进 Saved: 又进散文）");
 	eq((indexSrc.match(/previewNote, /g) ?? []).length, 1, "extras 段里 previewNote 只占一个槽位（只有一处落位）");
 	includes(indexSrc, "const receipt = `ComfyUI workflow \"${value.workflow}\" (${value.kind}) finished. Saved: ${value.files.join(\", \")}`;", "Saved: 行模板原样（未追加任何后缀）");

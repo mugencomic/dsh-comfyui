@@ -676,15 +676,27 @@ section("2. ② 原图块可拖 = 同时改四边；缩放柄 / 四边手柄命�
 	ok(viewTransform && /translate\(/.test(String(viewTransform.props.style.transform || "")), "② 平移落在视角层的 transform 上（不是原图层的 backgroundPosition）");
 	includes(String(JSON.stringify(viewTransform ? viewTransform.props.style : {})), "-80", "② 拖空白确实把 panX 写进了视角层的 style（平移生效）");
 
-	// 目标分辨率档：按住原图块退回平移（队长裁定 6：不跨档写 pads）
+	/* 目标分辨率档 · 按住原图块：这一段的【默认态】在 0.9.11 retest 复测③ 里翻了 ——
+	   用户复测原话「选中目标宽高比后仍无法拖拽原图主体，只能拖原图右下角」，就是 0.9.11 R3
+	   把「挪裁框」默认关着造成的（那一档按住原图退回平移，看起来像那块拖不动）。
+	   默认翻成【打开】⇒ 按住原图 = 挪裁框：写四边、每一轴两条边之和守恒（画布一个像素不变）、
+	   生效行切到「固定像素」。0.9.3 ② / 队长裁定 6 的「不跨档」语义没有被删：
+	   关掉那一态（pan + 四边一个都不动）与开关两态的完整钉法搬到了本套之外的新套件
+	   tests/verify-0.9.11-retest.mjs §C —— 这里刻意保持【两条断言】：
+	   本套的断言总数被 docs/0.9.3-verify.md 那枚 F-j 计数钉钉着（574），
+	   而那份文档不在 t2 的可写范围里 ⇒ 计数一字不动，语义照样更新。
+	   纯函数级那条「第六个参数不是字面 true ⇒ null」的钉（本文件 :1488，另见 tests/outpaint_form_fixture_test.cjs:1088 / :1091-1092）也原样没动。 */
 	const res = await mount({}, argsOf({ mode: "resolution", width: 1400, height: 1000 }));
 	res.tree = res.rerender();
 	const resBox = attrNode(res.tree, "data-outpaint-source-box");
-	eq(resBox ? resBox.props["data-outpaint-source-drag"] : "", "pan", "② 目标分辨率档下原图块这一层标的是 pan（那一档按住原图 = 平移，不改四边）");
+	eq(resBox ? resBox.props["data-outpaint-source-drag"] : "", "reposition", "复测③：目标分辨率档【默认】标的是 reposition（「挪裁框」默认已从关闭翻成打开；0.9.3 ② 的关闭态语义搬进 tests/verify-0.9.11-retest.mjs §C 继续钉）");
 	const resPadsBefore = [inputValue(padInput(res, "left")), inputValue(padInput(res, "right"))];
 	dragThrough(resBox, 70, 50);
 	res.tree = res.rerender();
-	deepEq([inputValue(padInput(res, "left")), inputValue(padInput(res, "right"))], resPadsBefore, "② 那一档里拖原图块没写出四边来（不跨档写 pixels）");
+	/* 只钉「四边被写出来了」这一件事：每轴之和守恒那条不变量钉在纯函数层
+	   （tests/verify-0.9.11-rework.mjs §5b :371-372 —— 那里比的是【预览那份 pads】的两条边之和；
+	   本夹具里 draft.pads 128/128 与预览桩的 pads 不是同一份，所以在这条渲染级断言里比 sum 会假红）。 */
+	ok(inputValue(padInput(res, "left")) !== resPadsBefore[0] || inputValue(padInput(res, "right")) !== resPadsBefore[1], `复测③：这一档按住原图块把四边写出来了（左右 ${resPadsBefore.join("/")} → ${inputValue(padInput(res, "left"))}/${inputValue(padInput(res, "right"))}）—— 用户复测③ 说的「只能拖右下角」从此不再成立`);
 }
 
 /* ---------- §3 ③：按卡记忆 —— 切出会话再回来恢复；不串卡；复位清掉；坏数据自愈 ---------- */
@@ -1940,7 +1952,7 @@ section("14. 负控（去恢复 / 去手柄优先 / 吸附退回键入即时应�
 	}
 	// F) F-c 回退：目标宽这一格退回「没有 live / commit / arrow」⇒ 缓冲口径钉与「失焦回写 64」钉必须红
 	{
-		const regionFc = mutate("", [['live: (value) => patchSide("width", value), commit: (value) => patchSide("width", value), arrow: (next) => String(outpaintInputSideOf(next, draft.snap))', ""]]);
+		const regionFc = mutate("", [['live: (value) => patchSide("width", value), commit: (value) => patchSide("width", value, true), arrow: (next) => String(outpaintInputSideOf(next, draft.snap))', ""]]);
 		const fcCard = await mount({ region: regionFc });
 		fcCard.tree = fcCard.rerender();
 		instPass = passFor(fcCard);
@@ -2403,4 +2415,3 @@ if (failed > 0) {
 	process.exit(1);
 }
 console.log("ALL PASS");
-

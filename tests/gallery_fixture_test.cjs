@@ -129,12 +129,12 @@ const DRAG_START = clientSrc.indexOf("/* ---- 0.7.1 需求⑦ drag-shrink helper
 const DRAG_END = clientSrc.indexOf("/* ---- /0.7.1 需求⑦ drag-shrink helpers");
 ok("0.7.1 drag-shrink marker block bounds present（t6 闸门的 dragItemTooLarge 来自这里）", DRAG_START > 0 && DRAG_END > DRAG_START);
 const DRAG = new Function(`${clientSrc.slice(DRAG_START, DRAG_END).replace(/\/\*[\s\S]*?\*\//g, "")}
-	return { dragItemTooLarge };`)();
+	return { dragItemTooLarge, dragImageLimitBytes, dragImagePixelLimit, dragImageDimensionLimit };`)();
 const T6 = new Function(
-	"assetThumbSrcOf", "assetOriginPathOf", "dragItemTooLarge", "INLINE_THUMB_PENDING_NOTE",
+	"assetThumbSrcOf", "assetOriginPathOf", "dragItemTooLarge", "INLINE_THUMB_PENDING_NOTE", "dragImageLimitBytes", "dragImagePixelLimit", "dragImageDimensionLimit",
 	`${clientSrc.slice(T6_START, T6_END).replace(/\/\*[\s\S]*?\*\//g, "")}
-	return { assetDragLimitsBox, assetThumbTry, assetBlobCacheMap, assetDragGateOf, assetDragGuardPropsOf, assetDragActionGateOf };`,
-)(L.assetThumbSrcOf, L.assetOriginPathOf, DRAG.dragItemTooLarge, L.INLINE_THUMB_PENDING_NOTE);
+	return { assetDragLimitsBox, assetThumbTry, assetBlobCacheMap, assetDragGateOf, assetDragGuardPropsOf, assetDragActionGateOf, ASSET_OVERSIZE_NOTE, ASSET_DRAG_MEASURING_NOTE, assetOversizeNoticeBox, assetOversizeNoticeOf };`,
+)(L.assetThumbSrcOf, L.assetOriginPathOf, DRAG.dragItemTooLarge, L.INLINE_THUMB_PENDING_NOTE, DRAG.dragImageLimitBytes, DRAG.dragImagePixelLimit, DRAG.dragImageDimensionLimit);
 
 /* ---- 2. 常量基线 ---- */
 /* 0.9.4 I-c（t4）逐条口径（窗口 → 锚 → 旧值 → 新值 → 为什么）写在 client/index.js 那两段注释里：

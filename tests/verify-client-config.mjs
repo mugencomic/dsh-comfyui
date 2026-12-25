@@ -21,7 +21,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 
 import { createSettingsStore } from "../lib/settings.js";
-import { readImageLimits, registerStatusRoutes, SSE_HEARTBEAT_MS } from "../lib/routes/status.js";
+import { readImageLimits, readNormalizationPolicy, registerStatusRoutes, SSE_HEARTBEAT_MS } from "../lib/routes/status.js";
 import { ROUTE_BASE } from "../lib/http.js";
 
 let assertions = 0;
@@ -96,9 +96,33 @@ eq(readImageLimits(() => {
 eq(readImageLimits(undefined), null, "宿主根本没给 get ⇒ null（老宿主形状，客户端因此完全不走预缩）");
 eq(readImageLimits(() => ({ imageLimits: { maxImageBytes: Infinity } })), null, "Infinity 不是上限（Number.isFinite 挡掉，客户端会把它当没上限）");
 
+/* ---------- 1b. 0.9.11 t7 F9：readNormalizationPolicy = 宿主的【归一化】预算 ---------- *
+   这张表跟 imageLimits 是两码事，谁也不许拿它兜底谁：imageLimits 是准入闸门（超了连收都不收），
+   normalizationPolicy 是「这张进对话会不会被重编码」。本机实证（只读扫打包好的宿主 app.asar 的
+   LocalAttachmentStore）：准入闸门默认大得离谱（64e6 px / 65535 边 / 200MiB 级），归一化却是
+   4194304 px / 8192 边 / 4MiB ⇒ 一张 6MP 的图在准入那侧 verdict 一直是「没超限」，但确实会被压 ——
+   复测⑥ 的现场就是这么来的。这里钉的是服务端读法：只搬宿主给的数、读不到留 null、脏值整体 null、ctx 读法不炸。 */
+eqJson(
+	readNormalizationPolicy(() => ({ normalizationPolicy: { maxPixels: 4194304, maxDimension: 8192, maxBytes: 4194304 } })),
+	{ maxPixels: 4194304, maxDimension: 8192, maxBytes: 4194304 },
+	"宿主三把归一化阈值都给了 ⇒ 原样透传（键名与宿主那份一字不差）"
+);
+eqJson(
+	readNormalizationPolicy(() => ({ normalizationPolicy: { maxPixels: 4194304 } })),
+	{ maxPixels: 4194304, maxDimension: null, maxBytes: null },
+	"只给像素那一把时其余留 null（不是 0、不是 undefined）—— 判不了的那一闸客户端不许猜"
+);
+eq(readNormalizationPolicy(() => ({ normalizationPolicy: { maxPixels: "4194304", maxBytes: 0, maxDimension: -5 } })), null, "字符串 / 0 / 负数 全不收 ⇒ 三把全 null ⇒ 整体 null（不把「全都超限」当成宿主意图）");
+eq(readNormalizationPolicy(() => ({ normalizationPolicy: { maxPixels: Number.NaN } })), null, "NaN ⇒ null（Number.isFinite 挡掉）");
+eq(readNormalizationPolicy(() => ({ normalizationPolicy: [4194304] })), null, "是数组 ⇒ 三个键都读不到 ⇒ null");
+eq(readNormalizationPolicy(() => ({ normalizationPolicy: 4194304 })), null, "是数字 ⇒ null（typeof 不收非对象）");
+eq(readNormalizationPolicy(() => { throw new Error("host refuses normalization readback"); }), null, "ctx.get 抛异常 ⇒ 吞掉给 null（配置出口不能因此 500）");
+eq(readNormalizationPolicy(undefined), null, "宿主没给 get ⇒ null（老宿主形状：客户端因此一律不备引用、不动剪贴板）");
+eq(readNormalizationPolicy(() => ({ imageLimits: { maxImageBytes: 8388608 } })), null, "只有 imageLimits、没有 normalizationPolicy ⇒ null（两张表各读各的，不互相兜底）");
+
 /* ---------- 2. 真路由：载荷里必须有 imageLimits，且随宿主变 ---------- */
 const store = createSettingsStore(freshDir("dsh-comfyui-client-config-"), { log: quietLog });
-let attachmentsValue = { imageLimits: { maxImageBytes: 8388608, maxImagesPerMessage: 4, maxMessageImageBytes: 16777216 } };
+let attachmentsValue = { imageLimits: { maxImageBytes: 8388608, maxImagesPerMessage: 4, maxMessageImageBytes: 16777216 }, normalizationPolicy: { maxPixels: 4194304, maxDimension: 8192, maxBytes: 4194304 } };
 const routes = [];
 const fakeCtx = {
 	effect: (fn) => {
@@ -125,8 +149,25 @@ eqJson(first.json.imageLimits, { maxImageBytes: 8388608, maxImagesPerMessage: 4,
 eqJson(Object.keys(first.json.imageLimits).sort(), ["maxImageBytes", "maxImageDimension", "maxImagePixels", "maxImagesPerMessage", "maxMessageImageBytes", "mediaTypes"], "imageLimits 就带这六把（0.7.2 起含像素/单边闸门，0.7.4 起含 mediaTypes；再多就不许了）");
 eqJson(first.json.imageLimits, readImageLimits(fakeCtx.get), "路由里的值与 readImageLimits 同一份逻辑（没有在 handler 里再写一遍读法）");
 
+/* 0.9.11 t7 F9：新增键 attachmentNormalization（加法契约：老键一个不少、缺失为 null、脏值不 500、逐请求重读） */
+ok(Object.prototype.hasOwnProperty.call(first.json, "attachmentNormalization"), "载荷里有 attachmentNormalization 这个键（客户端就靠它判「这张会不会被宿主压」）");
+eqJson(first.json.attachmentNormalization, { maxPixels: 4194304, maxDimension: 8192, maxBytes: 4194304 }, "宿主给了归一化阈值 ⇒ 原样下发（键名一字不差；插件不写死那三个默认值）");
+eqJson(Object.keys(first.json.attachmentNormalization).sort(), ["maxBytes", "maxDimension", "maxPixels"], "归一化就带这三把（再多就不许，防止有人把准入闸门塞进来）");
+eqJson(first.json.attachmentNormalization, readNormalizationPolicy(fakeCtx.get), "载荷里的值与 readNormalizationPolicy 同一份读法（handler 里没有第二份实现）");
+ok(first.json.imageLimits.maxImageBytes === 8388608 && first.json.attachmentNormalization.maxBytes === 4194304, "同一条载荷里两张表【并存且不同值】（准入 8 MiB vs 归一化 4 MiB —— 混用就是复测⑥ 那个现场的根因）");
+
 attachmentsValue = { imageLimits: { maxImageBytes: 524288 } };
 eq((await call(`${ROUTE_BASE}/client-config`, "GET")).json.imageLimits.maxImageBytes, 524288, "宿主把上限改小 ⇒ 下一次 GET 立刻跟着变（不是注册时定稿）");
+/* 上面那次同时把 normalizationPolicy 撤掉 ⇒ 这一句同时证两张表各自逐请求重读、互不牵连 */
+eq((await call(`${ROUTE_BASE}/client-config`, "GET")).json.attachmentNormalization, null, "宿主没有归一化那把 ⇒ null（客户端据此一律不抄剪贴板，不拿默认值兜底）");
+eq((await call(`${ROUTE_BASE}/client-config`, "GET")).json.imageLimits.maxImageBytes, 524288, "同一次载荷里 imageLimits 仍在（两张表互不清零、互不兜底）");
+attachmentsValue = { normalizationPolicy: { maxPixels: 2097152 } };
+eqJson((await call(`${ROUTE_BASE}/client-config`, "GET")).json.attachmentNormalization, { maxPixels: 2097152, maxDimension: null, maxBytes: null }, "宿主只给一把归一化阈值 ⇒ 那一把透传、其余 null，且下一次 GET 立刻跟着变");
+eq((await call(`${ROUTE_BASE}/client-config`, "GET")).json.imageLimits, null, "这一发宿主没给 imageLimits ⇒ null（新键的存在不影响老键的 null 语义）");
+attachmentsValue = { normalizationPolicy: { maxPixels: "nope", maxBytes: 0 } };
+const dirtyNormal = await call(`${ROUTE_BASE}/client-config`, "GET");
+eq(dirtyNormal.status, 200, "宿主给脏的归一化值（字符串 / 0）⇒ 出口仍是 200（脏形状不能让配置出口失败）");
+eq(dirtyNormal.json.attachmentNormalization, null, "脏的归一化值整体当「读不到」⇒ null（不是半张表、不是 0）");
 attachmentsValue = {};
 eq((await call(`${ROUTE_BASE}/client-config`, "GET")).json.imageLimits, null, "宿主没有 imageLimits ⇒ 载荷里是 null（客户端据此完全不预缩）");
 attachmentsValue = { imageLimits: { maxImageBytes: "nope" } };
@@ -148,6 +189,8 @@ eq(typeof legacy.imageMp, "number", "imageMp 仍在（设置项没被这次改�
 eq(typeof legacy.videoMp, "number", "videoMp 仍在");
 eq(legacy.rewriteSavePath, true, "config.rewriteSavePath 仍照 config 回显");
 ok(Object.keys(first.json).length >= Object.keys(legacy).length, "有 attachments 的载荷键数不少于没有 attachments 的（只多不少）");
+eq(legacy.attachmentNormalization, null, "老 ctx 形状（连 get 都没有）⇒ attachmentNormalization 也是 null，出口不炸（客户端据此一律不动剪贴板）");
+eqJson(Object.keys(legacy).sort(), Object.keys(await noGetCall()).sort(), "没有 get 的那条载荷键集合稳定（新键是加法：这一发也在，值为 null；不是条件性塞键）");
 const notFound = await call(`${ROUTE_BASE}/client-config`, "POST");
 eq(notFound.status, 405, "非 GET 仍 405（本次只加字段，没改方法闸门）");
 
@@ -159,6 +202,12 @@ const stripComments = (src) => src.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/(^
 ok(!stripComments(STATUS_SRC).includes(MIB_LITERAL), "lib/routes/status.js 的代码里没有 20 MiB 那个字面量（上限只能从宿主读，注释里提它是为了说明为什么）");
 ok(!stripComments(CLIENT_SRC).includes(MIB_LITERAL), "client/index.js 的代码里没有 20 MiB 那个字面量（预缩阈值只能来自 client-config 下发的 imageLimits）");
 ok(STATUS_SRC.includes('readImageLimits((key) => ctx.get(key))'), "载荷用的就是那次同源读法（handler 每次请求现读）");
+ok(STATUS_SRC.includes('attachmentNormalization: readNormalizationPolicy((key) => ctx.get(key))'), "归一化那张表也是每次请求现读、同一个读法出口（0.9.11 t7 F9）");
+/* 拆开写：本文件自己也要能被这两条扫过。归一化那三个数是宿主的默认，不是插件的常量 —— */
+const NORM_PIXELS_LITERAL = "419" + "4304";
+const NORM_BYTES_LITERAL = "4 * 1024 * 1024";
+ok(!stripComments(STATUS_SRC).includes(NORM_PIXELS_LITERAL), "lib/routes/status.js 的代码里没有 4 MP 那个字面量（归一化阈值只能从 ctx.attachments.normalizationPolicy 读，绝不把宿主的默认抄进插件）");
+ok(!stripComments(CLIENT_SRC).includes(NORM_PIXELS_LITERAL), "client/index.js 的代码里没有 4 MP 那个字面量（客户端只用下发的表；读不到就不抄剪贴板）");
 
 /* ---------- 4. 源码钉：客户端确实按下发的那把上限走（接线三段；行为在 verify-asset-drag-resize §11 真求值） ---------- */
 const panelAt = CLIENT_SRC.indexOf("function AssetsPanel(");
@@ -173,6 +222,18 @@ ok(/blobCache\.current\.get\(dragShrunkKey\(item\.path\)\)/.test(panelSlice), "s
 ok(/dragPreviewName\(item\.name, shrunk\.type\)/.test(panelSlice), "只有真缩过才换 -preview 名，扩展名跟实际编码走");
 ok(/new File\(\[payload\], fileName/.test(panelSlice), "塞进 DataTransfer 的是选定的那份 payload（有副本用副本，没副本就是原图）");
 ok(!stripComments(panelSlice).includes(MIB_LITERAL), "资产面板的代码里没有宿主那个字节数（客户端不自定阈值）");
+
+/* ---------- 4b. 0.9.11 t7 F9：客户端确实按【两张表】分开判，且阈值不硬编 ---------- */
+const t5At = CLIENT_SRC.indexOf("/* ---- 0.9.11 t5 原图路径引用");
+const t5Slice = t5At > 0 ? CLIENT_SRC.slice(t5At, CLIENT_SRC.indexOf("/* ---- /0.9.11 t5 原图路径引用", t5At)) : "";
+ok(t5At > 0 && t5Slice.length > 4000, "能切出原图路径引用那一段（F9 的判定与阈值读取都住在里面）");
+ok(t5Slice.includes("attachmentNormalization"), "读的是下发的 attachmentNormalization 那个键（跟 §2 服务端一字不差；不是去读 imageLimits 冒充）");
+ok(t5Slice.includes("assetPathRefCopyDecisionOf(") && t5Slice.includes("assetPathRefFactsOf("), "拖起手前先过纯判定（复制与否只有一份实现，行为在 verify-0.9.11-original-path §4b 真求值）");
+ok(/if \(decision\.copy !== true\)/.test(t5Slice), "判定不放行就直接 return —— 不写剪贴板、不假装复制中（复测⑥ 抱怨的小图不再被打断）");
+ok(!stripComments(t5Slice).includes("8192"), "原图路径引用那段里没有 8192 那个单边长默认（同上一条：宿主的默认不是插件的常量）");
+ok(/policyBox:\s*assetPathRefPolicyBox/.test(CLIENT_SRC), "挂载处把阈值盒子交给观察器（装载时打一次、拖起手没打到再补一次）");
+const bytesAttrCount = (CLIENT_SRC.match(/"data-asset-bytes":/g) ?? []).length;
+ok(bytesAttrCount >= 4, `带拖拽闸门的那些 <img> 上带了 data-asset-bytes（现 ${bytesAttrCount} 处）—— 没有它就没法判「按字节会被压」，只能退回 unknown 不抄`);
 
 for (const dir of scratchDirs) rmSync(dir, { recursive: true, force: true });
 console.log(`${assertions - failed}/${assertions} assertions passed`);

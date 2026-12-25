@@ -175,8 +175,14 @@ ok(source.includes('"data-outpaint-frame-edge": edge'), "t5 三枚尺寸框手�
 	ok((source.match(/onPointerDown: beginPan/g) || []).length >= 1, "0.9.3 ②：画布空白仍走 beginPan ⇒ 拖空白 = 平移视角（这条 0.9.2 的语义保留）");
 	ok(source.includes("onPointerMove: sourcePointerMove") && source.includes("onPointerUp: sourcePointerEnd") && source.includes("onPointerCancel: sourcePointerEnd"),
 		"0.9.3 ②：原图块的 move/up/cancel 成对挂在 sourcePointerMove/sourcePointerEnd（同一层可能承载 body 拖或平移，两半各自没启动就空转）");
-	ok(source.includes('"data-outpaint-source-drag": draft.mode === "pixels" || draft.mode === "ratio" ? "body" : "pan"'),
-		"0.9.3 ②⑧：原图块把【这次按下会走哪条路】写进 DOM（pixels/ratio 档 = body 改四边；targetRatio/resolution 档 = 平移），夹具可钉路由而不是猜");
+	/* 0.9.11 R3（队长裁定 D2 = 方案 ii「挪裁框」开关，默认【关闭】）：这一枚 DOM 读数多了一种取值
+	   「reposition」= 另两档 + 开关打开时，原图块那一层在按下那一刻走的是「把裁框在原图里挪」。
+	   默认（开关关着）取值集合与 0.9.3–0.9.10 一字不差（pixels/ratio → body，另两档 → pan），
+	   所以这不是放宽：开关没打开却报 reposition，下面第二句就红。行为级的另一半证明在
+	   tests/verify-0.9.11-rework.mjs §R3（渲染级开关两态 + 纯函数级挪裁框守恒）。 */
+	ok(source.includes('"data-outpaint-source-drag": draft.mode === "pixels" || draft.mode === "ratio"')
+		&& source.includes('? "body"') && source.includes(': reposition === true ? "reposition" : "pan"'),
+		"0.9.3 ②⑧ + 0.9.11 R3：原图块把【这次按下会走哪条路】写进 DOM（pixels/ratio 档 = body 改四边；targetRatio/resolution 档默认 = 平移，打开「挪裁框」= reposition），夹具可钉路由而不是猜");
 	ok(source.includes('onPointerDown: beginDrag("scale", "")'), "t5 拖原图右下角 = 等比缩放（挂在 scale 手柄上）");
 	ok(source.includes('onPointerDown: beginDrag("frame", edge)'), "t5 拖尺寸框右/下边 + 右下角 = 改目标尺寸");
 	{
@@ -228,7 +234,7 @@ ok(/const OUTPAINT_FORM_HANDLE_STYLE = \{[\s\S]*?background: "transparent"/.test
 ok(!/background: dragging === `frame:\$\{edge\}`/.test(source), "0.9.1 ②-五) 渲染里不再给手柄 inline 灰底（0.9.0 那两条 0.22/0.55 的半透明方块已删）");
 ok(source.includes('"data-outpaint-frame-handle": "true"') && /"aria-label": outpaintHandleLabelOf\(edge\)/.test(source), "0.9.1 ②-五) 不可见的手柄用 aria-label 说明拖的是什么 · 0.9.2 ⑥：标签出自 outpaintHandleLabelOf(edge)，六枚共用一套写法（左/上/左上角不会再漏）");
 ok(/cursor: outpaintHandleCursorOf\(edge\)/.test(source), "0.9.1 ②-五) 光标仍表达可拖方向（不可见的命中区靠光标露出来）· 0.9.2 ⑥：六种光标由 outpaintHandleCursorOf 一处给（左/右 ew、上/下 ns、右下 nwse、左上 nesw），布局与光标跟新边一致");
-ok(source.includes('"aria-label": "按住原图拖动 = 同时改四边边距（视角不动）；拖原图右下角缩放柄或尺寸框边手柄的优先级更高；「目标比例」「目标分辨率」两档里按住原图仍是平移视角"'), "0.9.3 ②⑧ 原图块 aria-label 说的是【同时改四边】（旧钉 0.9.2 那句「= 平移视角（不改任何扩图参数）」已反转）并点名手柄优先与两档退回平移");
+ok(source.includes('"按住原图拖动 = 同时改四边边距（视角不动）；拖原图右下角缩放柄或尺寸框边手柄的优先级更高；「目标比例」「目标分辨率」两档里按住原图仍是平移视角"') && source.includes('"aria-label": reposition === true') && source.includes('"data-outpaint-reposition"'), "0.9.3 ②⑧ 原图块 aria-label 说的是【同时改四边】（旧钉 0.9.2 那句「= 平移视角（不改任何扩图参数）」已反转）并点名手柄优先与两档退回平移 · 0.9.11 R3：这句现在是两态的，默认（「挪裁框」关着）那一支仍旧逐字含这句；开关打开换成「挪裁框 + 每轴之和守恒」那一支（行为级两态证明在 tests/verify-0.9.11-rework.mjs §R3）");
 // 需求②-①：说明 / notes / 视角 debug 文字默认不显示，只有开发模式下可见。
 ok(/devMode && board\.notes\.length > 0/.test(source), "0.9.1 ②-①) 服务端 notes 默认不渲染（只在开发模式下原样输出）");
 ok(source.includes('"data-outpaint-dev-hint": "true"') && /devMode\s*\n\s*\?\s*h\("div", \{ key: "hint-mode"/.test(source), "0.9.1 ②-①) 那段档位口径解释句也收进开发模式");
@@ -663,6 +669,9 @@ if (start > 0 && end > start) {
 		   目标分辨率联动、原图 URL 问题说明。它们仍然全留在 marker 段里（无 DOM，可离线现算）。 */
 		"OUTPAINT_FORM_PAN_KEEP_PX", "OUTPAINT_FORM_RATIO_PERCENT_MAX",
 		"outpaintCropShadesOf", "outpaintRatioPercentOf", "outpaintPercentInputOf", "outpaintPercentEchoOf",
+		/* 0.9.11 R3：尺寸框手柄的锚点换算（向内裁时贴【看得见的目标框】，外扩时仍旧贴外接框）——
+		   新钉在 tests/verify-0.9.11-rework.mjs §R3a 对它做现势求值对拍，所以必须进这份导出名单。 */
+		"outpaintHandleAnchorOf",
 		"outpaintLinkedPadsOf", "outpaintLinkedCanvasOf", "outpaintSourceIssueOf",
 		/* 0.9.1 需求②-六/七/八/九 + 需求③：新加的行模型 / 三态 / 边标识 / 内联画廊纯换算。 */
 		"OUTPAINT_FORM_EDGE_KEYS", "OUTPAINT_FORM_EDGE_LABELS", "OUTPAINT_FORM_ROW_MODE",

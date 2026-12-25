@@ -222,7 +222,7 @@ window.__ModuleLoader__.load({
 		const GALLERY_TOOL_NAMES = new Set(["comfy_generate", "comfy_edit", "comfy_outpaint", "comfy_inpaint", "comfy_video", "comfy_upscale"]);
 		/* 0.7.8：客户端自报的版本号，只用于真机诊断（启动时打一行、合成拖动时带上）。
 		   它必须与 package.json 的 version 同步——tests/verify-client-report.mjs 钉着这条。 */
-const CLIENT_DIAG_VERSION = "0.9.9";
+const CLIENT_DIAG_VERSION = "0.9.10";
 		/* 0.7.7 真机诊断：把「客户端自己看到的事实」（本包版本、拖动时那份 File 的 name/type/size）
 		   记到服务端环形表里（GET /comfyui/client-report 读回）。宿主按 File.type 分桶，而 synthetic
 		   File 的 type 在浏览器侧与宿主侧未必一致，只有把实际塞进 DataTransfer 的那份记下来，才能
@@ -1963,7 +1963,7 @@ const CLIENT_DIAG_VERSION = "0.9.9";
 									   保持可拖 —— 这里没写 draggable，浏览器默认就是可拖，拖出去的就是被服务
 									   的那份字节（有副本 ⇒ 副本 PNG，无副本 ⇒ 原图）。不写 draggable:false 才是
 									   验收要的「四处都能拖、带的都是副本」。 */
-									? h("img", { src: assetDisplaySrcOf(item), alt: item.name, onError: actions ? actions.onMediaError : undefined, ...(actions && actions.dragProps ? actions.dragProps : {}), style: { display: "block", maxWidth: "100%", maxHeight: "64vh", margin: "0 auto" } })
+									? h("img", { src: assetDisplaySrcOf(item), alt: item.name, onError: actions ? actions.onMediaError : undefined, ...(actions && actions.dragProps ? actions.dragProps : {}), "data-asset-bytes": String(Number(item && item.scaled === true ? item.displayBytes : item && item.size) || 0), style: { display: "block", maxWidth: "100%", maxHeight: "64vh", margin: "0 auto" } })
 									: item.kind === "video"
 										? h("video", { src: assetRawSrcOf(item.path), controls: true, autoPlay: true, onError: actions ? actions.onMediaError : undefined, style: { display: "block", maxWidth: "100%", maxHeight: "64vh", margin: "0 auto" } })
 										: h("audio", { src: assetRawSrcOf(item.path), controls: true, autoPlay: true, onError: actions ? actions.onMediaError : undefined, style: { width: "100%", padding: "16px" } }),
@@ -2348,16 +2348,34 @@ const CLIENT_DIAG_VERSION = "0.9.9";
 			"audio_name2",
 			// 0.9.6 需求②：局部重绘蒙版占位符（黑白 PNG、白＝要重绘），与服务端 lib/workflows.js 的 mask_name 同源。
 			"mask_name",
+			   /* 0.9.10 需求①（R1，T17 收尾）：服务端 T3 的七枚缩放占位符，名字与服务端 lib/workflows.js 的
+			   RESIZE_PH 逐字同源、顺序也一致（那边是绑定与 autoBind R23 的唯一记名，客户端不另起名字）。
+			   仍旧【追加在表尾】：前 34 项的相对顺序是 tests/verify-per-entry-ui.mjs 与
+			   tests/verify-tts-binding-vocab.mjs 钉着的，末位 mask_name 之后才轮到这七枚。
+			   为什么要进这张表：R23 会把 ImageResizeKJv2 / ImageScale / ImageScaleToTotalPixels 这类节点的
+			   upscale_method、keep_proportion、divisible_by 等输入自动绑成这些 ph；面板上没有这些名字时，
+			   作者想看一眼「这条输入被谁占了」就得掉进「自定义…」手打，拼错就是一条绑不上的死绑定。
+			   取值范围与枚举归【节点自己】（七个 class 各不相同），所以这里只给名字、不给取值。 */
+			"resize_algorithm",
+			"resize_mode",
+			"resize_width",
+			"resize_height",
+			"resize_scale_value",
+			"resize_scale_side",
+			"resize_multiple_of",
 		];
 		/* 0.9.9 需求②：高清放大那一档【另开一张表】，而不是把三枚新占位符塞进上面那张共用表。原因：
 		   上面那张表同时是 image/edit/outpaint/video 与 kind 缺失时的兜底词表，那五档的绑定下拉因此多不出
 		   跟自己无关的选项；tests/verify-tts-binding-vocab.mjs 与 tests/verify-per-entry-ui.mjs 还逐字钉着
-		   它的 34 项与末位 mask_name。三者的【单位各不相同】（拆成三个的理由 —— 绑定是 ph→输入的直写，
+		   它的项数与末位（0.9.10 需求① 之后：41 项、末位 resize_multiple_of，mask_name 仍在它们之前）。
+		   三者的【单位各不相同】（拆成三个的理由 —— 绑定是 ph→输入的直写，
 		   不做单位换算）：target_mp＝目标面积（插件口径 1 MP = 1e6 px，落 ResizeImageMaskNode 的
 		   resize_type.megapixels）；target_mult＝每边线性倍率（落 resize_type.multiplier，节点窗 0.01–8）；
 		   target_short＝目标短边像素（落 SeedVR2VideoUpscaler 的 resolution）。三枚的值都由服务端
 		   lib/runtime.js 的 upscale-target 那一步从目标面积换算出来，编辑器里手选只是让作者能把目标槽接上，
-		   实际数值跑图时覆盖。服务端 lib/workflows.js 的 PH_VOCAB 是一张扁表（不分 kind），那边三枚已并入。 */
+		   实际数值跑图时覆盖。服务端 lib/workflows.js 的 PH_VOCAB 是一张扁表（不分 kind），那边三枚已并入；
+		   upscale 这张 = 共用表 + 那三枚，所以 0.9.10 那七枚 resize ph 在 upscale 档也一并可见（R23 在
+		   kind=upscale 时确实会把 ImageScaleBy / ImageScaleToTotalPixels 绑成 resize_*，两档共存不冲突）。 */
 		const PH_VOCAB_UPSCALE = [...PH_VOCAB, "target_mp", "target_mult", "target_short"];
 		const PH_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 		/* 0.6.3 C7（需求①客户端）：占位符词表按 kind 分发。PH_VOCAB 一字未改，仍是 image/edit/outpaint/video
@@ -2412,7 +2430,7 @@ const CLIENT_DIAG_VERSION = "0.9.9";
 		素材版本号：换图（或改了 cards/*.webp 的内容）就把这里 bump 一次，浏览器自然当新资源取。
 		tests/verify-card-art.mjs 断言它等于 package.json 的 version，等于把「发版时别忘」变成断言。
 		路由只读 family 这个 query key，多带一个 v 对它完全透明（那边没动，也不在本轮改动范围内）。 */
-const CARD_ART_ASSET_REV = "0.9.9";
+const CARD_ART_ASSET_REV = "0.9.10";
 		const FAMILY_RULES = [
 			{ family: "index-tts", tokens: [], joinedPrefixes: ["indextts"] },
 			{ family: "minimax-h3", tokens: ["minimax", "hailuo"], joinedPrefixes: ["minimax", "hailuo"] },
@@ -6263,10 +6281,33 @@ const CARD_ART_ASSET_REV = "0.9.9";
 			}
 			return queue;
 		};
+		/* 0.9.11 复测 [6]（队长裁定 D7/D8）：过大图那句【逐字】文案 —— 用户给的原文，一个字都不改。
+		   它渲染在【被拖的那一张】身上（托盘卡片 meta + 灯箱里那一行），不是托盘顶部的通用横幅，
+		   也不带任何按钮（路径本来就自动进剪贴板，见 t5 的 assetPathRefDragStartOf）。
+		   它只是说明，【不参与闸门】：拦不拦只由下面 assetDragGateOf 那三把尺子决定。 */
+		const ASSET_OVERSIZE_NOTE = "图片尺寸过大，拖入对话框输入会被DeepSeek Harness压缩。已将文件路径复制到剪贴板，在对话框中Ctrl+V粘贴使用这张图片";
+		/* 0.9.11 复测 [6]（D8）：这一句是【判不出尺寸】那一支的说明。0.7.1 当年裁决「上限读不到就不拦也不猜」，
+		   留下的正是复测反馈 [6] 后半段的绕过路：「放任那条提示、再拖一次，原图照样进对话」。
+		   现在判不了 = 先拦（measuring），尺寸/上限读回来、或副本到位，闸门自己放行。 */
+		const ASSET_DRAG_MEASURING_NOTE = "这一张的尺寸（或宿主那份附件上限）还没读回来，插件先不放原图进这次拖拽：等这一发回来再拖，带走的是合规的那份副本。";
+		/* 尺寸闸门要成立，前提是【这一行判得出】：字节那把给了上限就得有 size；像素/边长那两把给了上限就必须有宽高。
+		   判不出不是「没超限」，是「不知道有没有超限」—— 0.7.1 把两者混成了一件事（tests/verify-asset-drag-resize.mjs:747
+		   钉的是 dragItemTooLarge 的口径，这里不动它，只把「判不出」这条单独认出来）。 */
+		const assetDragFactsKnownOf = (item, limits) => {
+			if (!item || item.kind !== "image") return false;
+			const bytes = Number(item.size);
+			const width = Number(item.width);
+			const height = Number(item.height);
+			if (dragImageLimitBytes(limits) !== null && !Number.isFinite(bytes)) return false;
+			const dimsKnown = Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0;
+			if ((dragImagePixelLimit(limits) !== null || dragImageDimensionLimit(limits) !== null) && dimsKnown !== true) return false;
+			return true;
+		};
 		/* 托盘 dock 卡片与托盘灯箱那两处 <img> 的闸门（队长 m00031 补的范围）：这两处的行来自资产列表，
 		   本身带 scaled/size，所以判定按大小走 —— 有副本放行（拖的就是副本）、未超限放行（0.7.8 起
 		   这两处一直是原生拖，不该因为这次修复被关掉）、已知超限且副本还没到位拦下、生成失败拦下并说明。
-		   上限读不到时不拦也不猜（0.7.1 的裁决：客户端不自定义任何一个数）。 */
+		   0.9.11 复测 [6]（队长裁定 D8）改掉最后一条：上限读不到以前是「不拦也不猜」= 整段闸门失效，
+		   现在按 measuring 拦；缺宽高的行同理（宿主那两把像素/边长的尺子根本还没量到这张）。 */
 		const assetDragGateOf = (item, limits, box) => {
 			if (!item || item.kind !== "image") return { block: false, note: "" };
 			if (assetThumbSrcOf(item) !== null) return { block: false, note: "" };
@@ -6276,9 +6317,70 @@ const CARD_ART_ASSET_REV = "0.9.9";
 				if (box.within.has(origin)) return { block: false, note: "" };
 				return { block: true, note: ASSET_THUMB_FAILED_NOTE };
 			}
-			if (limits === null || limits === undefined) return { block: false, note: "" };
+			if (limits === null || limits === undefined) return { block: true, note: ASSET_DRAG_MEASURING_NOTE };
+			if (assetDragFactsKnownOf(item, limits) !== true) return { block: true, note: ASSET_DRAG_MEASURING_NOTE };
 			if (dragItemTooLarge(item, limits) === "") return { block: false, note: "" };
-			return { block: true, note: INLINE_THUMB_PENDING_NOTE };
+			/* 0.9.11 t5（t3 F1）：这一支【只判断、不发布】。上一版把提示的发布写在这里，而这一支同时被
+			   render 路径求值（灯箱的理由行走 assetDragActionGateOf、托盘 tile 与 turn-tail tile 每次渲染都
+			   经 assetDragGuardPropsOf 备 dragProps）⇒ 发布 → notify → setState → 再 render → 再发布，
+			   每一轮都把 until 续期，7 秒的自动消退永远收不干净。
+			   发布只留在事件那一路：assetDragGuardPropsOf 的 onDragStart（用户真的起手拖、这一发被
+			   preventDefault 拦下的那一刻）；render 侧只读 assetOversizeNoticeOf。
+			   拦截本身与提示无关：提示出没出现、用户理不理，都改变不了 block:true（D8）。 */
+			return { block: true, note: ASSET_OVERSIZE_NOTE };
+		};
+		/* 0.9.11 复测 [6]（D7）：按 path 建键的那份「过大图」提示。模块级盒子（跟 t5 那个引用盒子同一个理由：
+		   拖起手的一方与渲染那一方不是同一个组件），但值按 path 存 ⇒ 每一格只读自己那一份，
+		   提示就长在那张图下面。到点自己消退（publish 里那一枚 unref 的钟只负责叫醒订阅者重渲染，
+		   真正的判过期在 assetOversizeNoticeOf 里按 now 算，不靠钟准不准）。 */
+		const ASSET_OVERSIZE_NOTICE_MS = 7000;
+		const assetOversizeNoticeBox = { byPath: new Map(), seq: 0, subs: new Set() };
+		const assetOversizeNoticeNotify = (box) => {
+			const subs = box && box.subs instanceof Set ? Array.from(box.subs) : [];
+			for (const fn of subs) {
+				try {
+					fn();
+				} catch (error) {
+					console.warn(`dsh-comfyui client: 过大图提示的订阅者抛了（提示本身已写进盒子）—— ${error && error.message ? error.message : error}`);
+				}
+			}
+		};
+		const assetOversizeNoticePublish = (box, path, entry, now, ttl) => {
+			if (!box || !(box.byPath instanceof Map)) return null;
+			const key = typeof path === "string" ? path : "";
+			if (key === "") return null;
+			const at = Number(now) || 0;
+			const ms = Number(ttl) > 0 ? Number(ttl) : ASSET_OVERSIZE_NOTICE_MS;
+			const stamped = { ...(entry && typeof entry === "object" ? entry : {}), stamp: at, until: at + ms };
+			box.byPath.set(key, stamped);
+			box.seq = Number(box.seq || 0) + 1;
+			assetOversizeNoticeNotify(box);
+			if (typeof setTimeout === "function") {
+				const timer = setTimeout(() => {
+					box.byPath.delete(key);
+					assetOversizeNoticeNotify(box);
+				}, ms);
+				if (timer && typeof timer.unref === "function") timer.unref();
+			}
+			return stamped;
+		};
+		const assetOversizeNoticeOf = (box, path, now) => {
+			if (!box || !(box.byPath instanceof Map)) return null;
+			const key = typeof path === "string" ? path : "";
+			if (key === "") return null;
+			const hit = box.byPath.get(key);
+			if (!hit) return null;
+			if (Number(now) >= Number(hit.until)) {
+				box.byPath.delete(key);
+				return null;
+			}
+			return hit;
+		};
+		const assetOversizeNoticeSubscribe = (box, fn) => {
+			if (!box || typeof fn !== "function") return () => {};
+			if (!(box.subs instanceof Set)) box.subs = new Set();
+			box.subs.add(fn);
+			return () => box.subs.delete(fn);
 		};
 		/* 把上面那道闸门落成一对 <img> 属性（title + onDragStart），四张显示面共用这同一条接线：
 		   放行时返回空对象 —— 展开出去连一个多余属性都不加，未超限的图照旧交还给浏览器原生拖。
@@ -6293,6 +6395,12 @@ const CARD_ART_ASSET_REV = "0.9.9";
 				title: gate.note,
 				onDragStart: (event) => {
 					event.preventDefault();
+					/* 0.9.11 复测 [6]（D7/D8）：拦下超限那一发的同时，把逐字文案就地挂到这一格（无按钮、约 7s 自动消退）。
+					   D8 的硬口径：提示出没出现、用户理不理它，都不改变上面这一发已经被 preventDefault 拦死这一事实 ——
+					   「不点知道了再拖一次」这条路以前能绕，现在绕不过去。 */
+					if (gate.note === ASSET_OVERSIZE_NOTE) {
+						assetOversizeNoticePublish(assetOversizeNoticeBox, assetOriginPathOf(item) || (item && item.path) || "", { verdict: dragItemTooLarge(item, limits), bytes: Number(item && item.size) || 0, width: Number(item && item.width) || 0, height: Number(item && item.height) || 0 }, Date.now(), ASSET_OVERSIZE_NOTICE_MS);
+					}
 					console.warn(`dsh-comfyui client: 拖拽已拦下 —— ${gate.note}（${label}）`);
 				},
 			};
@@ -6316,6 +6424,350 @@ const CARD_ART_ASSET_REV = "0.9.9";
 			return INLINE_THUMB_PENDING_NOTE;
 		};
 		/* ---- /0.8.6 t6 缩略副本共用能力上提（BUG5） ---- */
+
+		/* ---- 0.9.11 t5 原图路径引用（A 方案：拖起手备好引用 + 一键复制 + 用户一次粘贴） ----
+		   为什么要这一格（用户 m01691 的痛点，归因见 docs/0.9.11-rework-recon.md R6）：宿主 attachment-local
+		   把聊天里的图片按自己的像素预算归一化（≈4MP，本机实测 3584×2016 的 PNG 进对话只剩 2730×1536 的 JPEG），
+		   所以从资产托盘/画廊拖进对话的那一张【不是原图】，模型拿 comfy_* 的 image 也只能拿到那张缩过的副本路径。
+		   最省事的修法是把原图路径写进正在编辑的那条消息，但这条路宿主没开：composer 的文本态由编辑器自持
+		   （宿主 bundle 里 [data-composer-input] 那条注释写得很直白：编辑器自己取消 beforeinput 再落文本），
+		   全 bundle 扫 insertMention / setComposerDraft / setDraftText / stageDroppedText 均 0 命中，
+		   插件唯一能写文本的通道 sendUserMessage 会【新增一轮对话】—— 队长裁定不走（也不许 DOM 硬写宿主编辑器）。
+		   所以这一发只做三件事：① dragstart 起手时把【原图】绝对路径按宿主 @ 引用的写法备好，并尝试写进剪贴板；
+		   ② 托盘面板长出「待引用」这一行：整条路径可见、带一键复制与粘贴提示；③ 粘贴那一下由用户完成（A 方案的代价，写进回执）。
+		   硬边界：不自动发送、不自动调工具、不碰宿主编辑器、不改宿主那个归一化预算、不新增对话轮次。
+		   判定与文案全在这几个纯函数里，组件只接线（tests/verify-0.9.11-original-path.mjs 直接驱动它们）。 */
+		/* 引用的写法：宿主对「用户点名的路径」认 @ 前缀，含空格的路径要用 @"..." 引起来。
+		   这里一律用引号形式 —— 它对有空格的路径是必须的，对没空格的也不会错，省掉一条「什么时候该加引号」的分支。
+		   路径里带引号或换行就没法安全引起来：宁可【不生成】引用，也不交出一条会歧义的假引用。 */
+		const assetPathReferenceOf = (path) => {
+			const value = typeof path === "string" ? path.trim() : "";
+			if (value === "") return null;
+			if (/["'’“”\r\n\u2028\u2029]/.test(value)) return null;
+			return `@"${value}"`;
+		};
+		/* 只有插件自己服务的那两条地址才认：raw 的 path= 就是原图，thumb-src 的 path= 是服务端配对的 originPath。
+		   别的 <img>（OS 里拖进来的图、别的插件的图、扩图卡的预览输出）一条都不认 —— 这就是「普通拖拽不被误加引用」
+		   的机制保证，不靠调用方自觉。needle 用不带 host 的段，绝对/相对地址都认。 */
+		const ASSET_PATH_REF_RAW_NEEDLE = "comfyui/assets/raw?path=";
+		const ASSET_PATH_REF_THUMB_NEEDLE = "comfyui/assets/thumb-src/";
+		const assetPathRefOriginFromSrcOf = (src, rawNeedle = ASSET_PATH_REF_RAW_NEEDLE, thumbNeedle = ASSET_PATH_REF_THUMB_NEEDLE) => {
+			const value = typeof src === "string" ? src : "";
+			if (value === "") return "";
+			if (!value.includes(rawNeedle) && !value.includes(thumbNeedle)) return "";
+			const at = value.lastIndexOf("?path=");
+			if (at < 0) return "";
+			const encoded = value.slice(at + 6).split("&")[0];
+			if (encoded === "") return "";
+			try {
+				return decodeURIComponent(encoded);
+			} catch {
+				return "";
+			}
+		};
+		/* 文案先声明再用：切片求值的夹具只会拿走它要的那几个函数，常量放在函数之前才不会撞 TDZ。 */
+		const ASSET_PATH_REF_NOTE_ARMING = "原图路径引用已备好，正在写剪贴板…（这一行不阻塞拖拽）";
+		const ASSET_PATH_REF_NOTE_COPIED = "原图路径已复制到剪贴板：在输入框按一次 Ctrl+V，这条 @ 引用就进消息。拖进对话的那张图是宿主归一化过的预览副本，要原图请用下面这条引用；不想让副本混进消息，把它从输入框删掉即可。";
+		const ASSET_PATH_REF_NOTE_FAILED = "剪贴板这一发没写进去（浏览器要用户手势或权限）。引用没丢：点下面「复制」再试一次，或直接选中这条路径自己复制。";
+		const ASSET_PATH_REF_NOTE_UNSAFE = "这一条的原图路径里带引号或换行，按宿主 @ 引用的写法会有歧义，所以没有生成引用（拖拽本身不受影响）。";
+		const ASSET_PATH_REF_NOTE_MISSING = "这一条认不出原图绝对路径，没有生成引用（拖拽本身不受影响）。";
+		/* 0.9.11 t7（复测⑥ F9，队长 m01836 + 用户确认）：拖一张【不会被宿主归一化】的图，插件不再顺手写剪贴板。
+		   0.9.10 发版前收尾：正常小图（within-limits）连提示行也不发，拖拽完全静默（用户复测的那张 1.7MB 图）。
+		   只有「为什么没抄」不是正常结论（阈值/事实读不出）时才发下面这一行说明。 */
+		const ASSET_PATH_REF_NOTE_UNKNOWN = "这一发的字节数或像素读数拿不全（或者这台宿主没把归一化阈值交给插件），插件不猜一个阈值，所以没有动剪贴板。需要原图路径时点下面「复制」。";
+		/* kind: none = 根本不是插件资产（一行状态都不该写）/ degraded = 是资产但引用交不出去（要可见说明）/ armed = 备好待粘 */
+		/* 绝对路径的判点：@ 引用要的是【能直接打开的那一条】，相对路径对工具层没用（comfy_* 的 image 要绝对路径），
+		   所以认得出路径但不是绝对的（比如被人改过的 ?path=a.png 这种）也一律降级，不交出一条打不开的引用。 */
+		const assetPathRefAbsoluteOf = (value) => {
+			const text = typeof value === "string" ? value.trim() : "";
+			if (text === "") return false;
+			if (/^[a-zA-Z]:[\\/]/.test(text)) return true; // Windows 盘符：D:\… 或 D:/…
+			if (text.startsWith("\\\\")) return true; // UNC：\\nas\share\…
+			if (text.startsWith("/")) return true; // POSIX 绝对路径
+			return false;
+		};
+		const assetPathRefArmOf = (src) => {
+			const path = assetPathRefOriginFromSrcOf(src);
+			if (path === "") return { kind: "none", ref: null, path: "", note: "" };
+			if (assetPathRefAbsoluteOf(path) !== true) return { kind: "degraded", ref: null, path, note: ASSET_PATH_REF_NOTE_MISSING };
+			const ref = assetPathReferenceOf(path);
+			if (ref === null) return { kind: "degraded", ref: null, path, note: ASSET_PATH_REF_NOTE_UNSAFE };
+			return { kind: "armed", ref, path, note: "" };
+		};
+		/* 只走异步剪贴板 API：dragstart 里【绝不】碰 DOM（不建临时 textarea、不改选区）——
+		   拖动过程中改 DOM 有把这一发拖动整条打断的风险，那正是验收「不破坏原有图片拖拽」要保的东西。
+		   写不进去就退回那一行的「复制」按钮（点击那一路有用户手势，DOM 兜底才安全，见 CopyClickOf）。 */
+		const assetPathRefCopyOf = async (text, options = {}) => {
+			const value = typeof text === "string" ? text : "";
+			if (value === "") return { ok: false, reason: "empty" };
+			const clip = options.clip !== undefined ? options.clip : typeof navigator === "object" && navigator ? navigator.clipboard : null;
+			if (clip && typeof clip.writeText === "function") {
+				try {
+					await clip.writeText(value);
+					return { ok: true, reason: "" };
+				} catch (error) {
+					return { ok: false, reason: error && typeof error.name === "string" ? error.name : "write-failed" };
+				}
+			}
+			return { ok: false, reason: clip ? "no-writetext" : "no-clipboard" };
+		};
+		/* 「复制」按钮那一路：异步 API 不行就按宿主自己那份剪贴板助手的写法兜底
+		   （临时 readonly textarea + select + document.execCommand("copy")，用完即删）。 */
+		const assetPathRefCopyClickOf = async (text, options = {}) => {
+			const direct = await assetPathRefCopyOf(text, options);
+			if (direct.ok === true) return direct;
+			const doc = options.doc !== undefined ? options.doc : typeof document === "undefined" ? null : document;
+			if (!doc || typeof doc.createElement !== "function" || typeof doc.execCommand !== "function" || !doc.body) return { ok: false, reason: direct.reason };
+			let node = null;
+			try {
+				node = doc.createElement("textarea");
+				node.value = typeof text === "string" ? text : "";
+				node.setAttribute("readonly", "readonly");
+				node.style.position = "fixed";
+				node.style.top = "-1000px";
+				node.style.opacity = "0";
+				doc.body.appendChild(node);
+				node.select();
+				if (typeof node.setSelectionRange === "function") node.setSelectionRange(0, node.value.length);
+				return doc.execCommand("copy") === true ? { ok: true, reason: "fallback" } : { ok: false, reason: "fallback-failed" };
+			} catch {
+				return { ok: false, reason: "fallback-threw" };
+			} finally {
+				if (node && typeof node.remove === "function") node.remove();
+			}
+		};
+		/* 这一枚盒子是模块级的：拖起手的那一方（document 上的监听，挂在激活期）与看到它的那一方
+		   （托盘面板 AssetsPanel）是两个组件，组件内 useState 传不过去。订阅就是最朴素的 Set，
+		   值留在盒子里，所以托盘还没打开时拖的那一发不会丢：打开面板那一刻读到的是同一份。 */
+		const assetPathRefBox = { value: null, seq: 0, subs: new Set() };
+		/* 0.9.11 复测 [6]（队长裁定 D7）：这一行不再「挂着不走、要点「知道了」才关」。判过期不靠钟准不准：
+		   渲染时按 now 量一次（assetPathRefShownOf），publish 里那枚 unref 的钟只负责叫醒订阅者重渲染。 */
+		const ASSET_PATH_REF_ROW_MS = 7000;
+		const assetPathRefShownOf = (entry, now, ttl) => {
+			if (!entry || typeof entry !== "object") return null;
+			const ms = Number(ttl) > 0 ? Number(ttl) : ASSET_PATH_REF_ROW_MS;
+			return Number(now) >= (Number(entry.stamp) || 0) + ms ? null : entry;
+		};
+		/* 看得见的那一句压到一行（D7：「文字过长」）；长说明（含 Ctrl+V 的完整步骤、副本与原图的区别）整句
+		   挪进这一行的 title，一个字都没删 —— 用户要的是「看得见的那行短」，不是把解释丢掉。 */
+		const ASSET_PATH_REF_ROW_ARMING = "原图路径引用已备好（正在写剪贴板）";
+		const ASSET_PATH_REF_ROW_COPIED = "原图路径已复制到剪贴板 · 在输入框按 Ctrl+V";
+		const ASSET_PATH_REF_ROW_FAILED = "剪贴板没写进去 · 点「复制」再试";
+		const ASSET_PATH_REF_ROW_UNKNOWN = "尺寸/阈值读不出 · 没有写剪贴板 · 需要路径点「复制」";
+		const assetPathRefRowTextOf = (entry) => {
+			if (!entry || typeof entry !== "object") return "";
+			if (entry.kind === "armed") return ASSET_PATH_REF_ROW_ARMING;
+			if (entry.kind === "copied") return ASSET_PATH_REF_ROW_COPIED;
+			if (entry.kind === "failed") return ASSET_PATH_REF_ROW_FAILED;
+			/* kind:"ready" 现在只剩「读不出」：正常小图（within-limits）已经不发布这一行。 */
+			if (entry.kind === "ready") return ASSET_PATH_REF_ROW_UNKNOWN;
+			return String(entry.note || "");
+		};
+		const assetPathRefPublish = (box, value, ttl) => {
+			box.value = value;
+			box.seq = Number(box.seq || 0) + 1;
+			const subs = box.subs instanceof Set ? Array.from(box.subs) : [];
+			for (const fn of subs) {
+				try {
+					fn(value);
+				} catch (error) {
+					console.warn(`dsh-comfyui client: 原图引用的订阅者抛了（引用本身已写进盒子）—— ${error && error.message ? error.message : error}`);
+				}
+			}
+			/* 到点若这一份还没被新的 publish 顶掉（seq 护栏），整行自己关掉 —— 不需要用户点「知道了」。
+			   value 为 null（清空）时不再续钟，免得链条自己养自己。 */
+			if (value !== null && value !== undefined && typeof setTimeout === "function") {
+				const at = Number(box.seq || 0);
+				const ms = Number(ttl) > 0 ? Number(ttl) : ASSET_PATH_REF_ROW_MS;
+				const timer = setTimeout(() => {
+					if (Number(box.seq || 0) === at) assetPathRefPublish(box, null);
+				}, ms);
+				if (timer && typeof timer.unref === "function") timer.unref();
+			}
+			return value;
+		};
+		const assetPathRefSubscribe = (box, fn) => {
+			if (!box || typeof fn !== "function") return () => {};
+			if (!(box.subs instanceof Set)) box.subs = new Set();
+			box.subs.add(fn);
+			return () => box.subs.delete(fn);
+		};
+		const assetPathRefClear = (box) => assetPathRefPublish(box, null);
+		/* dragstart 这一发只做「读 + 备 + 抄」：绝不 preventDefault、绝不改 dataTransfer ——
+		   浏览器带副本字节这件事跟 0.8.0 起一模一样，一个字都没动。 */
+		/* 0.9.11 t7 F9：阈值只从宿主来（GET /comfyui/client-config 新增的 attachmentNormalization，
+		   服务端那份读法是 lib/routes/status.js 的 readNormalizationPolicy）。这一枚盒子与
+		   assetDragLimitsBox 分家：那张表是【准入】闸门（插件按它拦拖 + 预缩），这张是【归一化】预算
+		   （超了就会被宿主重编码，但准入并不拦）。两张表都是宿主下发的数字，客户端一个都不猜。
+		   取数走【懒 + 重试】：装载时打一次（见 18k 行那处接线），失败不记账，下一次拖起手再试一次；
+		   所以「第一次拖」在阈值还没读回来时按【未知 ⇒ 不抄】处理，绝不拿猜的数对表。 */
+		const assetPathRefPolicyBox = { value: null, loaded: false, promise: null };
+		const assetPathRefPolicyReadOf = (box, fetchImpl, route) => {
+			if (!box || typeof fetchImpl !== "function" || typeof route !== "string" || route === "") return Promise.resolve(box ? box.value : null);
+			if (box.loaded === true) return Promise.resolve(box.value);
+			if (box.promise) return box.promise;
+			box.promise = Promise.resolve()
+				.then(() => fetchImpl(route, { cache: "no-store" }))
+				.then((response) => (response && response.ok ? response.json() : null))
+				.then((payload) => {
+					const policy = payload && payload.attachmentNormalization && typeof payload.attachmentNormalization === "object" ? payload.attachmentNormalization : null;
+					box.value = policy;
+					box.loaded = true;
+					box.promise = null;
+					return policy;
+				})
+				.catch(() => {
+					// 读失败不记账（与 readDragImageLimits 同一口径）：下一次拖起手再试，别让宿主重启变成永不读数
+					box.promise = null;
+					return null;
+				});
+			return box.promise;
+		};
+		/* 拖起手的那一张到底会不会被宿主压？事实（字节 / 宽高）从卡片那几格自己带的 data-asset-* 读数取
+		   （见四处 <img> 接线），阈值只吃下发的两张表。命中任一上限 ⇒ 会被归一化 ⇒ 抄原图路径（救命绳）；
+		   准入超限（imageLimits）同样抄，那一发本来就该走引用。事实或阈值读不出 ⇒ 【不抄】：
+		   用户复测明确要的是「正常大小的图别动我剪贴板」，宁可让他多点一次「复制」，也不替他猜。
+		   为什么不复用模块级 dragItemTooLarge：那枚要的是资产条目（含副本状态），判的是「能不能拖出去」，
+		   这里要判的是「拖出去会不会被压」，两件事；且 t5 这一段被夹具按固定名单切片求值，
+		   跨段引用会让那份夹具 ReferenceError（0.9.11 t5 起就吃过这条亏，注释写在 7120 行附近）。 */
+		const assetPathRefFactsOf = (element) => {
+			if (!element || typeof element.getAttribute !== "function") return null;
+			const side = (name) => {
+				const raw = element.getAttribute(name);
+				if (raw === null || raw === undefined || String(raw).trim() === "") return null;
+				const value = Number(String(raw).trim());
+				return Number.isFinite(value) && value > 0 ? value : null;
+			};
+			const bytes = side("data-asset-bytes");
+			/* 宽高优先吃元素自己的 naturalWidth / naturalHeight —— 因为【被拖走的就是这一张 <img> 正在显示的那份字节】：
+			   有副本时它是副本（宿主不会压它），没副本时它就是原图（naturalWidth 正是原图像素）。
+			   行里的 data-asset-w / data-asset-h 只作兜底（图还没解码、或这份行是 SSE 拼出来的时候）。
+			   字节优先吃 data-asset-bytes：四处 <img> 在渲染时把「这一张真正会被拖走的字节」写在属性上
+			   （有副本 = 副本字节，没副本 = 原图字节），不在拖拽时去查表、不新增请求。 */
+			const naturalWidth = Number(element.naturalWidth);
+			const naturalHeight = Number(element.naturalHeight);
+			const width = Number.isFinite(naturalWidth) && naturalWidth > 0 ? naturalWidth : side("data-asset-w");
+			const height = Number.isFinite(naturalHeight) && naturalHeight > 0 ? naturalHeight : side("data-asset-h");
+			if (bytes === null && width === null && height === null) return null;
+			return { bytes, width, height };
+		};
+		const assetPathRefCopyDecisionOf = (facts, policy, limits) => {
+			const num = (value) => (Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : null);
+			if (!facts || typeof facts !== "object") return { copy: false, reason: "unknown-facts" };
+			const bytes = num(facts.bytes);
+			const width = num(facts.width);
+			const height = num(facts.height);
+			const longSide = width !== null || height !== null ? Math.max(width === null ? 0 : width, height === null ? 0 : height) : null;
+			const pixels = width !== null && height !== null ? width * height : null;
+			let inconclusive = false;
+			const hit = (table, kind, caps) => {
+				if (!table || typeof table !== "object") return "";
+				const [capBytes, capPixels, capSide] = caps;
+				if (capBytes === null && capPixels === null && capSide === null) return "";
+				if (capBytes !== null) {
+					if (bytes === null) inconclusive = true;
+					else if (bytes > capBytes) return `${kind}-bytes`;
+				}
+				if (capPixels !== null) {
+					if (pixels === null) inconclusive = true;
+					else if (pixels > capPixels) return `${kind}-pixels`;
+				}
+				if (capSide !== null) {
+					if (longSide === null) inconclusive = true;
+					else if (longSide > capSide) return `${kind}-dimension`;
+				}
+				return "";
+			};
+			const pol = policy && typeof policy === "object" ? policy : null;
+			const lim = limits && typeof limits === "object" ? limits : null;
+			/* 准入表里字节那闸有两把（单张 / 整条消息），取更严的一条 —— 与 dragItemTooLarge 同一取法 */
+			const byteCaps = [num(lim === null ? null : lim.maxImageBytes), num(lim === null ? null : lim.maxMessageImageBytes)];
+			const strictBytes = byteCaps.every((value) => value === null) ? null : Math.min(...byteCaps.filter((value) => value !== null));
+			const fromPolicy = hit(pol, "normalization", [num(pol === null ? null : pol.maxBytes), num(pol === null ? null : pol.maxPixels), num(pol === null ? null : pol.maxDimension)]);
+			if (fromPolicy !== "") return { copy: true, reason: fromPolicy };
+			const fromLimits = hit(lim, "admission", [strictBytes, num(lim === null ? null : lim.maxImagePixels), num(lim === null ? null : lim.maxImageDimension)]);
+			if (fromLimits !== "") return { copy: true, reason: fromLimits };
+			if (pol === null && lim === null) return { copy: false, reason: "unknown-policy" };
+			return { copy: false, reason: inconclusive ? "unknown-facts" : "within-limits" };
+		};
+		const assetPathRefDragStartOf = (event, box, copyOptions, deps) => {
+			const target = event && event.target ? event.target : null;
+			const tag = target && typeof target.tagName === "string" ? String(target.tagName).toLowerCase() : "";
+			if (tag !== "img") return false; // 视频/音频/文本的拖动一律不管：image 参数要的是图片路径
+			const src = typeof target.getAttribute === "function" ? target.getAttribute("src") : typeof target.src === "string" ? target.src : "";
+			const armed = assetPathRefArmOf(src);
+			if (armed.kind === "none") return false;
+			if (armed.kind === "degraded") {
+				assetPathRefPublish(box, { kind: "degraded", ref: null, path: armed.path, note: armed.note, copyReason: "unsafe-path", stamp: Date.now() }, ASSET_PATH_REF_ROW_MS);
+				return true;
+			}
+			/* 0.9.11 t7 F9（队长 m01836 的触发语义）：只有「会被宿主归一化」或「准入超限」的两发才备引用 + 抄剪贴板；
+			   正常小图（within-limits）不写剪贴板也不发布提示行（清掉上一行后静默返回）；
+			   读不出阈值/事实时仍留一个「读不出」的说明行。卡片上那个「复制」按钮照旧在。
+			   deps 的形状：{ policy, limits } —— 给值或给 getter 都认（接线处给 getter，因为装载时读到哪张表算哪张，
+			   不能让监听器抱着装载那一刻的旧快照）；两份表都读不回来 ⇒ decision 走 unknown-policy ⇒ 【不抄】。 */
+			const readDep = (value) => (typeof value === "function" ? value() : value);
+			const liveDeps = deps && typeof deps === "object" ? deps : {};
+			const policy = readDep(liveDeps.policy);
+			const limits = readDep(liveDeps.limits);
+			const decision = assetPathRefCopyDecisionOf(assetPathRefFactsOf(target), policy, limits);
+			if (decision.copy !== true) {
+				if (decision.reason === "within-limits") {
+					assetPathRefClear(box);
+					return true;
+				}
+				assetPathRefPublish(box, { kind: "ready", ref: armed.ref, path: armed.path, note: ASSET_PATH_REF_NOTE_UNKNOWN, copyReason: decision.reason, stamp: Date.now() }, ASSET_PATH_REF_ROW_MS);
+				return true;
+			}
+			assetPathRefPublish(box, { kind: "armed", ref: armed.ref, path: armed.path, note: ASSET_PATH_REF_NOTE_ARMING, copyReason: "", stamp: Date.now() }, ASSET_PATH_REF_ROW_MS);
+			const task = assetPathRefCopyOf(armed.ref, copyOptions);
+			if (task && typeof task.then === "function") {
+				task.then((copy) => {
+					assetPathRefPublish(box, {
+						kind: copy.ok ? "copied" : "failed",
+						ref: armed.ref,
+						path: armed.path,
+						note: copy.ok ? ASSET_PATH_REF_NOTE_COPIED : ASSET_PATH_REF_NOTE_FAILED,
+						copyReason: copy.reason,
+						stamp: Date.now(),
+					}, ASSET_PATH_REF_ROW_MS);
+				}).catch((error) => {
+					assetPathRefPublish(box, { kind: "failed", ref: armed.ref, path: armed.path, note: ASSET_PATH_REF_NOTE_FAILED, copyReason: error && error.name ? error.name : "threw", stamp: Date.now() }, ASSET_PATH_REF_ROW_MS);
+				});
+			}
+			return true;
+		};
+		/* 监听挂在 document 的捕获相：托盘卡片、内联画廊、回合尾画廊那三处 <img> 都在不同的组件里，
+		   与其去改那三处组件的接线（它们各自被一份夹具按固定注入名单求值，改一处就得改一份夹具），
+		   不如在这一处看住 dragstart —— 谁被拖都认得出来，认不出的一律不动。返回 disposer。 */
+		const installAssetPathRefDragWatch = (box, doc, copyOptions, deps) => {
+			if (!doc || typeof doc.addEventListener !== "function") {
+				console.warn("dsh-comfyui client: 这个环境没有 document，原图路径引用的拖起手监听没挂上（面板里的「复制」按钮照旧可用）");
+				return () => {};
+			}
+			/* 阈值那张表在【装载时】就打一次（失败不记账，下一次拖起手补打）：
+			   否则第一次拖永远落在「读不出 ⇒ 不抄」上，用户会以为这功能没生效。 */
+			const liveDeps = deps && typeof deps === "object" ? deps : {};
+			if (liveDeps.policyBox && typeof liveDeps.fetch === "function" && typeof liveDeps.route === "string") void assetPathRefPolicyReadOf(liveDeps.policyBox, liveDeps.fetch, liveDeps.route);
+			const onDragStart = (event) => {
+				try {
+					if (liveDeps.policyBox && liveDeps.policyBox.loaded !== true && typeof liveDeps.fetch === "function" && typeof liveDeps.route === "string") {
+						void assetPathRefPolicyReadOf(liveDeps.policyBox, liveDeps.fetch, liveDeps.route);
+					}
+					assetPathRefDragStartOf(event, box, copyOptions, {
+						policy: liveDeps.policyBox ? () => liveDeps.policyBox.value : liveDeps.policy,
+						limits: liveDeps.limits,
+					});
+				} catch (error) {
+					console.warn(`dsh-comfyui client: 备原图引用抛了（拖拽本身不受影响）—— ${error && error.message ? error.message : error}`);
+				}
+			};
+			doc.addEventListener("dragstart", onDragStart, true);
+			return () => {
+				if (typeof doc.removeEventListener === "function") doc.removeEventListener("dragstart", onDragStart, true);
+			};
+		};
+		/* ---- /0.9.11 t5 原图路径引用 ---- */
 
 		/* ---- 0.8.6 t6 设置导出/导入 + GitHub 预设技能（需求③④ 的客户端一侧） ----
 		   两处 UI（通用设置卡里那一行、技能抽屉里那一颗按钮）都放得下纯函数：
@@ -6703,6 +7155,19 @@ const CARD_ART_ASSET_REV = "0.9.9";
 			/* 0.7.0 需求⑧ A3：删除/保存这类操作失败要有一条显眼的行，跟「列表读不出来」那行分开
 			（两条挤在同一行里就会互相盖掉）。它渲染在滚动层之外，看得见不依赖用户滚到某处。 */
 			const [actionError, setActionError] = useState("");
+			/* 0.9.11 t5：拖起手备好的「原图路径引用」在这里只是模块级盒子的本地镜像（判定与文案都在
+			   上面那段纯函数里）。订阅挂挂载期、卸载退订；盒子留值，所以托盘还没打开时拖的那一发不会丢，
+			   打开面板这一刻读到的是同一份。 */
+			const [pathRef, setPathRef] = useState(() => assetPathRefBox.value);
+			useEffect(() => {
+				setPathRef(assetPathRefBox.value);
+				return assetPathRefSubscribe(assetPathRefBox, setPathRef);
+			}, []);
+			/* 0.9.11 复测 [6]（D7）：「图片尺寸过大」那句逐字文案按 path 存在模块级盒子里，
+			   这里只是叫醒重渲染（判定与拦截在 assetDragGateOf / assetDragGuardPropsOf 那一侧）。
+			   卡片 meta 与灯箱那行各自读自己那一份 ⇒ 提示长在【被拖那一张】身上，约 7s 自己消退。 */
+			const [, setOversizeTick] = useState(0);
+			useEffect(() => assetOversizeNoticeSubscribe(assetOversizeNoticeBox, () => setOversizeTick((current) => current + 1)), []);
 			const [open, setOpen] = useState(null);
 			const [busy, setBusy] = useState("");
 			const [durations, setDurations] = useState({});
@@ -7379,7 +7844,7 @@ const CARD_ART_ASSET_REV = "0.9.9";
 				   注意这一行的形状是钉住的：verify-thumb-display 认的是 `if (item.kind === "image") return
 				   h("img", { src: assetDisplaySrcOf(item), alt: item.name, draggable: true` 这一串，
 				   所以闸门只能提前算、属性只能往后加，不能把这句拆成块。 */
-				if (item.kind === "image") return h("img", { src: assetDisplaySrcOf(item), alt: item.name, draggable: true, ...assetDragGuardPropsOf(item, dragLimitsRef.current.value, thumbTryRef.current), style: previewStyle, loading: "lazy", onError: markMediaBroken(item.path) });
+				if (item.kind === "image") return h("img", { src: assetDisplaySrcOf(item), alt: item.name, draggable: true, ...assetDragGuardPropsOf(item, dragLimitsRef.current.value, thumbTryRef.current), "data-asset-bytes": String(Number(item.scaled === true ? item.displayBytes : item.size) || 0), style: previewStyle, loading: "lazy", onError: markMediaBroken(item.path) });
 				if (item.kind === "video")
 					return h("video", {
 						src: assetRawSrcOf(item.path),
@@ -7453,6 +7918,11 @@ const CARD_ART_ASSET_REV = "0.9.9";
 										String(shrinkNotes[open.path]),
 								  )
 								: null,
+							/* 0.9.11 复测 [6]（D7）：这张刚在拖这一发被拦下时，逐字文案也长在灯箱里这张身上
+							   （约 7s 自己消退）；下面那条闸门理由行只在「现在这张拖不动」时出现，两者同一句文案。 */
+							assetOversizeNoticeOf(assetOversizeNoticeBox, open && open.path, Date.now())
+								? h("span", { "data-asset-oversize-note": "lightbox", style: { fontSize: "12px", lineHeight: "16px", color: "var(--dsw-alias-state-warning-primary, #b26a00)" } }, ASSET_OVERSIZE_NOTE)
+								: null,
 							/* 0.8.0 验收②：托盘灯箱同样说明「现在显示的就是拖动会带走的这张」，并把原图的
 							   两个出口点名。只有 scaled=true 才出这一行（thumbDisplayNoteOf 对无副本返回空串）。 */
 							thumbDisplayNoteOf(open) !== ""
@@ -7497,7 +7967,7 @@ const CARD_ART_ASSET_REV = "0.9.9";
 								assetMediaBrokenOf(brokenMedia, open.path)
 									? assetMediaFallback(open, ASSET_MEDIA_BROKEN_NOTE)
 									: open.kind === "image"
-										? h("img", { src: assetDisplaySrcOf(open), alt: open.name, draggable: true, ...assetDragGuardPropsOf(open, dragLimitsRef.current.value, thumbTryRef.current), onError: markMediaBroken(open.path), style: { display: "block", maxWidth: "100%", maxHeight: "64vh", margin: "0 auto" } })
+										? h("img", { src: assetDisplaySrcOf(open), alt: open.name, draggable: true, ...assetDragGuardPropsOf(open, dragLimitsRef.current.value, thumbTryRef.current), onError: markMediaBroken(open.path), "data-asset-bytes": String(Number(open.scaled === true ? open.displayBytes : open.size) || 0), style: { display: "block", maxWidth: "100%", maxHeight: "64vh", margin: "0 auto" } })
 										: open.kind === "video"
 											? h("video", { src: assetRawSrcOf(open.path), draggable: true, controls: true, autoPlay: true, onError: markMediaBroken(open.path), onLoadedMetadata: (event) => noteVideoDims(open.path, event.target), style: { display: "block", maxWidth: "100%", maxHeight: "64vh", margin: "0 auto" } })
 											: h("audio", { src: assetRawSrcOf(open.path), draggable: true, controls: true, autoPlay: true, onError: markMediaBroken(open.path), style: { width: "100%", padding: "16px" } }),
@@ -7642,6 +8112,84 @@ const CARD_ART_ASSET_REV = "0.9.9";
 							h("button", { type: "button", onClick: load, style: buttonStyle, title: "重新读取资产列表" }, "刷新列表"),
 						)
 					: null,
+				/* 0.9.11 t5（A 方案）：这一行就是「待引用」——拖起手时备好的原图路径引用摆在这儿，
+				   整条路径可见、可一键复制、并写清怎么把它带进消息（用户自己粘一次）。
+				   为什么不是自动写进输入框：宿主 composer 的文本态由编辑器自持，也没有对插件开放的草稿 API
+				   （全 bundle 扫 insertMention / setComposerDraft / setDraftText 均 0 命中），唯一能写文本的
+				   sendUserMessage 会新增一轮对话（队长裁定不走）。所以这一行只做「看得见 + 一次粘贴」：
+				   不自动发送、不自动调工具、不碰宿主编辑器。放在滚动层之外，跟 A3 那条错误行同一个理由。 */
+				pathRef
+					? h(
+							"div",
+							{
+								"data-asset-path-ref": pathRef.kind,
+								role: "status",
+								"aria-live": "polite",
+								style: {
+									display: "flex",
+									gap: "8px",
+									alignItems: "center",
+									flexWrap: "wrap",
+									padding: "8px 10px",
+									borderRadius: "10px",
+									border: `1px solid ${pathRef.kind === "degraded" || pathRef.kind === "failed" ? "var(--dsw-alias-state-error-primary)" : "var(--dsw-alias-border-l1)"}`,
+									background: "var(--dsw-alias-bg-layer-2)",
+									color: "var(--dsw-alias-label-primary)",
+									fontSize: "12px",
+									lineHeight: 1.45,
+								},
+							},
+							/* 0.9.11 复测 [6]（D7）：看得见的那一行换成短句（长说明整句进 title，一个字都没删），
+							   样式从「顶部横幅」降成副行；这一行按 stamp 自动消退（publish 里的钟），
+							   「知道了」「复制」两个按钮留着 —— 想立刻关掉或重试仍有出口，但它不再是必经一步。
+							   这一行【不】参与尺寸闸门：闸门归 assetDragGateOf，两边互不依赖（D8）。 */
+							h(
+								"span",
+								{
+									"data-asset-path-ref-note": "1",
+									title: String(pathRef.note || ASSET_PATH_REF_NOTE_ARMING),
+									style: { flex: "1 1 auto", minWidth: "200px", fontSize: "11px", lineHeight: "15px", color: "var(--dsw-alias-label-secondary)" },
+								},
+								assetPathRefRowTextOf(pathRef) || String(pathRef.note || ASSET_PATH_REF_NOTE_ARMING),
+							),
+							pathRef.ref
+								? h(
+										"code",
+										{
+											"data-asset-path-ref-value": "1",
+											title: "这一条就是原图的绝对路径（按宿主 @ 引用的写法）：粘到输入框，模型拿 comfy_* 的 image 就能直接吃原图，不是拖进来的那张副本",
+											style: { fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace", fontSize: "11px", wordBreak: "break-all", padding: "2px 6px", border: "1px dashed var(--dsw-alias-border-l1)", borderRadius: "6px" },
+										},
+										String(pathRef.ref),
+									)
+								: null,
+							pathRef.ref
+								? h(
+										"button",
+										{
+											type: "button",
+											"data-asset-path-ref-copy": "1",
+											title: "把这条原图路径引用复制到剪贴板，然后在输入框粘贴（Ctrl+V）",
+											style: buttonStyle,
+											onClick: () => {
+												void assetPathRefCopyClickOf(pathRef.ref, {}).then((copy) => {
+													assetPathRefPublish(assetPathRefBox, {
+														kind: copy.ok ? "copied" : "failed",
+														ref: pathRef.ref,
+														path: pathRef.path,
+														note: copy.ok ? ASSET_PATH_REF_NOTE_COPIED : ASSET_PATH_REF_NOTE_FAILED,
+														copyReason: copy.reason,
+														stamp: Date.now(),
+													});
+												});
+											},
+										},
+										"复制",
+									)
+								: null,
+							pathRef.ref ? h("button", { type: "button", "data-asset-path-ref-clear": "1", title: "关掉这一行（不影响拖拽，也不影响已经复制好的东西）", style: buttonStyle, onClick: () => assetPathRefClear(assetPathRefBox) }, "知道了") : null,
+						)
+					: null,
 				/* 0.7.0 需求⑦ A1：0.4.x 把 panelRef 挂在根节点上、只能去祖先里找滚动容器，可这个宿主发的
 				页签容器并不会滚（根只有 minHeight:0）—— 卡片一多就被裁掉，也没有滚动条。现在根负责高度分配，
 				下面「读取中 / 两种空列表 / 网格」四行装进这一层内层滚动层，panelRef 也挂在这层，
@@ -7724,6 +8272,19 @@ const CARD_ART_ASSET_REV = "0.9.9";
 													"span",
 													{ style: { fontSize: "11px", lineHeight: "14px", color: "var(--dsw-alias-state-error-primary)" } },
 													String(shrinkNotes[item.path]),
+											  )
+											: null,
+										/* 0.9.11 复测 [6]（队长裁定 D7）：刚才在这一格被拦下的那一发，把用户要的那句逐字
+										   文案长在【这一张】下面（不是托盘顶部那条通用横幅），无按钮，约 7s 自己消退。
+										   它只是说明：拦不拦由 assetDragGateOf 那三把尺子决定，与它出没出现无关（D8）。 */
+										assetOversizeNoticeOf(assetOversizeNoticeBox, item.path, Date.now())
+											? h(
+													"span",
+													{
+														"data-asset-oversize-note": "card",
+														style: { fontSize: "11px", lineHeight: "15px", color: "var(--dsw-alias-state-warning-primary, #b26a00)" },
+													},
+													ASSET_OVERSIZE_NOTE,
 											  )
 											: null,
 										/* (8) 操作行：保存/另存从灯箱搬到卡片上（删除是预览区右上角的红 ×） */
@@ -9038,7 +9599,7 @@ const CARD_ART_ASSET_REV = "0.9.9";
 						},
 						/* 0.8.0 验收①：这一格的 src 走 assetDisplaySrcOf —— 有副本就是 thumb-src（拖出去带的是
 						   副本字节），没副本回退原图 raw，地址仍由统一函数出、不许自己拼。视频/音频那一支不动。 */
-						h("img", { src: assetDisplaySrcOf(item), alt: name, loading: "lazy", onDragStart: (event) => { if (dragBlock !== "") { event.preventDefault(); console.warn(`dsh-comfyui client: 拖拽已拦下 —— ${dragNote}（${file}）`); } }, onLoad: (event) => noteDims(file, event.currentTarget), style: { width: "100%", height: "100%", objectFit: "cover", display: "block" } }),
+						h("img", { src: assetDisplaySrcOf(item), alt: name, loading: "lazy", onDragStart: (event) => { if (dragBlock !== "") { event.preventDefault(); console.warn(`dsh-comfyui client: 拖拽已拦下 —— ${dragNote}（${file}）`); } }, onLoad: (event) => noteDims(file, event.currentTarget), "data-asset-bytes": String(Number(item.scaled === true ? item.displayBytes : item.size) || 0), style: { width: "100%", height: "100%", objectFit: "cover", display: "block" } }),
 					);
 				}
 				const broken = thumbBroken[file] === true;
@@ -9510,7 +10071,7 @@ const CARD_ART_ASSET_REV = "0.9.9";
 						/* 0.8.6 t6（BUG5 第四面）：回合尾这格的 <img> 以前同样没有闸门。它的行来自
 						   GET /comfyui/assets（带 scaled / size / width / height），所以判定不用额外查东西：
 						   有副本 ⇒ 拖的是副本；超限又没副本 ⇒ 按下去 + title 里那句中文。 */
-						h("img", { src: assetDisplaySrcOf(item), alt: item.name, loading: "lazy", ...assetDragGuardPropsOf(item, assetDragLimitsBox.value, assetThumbTry), onLoad: item.live ? (event) => noteLiveDims(item.path, event.currentTarget) : undefined, style: { width: "100%", height: "100%", objectFit: "cover", display: "block" } }),
+						h("img", { src: assetDisplaySrcOf(item), alt: item.name, loading: "lazy", ...assetDragGuardPropsOf(item, assetDragLimitsBox.value, assetThumbTry), onLoad: item.live ? (event) => noteLiveDims(item.path, event.currentTarget) : undefined, "data-asset-bytes": String(Number(item.scaled === true ? item.displayBytes : item.size) || 0), style: { width: "100%", height: "100%", objectFit: "cover", display: "block" } }),
 						item.live && showBadge ? h("span", { style: liveBadgeStyle }, "临时") : null,
 					);
 				}
@@ -10097,19 +10658,26 @@ const CARD_ART_ASSET_REV = "0.9.9";
 			}
 			return pads;
 		};
-		/* ratioCanvas（:228）：mp 先定长边（sqrt(面积 × 长边/短边比)），再按同一长边推短边；
-		   两边各按 32 取整并夹 64–4096 —— 不是「每边各自按 mp 面积开方」，那样长边会偏小。 */
-		const outpaintRatioCanvasOf = (aspect, mp) => {
+		/* ratioCanvas（:228）：先定长边（sqrt(面积 × 长边/短边比)），再按同一长边推短边；
+		   两边各按 32 取整并夹 64–4096 —— 不是「每边各自按 mp 面积开方」，那样长边会偏小。
+		   0.9.11 t5（t3 F2）：把「面积窗口」（MP 滑条那 1–4）从这个算法里拆出来。内核 ratioCanvas
+		   （lib/outpaint.js:322-326）同样把 mp 夹进 1–4 ⇒ 窗口内的提交仍走 ratio+mp，与内核一字同式
+		   （fixture 的现势对拍不破）；窗口外的面积改用 resolution 族表达（width/height 能表达任意画布），
+		   那条路【不夹面积】，所以这里要留一份不按窗口夹的算法 outpaintRatioCanvasRealOf。 */
+		const outpaintRatioCanvasAreaOf = (aspect, areaPx) => {
 			if (!aspect) return null;
 			const w = aspect.w;
 			const h = aspect.h;
-			if (!(w > 0) || !(h > 0)) return null;
-			const area = Math.min(OUTPAINT_FORM_MP_MAX, Math.max(OUTPAINT_FORM_MP_MIN, outpaintNumOf(mp, 1))) * 1000000;
-			const longSide = Math.sqrt(area * (Math.max(w, h) / Math.min(w, h)));
+			if (!(w > 0) || !(h > 0) || !(areaPx > 0)) return null;
+			const longSide = Math.sqrt(areaPx * (Math.max(w, h) / Math.min(w, h)));
 			const longRounded = Math.min(OUTPAINT_FORM_RES_MAX, Math.max(OUTPAINT_FORM_RES_MIN, outpaintRoundToOf(longSide, OUTPAINT_FORM_ROUND_TO)));
 			const shortRounded = Math.min(OUTPAINT_FORM_RES_MAX, Math.max(OUTPAINT_FORM_RES_MIN, outpaintRoundToOf(longRounded * (Math.min(w, h) / Math.max(w, h)), OUTPAINT_FORM_ROUND_TO)));
 			return { width: w >= h ? longRounded : shortRounded, height: w >= h ? shortRounded : longRounded };
 		};
+		/* 窗口内：与内核 ratioCanvas 同式（先把 mp 夹进滑条窗口 1–4）。 */
+		const outpaintRatioCanvasOf = (aspect, mp) => outpaintRatioCanvasAreaOf(aspect, Math.min(OUTPAINT_FORM_MP_MAX, Math.max(OUTPAINT_FORM_MP_MIN, outpaintNumOf(mp, 1))) * 1000000);
+		/* 窗口外（0.9.11 t5 F2）：按【真实面积】开，不夹滑条窗口；提交那一发同时改走 resolution 族。 */
+		const outpaintRatioCanvasRealOf = (aspect, mp) => outpaintRatioCanvasAreaOf(aspect, outpaintNumOf(mp, 0) * 1000000);
 		/* ===== 镜像 lib/outpaint.js 的换算（改这里必须同步改内核，fixture 现势对拍） ======
 		   t16 落 X1（内核 :470-480 / :560-578）后语义变成：
 		   · pixels（固定像素 / 固定比例）= 原图(含 scale) + 四边 **精确相加**，插件**不吸画布、
@@ -10142,6 +10710,51 @@ const CARD_ART_ASSET_REV = "0.9.9";
 			width: Math.max(1, Math.round(base.width + pads.left + pads.right)),
 			height: Math.max(1, Math.round(base.height + pads.top + pads.bottom)),
 		});
+		/* 0.9.11 retest 复测③（队长裁定 D3/D4/D5）：四行读数的【唯一】派生口。
+		   病灶（用户复测原话「点击目标宽高比/目标分辨率有『档位切换』感：固定像素、固定比例、目标宽高比、
+		   目标分辨率四组数值联动基准错开」）：pads 与 width/height 各存各的 ——
+		   · 改「目标宽」只写 width（pads 一动不动 ⇒「外扩边距」那行读数不变，预览外框却按内核的画布扩了）；
+		   · 改「外扩边距 / 外扩比例」只写 pads（width/height 一动不动 ⇒「目标分辨率」那两格显示旧数，
+		     而提交又不发它们 = 用户说的「两数不变但无效」）；
+		   · 点目标比例 chip 又拿 draft.mp 里那个【陈旧面积】重算画布（截图里占位写 1.5MP，chip 一点面积翻倍）。
+		   合起来就是「切到另一套参数」。统一口径：几何只有一份 = 画布 + 四边（守恒式），四行都是它的显示：
+		   · outpaintGeomFromPadsOf：这一行拥有四边（固定像素 / 外扩比例 / 拖裁框）⇒ 宽高由 canvasFromPads 派生；
+		   · outpaintGeomFromCanvasOf：这一行拥有画布（目标分辨率 / 目标比例 chip / MP 滑条）⇒ 四边由内核同款
+		     distributePads 派生，画布先过内核 snapCanvas(round:"ceil")（D4：打 1300 · 吸附 16px ⇒ 1312，
+		     每边比逻辑值 +50 多出的那 6px 就是这一格吸附，UI 必须明说，不能让用户以为少了 6px）；
+		   · 两条都顺手把 mp 收养成【当前生效面积】（D3：chip 只改形状不改面积，面积只有 MP 滑条能显式改）。
+		     0.9.11 t5（t3 F2）：收养的是真实面积，不再夹进滑条那 1–4 的窗口 —— 上一版把 1312×624
+		     （0.8187MP）抬成 1MP，于是点一下 chip 面积凭空涨 22%（复测③ 的「档位切换感」），
+		     而且滑条读数（1）与卡片画的画布（0.82MP）说的不是同一个数。窗口只约束滑条与 ratio+mp 提交族：
+		     面积落在窗外时提交改走 resolution 族（见 outpaintRunBodyOf），滑条自己仍只能在 1–4 里拖
+		     —— 用户一拖就是显式改面积（D3）。0.1 是滑条步长，也是这个收养值的下限（再小的画布也读 0.1MP）。
+		   · 线上提交体仍是三族（D5：padsPx / ratio+mp / width+height 各自保留，内核接受面一字不动）。 */
+		const outpaintGeomAdoptMpOf = (canvas) => (canvas && Number.isFinite(canvas.width) && Number.isFinite(canvas.height) && canvas.width > 0 && canvas.height > 0
+			? Math.max(0.1, Math.round((canvas.width * canvas.height) / 100000) / 10)
+			: null);
+		const outpaintGeomFromPadsOf = (base, pads) => {
+			if (!base || !pads) return null;
+			const canvas = outpaintCanvasFromPadsOf(base, pads);
+			return { source: "pads", canvas, pads, width: canvas.width, height: canvas.height, mp: outpaintGeomAdoptMpOf(canvas), snapped: false, snapFrom: null };
+		};
+		const outpaintGeomFromCanvasOf = (base, canvas, snap, notes) => {
+			if (!base || !canvas) return null;
+			const asked = { width: Math.round(canvas.width), height: Math.round(canvas.height) };
+			const snappedCanvas = outpaintSnapCeilOf(asked.width, asked.height, snap, OUTPAINT_FORM_RES_MAX);
+			const target = { width: snappedCanvas.width, height: snappedCanvas.height };
+			const pads = outpaintDistributeOf(target, base, Array.isArray(notes) ? notes : []);
+			if (pads === null) return null;
+			return {
+				source: "canvas",
+				canvas: target,
+				pads,
+				width: target.width,
+				height: target.height,
+				mp: outpaintGeomAdoptMpOf(target),
+				snapped: snappedCanvas.snapped === true,
+				snapFrom: asked,
+			};
+		};
 		/* 画板变体的边距口径（内核 VARIANT_PAD_RULES / axisCropBudget / fitPadsToVariantRule）。padRule 由
 		   board 路由给（payload.padRule），认不出变体时是 null。这里镜像的是**夹取**那半边；
 		   forbidCrop:true（按比例 / 按方向）那半边内核直接抛 422（节点会自己把负数夹成 0 = 写的和跑的
@@ -10204,7 +10817,7 @@ const CARD_ART_ASSET_REV = "0.9.9";
 				const bAbs = -b;
 				const first = Math.floor((budget * aAbs) / (aAbs + bAbs) + 0.5);
 				next = { ...next, [ka]: aAbs > 0 ? -first : next[ka], [kb]: bAbs > 0 ? -(budget - first) : next[kb] };
-				if (notes) notes.push(`${ka}/${kb} 向内裁合计 ${a + b}px，超过这一轴原图 ${base ? base[sideKey] : "?"}px 能裁的上限 -${budget}px（${Number.isFinite(rule.cropFloorRatio) ? "画板节点每轴保底 10% 原图" : `向内裁后这一轴至少留 ${rule.cropKeepMin}px`}）：已按原比例分摊 → ${next[ka]} / ${next[kb]}`);
+				if (notes) notes.push(`${ka}/${kb} 向内裁合计 ${a + b}px，超过这一轴原图 ${base ? base[sideKey] : "?"}px 能裁的上限 -${budget}px（${Number.isFinite(rule.cropFloorRatio) ? "画板节点每轴保底 10% 原图" : `向内裁后这一轴至少留 ${rule.cropKeepMin}px`}）：已按原比例分摊 → ${next[ka]} / ${next[kb]}；请求 ${a + b}px / 生效 ${next[ka] + next[kb]}px / 被夹掉 ${-a - b + next[ka] + next[kb]}px（0.9.11 复测② D2：卡片与预览显示的是生效值，不是请求值）`);
 			}
 			return { pads: next, blocked };
 		};
@@ -10262,7 +10875,21 @@ const CARD_ART_ASSET_REV = "0.9.9";
 			let padsSource = "asked";
 			let blocked = "";
 			if (draft.mode === "targetRatio") {
-				const box = outpaintRatioCanvasOf(outpaintRatioAspectOf(draft.ratio), outpaintClampOf(draft.mp, OUTPAINT_FORM_MP_MIN, OUTPAINT_FORM_MP_MAX, 1));
+				/* 0.9.11 t7（t6 F7）：预览与提交体【同一条族规则】—— 见 outpaintRunBodyOf 的 ratio 支
+				   （0.9.11 t5 那一段：真实面积落在内核 mp 窗口之外时，这一发改走 resolution 族）。
+				   内核 ratio 族的 mp 窗口是 1–4（lib/outpaint.js:167 mpMin=1、ratioCanvas :322-326 同样夹 1–4），
+				   预览要是无条件按窗口换算，卡片上画的画布与真跑出来的就是两个数：<1MP 被抬进 1MP、>4MP 被压回 4MP。
+				   窗外取这一行已经联动出来的宽高（chip 会把真实宽高写进 draft），没有就按【真实面积】换算
+				   （outpaintRatioCanvasRealOf，与提交体同一枚）；窗内仍走与内核 ratioCanvas 同式的 outpaintRatioCanvasOf。
+				   后面 snap + 居中分配照原样跑，吸附口径没动（0.9.3 ⑩：打的数留在框里，真跑时内核同样向上 ceil 吸）。 */
+				const aspect = outpaintRatioAspectOf(draft.ratio);
+				const mpReal = outpaintNumOf(draft.mp, 1);
+				const outsideWindow = aspect !== null && (mpReal < OUTPAINT_FORM_MP_MIN || mpReal > OUTPAINT_FORM_MP_MAX);
+				const box = outsideWindow
+					? (outpaintNumOf(draft.width, 0) > 0 && outpaintNumOf(draft.height, 0) > 0
+						? { width: outpaintNumOf(draft.width, 0), height: outpaintNumOf(draft.height, 0) }
+						: outpaintRatioCanvasRealOf(aspect, mpReal))
+					: outpaintRatioCanvasOf(aspect, outpaintClampOf(draft.mp, OUTPAINT_FORM_MP_MIN, OUTPAINT_FORM_MP_MAX, 1));
 				if (!box) return null;
 				const snapped = outpaintSnapCeilOf(box.width, box.height, snap, maxSide);
 				canvas = { width: snapped.width, height: snapped.height };
@@ -10398,9 +11025,10 @@ const CARD_ART_ASSET_REV = "0.9.9";
 				/* F5 另两路等效：分辨率档看「这画布等效哪个比例」，目标比例档看「等效多少 MP」。
 				   能约成 ≤ratioPairMax 的整数比就直接写整数比，约不出来才退回白名单最近档（前缀 ≈）。 */
 				ratioToken: outpaintEquivalentRatioOf(canvas),
-				mp: canvas && canvas.width > 0 && canvas.height > 0
-					? Math.round(Math.min(OUTPAINT_FORM_MP_MAX, Math.max(OUTPAINT_FORM_MP_MIN, (canvas.width * canvas.height) / 1_000_000)) * 10) / 10
-					: null,
+				/* 0.9.11 t5（t3 F2）：这一枚读数与收养值共用一份口径（outpaintGeomAdoptMpOf）：读【真实
+				   等效面积】，不夹滑条窗口。夹过一次，旁边那个「占位 … · X MP」就在替一块画布说另一个数
+				   （0.82MP 的画布读成 1MP），与「所见即所得」这条硬约束相反。 */
+				mp: outpaintGeomAdoptMpOf(canvas),
 			};
 		};
 		/* F8：激活档四边全 0 = 这一档没有外扩（服务端 pixels 模式对此直接报错，:391-394）。
@@ -10581,8 +11209,25 @@ const CARD_ART_ASSET_REV = "0.9.9";
 				body.padsPx = pads;
 			} else if (wire === "ratio") {
 				const aspect = outpaintRatioAspectOf(draft.ratio);
-				body.ratio = aspect ? `${aspect.w}:${aspect.h}` : "1:1";
-				body.mp = outpaintClampOf(draft.mp, OUTPAINT_FORM_MP_MIN, OUTPAINT_FORM_MP_MAX, 1);
+				const mpReal = outpaintNumOf(draft.mp, 1);
+				/* 0.9.11 t5（t3 F2）：内核 ratio 族的 mp 窗口是 1–4（lib/outpaint.js:167 mpMin=1、
+				   ratioCanvas :322-326 同样夹 1–4）。真实面积落在窗外时再发 ratio+mp，内核会把面积夹进
+				   窗口 ⇒ 卡片上画的画布与真跑出来的画布是两个数（复测③ 的另一半：0.82MP 的点 16:9，
+				   面积被抬到 1.03MP）。窗口不放宽（队长裁定），这一发改用 resolution 族提交【同一块画布】：
+				   width/height 取这一行已经联动出来的生效画布，与预览同一个数。三族线上提交体一字不增（D5）。 */
+				if (aspect !== null && (mpReal < OUTPAINT_FORM_MP_MIN || mpReal > OUTPAINT_FORM_MP_MAX)) {
+					const linked = outpaintLinkedCanvasOf(source, draft);
+					const fromArea = outpaintRatioCanvasRealOf(aspect, mpReal);
+					const canvas = outpaintNumOf(draft.width, 0) > 0 && outpaintNumOf(draft.height, 0) > 0
+						? { width: draft.width, height: draft.height }
+						: (fromArea !== null ? fromArea : linked);
+					body.mode = "resolution";
+					body.width = outpaintResIntOf(canvas ? canvas.width : undefined);
+					body.height = outpaintResIntOf(canvas ? canvas.height : undefined);
+				} else {
+					body.ratio = aspect ? `${aspect.w}:${aspect.h}` : "1:1";
+					body.mp = outpaintClampOf(draft.mp, OUTPAINT_FORM_MP_MIN, OUTPAINT_FORM_MP_MAX, 1);
+				}
 			} else {
 				// 0.9.2 ⑨：这一格留空（draft 为 null）不是「交 0 / 交 1024」，而是交【当前其它档联动出来的画布】——
 				// 与卡片 placeholder 同一份 outpaintLinkedCanvasOf，看见的数字 == 交上去的数字。
@@ -10731,6 +11376,27 @@ const CARD_ART_ASSET_REV = "0.9.9";
 			if (bottomH > 0 && s.width > 0) rects.push({ left: s.left, top: s.top + s.height - bottomH, width: s.width, height: bottomH, edge: "bottom" });
 			return rects;
 		};
+		/* 0.9.11 R3（用户 2026-12-24 验收③「点目标比例后原图拖不动、右下角手柄也调不了」）：
+		   尺寸框那六枚手柄过去一律钉在 vg.frame 上，而 frame = stage ∪ source 的【外接框】。
+		   向内裁（目标框比原图小）时 frame 就是原图那块 ⇒ 右/下/右下角手柄落在原图的外沿，
+		   离屏幕上看得见的那个目标框角差着被裁掉的整段（现场探针：2730×1536 原图 + 9:16 目标
+		   ⇒ 可见框宽 104、手柄却在 260 那一侧，差 62px，还压在斜纹阴影里）。用户按看得见的位置
+		   去按，按到的是原图块 ⇒ 那一发是「挪原图 / 平移视角」，读起来就像「手柄没了、原图拖不动」。
+		   这一枚把命中区锚到【看得见的那一块】：原图块比目标框大（= 这一趟在向内裁）时，手柄贴 stage；
+		   外扩/等尺寸（原图块不大于目标框）时仍旧贴 frame ⇒ 0.9.9 之前所有外扩的命中位置一字不变。
+		   返回的是 frame 坐标系里的一个矩形（与 vg.stage / vg.ghost 同一份数字），交给
+		   outpaintHandleStyleOf 排六枚手柄；它只读这三个量，不写任何状态。 */
+		const outpaintHandleAnchorOf = (stage, ghost, frame) => {
+			const f = frame && frame.width > 0 && frame.height > 0 ? frame : null;
+			if (!f) return { left: 0, top: 0, width: 0, height: 0 };
+			const s = stage && stage.width > 0 && stage.height > 0 ? stage : null;
+			const g = ghost && ghost.width > 0 && ghost.height > 0 ? ghost : null;
+			// 「向内裁」的判据就用现场那份现成的比较：原图块哪一轴比目标框长，那一轴的手柄就该贴目标框。
+			if (s && g && (g.width > s.width + 1 || g.height > s.height + 1)) {
+				return { left: Math.round(s.left), top: Math.round(s.top), width: Math.round(s.width), height: Math.round(s.height) };
+			}
+			return { left: 0, top: 0, width: Math.round(f.width), height: Math.round(f.height) };
+		};
 		/* 拖原图本体 → 四边边距（t5 验收 1）。画布尺寸守恒：位移是「把原图在框里挪一挪」，
 		   不是缩放，所以左右之和 / 上下之和不变，只换分配。落点先按阈值取档（验收 4：拖完落在
 		   每 snap 一档的格子上；阈值 0 = 只取整），再夹进 [0, ±3000]：拖动期间不产生负边距 =
@@ -10750,9 +11416,21 @@ const CARD_ART_ASSET_REV = "0.9.9";
 		     `Math.max(0, …)` 一起作废，因为原图块已经不被 overflow 裁了（outpaintCropShadesOf）。
 		   固定比例档自 0.9.3 ④ 起不再有独立的 ratios 状态：四边只有 pads 一份真源，
 		   比例行是同一套几何的百分比视图，所以这里一律写 pads（旧的那条 ratios 分支删除）。 */
-		const outpaintBodyDragOf = (preview, mode, delta, snap, range) => {
+		const outpaintBodyDragOf = (preview, mode, delta, snap, range, reposition) => {
 			if (!preview || !preview.pads || !preview.scaledSource) return null;
-			if (mode !== "pixels") return null;
+			/* 0.9.11 R3（队长裁定 D2 = 方案 ii「挪裁框」开关）+ 复测③（t2 把卡片默认态翻成【打开】）：
+			   开关关着 ⇒ 这一支与 0.9.3 ② 一字不变（targetRatio / resolution 两档返回 null，
+			   卡片在按下那一刻就把那一发分给「平移视角」，纯函数层不跨档）。那条不跨档的钉在
+			   tests/outpaint_form_fixture_test.cjs:1088（ratios 族）与 :1091-1092（targetRatio 族：
+			   第六个参数不传 ⇒ null），另加 tests/verify-0.9.3-client.mjs:1488、tests/verify-0.9.11-retest.mjs §C4 与
+			   tests/verify-0.9.11-rework.mjs §5b:366 —— 本文件里那条引用以前写错成
+			   verify-0.9.3-client.mjs:1476（那一行现在是别的东西），t5 F4 改正。
+			   开关打开（现默认） ⇒ 同一套 moveAxis 数学照搬到这两档：位移分摊到对侧、【每一轴两条边距之和不变】
+			   ⇒ 目标画布尺寸一个像素都不动，只是裁框在原图里挪位（用户要的就是「把裁框挪到原图某一块上」）。
+			   这两档的 pads 本来是内核 distributePads 居中算出来的，所以这一动的落点由 outpaintDragPatchOf
+			   把那行切到「固定像素」并明说（switched=true）：不这么做的话，写进 draft 的 pads 与
+			   跑出来的 pads 就是两个数（0.9.3 当年正是为此返回 null）。 */
+			if (mode !== "pixels" && reposition !== true) return null;
 			const min = range && Number.isFinite(Number(range.min)) ? Number(range.min) : -OUTPAINT_FORM_PAD_ABS;
 			const max = range && Number.isFinite(Number(range.max)) ? Number(range.max) : OUTPAINT_FORM_PAD_ABS;
 			const totalX = outpaintNumOf(preview.pads.left, 0) + outpaintNumOf(preview.pads.right, 0);
@@ -10773,7 +11451,7 @@ const CARD_ART_ASSET_REV = "0.9.9";
 			};
 			const x = moveAxis(outpaintNumOf(preview.pads.left, 0), outpaintNumOf(preview.pads.right, 0), outpaintNumOf(delta && delta.x, 0));
 			const y = moveAxis(outpaintNumOf(preview.pads.top, 0), outpaintNumOf(preview.pads.bottom, 0), outpaintNumOf(delta && delta.y, 0));
-			return { patch: { pads: { left: x.first, right: x.second, top: y.first, bottom: y.second } }, switched: false };
+			return { patch: { pads: { left: x.first, right: x.second, top: y.first, bottom: y.second } }, switched: false, reposition: reposition === true };
 		};
 		/* 0.9.3 ⑧（真机⑧）：拖原图右下角**不得改动目标分辨率**。
 		   「目标分辨率」档的两格在 0.9.2 ⑨ 之后允许留空（draft.width/height = null = 跟其它档联动），
@@ -10850,6 +11528,14 @@ const CARD_ART_ASSET_REV = "0.9.9";
 			if (!result || !result.patch) return null;
 			const patch = { ...result.patch };
 			if (kind === "body") {
+				/* 0.9.11 R3（队长裁定 D2）：卡片那枚「挪裁框」开关【打开】时，outpaintBodyDragOf 才会
+				   在结果上带 reposition:true。这时候 targetRatio / resolution 两档也允许写四边，代价是
+				   把那一行切到「固定像素」并明说（switched=true）—— 不切过去，写进 draft 的 pads 与
+				   内核 distributePads 跑出来的 pads 就是两个数（0.9.3 ② 当年正为此返回 null）。
+				   开关关着 ⇒ 下面那两条判断与 0.9.3 一字不变（不跨档的钉仍旧绿）。 */
+				if (result.reposition === true && mode !== "pixels" && mode !== "ratio") {
+					return { patch: { ...patch, mode: "pixels" }, switched: true, overflow: false, reposition: true };
+				}
 				if (mode !== "pixels" && mode !== "ratio") return null;
 				return { patch, switched: false, overflow: false };
 			}
@@ -11603,25 +12289,31 @@ const CARD_ART_ASSET_REV = "0.9.9";
 		   cornerTL 压左/上），四角互不重叠 ⇒ 同一个点只可能落进一枚手柄。样式仍全透明（不可见灰条）。 */
 		const outpaintHandleStyleOf = (frame, edge) => {
 			const hit = OUTPAINT_FORM_HIT_PX;
+			/* 0.9.11 R3：这一枚以前只认 {width,height}（隐含 left/top=0，因为手柄永远贴 frame 那块），
+			   现在收 outpaintHandleAnchorOf 给的【带 left/top 的矩形】：向内裁时那是目标框（stage）在
+			   frame 坐标系里的位置。left/top 缺省（旧调用、旧夹具只传 width/height）就按 0 算
+			   ⇒ 外扩那一族的落点逐字节不变。 */
+			const ox = Number.isFinite(Number(frame && frame.left)) ? Math.round(Number(frame.left)) : 0;
+			const oy = Number.isFinite(Number(frame && frame.top)) ? Math.round(Number(frame.top)) : 0;
 			if (edge === "left" || edge === "cornerTL") {
 				return {
-					left: "0px",
-					top: "0px",
+					left: `${ox}px`,
+					top: `${oy}px`,
 					width: `${hit}px`,
 					height: edge === "left" ? `${frame.height}px` : `${hit}px`,
 				};
 			}
 			if (edge === "top") {
-				return { left: `${hit}px`, top: "0px", width: `${Math.max(0, frame.width - hit * 2)}px`, height: `${hit}px` };
+				return { left: `${ox + hit}px`, top: `${oy}px`, width: `${Math.max(0, frame.width - hit * 2)}px`, height: `${hit}px` };
 			}
 			if (edge === "bottom") {
-				return { left: `${hit}px`, top: `${frame.height - hit}px`, width: `${Math.max(0, frame.width - hit * 2)}px`, height: `${hit}px` };
+				return { left: `${ox + hit}px`, top: `${oy + frame.height - hit}px`, width: `${Math.max(0, frame.width - hit * 2)}px`, height: `${hit}px` };
 			}
 			if (edge === "right") {
-				return { left: `${frame.width - hit}px`, top: `${hit}px`, width: `${hit}px`, height: `${Math.max(0, frame.height - hit * 2)}px` };
+				return { left: `${ox + frame.width - hit}px`, top: `${oy + hit}px`, width: `${hit}px`, height: `${Math.max(0, frame.height - hit * 2)}px` };
 			}
 			// corner = 右下角（两轴一起改），最后画 ⇒ 压在右边与下边两条命中区之上，和 0.9.1 一样。
-			return { left: `${frame.width - hit}px`, top: `${frame.height - hit}px`, width: `${hit}px`, height: `${hit}px` };
+			return { left: `${ox + frame.width - hit}px`, top: `${oy + frame.height - hit}px`, width: `${hit}px`, height: `${hit}px` };
 		};
 		const outpaintHandleCursorOf = (edge) => {
 			if (edge === "corner") return "nwse-resize";
@@ -11989,21 +12681,43 @@ const CARD_ART_ASSET_REV = "0.9.9";
 				folded: Math.max(0, Math.round(outpaintNumOf(src.folded, 0))) + (unique.length - kept.length),
 			};
 		};
-		const outpaintCardSnapshotOf = (draft, view, roundsState, at = Date.now()) => ({
-			v: OUTPAINT_CARD_PREFS_VERSION,
-			savedAt: at,
-			draft: outpaintCardDraftRestoreOf(draft),
-			/* fitLock 在卡里是【数字】（首屏定下的 fit，0 = 没锁），写快照就按数字写 ——
-			   之前这里写的是 `=== true` 的布尔，读回来 outpaintNumOf 认不出 ⇒ 锁永远回不来。 */
-			view: { zoom: view.zoom, panX: view.panX, panY: view.panY, fitLock: outpaintNumOf(view.fitLock, 0) },
-			rounds: { rounds: (roundsState.rounds || []).map((round) => ({ ...round })), folded: outpaintNumOf(roundsState.folded, 0) },
-		});
+		const outpaintCardSnapshotOf = (draft, view, roundsState, at = Date.now(), reposition) => {
+			const snap = {
+				v: OUTPAINT_CARD_PREFS_VERSION,
+				savedAt: at,
+				draft: outpaintCardDraftRestoreOf(draft),
+				/* fitLock 在卡里是【数字】（首屏定下的 fit，0 = 没锁），写快照就按数字写 ——
+				   之前这里写的是 `=== true` 的布尔，读回来 outpaintNumOf 认不出 ⇒ 锁永远回不来。 */
+				view: { zoom: view.zoom, panX: view.panX, panY: view.panY, fitLock: outpaintNumOf(view.fitLock, 0) },
+				rounds: { rounds: (roundsState.rounds || []).map((round) => ({ ...round })), folded: outpaintNumOf(roundsState.folded, 0) },
+			};
+			/* 0.9.11 R3（挪裁框开关）：只有【打开】才写这一个键 —— 关着是默认值，旧快照（0.9.3–0.9.10
+			   写下的那批）里没有这个键，读回来按「关闭」处理，于是【不升版本号、不迁移、不重写】旧条目
+			   （0.9.3 ③ 那条「记忆不能变成关不掉的粘性」也照旧：复位走的是删键 + 立写初始快照）。 */
+			if (reposition === true) snap.reposition = true;
+			return snap;
+		};
 		const outpaintCardRestoreOf = (snapshot) => {
 			if (!snapshot || snapshot.v !== OUTPAINT_CARD_PREFS_VERSION) return null;
 			const draft = outpaintCardDraftRestoreOf(snapshot.draft);
 			if (!draft) return null;
-			return { draft, view: outpaintCardViewRestoreOf(snapshot.view), rounds: outpaintCardRoundsRestoreOf(snapshot.rounds) };
+			/* 0.9.11 R3：读回那个键；缺键 ⇒ false（旧快照原样可用）。 */
+			return { draft, view: outpaintCardViewRestoreOf(snapshot.view), rounds: outpaintCardRoundsRestoreOf(snapshot.rounds), reposition: snapshot.reposition === true };
 		};
+		/* 0.9.11 retest 复测③（拖拽那一半）：卡片级【默认值】的判口，与上面那枚恢复函数分开——
+		   恢复函数说的还是【快照里写了什么】（缺键 ⇒ false，0.9.11 R3 的钉一字不动），
+		   这一枚说的是【这张卡没被用户动过开关时该按哪一态】：
+		   · 快照里显式写着 false ⇒ false（留给以后真要把关闭态存下来的写法，今天写不出来，见实现报告）；
+		   · 其余一律 true ⇒ 用户复测③ 的原话「选中目标宽高比后仍无法拖拽原图主体，只能拖原图右下角」
+		     就是 0.9.11 R3 把「挪裁框」默认关着造成的：按住原图块在 targetRatio / resolution 两档退回
+		     「平移视角」，看起来像「那块拖不动」。默认打开 ⇒ 按住原图块 = 把裁框在原图里挪
+		     （每一轴两条边距之和守恒 ⇒ 目标画布一个像素不变），第一拖把那一行切到「固定像素」并明说；
+		   · 纯函数级的「不跨档」钉（outpaintBodyDragOf 第六个参数不是字面 true ⇒ null，
+		     tests/outpaint_form_fixture_test.cjs:1088（ratios 族）与 :1091-1092（targetRatio 族：第六个参数不传 ⇒ null）、
+		     tests/verify-0.9.3-client.mjs:1488、tests/verify-0.9.11-rework.mjs §5b:366、tests/verify-0.9.11-retest.mjs §C4）
+		     因此全部原样成立。旧注释误指 verify-0.9.3-client.mjs:1476（那一行现在是别的东西），t5 F4 已改正一处、
+		     这一处是同类残留，t7 F8 一并改正。 */
+		const outpaintBodyRepositionDefaultOf = (snapshot) => !(snapshot && typeof snapshot === "object" && snapshot.reposition === false);
 
 		/* ==== 0.9.3 ⑤/⑦（真机⑤⑦）：卡内多轮次画廊 ======================================
 		   真机⑤：第二次重抽把第一次那排图顶掉了（0.9.2 只有一个 gallery slot，setGallery 每次整体替换）。
@@ -12281,9 +12995,14 @@ const CARD_ART_ASSET_REV = "0.9.9";
 			const cardStorage = () => (window && window.localStorage ? window.localStorage : null);
 			const restoredRef = useRef(undefined);
 			if (restoredRef.current === undefined) {
-				restoredRef.current = outpaintCardRestoreOf(outpaintCardPrefsReadOf(cardStorage(), cardKey));
+				/* 0.9.11 retest 复测③：这里多留一份【原始快照】（未经恢复函数归一），
+				   只给下面那枚「挪裁框」默认值判「这张卡有没有被显式关掉过」用；
+				   恢复函数本身的口径（缺键 ⇒ false）一字未动 ⇒ 0.9.11 R3 的钉原样绿。 */
+				const rawSnapshot = outpaintCardPrefsReadOf(cardStorage(), cardKey);
+				restoredRef.current = { raw: rawSnapshot, restored: outpaintCardRestoreOf(rawSnapshot) };
 			}
-			const restored = restoredRef.current;
+			const restored = restoredRef.current.restored;
+			const repositionSnapshot = restoredRef.current.raw;
 			const initialDraft = () => ({
 				/* F1/F2（预填反解）：mode 走 outpaintUiModeOf，读的是**线上词表**（服务端只会回
 				   pixels / ratio / resolution，固定像素与固定比例都回 pixels），不是把 args.mode 当 UI 键。 */
@@ -12300,6 +13019,27 @@ const CARD_ART_ASSET_REV = "0.9.9";
 				prompt: args && typeof args.prompt === "string" ? args.prompt : "",
 			});
 			const [draft, setDraft] = useState(() => (restored ? restored.draft : initialDraft()));
+			/* 0.9.11 R3（队长裁定 D2 = 方案 ii「挪裁框」开关；卡片默认态在复测③ 翻成打开，见下面第二段注释）：
+			   关着 = 0.9.3 ② 的原样：targetRatio / resolution 两档按住原图块仍旧是【平移视角】，
+			   纯函数层「不传第六个参数 ⇒ null」那条不跨档的钉一字不动
+			   （tests/outpaint_form_fixture_test.cjs:1091-1092；旧注释误指 verify-0.9.3-client.mjs:1476，t5 F4 改正）。
+			   打开 = 这两档也能按住原图把裁框在原图里挪：每一轴两条边距之和不变 ⇒ 目标画布尺寸守恒，
+			   代价是那一行切到「固定像素」并明说（四边从内核居中派生变成用户手里的四个显式数）。
+			   它是这张卡的一个【交互开关】，不是扩图参数 ⇒ 绝不进提交 body
+			   （OUTPAINT_RUN_FIELDS 那条白名单钉仍旧过），只随卡片快照多存一个键：
+			   写入端只在打开时写键 ⇒ 旧快照（没这个键）读回来是【打开】（0.9.11 复测③ 起的默认态）。
+			   0.9.11 t5 F6 登记的已知偏离：写入端只在 true 时写键（tests/verify-0.9.11-retest.mjs §E 钉着这一行），
+			   所以【显式关掉】这一发不会被持久化 —— 刷新之后回到默认「打开」。三态快照要等队长裁决再改。 */
+			/* 0.9.11 retest 复测③：默认态从「关闭」翻成「打开」（用户复测原话：选中目标宽高比后
+			   仍无法拖拽原图主体，只能拖原图右下角）。翻转只发生在这一枚 useState 的初值，
+			   走 outpaintBodyRepositionDefaultOf：没被显式关掉过 ⇒ 打开；显式 false ⇒ 关闭。
+			   纯函数级的「不跨档」语义（第六个参数不是字面 true ⇒ null）与开关按钮、三态 DOM 读数
+			   全部原样保留，关掉那一发仍旧退回「平移视角」。 */
+			const [reposition, setReposition] = useState(() => outpaintBodyRepositionDefaultOf(repositionSnapshot));
+			/* 0.9.11 R3：拖手柄 / 挪裁框把控件表切了行（routed.switched）时，那句话以前只落进一行灰字 note，
+			   用户读成「右下角手柄调不了」。这里多一份状态，让它在预览区下方以警示色单独成行
+			   （与「向内裁」「latent 与画布差」那两行同一处、同一色），灰字 note 照旧写、不删。 */
+			const [dragNotice, setDragNotice] = useState(null); // null | { kind: "switched" | "reposition", text: string }
 			/* board 路由（GET /comfyui/outpaint/board）带回首条真值：原图尺寸、外补链识别结果、
 			   该画板变体的边距窗口（payload.padRule，t7 F6：±3000 只是「可视化」的口径，按方向 /
 			   核心补边只接受 ≥0）、以及服务端 limits（含 maxSingleSideCrop）。预览与输入夹紧都用它们，
@@ -12448,6 +13188,11 @@ const CARD_ART_ASSET_REV = "0.9.9";
 				   拖拽那条走 setDraft，所以在 applyDragFrame 里另记一笔）。 */
 				if (patchValue && patchValue.mode !== undefined) touchedRef.current.mode = true;
 				if (patchValue && patchValue.ratio !== undefined) touchedRef.current.ratio = true;
+				/* 0.9.11 R3：上面那行拖拽回执讲的是【上一次拖动】改了什么。用户接着手动改任何字段
+				   （点比例按钮、键入边距、拖滑条）之后它还挂着，会被读成「刚才那次改动还在生效」。
+				   patch 是所有 draft 改动的唯一入口（拖拽那条走 setDraft，不经过这里），所以在这一枚清
+				   最省事，而且不会在拖动途中把自己清掉。 */
+				setDragNotice(null);
 				setDraft((current) => ({ ...current, ...patchValue }));
 			};
 			/* R1（t15 复核）：输入即时按窗口夹紧，界面上永远显示**生效值**，不会出现「框里 99999、
@@ -12473,12 +13218,24 @@ const CARD_ART_ASSET_REV = "0.9.9";
 			     框里仍是用户自己打的那串字符（真机⑩ 的「输 100 被夹成 0 / 数值被吞」就是旧口径
 			     把值四舍五入到能整除 snap 的格点：123→128、122→120、100@5→0），联动照跟。
 			   写回的就是生效值 ⇒ 输入框读数、预览、提交 body 三处同一份数。 */
+			/* 0.9.11 retest 复测③（队长裁定 D3/D4）：四行联动的基准块 = 缩放后的原图块
+			   （内核 distributePads 的 base，与预览、提交 body 同一份 = preview.scaledSource）。
+			   geomSync 把「谁拥有四边」这一族写完，顺手把【目标分辨率那两格 + MP 面积】摊成同一份几何的
+			   派生读数 ⇒ 用户之后去看「目标分辨率」看到的不是旧数，而是这份几何的等效宽高（D5：提交体
+			   仍旧按 mode 发 padsPx，那两格只是显示 + 在 resolution 档才是线上字段）。
+			   预览还没回来（base 读不出）就退回「只写这一族」的旧写法，绝不拿 null 去派生。 */
+			const geomBase = () => (preview && preview.scaledSource ? preview.scaledSource : null);
+			const geomSync = (current, patchValue) => {
+				const geom = outpaintGeomFromPadsOf(geomBase(), patchValue.pads);
+				if (geom === null) return patchValue;
+				return { ...patchValue, pads: geom.pads, width: geom.width, height: geom.height, mp: geom.mp === null ? current.mp : geom.mp };
+			};
 			const patchPadEdge = (key, value, commit) => setDraft((current) => {
 				touchedRef.current.mode = true;
 				const pad = commit
 					? outpaintInputPadOf(value, current.snap, padWindow(), current.pads[key])
 					: outpaintInputPadLiveOf(value, padWindow(), current.pads[key]);
-				return { ...current, mode: OUTPAINT_FORM_ROW_MODE.pads, pads: { ...current.pads, [key]: pad } };
+				return geomSync(current, { ...current, mode: OUTPAINT_FORM_ROW_MODE.pads, pads: { ...current.pads, [key]: pad } });
 			});
 			const patchPads = (key, value) => patchPadEdge(key, value, true);
 			const patchPadsLive = (key, value) => patchPadEdge(key, value, false);
@@ -12495,7 +13252,7 @@ const CARD_ART_ASSET_REV = "0.9.9";
 				touchedRef.current.mode = true;
 				const raw = outpaintPercentToPadOf(value, outpaintPercentSideOf(preview, key), padWindow(), current.pads[key]);
 				const pad = commit ? outpaintSnapStepOf(raw, current.snap) : raw;
-				return { ...current, mode: OUTPAINT_FORM_ROW_MODE.ratios, pads: { ...current.pads, [key]: pad } };
+				return geomSync(current, { ...current, mode: OUTPAINT_FORM_ROW_MODE.ratios, pads: { ...current.pads, [key]: pad } });
 			});
 			const patchRatios = (key, value) => patchRatioEdge(key, value, true);
 			const patchRatiosLive = (key, value) => patchRatioEdge(key, value, false);
@@ -12636,7 +13393,15 @@ const CARD_ART_ASSET_REV = "0.9.9";
 			   「点一下比例按钮原图就少一块／消失」，而且只能再去原图块上挪一下才回来（那一下把 pad 夹回 ≥0
 			   并顺手翻了档位）。现在原图块一律画全（不被 stage 裁），要裁的那几块改用阴影标出来：
 			   矩形由纯函数算，鼠标不动、参数不变就有确定的矩形可钉，谁都不靠「再点一下画布」恢复。 */
-			const cropShades = vg ? outpaintCropShadesOf(vg) : [];
+				const cropShades = vg ? outpaintCropShadesOf(vg) : [];
+				/* 0.9.11 R3（用户 2026-12-24 验收③「右下角手柄无法调整」的病根之一）：六枚尺寸框手柄以前
+				   一律锚在 vg.frame = stage ∪ 原图 的外接框上。纯内向（目标框比原图小）时那块外接框就是
+				   原图本身 ⇒ 右/下/右下角命中区跑到【原图外沿】，而看得见的目标框四边在里头一圈，
+				   光标在那个位置不变 ←→/↕/↘，用户读成「手柄失灵」。这一枚把命中区改锚到【看得见的那一圈】
+				   （outpaintHandleAnchorOf：原图哪一轴比目标框长，那一轴就贴 stage）。
+				   外扩的原样不变：那种形状下 frame == 目标框 ∪ 原图且原图不溢出，anchor 逐值等于 vg.frame
+				   （left/top = 0），vg.frame 那份数字一字不改地留在下面给别的层用。 */
+				const handleAnchor = vg ? outpaintHandleAnchorOf(vg.stage, vg.ghost, vg.frame) : null;
 			/* 0.9.3 ④（真机④ / 队长裁定 8）：模型预填只有 ratios（服务端 ratios 口径）时，卡片不再为此
 			   保留一条独立的「固定比例」状态 —— 等 board 量到原图尺寸，把 ratios 一次性换算成整数四边
 			   （outpaintLinkedPadsOf 走的就是服务端 ratioExpandToPixels 那条 outpaintRatioPxOf），
@@ -12678,6 +13443,8 @@ const CARD_ART_ASSET_REV = "0.9.9";
 				draft,
 				{ zoom: view.zoom, panX: view.panX, panY: view.panY, fitLock },
 				roundsState,
+				undefined,
+				reposition,
 			);
 			const flushCardPrefs = () => {
 				const pending = cardPrefsTimerRef.current;
@@ -12701,7 +13468,7 @@ const CARD_ART_ASSET_REV = "0.9.9";
 				}, OUTPAINT_CARD_PREFS_DEBOUNCE_MS);
 				cardPrefsTimerRef.current = timer;
 				return () => clearTimeout(timer);
-			}, [cardKey, draft, view]);
+			}, [cardKey, draft, view, reposition]);
 			useEffect(() => {
 				if (cardKey === "") return undefined;
 				const snapshot = cardSnapshotNow();
@@ -12776,6 +13543,10 @@ const CARD_ART_ASSET_REV = "0.9.9";
 				flushCardPrefs();
 				setDraft(initialDraft());
 				setView({ ...OUTPAINT_FORM_VIEW_RESET });
+				/* 0.9.11 R3：「挪裁框」属于这张卡的记忆之一 ⇒ 复位也把它清回默认（关闭），
+				   连带那行警示回执一起消失；别的预览表不受影响（同上一条 ③ 的口径）。 */
+				setReposition(false);
+				setDragNotice(null);
 				/* 0.9.5 #8：复位不再写 ref（旧 `fitLockRef.current = 0` 靠「下一趟 render 现算再锁」），
 				   改成把「复位发生在哪一档 boardKey + 第几次复位」写进 state ⇒ 下面那颗 useMemo 重算并按
 				   当前几何现算锁。只作废当前这一档：之后换原图仍按记忆里的 fit 重新锁，跟旧写法同一顺序。 */
@@ -12877,6 +13648,22 @@ const CARD_ART_ASSET_REV = "0.9.9";
 				setFitReset((current) => ({ key: boardKey, n: current.n + 1 }));
 				setView({ ...OUTPAINT_FORM_VIEW_RESET });
 			};
+			/* 0.9.11 R3（队长裁定 D2 = 方案 ii）：那颗「挪裁框」开关的落点。它只动一个【交互布尔】+
+			   一句人话：不碰 draft、一个扩图参数都不发、不请求服务端 —— 与 ＋/－/复位视角 同一类控件。
+			   顺手清掉上一拖留下的那行警示回执（它讲的是【上一次拖动】的结果，开关都改了还挂着会读成
+			   「还在生效」）。开关值随这张卡的快照存一个键（见 outpaintCardSnapshotOf / RestoreOf），
+			   默认打开（0.9.11 复测③ D5 翻态）⇒ 这两档按住原图块 = 挪裁框；这一枚关掉才退回 0.9.3 ②
+			   「这两档按住原图 = 平移，不跨档」那条老语义（关掉态在纯函数层钉着：
+			   tests/outpaint_form_fixture_test.cjs:1088 / :1091-1092、tests/verify-0.9.3-client.mjs:1488、
+			   tests/verify-0.9.11-rework.mjs §5b:366、tests/verify-0.9.11-retest.mjs §C4）。 */
+			const toggleReposition = () => {
+				const next = reposition !== true;
+				setReposition(next);
+				setDragNotice(null);
+				setNote(next
+					? "已打开「挪裁框」：在「目标比例」「目标分辨率」两档按住原图块拖 = 把目标裁框在原图里挪位置（每一轴两条边距之和守恒 ⇒ 目标画布尺寸一个像素不变），第一拖会把那一行控件表切到「固定像素」并在预览区下方明说。不想挪就把这一枚关掉，那一发交回「平移视角」。"
+					: "已关掉「挪裁框」：「目标比例」「目标分辨率」两档按住原图块交回「平移视角」（0.9.3 ② 的老语义；0.9.11 复测③ 起这一枚默认是【打开】的，关掉只是这一张卡里退回平移，刷新后会回到打开）；要自己定四边就用「固定像素」那一档，或者再点这一枚开关。");
+			};
 			/* 开发模式（需求②-①）：说明 / debug / notes 这类长解释句默认不显示，只在开发模式下出现。
 			   两个入口：工具参数带 debug（与 comfy_outpaint 的 debug 旗标同一形状），
 			   或宿主注入 window.__dshComfyDevMode（真机验收 / 排障时手动打开）。 */
@@ -12922,7 +13709,7 @@ const CARD_ART_ASSET_REV = "0.9.9";
 				if (!drag || !(drag.fit > 0)) return;
 				const delta = { x: drag.dx / drag.fit, y: drag.dy / drag.fit };
 				const raw = drag.kind === "body"
-					? outpaintBodyDragOf(drag.preview, drag.mode, delta, drag.snap, drag.range)
+					? outpaintBodyDragOf(drag.preview, drag.mode, delta, drag.snap, drag.range, drag.reposition)
 					: drag.kind === "scale"
 						? outpaintScaleDragOf(drag.preview, drag.source, drag.scale, delta, drag.snap)
 						: outpaintFrameDragOf(drag.preview, drag.mode, drag.edge, delta, drag.snap);
@@ -12946,7 +13733,21 @@ const CARD_ART_ASSET_REV = "0.9.9";
 				   四边或目标尺寸，档位跟着 result.patch.mode 走（只有 frame 那一路可能 switched）。 */
 				touchedRef.current.mode = true;
 				setDraft((current) => ({ ...current, ...routed.patch }));
-				if (routed.switched) setNote(`这一档的字段在线上表达不了刚才的改动（只装得下按钮档 + MP，或四边比例超 0–3），已把控件表切到「${OUTPAINT_FORM_MODE_LABELS[routed.patch.mode]}」，参数照旧可读。`);
+				if (routed.switched) {
+					const switchedText = `这一档的字段在线上表达不了刚才的改动（只装得下按钮档 + MP，或四边比例超 0–3），已把控件表切到「${OUTPAINT_FORM_MODE_LABELS[routed.patch.mode]}」，参数照旧可读。`;
+					setNote(switchedText);
+					/* 0.9.11 R3（用户 2026-12-24 验收③「右下角手柄无法调整」）：这一句以前【只】进上面那行
+					   灰字 note —— 它离预览区远、颜色淡，用户看不到，于是把「手柄在看得见的位置之外」这一动
+					   读成手柄失灵。现在同一件事在预览区下方以警示色单独成行（与「向内裁」那行同一处同一色）。
+					   挪裁框那一发要说的不是「线上表达不了」而是另一笔账：目标画布没动，只是四边从
+					   内核居中派生变成用户手里的四个显式数（每轴两条边距之和守恒 ⇒ 画布尺寸不变）。 */
+					setDragNotice(routed.reposition === true
+						? {
+							kind: "reposition",
+							text: `已按「挪裁框」把裁框在原图里挪好：目标画布尺寸一个像素没动（每一轴两条边距之和守恒），控件表切到「${OUTPAINT_FORM_MODE_LABELS[routed.patch.mode]}」——这一档的四边本来是内核居中派生的，现在变成你手里的四个显式数。不想挪就把开关关掉，那一发回到「平移视角」。`,
+						}
+						: { kind: "switched", text: switchedText });
+				}
 				else if (routed.overflow) setNote("原图已经比目标框大了：四边转成向内裁（负数），目标框不会跟着原图走 —— 这就是 0.9.3 ⑧ 要的「拖原图不许把目标读数拖着走」；想要留白请把缩放柄或滑条往回拖。");
 			};
 			/* 0.9.3 t17 A：「原图大小」滑条 = 与右下角手柄同一个效果入口（真机第三批 A）。
@@ -12975,7 +13776,14 @@ const CARD_ART_ASSET_REV = "0.9.9";
 				   "ratio" 这个旧 UI 档在 0.9.3 没有任何入口能进入（uiModeOf 不再返回它、ROW_MODE 不再映射它），
 				   万一从旧快照/旧 board 带进来，outpaintBodyDragOf 会返回 null ⇒ 这里直接退回平移，
 				   不在拖动里跨档（队长裁定 6）。 */
-				if (draft.mode === "pixels") return beginDrag("body", "")(event);
+				/* 0.9.11 R3（队长裁定 D2）+ 复测③：上面那句「那两档按住原图块仍是平移」只在用户把
+				   「挪裁框」这一枚【关掉】时才成立。开关打开 ⇒ 这两档也走 body 拖（四边写回 + 那一行切到「固定像素」，
+				   切档由 commitDragPatch 明说）；开关关着 ⇒ 这一行与 0.9.3 逐字节同义。
+				   复测③ 之前默认是关的（0.9.3 ② 摘掉这条链路的理由：拖十像素把被裁的图抹回来 + 顺手改档，
+				   对没打算挪裁框的用户是坑）；复测③ 用户明确要「选中目标宽高比后能按住原图主体挪裁框」，
+				   于是默认翻成打开（翻态只发生在 useState 初值那一处，纯函数语义与关掉后退回平移都没动），
+				   代价是这两档的拖动会显式切到「固定像素」行 —— 由 commitDragPatch 当场说清。 */
+				if (draft.mode === "pixels" || reposition === true) return beginDrag("body", "")(event);
 				return beginPan(event);
 			};
 			const beginDrag = (kind, edge) => (event) => {
@@ -13017,6 +13825,9 @@ const CARD_ART_ASSET_REV = "0.9.9";
 					   不这么钉的话，同一次拖动里两个 rAF 会拿不同真源，框会抖。 */
 					range: padWindow(),
 					draft: { mode: draft.mode, width: draft.width, height: draft.height },
+					/* 0.9.11 R3：按下那一刻把「挪裁框」也钉进上下文（与 mode / range 同一份快照口径：
+					   整次拖动语义不变，中途用户去点那枚开关不会把正在拖的这一发改性）。 */
+					reposition: reposition === true,
 					node,
 				};
 				setDragging(edge ? `${kind}:${edge}` : kind);
@@ -13251,12 +14062,12 @@ const CARD_ART_ASSET_REV = "0.9.9";
 					{
 						key: token,
 						type: "button",
-						onClick: () => patch({ mode: "targetRatio", ratio: token }),
+						onClick: () => patch(ratioChipPatch(token)),
 						style: state === "active" ? OUTPAINT_FORM_BUTTON_ACTIVE_STYLE : OUTPAINT_FORM_BUTTON_STYLE,
 						"aria-pressed": state === "active" ? "true" : "false",
 						/* R4：比例按钮的 title 讲清「按谁算面积」以及 MP 只在这一档起作用；
 						   拖尺寸框换算出的自由比例（如 13:23）不在这七个按钮里，届时全都不高亮。 */
-						title: `目标比例 ${token} · 面积按 MP ${draft.mp}（≈${Math.round(draft.mp * 100) / 100}MP）· 提交发 ratio + mp · 点一下生效档就是目标比例${draft.ratio === token ? " · 当前比例" : ""}`,
+						title: `目标比例 ${token} · 面积按 MP ${draft.mp}（≈${Math.round(draft.mp * 100) / 100}MP）· 提交发 ratio + mp · 点一下生效档就是目标比例${draft.ratio === token ? " · 当前比例" : ""} · 0.9.11 复测③：点这一枚先把【当前生效画布】的面积收养成 MP 再换形状（不再拿滑条上那个陈旧值开面积），四边与「目标分辨率」两格同时跟着联动`,
 					},
 					token,
 				);
@@ -13377,15 +14188,66 @@ const CARD_ART_ASSET_REV = "0.9.9";
 			   onBlur 是 undefined、缓冲也不清，于是 snap=5 打「50」：框里 50、线上 64，两套数）。
 			   0.9.2 ⑨（真机⑧）：清空 = 这一格不再自定 ⇒ 写 null，回到「由其它档联动」，
 			   0.9.1 那份「空串回填旧值」让用户永远清不掉、placeholder 永远看不见（框里常驻 1024）。 */
-			const patchSide = (key, value) => setDraft((current) => {
+			/* 0.9.11 retest 复测③（D4 的 bench 钉在这里）：「目标分辨率」这一行拥有的是【画布】，
+			   所以它写完必须把四边按内核 distributePads 摊回去。用户例（目标宽 1200→1300 · 吸附 16px ·
+			   缩放后原图块 969×624）：1300 先按内核 snapCanvas(round:"ceil") 吸到 1312 ⇒ 画布 1312×624 ⇒
+			   四边左 171 / 右 172（= 每边各 +50 的逻辑值再被吸附抬 6px），而不是「外扩边距一动不动」。
+			   框里显示的就是生效值（0.9.3 ⑩ 对「外扩边距」两行「打 100 就留 100」的口径不回退 ——
+			   那一行的输入本身就是生效值，这一行的输入要过吸附才是生效值）。
+			   键入中途（live）仍旧只夹不摊：1 / 13 / 130 这种半截数不该把四边折成负数；
+			   Enter / 失焦（final=true）才结算，结算那一刻四行读数一次对齐。 */
+			const patchSide = (key, value, final) => setDraft((current) => {
 				touchedRef.current.mode = true;
 				const side = String(value ?? "").trim() === "" ? null : outpaintInputSideOf(value, current.snap);
-				return { ...current, mode: OUTPAINT_FORM_ROW_MODE.resolution, [key]: side };
+				/* 0.9.1 ②-六（t17 F-06 计数钉：这一行【切生效档】的写入只留这一处，三个分支共用 next）
+				   + 0.9.11 retest 复测③（队长裁定 D3）：清空也留在「目标分辨率」这一行 ——
+				   旧写法把 mode 抹成 null，等于凭空把用户从刚点的那一档踢出去，也是「档位切换感」的一路。 */
+				const next = { ...current, mode: OUTPAINT_FORM_ROW_MODE.resolution, [key]: side };
+				const base = geomBase();
+				const linkedCanvas = equivalent && equivalent.canvas ? equivalent.canvas : null;
+				const otherKey = key === "width" ? "height" : "width";
+				const other = current[otherKey] ?? (linkedCanvas ? linkedCanvas[otherKey] : (base ? base[otherKey] : null));
+				if (final !== true || side === null || base === null || other === null || other === undefined) return next;
+				const geom = outpaintGeomFromCanvasOf(base, { width: key === "width" ? side : other, height: key === "height" ? side : other }, current.snap, []);
+				if (geom === null) return next;
+				if (geom.snapped === true) {
+					setNote(`目标画布按「像素吸附 ${current.snap}px」向上吸到 ${geom.width}×${geom.height}（你打的是 ${geom.snapFrom.width}×${geom.snapFrom.height}）：每一轴两条补边因此比不打折的逻辑值多几像素 —— 这不是丢边距，是吸附格点（「像素吸附」调成 0 就不吸）。`);
+				}
+				/* 0.9.3 ⑩ 不回退：框里留【用户打的那个数】（打 1300 就留 1300，吸附折的格点不写回框），
+				   摊平用的是【吸完格点的画布】⇒ 四边与 MP 是生效值（复测③ 要的「改目标宽 ⇒ 边距跟着动」成立），
+				   框里那一格则继续是「你打的值 + 提交时内核同样 ceil 吸附」的旧口径（t14 F-c 的钉）。 */
+				return { ...next, pads: geom.pads, mp: geom.mp === null ? current.mp : geom.mp };
 			});
+			/* 0.9.11 retest 复测③（D3）：MP 滑条是【唯一】能显式改面积的入口 —— 它一改，画布按 ratio×mp
+			   重算，四边与「目标分辨率」两格跟着摊平（旧写法只写 mp，那两格与四边都不动 ⇒ 用户读到的是
+			   「滑条动了、画布没动」）。mp 本身照用户打的值留着，不被派生值回写（滑条不跳格）。 */
 			const patchMp = (value) => setDraft((current) => {
 				touchedRef.current.mode = true;
-				return { ...current, mode: OUTPAINT_FORM_ROW_MODE.ratio, mp: outpaintClampOf(value, OUTPAINT_FORM_MP_MIN, OUTPAINT_FORM_MP_MAX, current.mp) };
+				const mp = outpaintClampOf(value, OUTPAINT_FORM_MP_MIN, OUTPAINT_FORM_MP_MAX, current.mp);
+				/* 0.9.1 ②-六：这一行【切生效档】只留这一处写入（两个分支共用 next）。 */
+				const next = { ...current, mode: OUTPAINT_FORM_ROW_MODE.ratio, mp };
+				const geom = outpaintGeomFromCanvasOf(geomBase(), outpaintRatioCanvasOf(outpaintRatioAspectOf(current.ratio), mp), current.snap, []);
+				if (geom === null) return next;
+				return { ...next, pads: geom.pads, width: geom.width, height: geom.height };
 			});
+			/* 0.9.11 retest 复测③（队长裁定 D3）：点「目标比例」那排 chip = 只改形状、不改面积 ——
+			   先把【当前生效画布】的等效面积收养进 draft.mp（MP 滑条当场显示这份收养值），再按 token 算画布，
+			   四边与「目标分辨率」两格一次摊平。旧写法拿【陈旧的 draft.mp】（截图③里滑条写 1.5MP，
+			   而生效画布 1200×624 只有 0.75MP）去开面积 ⇒ 一点 chip 画布从 0.75MP 跳到 1.5MP，
+			   这就是用户说的「档位切换感 / 面积跳变」。
+			   生效画布读不出来（预览还没回来）就退回旧口径（只改 ratio），绝不拿 null 去开面积。 */
+			const ratioChipPatch = (token) => {
+				const adopted = outpaintGeomAdoptMpOf(equivalent && equivalent.canvas ? equivalent.canvas : null);
+				const mp = adopted === null ? draft.mp : adopted;
+				/* 0.9.11 t5（t3 F2）：这里用【不按窗口夹】的那一枚（outpaintRatioCanvasRealOf）：
+				   生效面积本来就在滑条窗口（1–4MP）之外时，按窗口夹等于把面积抬进窗口 ——
+				   969×624（0.605MP）点 4:3 会跳到 1152×864（+64.6%），正是用户抱怨的「档位切换感」。
+				   面积守恒后，画布落在窗外表达不了的那一发由 outpaintRunBodyOf 改走 resolution 族
+				   （同一块 width/height），三族提交体不增（D5）。 */
+				const geom = outpaintGeomFromCanvasOf(geomBase(), outpaintRatioCanvasRealOf(outpaintRatioAspectOf(token), mp), draft.snap, []);
+				if (geom === null) return { mode: "targetRatio", ratio: token, mp };
+				return { mode: "targetRatio", ratio: token, mp, pads: geom.pads, width: geom.width, height: geom.height };
+			};
 			/* 需求②-九：一行四边控件 = 四对「边标识 + 输入框」，对内的顺序就是 wire padsPx 的顺序。
 			   需求②-六：四行同时可用 ⇒ 没有任何一处再拿 activeRow 去 disabled（0.9.0 那种写法已作废）。
 			   0.9.3 ④（真机④）：上下这两行现在【是同一套几何的两个显示】，不再是两个档 ——
@@ -13451,7 +14313,7 @@ const CARD_ART_ASSET_REV = "0.9.9";
 							"span",
 							{ key: "mp", style: { display: "flex", alignItems: "center", gap: "4px" } },
 							h("span", { style: { whiteSpace: "nowrap" } }, "MP"),
-							slider(draft.mp, OUTPAINT_FORM_MP_MIN, OUTPAINT_FORM_MP_MAX, 0.1, patchMp, "mp-slider", "百万像素", { hint: "只在「目标比例」这一行生效（Captain 裁定 #1：不动条目级 mp）· 拖它就把生效档切到本行 · 旁边那行「占位 16:9 · 2.1MP」是当前【生效】档的等效面积，不是本行的目标" }),
+							slider(draft.mp, OUTPAINT_FORM_MP_MIN, OUTPAINT_FORM_MP_MAX, 0.1, patchMp, "mp-slider", "百万像素", { hint: "只在「目标比例」这一行生效（Captain 裁定 #1：不动条目级 mp）· 拖它就把生效档切到本行 · 旁边那行「占位 16:9 · 2.1MP」是当前【生效】档的等效面积，不是本行的目标 · 滑条只能在 1–4MP 里拖（内核 ratio+mp 那一族也只在 1–4 里表达）；生效面积在窗外时，这一发按「目标分辨率」族提交同一块画布 —— 旁边两个读数说的是真实面积，不是窗口值" }),
 							h("span", { key: "mp-readout", style: { fontVariantNumeric: "tabular-nums" } }, `${Math.round(draft.mp * 10) / 10}MP`),
 							/* F5：这一档的等效读数——生效档就是本行时是「ratio+MP 换算出的画布」，
 							   否则是「当前生效档等效的 ratio + MP」（服务端 ratioCanvas 口径反算）。
@@ -13465,9 +14327,9 @@ const CARD_ART_ASSET_REV = "0.9.9";
 				outpaintFormRow(
 					rowLabel("resolution"),
 					[
-						numberInput(draft.width ?? "", (value) => patchSide("width", value), "res-w", "目标宽", 32, { placeholder: equivalent && equivalent.canvas ? String(equivalent.canvas.width) : "需原图尺寸", hint: "0.9.2 ⑨：留空＝这一格跟其它档联动（占位就是联动出来的等效宽高，提交也交这一份）· 输入即时夹到 64–4096（R1）· 0.9.3 ⑩：输入框不再被「像素吸附」折格点（打 100 就留 100），吸附只剩提交时的「贴边归零」；目标画布那侧的 ceil 吸附口径不变 · t14 F-c：失焦 / Enter 把框里回写成规范化值（打 50 失焦就是 64，不再框里 50、线上 64）", live: (value) => patchSide("width", value), commit: (value) => patchSide("width", value), arrow: (next) => String(outpaintInputSideOf(next, draft.snap)) }),
+						numberInput(draft.width ?? "", (value) => patchSide("width", value), "res-w", "目标宽", 32, { placeholder: equivalent && equivalent.canvas ? String(equivalent.canvas.width) : "需原图尺寸", hint: "0.9.2 ⑨：留空＝这一格跟其它档联动（占位就是联动出来的等效宽高，提交也交这一份）· 输入即时夹到 64–4096（R1）· 0.9.3 ⑩：输入框不再被「像素吸附」折格点（打 100 就留 100），吸附只剩提交时的「贴边归零」；目标画布那侧的 ceil 吸附口径不变 · t14 F-c：失焦 / Enter 把框里回写成规范化值（打 50 失焦就是 64，不再框里 50、线上 64）· 0.9.11 复测③：这一格拥有的是【画布】—— Enter / 失焦 结算时先按「像素吸附」向上吸到格点（打 1300 · 吸附 16px ⇒ 1312），再把四边按内核居中式摊开（每边 = 画布差 ÷ 2，奇数余数给右/下），于是「外扩边距」「外扩比例」两行与 MP 当场跟着联动；吸附多出来的那几像素在提示行点名（不是丢边距，「像素吸附」调 0 就不吸）", live: (value) => patchSide("width", value), commit: (value) => patchSide("width", value, true), arrow: (next) => String(outpaintInputSideOf(next, draft.snap)) }),
 						h("span", { key: "x", style: { opacity: 0.7 } }, "×"),
-						numberInput(draft.height ?? "", (value) => patchSide("height", value), "res-h", "目标高", 32, { placeholder: equivalent && equivalent.canvas ? String(equivalent.canvas.height) : "需原图尺寸", hint: "0.9.2 ⑨：留空＝联动（所见占位 == 所交宽高），输入过就以输入为准，清空回到联动 · 输入即时夹到 64–4096（R1）· 0.9.3 ⑩：和「目标宽」同一口径 —— 输入框不再被「像素吸附」折格点（打 100 就留 100），吸附只剩提交时的「贴边归零」；目标画布那侧的 ceil 吸附口径不变 · t14 F-c：失焦 / Enter 把框里回写成规范化值（打 50 失焦就是 64）", live: (value) => patchSide("height", value), commit: (value) => patchSide("height", value), arrow: (next) => String(outpaintInputSideOf(next, draft.snap)) }),
+						numberInput(draft.height ?? "", (value) => patchSide("height", value), "res-h", "目标高", 32, { placeholder: equivalent && equivalent.canvas ? String(equivalent.canvas.height) : "需原图尺寸", hint: "0.9.2 ⑨：留空＝联动（所见占位 == 所交宽高），输入过就以输入为准，清空回到联动 · 输入即时夹到 64–4096（R1）· 0.9.3 ⑩：和「目标宽」同一口径 —— 输入框不再被「像素吸附」折格点（打 100 就留 100），吸附只剩提交时的「贴边归零」；目标画布那侧的 ceil 吸附口径不变 · t14 F-c：失焦 / Enter 把框里回写成规范化值（打 50 失焦就是 64）· 0.9.11 复测③：与「目标宽」同一口径 —— 这一格动的是画布，失焦 / Enter 按「像素吸附」结算并把四边按内核居中式摊开（守恒式：画布 = 原图(含缩放) + 四边），四行读数一次对齐", live: (value) => patchSide("height", value), commit: (value) => patchSide("height", value, true), arrow: (next) => String(outpaintInputSideOf(next, draft.snap)) }),
 						h("span", { key: "res-hint", style: { opacity: 0.7 } }, `px · 长边 ≤${OUTPAINT_FORM_RES_MAX}`),
 					],
 					"row-resolution",
@@ -13654,6 +14516,33 @@ const CARD_ART_ASSET_REV = "0.9.9";
 						h("button", { key: "view-out", type: "button", "data-outpaint-view": "out", "aria-label": "缩小画布视角", title: "只改画布视角：图与网格一起缩小，扩图参数一个都不动", onClick: () => zoomBy(-1), style: OUTPAINT_FORM_BUTTON_STYLE }, "－"),
 						h("button", { key: "view-in", type: "button", "data-outpaint-view": "in", "aria-label": "放大画布视角", title: "只改画布视角：图与网格一起放大，扩图参数一个都不动", onClick: () => zoomBy(1), style: OUTPAINT_FORM_BUTTON_STYLE }, "＋"),
 						h("button", { key: "view-reset", type: "button", "data-outpaint-view": "reset", "aria-label": "复位画布视角", title: "回到默认缩放并把画布居中（同样不改任何扩图参数）", onClick: resetView, style: OUTPAINT_FORM_BUTTON_STYLE }, "复位视角"),
+						/* 0.9.11 R3（用户 2026-12-24 验收③）：这一枚就是「目标比例 / 目标分辨率」两档里
+						   唯一能把裁框挪到原图内某一块的入口 —— 关着（默认）时那一发是平移视角，
+						   用户于是把整张卡读成「点了目标比例按钮就动不了」。两态样式只差 background / color /
+						   fontWeight 三个键（verify-outpaint-card-render.mjs §8 的开关态口径），
+						   不加边框、不加尺寸 ⇒ 切换时那一行的布局一字不动。 */
+						/* 0.9.11 retest 复测③：默认态已翻成【打开】（outpaintBodyRepositionDefaultOf）——
+						   上面那段「0.9.11 R3 关着（默认）时用户把整张卡读成『点了目标比例按钮就动不了』」
+						   正是这一轮复测③ 的原话，所以把默认改掉；这一枚开关留着，关掉只是这一张卡里
+						   退回「平移视角」（显式关掉不跨刷新记忆：快照只在打开时写键，
+						   verify-0.9.11-rework.mjs:383-388 那三条钉不改 ⇒ 刷新后回到打开，实现报告里点名）。 */
+						h(
+							"button",
+							{
+								key: "view-reposition",
+								type: "button",
+								"data-outpaint-reposition": reposition === true ? "on" : "off",
+								"aria-pressed": reposition === true ? "true" : "false",
+								"aria-label": "按住原图 = 挪裁框（目标画布尺寸不变）",
+								title: "只改这张预览表的拖拽语义，一个扩图参数都不发：开（0.9.11 复测③ 起的默认）= 按住原图块把目标裁框在原图里挪，每一轴两条边距之和守恒 ⇒ 目标画布尺寸不变，那一行控件表会切到「固定像素」并明说；关 = 「目标比例」「目标分辨率」两档按住原图块退回平移视角（0.9.3 ② 的老语义，用户明确要退回时才关；关掉只在这一张卡里生效，刷新后回到打开）。",
+								onClick: toggleReposition,
+								style: {
+									...OUTPAINT_FORM_BUTTON_STYLE,
+									...(reposition === true ? { background: "var(--dsw-alias-brand-primary, inherit)", color: "var(--dsw-alias-brand-contrast, inherit)", fontWeight: 600 } : null),
+								},
+							},
+							"挪裁框",
+						),
 						h("span", { key: "view-readout", "data-outpaint-view-readout": "true", style: { fontVariantNumeric: "tabular-nums", opacity: 0.8 } }, `视角 ${Math.round(view.zoom * 100)}%`),
 						devMode
 							? h(
@@ -13735,8 +14624,15 @@ const CARD_ART_ASSET_REV = "0.9.9";
 											   同一落点上手柄在上层先吃 pointerdown（DOM 顺序，不靠 z-index 猜）。
 											   钳位与捕获仍在视口元素上（beginPan 取 canvasRef.current），
 											   所以从这一层按下平移也按视口宽高钳位。 */
-											"aria-label": "按住原图拖动 = 同时改四边边距（视角不动）；拖原图右下角缩放柄或尺寸框边手柄的优先级更高；「目标比例」「目标分辨率」两档里按住原图仍是平移视角",
-											title: `原图（缩放后）${preview.scaledSource.width}×${preview.scaledSource.height} · 按住拖动 = 改四边（每边互相守恒，向内裁用负数）· 缩放与目标尺寸用右下角 / 边手柄`,
+											/* 0.9.11 R3（队长裁定 D2）：那句「两档里按住原图仍是平移视角」今天
+											   只对【没打开挪裁框】的用户成立，所以拆成两态各说各的：
+											   关（默认）= 0.9.3 ② 的原句一字不动（outpaint_form_fixture_test.cjs:231
+											   钉的就是这一整串）；开 = 说清这一发是「把裁框在原图里挪」、
+											   每一轴两条边距之和守恒 ⇒ 目标画布尺寸不变。 */
+											"aria-label": reposition === true
+												? "按住原图拖动 = 挪裁框：把目标裁框在原图里挪位置（每一轴两条边距之和守恒 ⇒ 目标画布尺寸不变；四边由派生值变成显式数，那一行控件表切到「固定像素」）；拖原图右下角缩放柄或尺寸框边手柄的优先级更高"
+												: "按住原图拖动 = 同时改四边边距（视角不动）；拖原图右下角缩放柄或尺寸框边手柄的优先级更高；「目标比例」「目标分辨率」两档里按住原图仍是平移视角",
+											title: `原图（缩放后）${preview.scaledSource.width}×${preview.scaledSource.height} · 按住拖动 = ${reposition === true && draft.mode !== "pixels" && draft.mode !== "ratio" ? "挪裁框（目标框在原图里挪，尺寸不变）" : "改四边（每边互相守恒，向内裁用负数）"} · 缩放与目标尺寸用右下角 / 边手柄`,
 											onPointerDown: beginSourceDrag,
 											/* 0.9.3 ②：这一层可能装着两种拖（body 改四边 / 退回的平移），
 											   所以 move/up 走【串联】的两条 —— 没启动的那半自己空转。 */
@@ -13745,7 +14641,12 @@ const CARD_ART_ASSET_REV = "0.9.9";
 											onPointerCancel: sourcePointerEnd,
 											/* 把「这一层在按下那一刻会走哪条拖」显式写在 DOM 上，夹具就不用靠猜：
 											   固定像素 / 固定比例 → body（改四边），另两档 → pan（平移）。 */
-											"data-outpaint-source-drag": draft.mode === "pixels" || draft.mode === "ratio" ? "body" : "pan",
+											/* 0.9.11 R3：多出来第三种「reposition」= 这一层在按下那一刻走的是
+											   「挪裁框」（另两档 + 开关打开）。默认（开关关着）这一枚的取值与
+											   0.9.3–0.9.10 逐字相同：固定像素/固定比例 → body，另两档 → pan。 */
+											"data-outpaint-source-drag": draft.mode === "pixels" || draft.mode === "ratio"
+												? "body"
+												: reposition === true ? "reposition" : "pan",
 											/* 0.9.3 t17 P7（真机①「拖出边界时旁边出现半透明黑影子」）：这一层与它下面的
 											   斜纹都改挂到 **frame 层**，四值 = vg.ghost（与 data-outpaint-source-ghost
 											   逐字相等）。过去的病根是坐标系混用：这块用 vg.sourceInStage（= vg.ghost
@@ -13831,7 +14732,10 @@ const CARD_ART_ASSET_REV = "0.9.9";
 									onPointerCancel: endDrag,
 									style: {
 										...OUTPAINT_FORM_HANDLE_STYLE,
-										...outpaintHandleStyleOf(vg.frame, edge),
+										/* 0.9.11 R3：锚点换成 handleAnchor（见上面那枚常量）。手柄样式常量、
+										   尺寸、光标、拖出来的换算（outpaintFrameDragOf 读的还是同一份 preview）
+										   全没改 ⇒ 外扩几何与 0.9.0–0.9.10 逐像素相同。 */
+										...outpaintHandleStyleOf(handleAnchor || vg.frame, edge),
 										cursor: outpaintHandleCursorOf(edge),
 										borderColor: dragging === `frame:${edge}` ? "rgba(255,255,255,0.75)" : "transparent",
 									},
@@ -13981,7 +14885,30 @@ const CARD_ART_ASSET_REV = "0.9.9";
 						   一字未动，只有版本前缀没了。 */
 						devMode
 							? h("span", { key: "drag-hint", "data-outpaint-hint": "full", style: OUTPAINT_FORM_DRAG_STYLE }, "拖画布空白 = 平移视角（＋/－ 与「复位视角」只改视角，不动扩图参数）· 按住原图拖 = 同时改四边（视角不动，画布大小不变；0.9.3 ② 按真机反馈加回）· 拖原图右下角 = 等比缩放原图大小（同步「原图大小」滑条；「目标分辨率」档下目标宽高不动，四边跟着联动，0.9.3 ⑧）· 拖尺寸框右/下边或右下角 = 改目标尺寸（切到能表达它的档；这些手柄不可见，命中区在光标变成 ←→ / ↕ / ↘ 时才露出来）· 落点按「像素吸附」阈值贴边归零（四边比阈值还小就当贴在原图边上归 0，其余保留你拖到的整数，0.9.3 ⑩）")
-							: h("span", { key: "drag-hint", "data-outpaint-hint": "short", style: OUTPAINT_FORM_DRAG_STYLE }, "拖原图 = 调四边 · 拖原图右下角 = 缩放原图 · 拖目标框边/角 = 改尺寸 · 拖画布空白 = 平移视角"),
+							: h("span", { key: "drag-hint", "data-outpaint-hint": "short", style: OUTPAINT_FORM_DRAG_STYLE }, reposition === true
+								/* 0.9.11 R3：开关打开时这一枚短句要说真话（这一发不是「调四边」那么笼统，
+								   而是「把裁框挪位置」）。默认（关着）这一串与 0.9.5–0.9.10 逐字节相同。
+								   0.9.11 retest 复测③：这一枚现在是【默认】态，短句照旧要过
+								   verify-outpaint-card-render.mjs F-02 的两条钉（≤80 字 + 四个手势关键词
+								   「调四边 / 缩放 / 改尺寸 / 平移视角」都在），所以措辞收成
+								   「调四边而每轴之和不变」——既说「挪」也说守恒，长度 69 字。 */
+								? "按住原图 = 挪裁框（调四边而每轴之和不变） · 拖原图右下角 = 缩放原图 · 拖目标框边/角 = 改尺寸 · 拖画布空白 = 平移视角"
+								: "拖原图 = 调四边 · 拖原图右下角 = 缩放原图 · 拖目标框边/角 = 改尺寸 · 拖画布空白 = 平移视角"),
+						/* 0.9.11 R3（用户 2026-12-24 验收③）：拖手柄把控件表切了行 / 挪完裁框之后，那句话以前
+						   只落在最下面那行灰字 note 里（离预览区远、颜色淡），用户读成「手柄调不了」。
+						   这里在同一处、用警示色把它顶出来一行；灰字 note 照旧写（别的链路还在读它）。
+						   颜色写法沿用上面 chain-note 那枚的行内 var() —— 不新增 OUTPAINT_FORM_* 常量
+						   （card-render §6 要求每个常量被引用 ≥2 次，加一枚一次性常量会自己红）。 */
+						dragNotice
+							? h("span", {
+								key: "drag-notice",
+								"data-outpaint-drag-notice": dragNotice.kind,
+								role: "status",
+								"aria-live": "polite",
+								title: "这一行讲的是刚才那一次拖动改了什么（参数仍在预览表里，随时能改回来）",
+								style: { ...OUTPAINT_FORM_DRAG_STYLE, color: "var(--dsw-alias-state-warn-primary, inherit)", fontWeight: 600 },
+							}, dragNotice.text)
+							: null,
 						/* 0.9.1 需求②-九（最小版）：把这张表到底是哪几侧在外扩写成人话。数值就是状态行
 						   「四边 L… R… T… B…」那份 preview.pads，不另起一张表；t4 的控件表把方向标识挂到行标签上时复用同一个
 						   outpaintDirectionOf。为什么值得单独标：恰有一条边非 0 时，GH_MaskCropV2 的裁剪框会退化成那一条带
@@ -13998,7 +14925,22 @@ const CARD_ART_ASSET_REV = "0.9.9";
 							? h(
 								"span",
 								{ key: "crop-line", style: { ...OUTPAINT_FORM_DRAG_STYLE, color: "var(--dsw-alias-state-warn-primary, inherit)" }, "data-outpaint-crop": "true" },
-								`向内裁：原图块有 ${Math.abs(Math.min(0, preview.pads.left)) + Math.abs(Math.min(0, preview.pads.right))}×${Math.abs(Math.min(0, preview.pads.top)) + Math.abs(Math.min(0, preview.pads.bottom))}px 落在目标框外（图上那截虚线半透明 = 会被裁掉的像素；「孤海外补画板（可视化）」保底留原图区 90%，裁不到这么深时服务端会在 notes 里讲）。`,
+								/* 0.9.11 复测② D2（队长 2026-12-24 裁定「所见即所得」）：这一行原先只印生效值，
+								   末尾甩一句「裁不到这么深时服务端会在 notes 里讲」——用户打的是 652、框里显示的是
+								   被画板每轴保底夹过的 599，那 53px 像凭空消失了。现在把【请求 / 生效 / 差】三个数
+								   当场端出来（draft.pads = 卡片上打的那份，preview.pads = 服务端生效的那份），
+								   图上那截虚线本来就按生效值画 ⇒ 数字与图一致，不再有"偷偷夹小"。 */
+								(() => {
+									const cutText = (edge) => {
+										const typed = Number(draft.pads ? draft.pads[edge] : 0) || 0;
+										const live = Number(preview.pads[edge]) || 0;
+										if (typed >= 0 || live >= 0 || typed === live) return "";
+										return `${OUTPAINT_FORM_EDGE_LABELS[edge]} 请求 ${typed}px / 生效 ${live}px（被画板保底夹掉 ${Math.abs(typed) - Math.abs(live)}px）`;
+									};
+									const clamped = ["left", "right", "top", "bottom"].map(cutText).filter((t) => t !== "").join("；");
+									const cut = (edgeA, edgeB) => Math.abs(Math.min(0, preview.pads[edgeA])) + Math.abs(Math.min(0, preview.pads[edgeB]));
+									return `向内裁：原图块有 ${cut("left", "right")}×${cut("top", "bottom")}px 落在目标框外（图上那截虚线半透明 = 会被裁掉的像素；这一发按生效值画）。${clamped === "" ? "" : `被夹小的轴：${clamped}。`}${clamped === "" ? "「孤海外补画板（可视化）」每轴保底 10% 原图：这一次没触到上限。" : "这台 ComfyUI 有核心 ImageCrop 时，向内裁由插件在画板上游预裁原图完成（成图里裁框之外不再留原图，画布尺寸不变）；缺该节点才退回画板自己裁（每轴保底 10% 原图）。"}`;
+								})(),
 							)
 							: null,
 						preview && preview.cropGap !== 0
@@ -15164,6 +16106,9 @@ const CARD_ART_ASSET_REV = "0.9.9";
 		const INPAINT_FORM_BOARD_ROUTE = "/comfyui/inpaint/board";
 		const INPAINT_FORM_RUN_ROUTE = "/comfyui/inpaint/run";
 		const INPAINT_FORM_MASK_ROUTE = "/comfyui/inpaint/mask";
+		/* 0.9.10 需求③④（R4）：卡片上「精确描述」那条路。它【不跑图】，只把裁好的一小块交给
+		   这次会话的模型换一个说法（服务端 lib/routes/inpaint.js 的 refineHandler）。 */
+		const INPAINT_REFINE_ROUTE = "/comfyui/inpaint/refine";
 		const INPAINT_FORM_TOOL_DEFAULT = "brush";
 		const INPAINT_FORM_TOOLS = ["brush", "eraser"];
 		/* 四色圆形按钮（用户规格：红 / 绿 / 蓝 / 黄，默认红）。rgb 只服务【显示】—— 提交前一律二值化到
@@ -15199,6 +16144,10 @@ const CARD_ART_ASSET_REV = "0.9.9";
 		   于是「蒙版不透明度 50% 涂一笔」留下 alpha=128 → 仍然算笔迹（用户把不透明度调低只是让预览淡，
 		   不该悄悄把这一笔丢掉）。 */
 		const INPAINT_MASK_ALPHA_CUT = 128;
+		/* 0.9.10 需求③④：外接矩形四边各外扩这么多原图像素（用户规格）。与服务端 lib/inpaint.js 的
+		   INPAINT_REFINE_PAD_PX 是同一个口径的两份拷贝：服务端只拿它做「裁块尺寸与 bbox 对不对得上」的
+		   说明（它不解像素），真正外扩的是这里 —— 改一处必须同步另一处，verify-0.9.10-refine.mjs 钉着这两份。 */
+		const INPAINT_REFINE_PAD_PX = 20;
 		const INPAINT_FORM_MULTI_SLOTS = [2, 3, 4, 5, 6, 7, 8]; // 裁定 3：image2..image8 参考插槽透传
 		const INPAINT_CARD_RUN_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
 		const INPAINT_CARD_PREFS_PREFIX = "comfyui.inpaint.card.";
@@ -15626,6 +16575,86 @@ const CARD_ART_ASSET_REV = "0.9.9";
 		};
 		const inpaintMaskHasPathOf = (mask) => Boolean(mask && typeof mask.path === "string" && mask.path !== "");
 
+		/* ==== 0.9.10 需求③④（R4）「精确描述」的算术层（纯函数，不读 DOM、不碰画布） ====
+		   服务端只读 PNG 文件头（lib/pixels.js / readImageSizeFromPath / readImageDimsHead 全是读头），
+		   插件里【没有】逐像素解码 ⇒ 找外接矩形与裁块只能在浏览器里做（docs/0.9.10-recon.md R4 §2）。
+		   这两枚函数把「怎么算」与「怎么画」分开：算法在这里，画布动作在下面的 inpaintRefineCropOf。 */
+		/* 蒙版外接矩形：master 是「黑 + 覆盖度 alpha」（见 inpaintRebuildMaster / inpaintColorize），
+		   所以白色蒙版区 ⇔ alpha >= INPAINT_MASK_ALPHA_CUT，与提交那侧的 inpaintBinaryPixelsOf 同一把阈值。
+		   返回【原图像素坐标】的 {x,y,w,h}（左上角含、宽高按像素数）；没有笔迹 ⇒ null。
+		   贴边的蒙版不会外扩出界（外扩在 inpaintRefineRectOf 里夹住），空蒙版在这里就是 null。 */
+		const inpaintMaskBBoxOf = (data, width, height, alphaCut = INPAINT_MASK_ALPHA_CUT) => {
+			const w = Number(width) || 0;
+			const h = Number(height) || 0;
+			const cut = Number.isFinite(Number(alphaCut)) ? Number(alphaCut) : INPAINT_MASK_ALPHA_CUT;
+			if (w <= 0 || h <= 0 || data === null || data === undefined || typeof data.length !== "number") return null;
+			let minX = w;
+			let minY = h;
+			let maxX = -1;
+			let maxY = -1;
+			for (let y = 0; y < h; y += 1) {
+				const row = y * w * 4;
+				for (let x = 0; x < w; x += 1) {
+					if (Number(data[row + x * 4 + 3]) < cut) continue;
+					if (x < minX) minX = x;
+					if (x > maxX) maxX = x;
+					if (y < minY) minY = y;
+					if (y > maxY) maxY = y;
+				}
+			}
+			if (maxX < minX || maxY < minY) return null;
+			return { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 };
+		};
+		/* 四边外扩 padPx 并夹回原图：贴边那一侧只会少扩、不会裁出界，也不会裁出 0 宽 0 高。
+		   交出去的那块【按原图坐标】算，服务端拿它只是为了在指令里告诉模型「这块在原图的哪儿」。 */
+		const inpaintRefineRectOf = (bbox, size, padPx = INPAINT_REFINE_PAD_PX) => {
+			const pad = Number.isFinite(Number(padPx)) && Number(padPx) >= 0 ? Number(padPx) : INPAINT_REFINE_PAD_PX;
+			const w = Number(size && size.width) || 0;
+			const h = Number(size && size.height) || 0;
+			if (bbox === null || bbox === undefined || w <= 0 || h <= 0) return null;
+			const bx = Number(bbox.x) || 0;
+			const by = Number(bbox.y) || 0;
+			const bw = Number(bbox.w) || 0;
+			const bh = Number(bbox.h) || 0;
+			if (bw <= 0 || bh <= 0) return null;
+			const x0 = Math.max(0, Math.floor(bx - pad));
+			const y0 = Math.max(0, Math.floor(by - pad));
+			const x1 = Math.min(w, Math.ceil(bx + bw + pad));
+			const y1 = Math.min(h, Math.ceil(by + bh + pad));
+			if (x1 <= x0 || y1 <= y0) return null;
+			return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+		};
+		/* 请求体：字段白名单与服务端 lib/inpaint.js 的 INPAINT_REFINE_FIELDS 一字对齐（多一个键服务端就 400）。
+		   cropPng 交裸 base64（服务端 decodeInpaintCrop 两种形状都剥，但裸的省一截 URL 长度）。
+		   currentPrompt 交的是【那条工具调用带的原句】，不是上一次改写后的结果 —— 免得 refine 套 refine 越描越偏。 */
+		const inpaintRefineBodyOf = (context, crop, currentPrompt, maskPath) => {
+			const body = {
+				workflow: (context && typeof context.workflow === "string") ? context.workflow : "",
+				image: (context && typeof context.image === "string") ? context.image : "",
+				cropPng: crop && typeof crop.dataUrl === "string" ? crop.dataUrl.replace(/^data:image\/png;base64,/i, "") : "",
+				bbox: crop && crop.bbox ? { x: crop.bbox.x, y: crop.bbox.y, w: crop.bbox.w, h: crop.bbox.h } : { x: 0, y: 0, w: 0, h: 0 },
+			};
+			if (context && typeof context.sessionId === "string" && context.sessionId !== "") body.sessionId = context.sessionId;
+			if (typeof currentPrompt === "string" && currentPrompt !== "") body.currentPrompt = currentPrompt;
+			if (typeof maskPath === "string" && maskPath !== "") body.maskPath = maskPath;
+			return body;
+		};
+		/* 回执读数（纯函数）：成功就交出改写后的那句；失败 / 空 / 形状不对 ⇒ 空串，调用方【保持原提示词不动】。 */
+		const inpaintRefinePromptOf = (payload) => {
+			if (payload === null || typeof payload !== "object" || payload.ok !== true) return "";
+			return typeof payload.refinedPrompt === "string" ? payload.refinedPrompt.trim() : "";
+		};
+		/* 失败原因翻成一行用户能读的话（服务端把原因写在 error + notes 里，这里补 HTTP 那一层）。
+		   每一条都以「原提示词一个字没改」收尾（recon R4 验收④：失败要清晰提示，不能静默换词）。 */
+		const inpaintRefineNoteOf = (payload, status) => {
+			if (payload !== null && typeof payload === "object" && typeof payload.error === "string" && payload.error !== "") {
+				const notes = Array.isArray(payload.notes) ? payload.notes.filter((t) => typeof t === "string" && t !== "") : [];
+				return notes.length > 0 ? `${payload.error}（${notes.join("；")}）` : payload.error;
+			}
+			const okStatus = status === undefined || status === null || (status >= 200 && status < 300);
+			return okStatus ? "精确描述没拿到可用的改写：原提示词一个字没改" : `精确描述失败（HTTP ${status}）：原提示词一个字没改`;
+		};
+
 		/* ---- 视图几何（纯函数，不读 DOM）：zoom===0 = 适配窗口；平移以中心为原点。
 		   0.9.7 ④：平移余量的口径改成与本文件 outpaintPanClampOf 里那份 limit() 逐字同口径。老写法
 		   lim = max(0,(内容−视口)/2) 在「内容比视口小」那一侧被钉成 0：竖屏原图（1125×2436）适配窗口时
@@ -15855,6 +16884,10 @@ const CARD_ART_ASSET_REV = "0.9.9";
 			if (typeof state.maskPath === "string" && state.maskPath !== "") out.maskPath = state.maskPath;
 			if (Array.isArray(state.files) && state.files.length > 0) out.files = state.files.slice(0, INPAINT_CARD_FILES_KEEP);
 			if (typeof state.note === "string" && state.note !== "") out.note = state.note;
+			/* 0.9.11 R1（队长裁定 D1）：改写好的那句【进本卡快照】。以前它故意不落盘（折叠/刷新就回原句），
+			   于是用户按完按钮过了一会儿回来看，预览又变回原句 —— 那正是「看不出提示词变没变」的另一半原因。
+			   空串不写键 ⇒ 旧快照（没这个键）读出来就是「没改写过」，不必升级 v、也不必迁移旧快照。 */
+			if (typeof state.refinedPrompt === "string" && state.refinedPrompt !== "") out.refinedPrompt = state.refinedPrompt;
 			return out;
 		};
 		const inpaintSnapshotApplyOf = (snapshot) => {
@@ -15868,6 +16901,7 @@ const CARD_ART_ASSET_REV = "0.9.9";
 				maskPath: typeof src.maskPath === "string" ? src.maskPath : "",
 				files: Array.isArray(src.files) ? src.files.filter((f) => typeof f === "string" && f !== "").slice(0, INPAINT_CARD_FILES_KEEP) : [],
 				note: typeof src.note === "string" ? src.note : "",
+				refinedPrompt: typeof src.refinedPrompt === "string" ? src.refinedPrompt : "",
 			};
 		};
 
@@ -16019,6 +17053,15 @@ const CARD_ART_ASSET_REV = "0.9.9";
 		/* 0.9.7 ⑫：只读回显本次提交给 ComfyUI 的 prompt（唯一真值 = 那条工具调用带进来的 promptArg）。 */
 		const INPAINT_FORM_PROMPT_ROW_STYLE = { display: "flex", gap: "6px", alignItems: "baseline", flexWrap: "wrap" };
 		const INPAINT_FORM_PROMPT_TEXT_STYLE = { color: "var(--dsw-alias-label-primary)", whiteSpace: "pre-wrap", wordBreak: "break-word", fontStyle: "italic" };
+		/* 0.9.11 R1（用户 2026-12-24 验收①：按下「精确描述」看不出当前蒙版编辑区的提示词预览到底变没变）：
+		   这一发的反馈不能只剩卡上那一行灰字。四种状态各有各的长相（正在跑 / 改成了 / 模型没改成 / 失败），
+		   改写的旧句也留在旁边划出来对照。颜色全部沿用卡上已有的令牌，不新造配色，也不加引导长句。 */
+		const INPAINT_FORM_FEEDBACK_PROGRESS_STYLE = { ...INPAINT_FORM_NOTE_STYLE, color: "var(--dsw-alias-brand-primary)", fontWeight: 600 };
+		const INPAINT_FORM_FEEDBACK_OK_STYLE = { ...INPAINT_FORM_NOTE_STYLE, color: "var(--dsw-alias-label-primary)" };
+		const INPAINT_FORM_FEEDBACK_WARN_STYLE = { ...INPAINT_FORM_NOTE_STYLE, color: "var(--dsw-alias-brand-primary)" };
+		const INPAINT_FORM_FEEDBACK_ERROR_STYLE = { ...INPAINT_FORM_NOTE_STYLE, color: "var(--dsw-alias-state-error-primary)", fontWeight: 600 };
+		const INPAINT_FORM_PROMPT_CHIP_STYLE = { border: "1px solid var(--dsw-alias-brand-primary)", borderRadius: "6px", padding: "0 6px", fontSize: "11px", color: "var(--dsw-alias-brand-primary)", whiteSpace: "nowrap" };
+		const INPAINT_FORM_PROMPT_BEFORE_STYLE = { ...INPAINT_FORM_PROMPT_TEXT_STYLE, color: "var(--dsw-alias-label-secondary)", textDecoration: "line-through" };
 		/* 网格画布底：与扩图预览表同一份斜纹 + 双档网格（细 20px / 粗 100px），蒙版画布透明叠在上面，
 		   所以画出来的网格就是「空白处」的视觉信号，用户一眼能看出「这块不是原图」。 */
 		const INPAINT_FORM_CANVAS_BG = "rgb(52,52,52)";
@@ -16095,6 +17138,34 @@ const CARD_ART_ASSET_REV = "0.9.9";
 		/* 回捡层（盘上那张黑白 PNG）贴进 master 之前先摊成覆盖度：黑底 + alpha（R>=128 → alpha 255）。
 		   直接 drawImage 会把整张【不透明】黑白图盖满 master ⇒ 全图都算「要重绘」，这是必须避开的一步，
 		   所以这里过一遍 inpaintCoveragePixelsOf（与提交口径 inpaintBinaryPixelsOf 互逆，夹具各钉一条）。 */
+		/* 0.9.11 复测 [1]（队长裁定 D1）：「精确描述」把蒙版复制到新编辑区之后，卡片要【就地】把这一份接成
+		   唯一图层，不再走「清空笔迹 + bump boardTick 等 board GET → mask GET → 解码」那条回捡链 —— 链在飞的
+		   几百毫秒里 master 是空白的，同时 ready 里 board.loading 那一项把「提交修改」禁成灰钮，用户按下去
+		   一个请求都不发（复测反馈 [1] 的「按提交没反应」）。这里把落盘回执 + 本地导出 + 原图尺寸合成那一层
+		   的描述：宽高读不出、或与原图尺寸不一致 ⇒ 返回 null（这种层 inpaintPaintLayerImage 会跳过 = 画布还是
+		   空的），调用方据此退回旧那条回捡链并把话说清楚，绝不出现「清掉了又铺不回」。 */
+		const inpaintSeedLayerOf = (savedData, exported, size) => {
+			const data = savedData && typeof savedData === "object" ? savedData : null;
+			const serverUrl = data && typeof data.url === "string" ? data.url : "";
+			const localUrl = exported && typeof exported.dataUrl === "string" ? exported.dataUrl : "";
+			const layerUrl = serverUrl !== "" ? serverUrl : localUrl;
+			if (layerUrl === "") return null;
+			const wantW = Math.round(Number(size && size.width) || 0);
+			const wantH = Math.round(Number(size && size.height) || 0);
+			const width = Math.round(Number(data && data.width) || 0);
+			const height = Math.round(Number(data && data.height) || 0);
+			/* 走本地 dataUrl 那一支时，那份导出就是刚才按 size 画出来的 ⇒ 它的宽高天生等于 size；
+			   回执少这两个数不必把整条快路废掉。服务端那条取图票不一样：它指的是【盘上那张】，
+			   回执读不出宽高就没人能证明它跟原图同尺寸 —— 那种宁可不铺（铺一层尺寸对不上的层，
+			   inpaintPaintLayerImage 会跳过它，画布还是空的，等于白折腾一趟）。 */
+			const ownExport = serverUrl === "" && localUrl !== "";
+			if (ownExport && width === 0 && height === 0 && wantW > 0 && wantH > 0) {
+				return { url: layerUrl, width: wantW, height: wantH, sizeMatch: true };
+			}
+			if (!(width > 0) || !(height > 0) || !(wantW > 0) || !(wantH > 0)) return null;
+			if (width !== wantW || height !== wantH) return null;
+			return { url: layerUrl, width, height, sizeMatch: true };
+		};
 		const inpaintPaintLayerImage = (ctx, img, size) => {
 			if (!ctx || !img || !size) return false;
 			/* 0.9.7 ⑨：老写法 lctx.drawImage(img, 0, 0, size.width, size.height) 把历史蒙版【静默拉伸】到当前
@@ -16180,6 +17251,42 @@ const CARD_ART_ASSET_REV = "0.9.9";
 				dataUrl = "";
 			}
 			return { canvas: out, dataUrl, ink };
+		};
+
+		/* 0.9.10 需求③④（R4）：按【原图坐标】裁出蒙版那一小块。三步：master 的 alpha 找外接矩形 →
+		   四边外扩 20 并夹回原图 → 从【原图】上 drawImage 那块。为什么从原图裁、不从蒙版裁：模型要看的
+		   是那块【画面】长什么样（蒙版只有黑白，看不出「要去掉的是哪样东西」）。
+		   返回 { error, bbox, rect, dataUrl }：error="empty"（没笔迹）/ "pixels"（画布或 drawImage 取不到）。 */
+		const inpaintRefineCropOf = (master, sourceImage, size, padPx = INPAINT_REFINE_PAD_PX) => {
+			const none = { error: "pixels", bbox: null, rect: null, dataUrl: "" };
+			if (!master || !size || Number(size.width) <= 0 || Number(size.height) <= 0) return none;
+			const masterCtx = inpaintContextOf(master);
+			if (!masterCtx) return none;
+			let src = null;
+			try {
+				src = masterCtx.getImageData(0, 0, size.width, size.height);
+			} catch {
+				return none;
+			}
+			const bbox = inpaintMaskBBoxOf(src && src.data ? src.data : src, size.width, size.height);
+			if (bbox === null) return { error: "empty", bbox: null, rect: null, dataUrl: "" };
+			const rect = inpaintRefineRectOf(bbox, size, padPx);
+			if (rect === null) return { error: "empty", bbox, rect: null, dataUrl: "" };
+			const out = inpaintCanvasOf(rect.width, rect.height);
+			const ctx = inpaintContextOf(out);
+			if (!ctx) return { error: "pixels", bbox, rect, dataUrl: "" };
+			try {
+				ctx.drawImage(sourceImage, rect.x, rect.y, rect.width, rect.height, 0, 0, rect.width, rect.height);
+			} catch {
+				return { error: "pixels", bbox, rect, dataUrl: "" };
+			}
+			let dataUrl = "";
+			try {
+				dataUrl = typeof out.toDataURL === "function" ? out.toDataURL("image/png") : "";
+			} catch {
+				dataUrl = "";
+			}
+			return { error: null, bbox, rect, dataUrl };
 		};
 
 		/* ---- 图标（SVG，全部不带文字）---- */
@@ -16321,6 +17428,21 @@ const CARD_ART_ASSET_REV = "0.9.9";
 			const [note, setNote] = useState(applied.note);
 			const [files, setFiles] = useState(applied.files);
 			const [busy, setBusy] = useState(false);
+			/* 0.9.10 需求③④（R4）：refining = 「精确描述」正在跑 ⇒ 那一枚按钮据此禁用，连点不会重复花一次
+			   真模型调用（验收①）；refinedPrompt = 改写后的那句，空串 = 用户没按过、按了但失败、或模型把原句
+			   原样交回 ⇒ 提交与回显照旧用那条工具调用带的原句（验收④：失败不动提示词）。refineSeqRef 只用来
+			   丢弃「卡片已经重开之后才回来」的那一发回执。
+			   0.9.11 R1（队长裁定 D1）改口：refinedPrompt 【进本卡快照】—— 刷新 / 折叠回来仍是改写后那句，
+			   回显那行也照旧标「已改写」。新的一次调用 = 新 cardKey ⇒ 天然是空的；按下「清空蒙版」时也一并清掉。 */
+			const [refining, setRefining] = useState(false);
+			const [refinedPrompt, setRefinedPrompt] = useState(applied.refinedPrompt);
+			const refineSeqRef = useRef(0);
+			/* 0.9.11 R1：这一发的四态回执（正在跑 / 改成了 / 模型没改成 / 失败）单独一行、单独一种颜色，
+			   不跟卡上那行灰字 note 挤在一起；位置固定在提示词回显【下面】、提交行【上面】——
+			   视线从改完的句子扫到按钮正好路过它，跑与不跑都不跳版。 */
+			const [refineFeedback, setRefineFeedback] = useState(null);
+			/* 回显与提交读同一枚真值 ⇒ 不会出现「看到的是 A、提交出去的是 B」。 */
+			const effectivePrompt = refinedPrompt !== "" ? refinedPrompt : promptArg;
 			const [maskSavedAt, setMaskSavedAt] = useState(0);
 			/* 0.9.7 ⑤：画廊某一格取不到图时（票过期 / 文件被移走）就地标 broken，别让整排缩略图一起没。 */
 			const [galleryBroken, setGalleryBroken] = useState({});
@@ -16354,6 +17476,9 @@ const CARD_ART_ASSET_REV = "0.9.9";
 			const panRef = useRef(null);
 			const prefsTimerRef = useRef(0);
 			const seqRef = useRef(0);
+			/* 0.9.11 复测 [1]（队长裁定 D1 ③）：这张卡【至少成功读到过一次 board】的记号。ready 里那一枚
+			   board.loading 只在首屏有意义；之后任何一次刷新/重试在飞时都不该再把「提交修改」禁掉几百毫秒。 */
+			const boardSettledRef = useRef(false);
 			/* 0.9.7 ⑦③⑧：撤销栈（内存里的，不落盘）+ 按下期锁定的光标形状 + 光标圈那一层 DOM。
 			   historyTick 只为让「撤销按钮该不该灰着」跟着栈深走（ref 自己不会触发重渲染）。 */
 			const historyRef = useRef([]);
@@ -16379,11 +17504,12 @@ const CARD_ART_ASSET_REV = "0.9.9";
 						maskPath: maskPathRef.current,
 						files,
 						note,
+						refinedPrompt,
 						...(extra && typeof extra === "object" ? extra : {}),
 					});
 					inpaintCardPrefsWriteOf(inpaintCardStorageOf(), cardKey, snapshot);
 				},
-				[cardKey, tool, color, radius, feather, maskOpacity, previewOpacity, view, files, note],
+				[cardKey, tool, color, radius, feather, maskOpacity, previewOpacity, view, files, note, refinedPrompt],
 			);
 			useEffect(() => {
 				if (cardKey === "") return undefined;
@@ -16442,8 +17568,12 @@ const CARD_ART_ASSET_REV = "0.9.9";
 						const okStatus = status === undefined || (status >= 200 && status < 300);
 						if (!okStatus || !body || typeof body !== "object") {
 							setBoard({ loading: false, error: inpaintFormErrorOf(status, body), payload: null });
+							/* 0.9.11 复测 [1]（裁定 D1）：板读失败以前只塞进按钮的 hover title —— 一颗 disabled
+							   的灰钮按下去什么都看不见。现在当场写进卡上那行 note。 */
+							setNote(`这张卡的画板信息读不回来（HTTP ${status === undefined ? "?" : status}）：${inpaintFormErrorOf(status, body)}这一发读回来之前「提交修改」是禁用的，可以重开这张卡。`);
 							return;
 						}
+						boardSettledRef.current = true;
 						setBoard({ loading: false, error: "", payload: body });
 						const landing = inpaintBoardLandingNoteOf(body);
 						/* 0.9.7 ⑪：board 那份 notes 里三句技术说明（落点戳记 / alpha / 没点名 workflow）不在编辑表
@@ -16457,6 +17587,7 @@ const CARD_ART_ASSET_REV = "0.9.9";
 					.catch((error) => {
 						if (cancelled) return;
 						setBoard({ loading: false, error: `读不到这条工作流的局部重绘信息：${(error && error.message) || error}`, payload: null });
+						setNote(`读不到这条工作流的局部重绘信息：${(error && error.message) || error}（这一发读回来之前「提交修改」是禁用的，可以重开这张卡）`);
 					});
 				return () => {
 					cancelled = true;
@@ -16501,6 +17632,9 @@ const CARD_ART_ASSET_REV = "0.9.9";
 				img.onerror = () => {
 					layersRef.current = layersRef.current.filter((layer) => layer.url !== url);
 					setMasterBuild((n) => n + 1);
+					/* 0.9.11 复测 [1]（裁定 D1）：这一层解图失败以前是【静默】丢层 ⇒ 画布空白，此后每次按提交
+					   都只撞上「蒙版是空的」那道闸，用户看不出是这张历史蒙版的文件没了/坏了。 */
+					setNote("那层历史蒙版的图取不回来（文件被移走或换了位置 / 损坏 / 取图票过期），插件没有把它铺进画布：画布现在是空的，请重新画一块再提交。");
 				};
 				img.src = url;
 			}, []);
@@ -16518,9 +17652,18 @@ const CARD_ART_ASSET_REV = "0.9.9";
 					.then(({ status, body }) => {
 						if (cancelled) return;
 						const okStatus = status === undefined || (status >= 200 && status < 300);
-						if (!okStatus || !body || typeof body !== "object") return;
+						if (!okStatus || !body || typeof body !== "object") {
+							/* 0.9.11 复测 [1]（裁定 D1）：这一支以前【一个字都不说】。注意库里【本来没有】这张的
+							   蒙版是正常情形（回执 mask:null），那种仍然保持静默，不对新卡乱报警。 */
+							setNote(`历史蒙版读不回来（HTTP ${status === undefined ? "?" : status}）：画布现在是空的，可以直接画一块，提交按你画的那份走。`);
+							return;
+						}
 						const mask = inpaintServerMaskOf(body);
-						if (mask === null || mask.url === "") return;
+						if (mask === null) return;
+						if (mask.url === "") {
+							setNote(`盘上那张蒙版读得到路径（${mask.path}）但铸不出取图票，插件没有把它铺进画布：可以直接画一块，或在 ComfyUI 资产里确认这一张还在。`);
+							return;
+						}
 						/* 0.9.7 ⑨：回捡之前先对尺寸（服务端 maskSizeAudit 那份三态审计 + 卡片自己量的原图宽高）。
 						   不一致 ⇒ 这一层【不铺】：0.9.6 在这里只留 url/path，宽高与审计当场丢掉，随后
 						   inpaintPaintLayerImage 按当前原图尺寸把那张历史蒙版拉伸铺上 ⇒ 画看到的是一套像素、
@@ -16537,7 +17680,8 @@ const CARD_ART_ASSET_REV = "0.9.9";
 						loadMaskLayer(mask.url);
 					})
 					.catch(() => {
-						// 读不到就当没有历史蒙版，空着让用户画
+						/* 0.9.11 复测 [1]：取数这一发失败也要说出来（库里没有历史蒙版不会走到这一支）。 */
+						setNote("历史蒙版这一发取数失败（网络中断）：画布是空的，可以直接画一块再提交。");
 					});
 				return () => {
 					cancelled = true;
@@ -16805,7 +17949,16 @@ const CARD_ART_ASSET_REV = "0.9.9";
 				setBrushRing(null, null);
 				setViewportCursor(inpaintCursorOf(false, ""));
 			};
-			const onWheel = (event) => {
+			/* 0.9.10 需求⑤（R5）：画布视口里的滚轮【只操作视图】，会话内容不跟着滚。
+			   原先这条缩放挂在 React 的合成 wheel 属性上 —— 合成 wheel 在文档根上是 passive 注册的，
+			   passive 监听里 preventDefault() 不生效（浏览器只让非 passive 监听挡默认滚动），
+			   结果就是：视图缩了一格，整条会话也顺手往下滚了一屏。改成在视口元素上挂【原生】监听，
+			   显式把 passive 关成 false 才有权 preventDefault；再 stopPropagation 挡住往宿主冒的那一层。
+			   视口【外】的滚轮一个字节都不动，照常滚会话。
+			   effect 不给 deps ⇒ 每次渲染先 remove 再 add：处理器因此永远闭包到当下的
+			   view / frame / size（不会拿旧倍率去算新倍率），组件卸载时 cleanup 必定跑到（监听不残留）。
+			   右键拖拽平移（beginPan / onContextMenu）一行没改，这里只搬滚轮这一条。 */
+			const applyWheelZoom = (event) => {
 				const direction = Number(event.deltaY) > 0 ? -1 : 1;
 				const zoom = inpaintZoomStepOf(view, { width: frame.width, height: frame.height }, size || { width: 1, height: 1 }, direction);
 				const clamped = inpaintPanClampOf({ x: Number(view.panX) || 0, y: Number(view.panY) || 0 }, { width: frame.width, height: frame.height }, size || { width: 1, height: 1 }, zoom);
@@ -16813,6 +17966,20 @@ const CARD_ART_ASSET_REV = "0.9.9";
 				if (prefsTimerRef.current) window.clearTimeout(prefsTimerRef.current);
 				prefsTimerRef.current = window.setTimeout(() => writePrefs(), 400);
 			};
+			const wheelLayoutEffect = React.useLayoutEffect || useEffect;
+			wheelLayoutEffect(() => {
+				const el = viewportRef.current;
+				if (!el || typeof el.addEventListener !== "function") return undefined;
+				const onViewportWheel = (event) => {
+					if (typeof event.preventDefault === "function") event.preventDefault();
+					if (typeof event.stopPropagation === "function") event.stopPropagation();
+					applyWheelZoom(event);
+				};
+				el.addEventListener("wheel", onViewportWheel, { passive: false });
+				return () => {
+					if (typeof el.removeEventListener === "function") el.removeEventListener("wheel", onViewportWheel);
+				};
+			});
 			const zoomBy = (direction) => {
 				const zoom = inpaintZoomStepOf(view, { width: frame.width, height: frame.height }, size || { width: 1, height: 1 }, direction);
 				const clamped = inpaintPanClampOf({ x: Number(view.panX) || 0, y: Number(view.panY) || 0 }, { width: frame.width, height: frame.height }, size || { width: 1, height: 1 }, zoom);
@@ -16841,8 +18008,12 @@ const CARD_ART_ASSET_REV = "0.9.9";
 				tintRef.current = null;
 				setMaskSavedAt(0);
 				setNote("蒙版已清空（画布上没有笔迹）");
+				/* 0.9.11 R1（裁定 D1 的「新图 / 清除时清空」）：蒙版都清了，那句按旧蒙版改写出来的提示词就没有
+				   对应的块了 ⇒ 一并清掉：快照里那个键随之消失，回显回到那条工具调用的原句。 */
+				setRefinedPrompt("");
+				setRefineFeedback(null);
 				setDisplayTick((n) => n + 1);
-				writePrefs({ cleared: true, strokes: [], layers: [], maskPath: "" });
+				writePrefs({ cleared: true, strokes: [], layers: [], maskPath: "", refinedPrompt: "" });
 			};
 			const undo = () => {
 				/* 0.9.7 ⑦：撤销按【步】走 —— 一笔是一步，「清空蒙版」也是一步（连同那之前捡回的回捡层一起还原）。
@@ -16904,13 +18075,35 @@ const CARD_ART_ASSET_REV = "0.9.9";
 
 			/* ---- 提交：先 POST /comfyui/inpaint/mask 落盘，拿到 path，再 POST /comfyui/inpaint/run。
 			   蒙版绝不进 run 体（体上限 32 KiB）；run 体只带盘上路径。 ---- */
-			const ready = Boolean(size) && sourceReady === true && board.loading === false && board.error === "" && busy === false;
+			/* 0.9.11 复测 [1]（队长裁定 D1 ③）：board.loading 只在【首屏那一次】参与闸门。首屏之后这张卡已经
+			   拿到原图尺寸、画布也建起来了，board 刷新在飞时不再把「提交修改」禁掉几百毫秒（那几百毫秒里
+			   按钮是灰的、点下去一个请求都不发，正是复测反馈 [1] 说的「按提交没反应」）。 */
+			const boardSettled = board.loading === false || boardSettledRef.current === true;
+			const ready = Boolean(size) && sourceReady === true && boardSettled && board.error === "" && busy === false;
+			/* 禁用原因照实说：以前只有一个「原图信息读取中」，底图在解码、蒙版在播种都写成这一句。 */
+			const submitBlockedTitle =
+				board.error !== ""
+					? board.error
+					: sourceReady !== true
+						? "原图还没取回来（底图正在解码，或取图票过期）"
+						: Boolean(size)
+							? "蒙版正在从库里重新播种（这一发读回来之前不能提交）"
+							: "原图信息读取中";
 			const submit = async () => {
-				if (busy) return;
+				if (busy) {
+					/* 0.9.11 复测 [1]：这一枚以前【一个字都不说】。busy 期间按钮写着「…」并且 disabled，
+					   但用户看不出为什么点不动 —— 现在当场说一句。 */
+					setNote("这一发已经在提交（蒙版落盘与 run 都在飞），插件不重复提交。");
+					return;
+				}
+				/* 0.9.11 复测 [1]（队长裁定 D1 ②）：那行「还没有提交，要跑按「提交修改」」的强调回执，
+				   从【任何】一条早退起就该撤掉。以前它排在 setBusy(true) 之后才清，于是前置条件挡住的时候，
+				   卡上仍然挂着「要跑按「提交修改」」，用户照做又被挡 —— 看起来就是「按了没反应」。 */
+				setRefineFeedback(null);
 				/* 0.9.7 ⑬：这一发没有提示词就不提交，而且早退在导出与落盘【之前】⇒ 蒙版一次都没往盘上写、
 				   run 一次都没 POST（真机要的是「插件不替用户造一句他没写过的话」）。
 				   按钮不禁用（recon §4.1⑥：钉住 disabled 仍是 false），挡在 submit 最前，点了当场把原因写在表上。 */
-				if (!inpaintPromptSubmittedOf(promptArg)) {
+				if (!inpaintPromptSubmittedOf(effectivePrompt)) {
 					setNote("这条卡片没有提示词（那条工具调用里的 prompt 是空的），没有提交：插件不替你填一句，也不拿工作流图里挂着的字面默认词当你的指令。要跑这一发，请让模型带着 prompt 重新发起。");
 					return;
 				}
@@ -16920,7 +18113,10 @@ const CARD_ART_ASSET_REV = "0.9.9";
 				}
 				const exported = inpaintExportMaskOf(masterRef.current, size);
 				if (exported.ink !== true || exported.dataUrl === "") {
-					setNote("蒙版是空的（没有笔迹），没有提交");
+					/* 0.9.11 复测 [1]：这一句以前只说「蒙版是空的」。刚按过「精确描述」的人看到的回执是
+					   「蒙版也复制到了新的编辑区」，那句对他等于没说 ⇒ 指名「编辑区里现在没有可导出的画布内容」，
+					   并给下一步（重新画 / 重开卡片让插件从本会话的库里捡回），仍然不代填库里那份。 */
+					setNote("蒙版是空的（没有笔迹，也没有已播种的图层），没有提交：如果刚才那次「精确描述」说过「蒙版也复制到了新的编辑区」，那一份在盘上，但卡片这一格的画布是空的 —— 请重新画一块，或重开这张卡让插件从本会话的库里捡回；插件不拿库里那份替你补。");
 					return;
 				}
 				/* 0.9.7 ⑨：提交前最后一道尺寸一致性闸（客户端侧的自证）：master 与导出画布都必须逐原图像素。
@@ -16934,6 +18130,8 @@ const CARD_ART_ASSET_REV = "0.9.9";
 				}
 				setBusy(true);
 				flushPrefs();
+				/* 0.9.11 R1：那行回执写的是「还没有提交」，真提交出去了就不该继续挂在卡上。
+				   0.9.11 复测 [1]：撤它的动作已经提到 submit 最前面（早退也要撤），这里不再重复。 */
 				try {
 					const maskBody = inpaintMaskSaveBodyOf({ sessionId, workflow: workflowArg, image }, exported.dataUrl);
 					const maskSaved = await jsonPostStatus(INPAINT_FORM_MASK_ROUTE, maskBody);
@@ -16957,7 +18155,7 @@ const CARD_ART_ASSET_REV = "0.9.9";
 					const cardRun = inpaintCardRunOf(callId, seqRef.current, Date.now());
 					const draft = {
 						maskPath,
-						prompt: promptArg,
+						prompt: effectivePrompt,
 						negative: negativeArg,
 						...optional,
 					};
@@ -16992,6 +18190,147 @@ const CARD_ART_ASSET_REV = "0.9.9";
 				setBusy(false);
 			};
 
+			/* ---- 0.9.10 需求③④（R4）「精确描述」：把蒙版那一小块按原图坐标裁出来，交给【这次会话正在用的那份
+			   模型】换一句更贴的说法。这一发【不提交、不跑图】（/run 一次都不 POST），也不改蒙版本身；
+			   失败一律保留原提示词并把原因写在表上（recon R4 §3 的状态机：idle → refining → refined，失败回 idle）。
+			   成功后按 recon §5 的档1「复制到新编辑区」：把当前笔迹按提交口径落一次盘 → 清掉本地笔/层 →
+			   回捡 effect 从蒙版库重新播种（这条链 0.9.6 就有，不新造状态机）。落盘不成功就【不清笔迹】——
+			   不能拿「复制失败」当借口把用户的画弄没。 ---- */
+			const refineDescription = async () => {
+				/* 0.9.11 R1：挡下与失败都过这一枚 —— 同一句话既进卡上通用 note（0.9.10 老口径一个字不撤），
+				   也进那一行强调回执。用户验收① 断的就是「按了看不出发生了什么」，所以当场就要有颜色。 */
+				const refineGuard = (text) => {
+					setNote(text);
+					setRefineFeedback({ kind: "error", text: `${text}：提示词与蒙版都没有动` });
+				};
+				if (busy === true || refining === true) return;
+				if (!size || !masterRef.current) {
+					refineGuard("原图信息还没读回来（尺寸未知），没有做精确描述");
+					return;
+				}
+				if (sourceReady !== true || !sourceImageRef.current) {
+					refineGuard("原图取不回来（取图票过期或文件已移动）：精确描述要按原图像素裁那一小块，没有做");
+					return;
+				}
+				const cropped = inpaintRefineCropOf(masterRef.current, sourceImageRef.current, size);
+				if (cropped.error === "empty") {
+					refineGuard("蒙版是空的（没有笔迹），没有做精确描述");
+					return;
+				}
+				if (cropped.error === "pixels") {
+					refineGuard("蒙版与原图的画布取不到像素（跨源被挡），没有做精确描述");
+					return;
+				}
+				if (cropped.dataUrl === "") {
+					refineGuard("裁好的那一小块导出成 PNG 失败，没有做精确描述");
+					return;
+				}
+				const cropNote = cropped.rect ? `${cropped.rect.width}×${cropped.rect.height}` : "?×?";
+				const seq = (refineSeqRef.current += 1);
+				setRefining(true);
+				/* 0.9.11 R1：按下去要立刻看见「正在跑」。这一发在本地模型上要等几十秒，
+				   只靠按钮那 0.45 的灰加一个「…」根本传达不了 —— 用户就是在这里以为插件没反应。 */
+				setRefineFeedback({ kind: "progress", text: `正在按蒙版那一小块改写提示词（裁块 ${cropNote}）：这一步只问这次会话的模型、不跑图。本地模型可能要几十秒，请等这一行给出结果。` });
+				flushPrefs();
+				try {
+					const posted = await jsonPostStatus(INPAINT_REFINE_ROUTE, inpaintRefineBodyOf({ sessionId, workflow: workflowArg, image }, cropped, promptArg, maskPathRef.current));
+					if (seq !== refineSeqRef.current) return;
+					const payload = posted && posted.data ? posted.data : null;
+					const refined = inpaintRefinePromptOf(payload);
+					if (refined === "") {
+						const failNote = inpaintRefineNoteOf(payload, posted ? posted.status : 0);
+						setNote(failNote);
+						setRefineFeedback({ kind: "error", text: `没改成：${failNote}（提示词仍是原句，蒙版也没有动）` });
+						return;
+					}
+					const model = payload && payload.model && typeof payload.model.model === "string" ? payload.model.model : "";
+					/* 模型原样交回（本地模型很常见 —— 服务端那句清洗本来就允许交回等义的一句）⇒ 「预览没变化」不是坏了。
+					   这一句必须写在强调行上，否则用户看到的只是「按了没反应」。这一支不算改写：refinedPrompt 留空，
+					   回显与提交都用原句，来源标记也不会误标成 refined。 */
+					const unchanged = refined.trim() === String(promptArg ?? "").trim();
+					setRefinedPrompt(unchanged === true ? "" : refined);
+					/* 0.9.11 R1（裁定 D1）：改写好的那句【当场】落进本卡快照，不等那 400ms 的防抖 ——
+					   按完立刻折叠卡片再刷新，回来看到的仍然是这一句（以前这里恰恰是回原句）。 */
+					writePrefs({ refinedPrompt: unchanged === true ? "" : refined });
+					let copied = false;
+					let seedLayer = null;
+					try {
+						const exported = inpaintExportMaskOf(masterRef.current, size);
+						if (exported.ink === true && exported.dataUrl !== "") {
+							const maskSaved = await jsonPostStatus(INPAINT_FORM_MASK_ROUTE, inpaintMaskSaveBodyOf({ sessionId, workflow: workflowArg, image }, exported.dataUrl));
+							if (maskSaved && maskSaved.ok === true && maskSaved.data && typeof maskSaved.data.path === "string" && maskSaved.data.path !== "") {
+								maskPathRef.current = maskSaved.data.path;
+								setMaskTile({
+									url: typeof maskSaved.data.url === "string" ? maskSaved.data.url : "",
+									path: maskSaved.data.path,
+									width: Number.isFinite(Number(maskSaved.data.width)) ? Number(maskSaved.data.width) : 0,
+									height: Number.isFinite(Number(maskSaved.data.height)) ? Number(maskSaved.data.height) : 0,
+								});
+								setGalleryBroken({});
+								copied = true;
+								seedLayer = inpaintSeedLayerOf(maskSaved.data, exported, size);
+							}
+						}
+					} catch {
+						// 落盘这一步失败不吞掉改写好的提示词：那才是用户按这枚按钮要拿的东西
+					}
+					if (copied === true) {
+						strokesRef.current = [];
+						layersRef.current = seedLayer === null ? [] : [seedLayer];
+						redoRef.current = [];
+						historyRef.current = [];
+						clearedRef.current = false;
+						setHistoryTick((n) => n + 1);
+						/* 0.9.11 复测 [1]（队长裁定 D1 ①）：不再 bump boardTick 等回捡链，改成【就地换层】——
+						   刚落盘那一份本来就是本会话刚写进库里的那张（inpaintMaskSaveBodyOf 带 sessionId），
+						   直接当唯一图层接上：master 全程不空白，ready 也不因这次改写翻 false。
+						   会话隔离（0.9.11 R4）不受影响：用的是自己刚写的那一份，不是库里旧会话那一份。
+						   只有回执读不出宽高（seedLayer===null）才退回旧那条链，并且当场说清楚。 */
+						if (seedLayer === null) {
+							setBoardTick((n) => n + 1);
+							setNote("蒙版已复制到新的编辑区，但落盘回执里读不出它的宽高，插件没有替这一格补层：画布现在是空的，请重新画一块，或重开这张卡让插件从本会话的库里捡回。");
+						} else {
+							loadMaskLayer(seedLayer.url);
+						}
+						setMasterBuild((n) => n + 1);
+						setDisplayTick((n) => n + 1);
+						/* 显式带上这两键：本闭包里的 refinedPrompt / maskPathRef 还是旧值，
+						   让 inpaintSnapshotOf 自己去读会把刚改写好的那句又写回旧的。 */
+						writePrefs({ refinedPrompt: unchanged === true ? "" : refined, maskPath: maskPathRef.current });
+					}
+					/* 0.9.11 R1：这一行就是用户「看得见的那一下」。灰字 note 照旧留（0.9.10 的口径一个字不撤），
+					   但「改成了」与「模型没改成」各走一种强调色，文案直说该看哪里、这一发有没有提交。 */
+					if (unchanged === true) {
+						setNote(`模型把原句原样交回（它认为这一小块跟原句已经对得上）：提交用的还是那一句${model === "" ? "" : `（模型 ${model}）`}`);
+						setRefineFeedback({
+							kind: "warn",
+							text: `没有改写：模型认为原句已经对得上 ⇒ 提交用的还是原句。想换个说法，就调整蒙版范围（或让模型把原句改一句）再按一次。${copied === true ? "蒙版已经复制到新的编辑区。" : "蒙版没复制成功：编辑区里还是你原本那份笔迹。"}`,
+						});
+					} else {
+						setNote(
+							`已按蒙版那一小块改写提示词（裁块 ${cropNote}${model === "" ? "" : `，模型 ${model}`}）；${copied === true ? "蒙版也复制到了新的编辑区" : "蒙版没复制成功：编辑区里还是你原本那份笔迹"}。没有提交，要跑仍然按「提交修改」。`,
+						);
+						setRefineFeedback({
+							kind: "ok",
+							text: `已改写（裁块 ${cropNote}${model === "" ? "" : `，模型 ${model}`}）：提示词那一行里【划掉的是原句】，后面那句是这一轮提交要用的新句。${copied === true ? "蒙版也复制到新的编辑区了。" : "蒙版没复制成功：编辑区里还是你原本那份笔迹。"}还没有提交，要跑按「提交修改」。`,
+						});
+					}
+				} catch (error) {
+					if (seq === refineSeqRef.current) {
+						const failed = `精确描述出错：${(error && error.message) || error}`;
+						setNote(failed);
+						setRefineFeedback({ kind: "error", text: `${failed}（提示词与蒙版都没有动，可以再按一次重试）` });
+					}
+				} finally {
+					/* 0.9.11 R7（t3 F1，high）：转圈【无条件】收尾。以前这一句写在 try/catch 之后，而流程里有两个
+					   早退的 return（过期那一发 :17414、「没改成」那一支 :17421）—— try 里 return 会跳过 try/catch
+					   之后的语句，于是降级那一发（没有视觉模型 / 没有 llm / no-vision / 409 / 超时）把 refining 永久
+					   留成 true：按钮再也点不动、data-inpaint-refine-running 永久 "1"，用户只能刷新卡片才能再按一次。
+					   seq 护栏照旧留在 finally 里：迟到的旧响应【不能】关掉新那一发的转圈。 */
+					if (seq === refineSeqRef.current) setRefining(false);
+				}
+			};
+
 			const shownZoom = inpaintZoomOf(view, { width: frame.width, height: frame.height }, size || { width: 1, height: 1 });
 			/* 0.9.7 ③：光标圈的直径按 半径×当前倍率 现算（与落笔粗细同一份 inpaintStrokeGeomOf）：直径写在
 			   render 里 ⇒ 改半径、滚轮缩放都跟着变（夹具就在树上读这个数）；位置由 pointermove 命令式写。
@@ -17012,7 +18351,11 @@ const CARD_ART_ASSET_REV = "0.9.9";
 			const maskTileBrokenKey = maskTile === null ? "" : maskTile.url || maskTile.path;
 			const maskTileSrc = inpaintMaskTileSrcOf(maskTile);
 			const maskTileDims = inpaintMaskTileSizeOf(maskTile);
-			const promptEcho = inpaintPromptEchoTextOf(promptArg);
+			/* 0.9.10 需求③④：回显的真值是 effectivePrompt —— 「精确描述」改写成功就是改写后的那句，
+			   否则就是那条工具调用带的原句。两者只差一个来源标记（data-inpaint-prompt-source），
+			   免得用户以为卡片上自己有个提示词输入框。 */
+			const promptEcho = inpaintPromptEchoTextOf(effectivePrompt);
+			const promptRefined = refinedPrompt !== "" && refinedPrompt !== promptArg;
 
 			return h(
 				"div",
@@ -17190,8 +18533,21 @@ const CARD_ART_ASSET_REV = "0.9.9";
 						h("span", { "data-inpaint-readout": "previewOpacity", style: INPAINT_FORM_READOUT_STYLE }, `${previewOpacity}%`),
 					),
 				),
+				/* 0.9.10 需求⑥（R6）：画布【上方】一行提示，文案就是用户点名的那句原文，全卡片只印这一句。
+				   滚轮怎么运作只写在 title 里（悬停看得见），不额外印一行 —— 免得印出来的话跟需求⑤ 的行为打架。 */
+				h(
+					"div",
+					{
+						"data-inpaint-hint": "pan",
+						title: "按住鼠标右键在原图上拖拽 = 平移视图；滚轮在画布里只缩放视图，会话内容不跟着滚",
+						style: INPAINT_FORM_NOTE_STYLE,
+					},
+					"按住鼠标右键拖拽画布",
+				),
 				/* 网格画布：拖空白处 / 右键拖 = 平移；滚轮或角上按钮 = 缩放；⤢ = 重置视图。
-				   点在原图上 = 按当前画笔 / 橡皮状态涂上或清除。整个视口不印任何说明文字。 */
+				   点在原图上 = 按当前画笔 / 橡皮状态涂上或清除。整个视口不印任何说明文字
+				   （上面那行提示是视口的兄弟节点，不在视口里面）。
+				   0.9.10 需求⑤：滚轮不再走这里的合成属性 —— 由上面那条原生非 passive 监听独占。 */
 				h(
 					"div",
 					{
@@ -17207,7 +18563,6 @@ const CARD_ART_ASSET_REV = "0.9.9";
 						onPointerUp: onPointerUp,
 						onPointerCancel: onPointerUp,
 						onPointerLeave: onPointerLeave,
-						onWheel: onWheel,
 						onContextMenu: (event) => event.preventDefault(),
 						onKeyDown,
 					},
@@ -17304,11 +18659,24 @@ const CARD_ART_ASSET_REV = "0.9.9";
 					{
 						"data-inpaint-prompt-echo": "1",
 						"data-inpaint-prompt-state": promptEcho === "" ? "empty" : "ok",
+						/* 0.9.10 需求③④：这一句是从哪儿来的（args = 那条工具调用；refined = 按下的「精确描述」
+						   改写过的）。只是标记 + title，不多印一行可见文字（0.9.6 ⑥「编辑器内不得有引导文字」）。 */
+						"data-inpaint-prompt-source": promptRefined === true ? "refined" : "args",
 						"data-inpaint-prompt-length": String(promptEcho.length),
-						title: promptEcho === "" ? "这条卡片没有提示词：提交会被插件挡下（0.9.7 ⑬），插件不替你填一句" : "本次提交给 ComfyUI 的 prompt（只读，来自那条工具调用）",
+						title:
+							promptEcho === ""
+								? "这条卡片没有提示词：提交会被插件挡下（0.9.7 ⑬），插件不替你填一句"
+								: promptRefined === true
+								? "本轮提交给 ComfyUI 的 prompt（只读）：这一句是按蒙版那一小块改写过的，划掉的那句是原句；它写回本卡，刷新 / 折叠回来仍然生效"
+								: "本轮提交给 ComfyUI 的 prompt（只读，来自那条工具调用）",
 						style: INPAINT_FORM_PROMPT_ROW_STYLE,
 					},
-					h("span", { "data-inpaint-prompt-label": "1", style: INPAINT_FORM_LABEL_STYLE }, "已提交提示词"),
+					h("span", { "data-inpaint-prompt-label": "1", style: INPAINT_FORM_LABEL_STYLE }, "本轮提交用的提示词"),
+					promptRefined === true ? h("span", { "data-inpaint-prompt-chip": "1", style: INPAINT_FORM_PROMPT_CHIP_STYLE }, "已改写") : null,
+					/* 0.9.11 R1（用户验收① 要的「旧→新对照」）：旧句划掉留在旁边，新句仍然只此一枚
+					   data-inpaint-prompt-text —— 0.9.7 ⑫「卡片上不产生第二个提示词真值」这条没动，
+					   旧句是【回显】不是输入框，提交读的仍然是 effectivePrompt。 */
+					promptRefined === true ? h("span", { "data-inpaint-prompt-before": "1", style: INPAINT_FORM_PROMPT_BEFORE_STYLE }, inpaintPromptEchoTextOf(promptArg)) : null,
 					h(
 						"span",
 						{
@@ -17318,17 +18686,62 @@ const CARD_ART_ASSET_REV = "0.9.9";
 						promptEcho === "" ? "（没有：提交会被挡下，插件不替你填）" : promptEcho,
 					),
 				),
+				/* 0.9.11 R1：这一发的四态回执（正在跑 / 已改写 / 模型没改写 / 失败）。四态共用同一个位置
+				   （在提示词回显与提交行之间），跑与不跑都不跳版；aria-live 让读屏也念得出这一句。
+				   这是「看得见的那一下」：以前成功只有一行灰字 note、跑的时候只有按钮那点灰。 */
+				refineFeedback === null
+					? null
+					: h(
+							"div",
+							{
+								"data-inpaint-refine-feedback": refineFeedback.kind,
+								"data-inpaint-refine-running": refining === true ? "1" : "0",
+								"aria-live": "polite",
+								style:
+									refineFeedback.kind === "progress"
+										? INPAINT_FORM_FEEDBACK_PROGRESS_STYLE
+										: refineFeedback.kind === "ok"
+										? INPAINT_FORM_FEEDBACK_OK_STYLE
+										: refineFeedback.kind === "warn"
+										? INPAINT_FORM_FEEDBACK_WARN_STYLE
+										: INPAINT_FORM_FEEDBACK_ERROR_STYLE,
+							},
+							refineFeedback.text,
+						),
 				/* 底部：提交修改（插件把原图与蒙版交给对应工作流） */
 				h(
 					"div",
 					{ "data-inpaint-row": "submit", style: INPAINT_FORM_ROW_STYLE },
+					/* 0.9.10 需求③④（R4）：「精确描述」排在提交按钮【旁边】（用户规格：在提交修改按钮旁）。
+					   它不提交、不跑图，只把蒙版那一小块裁给模型换一句说法；正在跑就禁用这一枚（不重复点），
+					   提交在跑（busy）时同样禁用，免得两个请求打架。它不看 ready：读不回原图时按下去也会当场
+					   说明原因（recon §4.1⑥ 同口径：不把按钮做成永远灰着的死壳）。 */
+					h(
+						"button",
+						{
+							"data-inpaint-refine": "1",
+							type: "button",
+							disabled: refining === true || busy === true,
+							/* 0.9.11 R1：禁用 + 文案跟着状态走（0.45 那点灰不是反馈）。跑起来的字样写在按钮上，
+							   强调行再补一句「在问模型、不跑图、可能要几十秒」。 */
+							"aria-busy": refining === true ? "true" : "false",
+							title:
+								refining === true
+									? "正在按蒙版那一小块改写提示词（这一步只问模型，不跑图；等它给出结果之前这一枚是禁用的）"
+									: "把蒙版那一小块（四边各外扩 20 像素）裁给这次会话的模型，换一句更贴的提示词；不提交、不跑图，失败保留原句",
+							"aria-label": "精确描述",
+							onClick: refineDescription,
+							style: { ...INPAINT_FORM_BUTTON_STYLE, ...(refining === true || busy === true ? INPAINT_FORM_DISABLED_STYLE : null) },
+						},
+						refining === true ? "改写中…" : "精确描述",
+					),
 					h(
 						"button",
 						{
 							"data-inpaint-submit": "1",
 							type: "button",
 							disabled: !ready,
-							title: ready ? "上传原图与蒙版并提交到对应工作流" : board.error !== "" ? board.error : "原图信息读取中",
+							title: ready ? "上传原图与蒙版并提交到对应工作流" : submitBlockedTitle,
 							"aria-label": "提交修改",
 							onClick: submit,
 							style: { ...INPAINT_FORM_SUBMIT_STYLE, ...(ready ? null : INPAINT_FORM_DISABLED_STYLE) },
@@ -17476,6 +18889,22 @@ const CARD_ART_ASSET_REV = "0.9.9";
 				} else {
 					console.warn("dsh-comfyui client: sidebarRightTabs service unavailable; assets viewport disabled");
 				}
+				/* 0.9.11 t5：拖起手把【原图】路径按宿主 @ 引用的写法备好并尝试写进剪贴板。监听挂 document 捕获相，
+				   托盘卡片 / 内联画廊 / 回合尾画廊那三处 <img> 一处都不改（它们各被一份夹具按固定注入名单求值），
+				   认不出的地址一律不动 —— 「普通拖拽不被误加引用」是机制保证，不是约定。跟 rightTabs 在不在没关系：
+				   托盘没开时这一发照样写剪贴板，等用户打开托盘，那一行「待引用」读到的是盒子里同一份值。 */
+				ctx.effect(
+					() => installAssetPathRefDragWatch(assetPathRefBox, typeof document === "undefined" ? null : document, undefined, {
+						/* 0.9.11 t7 F9：抄不抄看宿主下发的两张表 —— 装载时先打一次 /comfyui/client-config
+						   （attachmentNormalization = 归一化预算；imageLimits 已由模块级 assetDragLimitsBox 读好，
+						   这里只给 getter 取现势值，不重复请求、也不在客户端猜任何阈值）。 */
+						policyBox: assetPathRefPolicyBox,
+						fetch: (route, init) => window.fetch(route, init),
+						route: "/comfyui/client-config",
+						limits: () => assetDragLimitsBox.value,
+					}),
+					"comfyui: 0.9.11 t5 拖起手备好原图路径引用",
+				);
 				/* 重抽按钮 (m01151-3): a turn-tail entry that submits the retry
 				message through the session conversation service — the same
 				path the composer uses, so the model sees a normal user turn. */

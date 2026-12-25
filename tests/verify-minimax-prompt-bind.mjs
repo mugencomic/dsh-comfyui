@@ -64,14 +64,14 @@ const graphOf = (...parts) => JSON.parse(read(...parts));
 	eqJson(bound.filter((row) => row.node === "178").map((row) => `${row.node}.${row.input}->${row.ph}`), ["178.width->width", "178.height->height"], "0.9.8 需求①: #178 IS bound now — width/height only, which is the wire that gets cut");
 	eqJson(
 		phs(bound),
-		["40.image->image_name", "41.image->image_name2", "280.image->image_name3", "281.image->image_name4", "279.value->prompt", "12.noise_seed->seed", "14.steps->steps", "14.denoise->denoise", "178.width->width", "178.height->height"],
-		"R1's image ladder + R5/R6/R7 still fire next to R18 — and the forced size rows land last, nothing else was invented",
+		["40.image->image_name", "41.image->image_name2", "280.image->image_name3", "281.image->image_name4", "279.value->prompt", "12.noise_seed->seed", "14.steps->steps", "14.denoise->denoise", "146.upscale_method->resize_algorithm", "178.width->width", "178.height->height"],
+		"R1's image ladder + R5/R6/R7 still fire next to R18 — and the forced size rows land last. 0.9.10 R1/R23 adds exactly one row here (#146 ImageScaleToTotalPixels.upscale_method → resize_algorithm, sitting after R9 and before the forced size rows); nothing else was invented",
 	);
 	eqJson(bound.filter((row) => row.ph === "width" || row.ph === "height").map((row) => `${row.node}.${row.input}->${row.ph}`), ["178.width->width", "178.height->height"], "R8/R9/R10 still guess nothing on this graph (no scalar size carrier) — the only size rows are the forced ones, which is what replaced t6's 「基于主图尺寸」 marker");
 	eqJson(
 		phs(autoBind(graph, "video")),
-		["40.image->image_name", "41.image->image_name2", "280.image->image_name3", "281.image->image_name4", "279.value->prompt", "12.noise_seed->seed", "14.steps->steps"],
-		"kind=video traces the same wire (denoise and the forced size rows are the edit-only rules here; video gets no size row)",
+		["40.image->image_name", "41.image->image_name2", "280.image->image_name3", "281.image->image_name4", "279.value->prompt", "12.noise_seed->seed", "14.steps->steps", "146.upscale_method->resize_algorithm"],
+		"kind=video traces the same wire (denoise and the forced size rows are the edit-only rules here; video gets no size row, and 0.9.10's only addition is the #146 resize_algorithm row)",
 	);
 	ok(promptRows(autoBind(graph, "image")).length === 1 && promptRows(autoBind(graph, "tts")).length === 1, "the traced prompt is offered for every kind, not just edit/video");
 
@@ -82,10 +82,12 @@ const graphOf = (...parts) => JSON.parse(read(...parts));
 		store.save({ name: "minimax-h3-edit", kind: "edit", graph, bindings: bound, defaults: {}, tags: [], order: 10 });
 		eqJson(
 			slotNames(deriveSlots(store.graphOf("minimax-h3-edit"), store.get("minimax-h3-edit").bindings)),
-			["image_name", "image_name2", "image_name3", "image_name4", "prompt", "seed", "steps", "denoise", "width", "height"],
+			["image_name", "image_name2", "image_name3", "image_name4", "prompt", "seed", "steps", "denoise", "resize_algorithm", "width", "height"],
 			/* 0.9.8 需求①：edit 条目强制注入的 width/height 也是正式绑定，所以它们跟着变成正式槽位 ——
-			   面板与 comfy_inspect 从此看得见这个条目的宽高旋钮（旧契约里这两个槽位根本不存在，因为宽高只能来自图）。 */
-			"deriveSlots 把回溯来的 prompt 当成正式槽位上报（面板/comfy_inspect 同一个口径）；forced width/height 同样升为槽位",
+			   面板与 comfy_inspect 从此看得见这个条目的宽高旋钮（旧契约里这两个槽位根本不存在，因为宽高只能来自图）。
+			   0.9.10 R1/R23：#146 [ImageScaleToTotalPixels] 的 upscale_method 也是正式绑定 ⇒ resize_algorithm 同样
+			   升为正式槽位（它排在 R21 强制宽高之前，因为 R23 在 R9 之后、R10 之前出手）。 */
+			"deriveSlots 把回溯来的 prompt 当成正式槽位上报（面板/comfy_inspect 同一个口径）；forced width/height 同样升为槽位；0.9.10 起 #146 的 resize_algorithm 也在其中",
 		);
 		eqJson(store.get("minimax-h3-edit").bindings.find((row) => row.ph === "prompt"), { node: "279", input: "value", ph: "prompt" }, "存盘的绑定行就是回溯来的那一条（重启后仍然指向 #279.value）");
 	} finally {
@@ -268,11 +270,14 @@ const graphOf = (...parts) => JSON.parse(read(...parts));
 			/* the PE chain legitimately carries TWO prompt bindings — 「one prompt ph per graph」 is
 			   NOT a global invariant, which is why the guard checks for existence, not for a count. */
 			prompt: "459:471.prompt|459:474.on_false",
+			/* 0.9.10 R1/R23：#490 [ImageResizeKJv2] 的 width/height 是连线（R9 的标题常量供给画布宽高，那两行仍在），
+			   所以这张图只净新增它自己的三枚档：upscale_method→resize_algorithm、keep_proportion→resize_mode、
+			   divisible_by→resize_multiple_of。tts 不在 RESIZE_R23_KINDS 里 ⇒ 那一行逐字不变。 */
 			kinds: {
-				image: "prompt,prompt,negative,seed,seed,steps,cfg,width,height",
-				edit: "prompt,prompt,negative,seed,seed,steps,cfg,denoise,width,height",
-				outpaint: "prompt,prompt,negative,seed,seed,steps,cfg,width,height",
-				video: "prompt,prompt,negative,seed,seed,steps,cfg,width,height",
+				image: "prompt,prompt,negative,seed,seed,steps,cfg,width,height,resize_algorithm,resize_mode,resize_multiple_of",
+				edit: "prompt,prompt,negative,seed,seed,steps,cfg,denoise,width,height,resize_algorithm,resize_mode,resize_multiple_of",
+				outpaint: "prompt,prompt,negative,seed,seed,steps,cfg,width,height,resize_algorithm,resize_mode,resize_multiple_of",
+				video: "prompt,prompt,negative,seed,seed,steps,cfg,width,height,resize_algorithm,resize_mode,resize_multiple_of",
 				tts: "prompt,prompt,negative,seed,seed,steps,cfg,width,height",
 			},
 		},
@@ -327,10 +332,13 @@ const graphOf = (...parts) => JSON.parse(read(...parts));
 		"minimax-h3-edit.json": {
 			prompt: "279.value",
 			kinds: {
-				image: "image_name,prompt,seed,steps",
-				edit: "image_name,image_name2,image_name3,image_name4,prompt,seed,steps,denoise,width,height",
-				outpaint: "image_name,prompt,seed,steps",
-				video: "image_name,image_name2,image_name3,image_name4,prompt,seed,steps",
+				/* 0.9.10 R1/R23: #146 [ImageScaleToTotalPixels] offers its own upscale_method (resize_algorithm)
+				   on every non-tts kind — the resize ph is the node's OWN enum, so the row is added, never
+				   substituted. tts is not in RESIZE_R23_KINDS ⇒ that kind stays byte-identical. */
+				image: "image_name,prompt,seed,steps,resize_algorithm",
+				edit: "image_name,image_name2,image_name3,image_name4,prompt,seed,steps,denoise,resize_algorithm,width,height",
+				outpaint: "image_name,prompt,seed,steps,resize_algorithm",
+				video: "image_name,image_name2,image_name3,image_name4,prompt,seed,steps,resize_algorithm",
 				tts: "image_name,prompt,seed,steps",
 			},
 		},

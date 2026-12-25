@@ -15,6 +15,11 @@
  *  ③ 选型正典从 comfy_edit 描述搬进 comfy_inspect 描述；comfy_edit 只留功能/参数 + 一句建议提醒
  *     （必填建议句一字不差，插件长期要求）。
  *  ④ apply() 启动路径上不再有 migrateYamlWorkflows( 调用；config.workflows 保留字段、只被忽略。
+ *  ⑦（0.9.11 t9 追加，质量词门控）八个 comfy_* 工具的描述/参数段里【没有】任何 flux 质量词句：
+ *     generate / edit / inpaint 三块换成一枚「按条目看 promptQualityNote」的指针，
+ *     inspect / tts_form / outpaint / video / upscale 五块连指针都不出现（用户点名排除视频/TTS/高清放大，
+ *     扩图另有「蒙版那块该出现什么」的口径）。质量词本体只剩 lib/inspect.js 一份、按条目下发，
+ *     门与渲染的行为面钉在 tests/verify-0.9.11-quality-scope.mjs。
  * 运行: node tests/verify-0.9.8-schema-inspect.mjs → 末行 ALL PASS
  */
 
@@ -205,7 +210,50 @@ eq("必填建议句全档案仍 4 处（inspect / edit / inpaint / 常驻）", c
 eq("四处各恰好一次", [inspectDesc.un, editDesc.un, inpaintDesc.un, discipline].map((s) => countOf(s, SUGGEST)).join(","), "1,1,1,1");
 eq("自动取回口径 0.9.8 起三处（常驻 + inspect + inpaint）", countOf(IDX, AUTO), 3);
 eq("不自拼文件名口径同样三处", countOf(IDX, NOSELF), 3);
-eq("「不带 mask」与「才传 mask」各两处（inspect + inpaint）", [countOf(IDX, "不带 mask"), countOf(IDX, "才传 mask")].join(","), "2,2");
+// 0.9.11 R4/R5 换钉（与 tests/verify-0.9.6-inpaint-tool.mjs §4 那条同一个口径，两处都钉 = 已知重复）：
+// 「不带 mask」2 ⇒ 4：两处调用指引（inspect + inpaint）照旧各写正反两面，多出的两处在运行期文案
+// （preview 未命中蒙版的 note、execute 缺 mask 的硬错），它们把「preview:true 会调起蒙版编辑器」写成出路。
+eq("「不带 mask」四处（两处指引 + 两条 R4/R5 运行期文案）与「才传 mask」两处（只有指引写）", [countOf(IDX, "不带 mask"), countOf(IDX, "才传 mask")].join(","), "4,2");
+
+/* ================= §7 0.9.11 t9：质量词从八块静态文案里撤干净，只留「按条目下发」的指针 =================
+   病灶：comfy_generate / comfy_edit / comfy_inpaint 的 prompt 参数描述里挂着「flux 家族要带常见质量词，
+   如 masterpiece、high quality」，而本机 store 里的条目（minimax-h3 / qwen / krea2）没有一条是 flux ——
+   模型就照着静态描述往不吃质量词的模型上塞。0.9.11 把它从静态文案撤走，改由 comfy_inspect 逐条带
+   promptQualityNote（门：family==="flux" × kind ∈ image/edit/inpaint，在 lib/inspect.js）。
+   这一段钉的是【schema 面】：八块里 0 句质量词、三块各 1 句指针、五块 0 句指针。
+   （门与渲染文本的行为面不在这里，见 tests/verify-0.9.11-quality-scope.mjs。） */
+const GEN_SEC = section('name: "comfy_generate",', 'name: "comfy_edit",');
+const VIDEO_SEC = section('name: "comfy_video",', 'name: "comfy_upscale",');
+/* comfy_upscale 是最后一个注册的工具，没有后继锚点 ⇒ 走 section 的 span 兜底（找不到结束锚点就取 40000 字符）。 */
+const UPSCALE_SEC = section('name: "comfy_upscale",', "§§没有这枚结束锚点§§");
+const SECS8 = [["comfy_inspect", inspectSec], ["comfy_tts_form", section('name: "comfy_tts_form",', 'name: "comfy_generate",')], ["comfy_generate", GEN_SEC], ["comfy_edit", editSec], ["comfy_outpaint", section('name: "comfy_outpaint",', 'name: "comfy_inpaint"')], ["comfy_inpaint", inpaintSec], ["comfy_video", VIDEO_SEC], ["comfy_upscale", UPSCALE_SEC]];
+ok(SECS8.every(([, sec]) => sec.length > 800), "§7 八块都切到实质内容（空切片会让下面的 0 命中变成假绿）", SECS8.map(([toolOfSec, secOfSec]) => `${toolOfSec}=${secOfSec.length}`).join(" "));
+for (const [toolOfSec, secOfSec] of SECS8) {
+	for (const needle of ["masterpiece", "high quality", "flux 家族", "质量词，如"]) {
+		eq(`§7 ${toolOfSec} 段内 0 处「${needle}」（静态描述不向任何家族要求质量词）`, countOf(secOfSec, needle), 0);
+	}
+}
+eq("§7 index.js 全文 masterpiece 归零", countOf(IDX, "masterpiece"), 0);
+eq("§7 index.js 全文 high quality 归零", countOf(IDX, "high quality"), 0);
+const POINTER9 = "质量词这类按模型家族才不同的东西不在这里写死";
+const POINTER_WANT = { comfy_generate: 1, comfy_edit: 1, comfy_inpaint: 1, comfy_inspect: 0, comfy_tts_form: 0, comfy_outpaint: 0, comfy_video: 0, comfy_upscale: 0 };
+for (const [toolOfSec, secOfSec] of SECS8) {
+	eq(`§7 ${toolOfSec} 段内指针句次数（只有会带该字段的三块写）`, countOf(secOfSec, POINTER9), POINTER_WANT[toolOfSec]);
+}
+eq("§7 指针句全档案恰好 3 处", countOf(IDX, POINTER9), 3);
+// 指针挂在 prompt 参数的 description 上（不是散在代码或注释里），且同一段里英文优先句照旧留着。
+for (const toolOfSec of ["comfy_generate", "comfy_edit", "comfy_inpaint"]) {
+	const secOfSec = SECS8.find(([toolName]) => toolName === toolOfSec)[1];
+	const promptLine = secOfSec.split("\n").filter((line) => line.includes("prompt: {") && line.includes(POINTER9));
+	eq(`§7 ${toolOfSec} 的指针在 prompt 参数的 description 里（单行字面量，改文案不会改到别处）`, promptLine.length, 1);
+	has(`§7 ${toolOfSec} 的英文优先句没被顺手删（0.9.10 需求2 仍在）`, secOfSec, "优先用英文书写");
+}
+// 本轮的标记只挂本轮改的三块，别的工具描述没被动过（改动面可核对）。
+eq("§7 本轮标记只出现在三块里", [countOf(GEN_SEC, "【0.9.11 质量词门控】"), countOf(editSec, "【0.9.11 质量词门控】"), countOf(inpaintSec, "【0.9.11 质量词门控】")].join(","), "1,1,1");
+for (const [toolOfSec, secOfSec] of SECS8.filter(([toolName]) => !["comfy_generate", "comfy_edit", "comfy_inpaint"].includes(toolName))) {
+	eq(`§7 ${toolOfSec} 段内不带本轮标记（描述未被触碰）`, countOf(secOfSec, "0.9.11 质量词门控"), 0);
+}
+eq("§7 comfy_inspect 的 render 走按条目助手（模型看到的目录文本可按条断言）", countOf(IDX, "inspectEntryRenderText(row, stars)"), 1);
 
 /* ================= §6 需求④：启动不再自动迁移（静态面；行为面见 verify-yaml-migration §4） ================= */
 eq("index.js 里没有任何 migrateYamlWorkflows( 调用", countOf(IDX, "migrateYamlWorkflows("), 0);

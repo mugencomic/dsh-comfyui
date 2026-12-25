@@ -123,9 +123,17 @@ ok(glyph22.props.style && glyph22.props.style.flexShrink === 0, "G30 style.flexS
 
 const panelStart = lineWith("function AssetsPanel({ sessionId, sendUser })");
 const panelEnd = (() => {
-	// AssetsPanel 结束：下一个「function 」顶层组件或注册段锚点，取其后 1200 行窗口内第一个
-	for (let index = panelStart + 1; index < Math.min(lines.length, panelStart + 1200); index += 1) {
-		if (/^function /.test(lines[index].trim())) return index;
+	/* 结构性锚点（t12 改，根因与读数见 docs/0.9.11-stability-fix.md）：AssetsPanel 的结束 = 它下面第一个
+	   【同级或更外层】的 function 声明。旧写法只看 trim 后以 `function ` 开头，两个毛病：面板里更深一层的
+	   嵌套 function 会提前假结束；而面板一长（0.9.11 复测轮加了过大图提示挂载、路径引用副行等几行），
+	   真结束——同级的 function ComfyLogoGlyph，现 :8352，距面板起点 1216 行——就滑出 1200 行的窗口，
+	   整个 S 段直接 throw。现在按缩进判层级（面板声明自身缩进 2 个 tab：同级声明缩进相同，嵌套的更深），
+	   行数只留作「锚点真找不到就响亮失败」的上界，不参与语义判断。今天的字节下两种写法切出同一段。 */
+	const panelIndent = lines[panelStart].match(/^\s*/)[0].length;
+	for (let index = panelStart + 1; index < Math.min(lines.length, panelStart + 2000); index += 1) {
+		if (!lines[index].trimStart().startsWith("function ")) continue;
+		if (lines[index].match(/^\s*/)[0].length > panelIndent) continue; // 面板内部的嵌套声明，不算结束
+		return index;
 	}
 	throw new Error("AssetsPanel end not found");
 })();

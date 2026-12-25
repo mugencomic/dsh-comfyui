@@ -18,9 +18,9 @@
 
 ### 1. 导入即绑定，七类任务开箱即用
 
-ComfyUI 里 **Save (API format)** 导出的 JSON 拖进插件面板对应页签，插件自动识别并绑定提示词 / 负向词 / 种子 / 步数 / cfg / denoise / 宽高 / 多参考图 / 扩图四边 / TTS 文本与音色 / 放大目标，本机没有的自定义节点不会挡住导入。当前覆盖 **文生图、图像编辑、局部重绘、扩图、高清放大、生视频、TTS** 七类；改绑定即时保存、即时生效。
+ComfyUI 里 **Save (API format)** 导出的 JSON 拖进插件面板对应页签，插件自动识别并绑定提示词 / 负向词 / 种子 / 步数 / cfg / denoise / 宽高 / 多参考图 / 扩图四边 / TTS 文本与音色 / 放大目标 / 缩放节点的放大参数（0.9.10 起：`ImageScale`、`ImageResizeKJv2`、`ImageResize+`、`Image Resize`、`LayerUtility: ImageScaleByAspectRatio V2`、`ImageScaleBy`、`ImageScaleToTotalPixels` 这七类缩放节点会被认出来，按**节点自己**的算法与模式名单开口：想换插值算法、想按长边或短边放大、想让宽高走占位符，都在绑定里改；`comfy_inspect` 与生成回执也会把「这张图里有哪些缩放节点、各自能绑什么、这次到底写不写值」讲清楚），本机没有的自定义节点不会挡住导入。当前覆盖 **文生图、图像编辑、局部重绘、扩图、高清放大、生视频、TTS** 七类；改绑定即时保存、即时生效。
 
-局部重绘（`comfy_inpaint`）作为图像编辑的候选：由用户在卡片里自行编辑蒙版，大模型仍然提供提示词进行重绘。
+局部重绘（`comfy_inpaint`）作为图像编辑的候选：由用户在卡片里自行编辑蒙版，大模型仍然提供提示词进行重绘。0.9.10 起蒙版编辑卡里多一个 **「精确描述」**：插件按蒙版范围裁出一小块（四边各多 20 像素）交给当前会话里看得懂图的模型，让它把提示词写得更贴那块要重绘的内容，再把蒙版原样铺回新的编辑区等你确认（不会自己提交）；宿主模型不支持看图时这条路会明说原因，而不是硬试一次。画布现在**右键拖拽**平移（画布上方有一行提示），**滚轮**只缩放画布、不再把对话内容一起卷走。
 
 #### 高清放大（`comfy_upscale`）
 
@@ -93,7 +93,7 @@ ComfyUI 的任务进度（队列 / 采样步数 / 解码）以进度条形式显
 
 ### 步骤
 
-1. 到本仓库的 [Releases](https://github.com/mugencomic/dsh-comfyui/releases/tag/v0.9.9) 下载 **`mugencomic-dsh-comfyui-0.9.9.tgz`**（已含运行时文件与卡面图，无需 `npm install`）。**`v0.9.9` 已于 2026-12-22 发版**：GitHub Release 与 tag `v0.9.9` 都已上线，npm 上也有同一版（`@mugencomic/dsh-comfyui@0.9.9`），装哪一边拿到的都是同一个包（本版同时包含 0.9.8 与 0.9.9 的更新：优化图像编辑尺寸控制逻辑、新增高清放大工具并适配 SeedVR2 工作流，见 `CHANGELOG.md` 的 0.9.9 段）。要装上一版，用 [v0.9.7](https://github.com/mugencomic/dsh-comfyui/releases/tag/v0.9.7) 的 `mugencomic-dsh-comfyui-0.9.7.tgz`。
+1. 到本仓库的 [Releases](https://github.com/mugencomic/dsh-comfyui/releases/tag/v0.9.10) 下载 **`mugencomic-dsh-comfyui-0.9.10.tgz`**（已含运行时文件与卡面图，无需 `npm install`）。**`v0.9.10` 已于 2026-12-25 发版**：GitHub Release 与 tag `v0.9.10` 都已上线，npm 上也有同一版（`@mugencomic/dsh-comfyui@0.9.10`），装哪一边拿到的都是同一个包（本版包含 0.9.8–0.9.10 的更新：图像编辑尺寸控制、高清放大、缩放节点适配、局部重绘与扩图修复等，见 `CHANGELOG.md` 的 0.9.10 段）。要装上一版，用 [v0.9.9](https://github.com/mugencomic/dsh-comfyui/releases/tag/v0.9.9) 的 `mugencomic-dsh-comfyui-0.9.9.tgz`。
 2. DSH GUI → **Settings → Plugins → Install from package**，选择该 tgz。
 3. 在插件管理里把 **ComfyUI 工作流**（bundle `@mugencomic/dsh-comfyui`）**启用**（默认装完是关闭的），然后**刷新 GUI 页面**。
 

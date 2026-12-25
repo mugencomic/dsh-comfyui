@@ -1205,7 +1205,23 @@ section("8. 控件表：行标签不是控件、四行同时可用、三态只�
 	ok(pxKeys.every((key) => KERNEL.OUTPAINT_RUN_FIELDS.includes(key)), `F-01) body 键集合仍 ⊆ 服务端白名单：${pxKeys.join(",")}`);
 	eq(pxBody.mode, "pixels", "F-01) wire 语义：最后动过的是四边输入 ⇒ 发 mode=pixels，不是停在 targetRatio");
 	ok("padsPx" in pxBody, "F-01) pixels 档发的是它那一档的参数族 padsPx");
-	eq(JSON.stringify(pxBody.padsPx), JSON.stringify({ left: 200, right: 128, top: 64, bottom: 64 }), "0.9.3 ⑩) 四边就是界面上打进去的那四个数（200 原样，不再被折到 snap=16 的格点：0.9.2 这里是 208）");
+	/* 0.9.11 retest 复测③（队长裁定 D3/D4）：这一条以前钉的是【点过 chip 之后四边一动不动】
+	   （128/64 那份是 chip 之前的旧值）。现在 chip 会收养当前生效面积重算画布、把四边当场摊平
+	   —— 用户复测③ 抱怨的「四组数值联动基准错开」正是旧写法（chip 只写 ratio/mp，四边留着旧数）。
+	   所以这里不再钉那三个旧数，钉的是统一几何的两条真不变量（数值本身随 chip 的派生走）：
+	   ① 用户刚打的那一边原样上线（0.9.3 ⑩ 不回退：像素行打 200 就是 200，不折 snap 格点）；
+	   ② 四边之和 == 「目标分辨率」那两格显示的画布 − 缩放后原图（1024×768，scale=1）
+	      ⇒ 四行读数是同一份几何，改一边另三边与那两格一起跟着动。 */
+	eq(pxBody.padsPx.left, 200, "0.9.3 ⑩) 界面上打进去的那一边原样上线（200 不被折到 snap=16 的格点：0.9.2 这里是 208）");
+	{
+		const resWNode = nodes(fifth).find((node) => node.tag === "input" && node.props["aria-label"] === "目标宽");
+		const resHNode = nodes(fifth).find((node) => node.tag === "input" && node.props["aria-label"] === "目标高");
+		const resWNum = Number(resWNode ? resWNode.props.value : NaN);
+		const resHNum = Number(resHNode ? resHNode.props.value : NaN);
+		eq(pxBody.padsPx.left + pxBody.padsPx.right, resWNum - 1024, "复测③ 统一几何) 左右两条边距之和 == 生效画布宽 − 缩放后原图宽（chip 那一下把四边与「目标宽」当场联动，不再是各存各的）");
+		eq(pxBody.padsPx.top + pxBody.padsPx.bottom, resHNum - 768, "复测③ 统一几何) 上下两条边距之和 == 生效画布高 − 缩放后原图高（同一份几何的另一轴）");
+		ok(resWNum === pxBody.padsPx.left + pxBody.padsPx.right + 1024 && Number.isInteger(pxBody.padsPx.right), `复测③) chip 派生出来的另外三条边是整数、并与那两格自洽：${JSON.stringify(pxBody.padsPx)} / 画布 ${resWNum}×${resHNum}`);
+	}
 	eq(String(nodes(fifth).find((node) => node.tag === "input" && node.props["aria-label"] === "左扩像素").props.value), "200", "0.9.3 ⑩) 框里也是 200（键入缓冲不被吸附反写；提交那一步 clamp+贴边归零之后仍是 200）");
 	for (const key of ["ratio", "mp", "ratios", "width", "height"]) {
 		ok(!(key in pxBody), `F-01) pixels 档的 body 里不带 ${key}（另两档的参数不会跟着漏上线）`);

@@ -1,6 +1,6 @@
 {
   "name": "@mugencomic/dsh-comfyui",
-  "version": "0.9.9",
+  "version": "0.9.10",
   "description": "把 ComfyUI 工作流接进 DeepSeek Harness：模型侧生图 / 编辑 / 扩图 / 生视频 / TTS 工具，工作流按占位符驱动，进度条与产物画廊常驻输入框下方。",
   "repository": {
     "type": "git",
@@ -60,7 +60,7 @@
   "dshhub": {
     "schemaVersion": 1,
     "displayName": "ComfyUI 工作流",
-    "summary": "把 ComfyUI API 工作流接到 DSH:模型可调用生图、图像编辑、扩图、生视频工具,TTS 走列表勾选卡,按占位符向不同工作流传参,每条工作流可单独覆盖百万像素与抽卡数;输入框下方显示 ComfyUI 实时进度条,API 地址与工作流清单可配置。",
+    "summary": "把 ComfyUI API 工作流接到 DSH:模型可调用生图、图像编辑、扩图、生视频工具,TTS 走列表勾选卡,按占位符向不同工作流传参,每条工作流可单独覆盖百万像素与抽卡数;工作流里的缩放节点会被识别并按它自己的算法与模式自动绑定放大参数,局部重绘还能在蒙版卡里让模型看裁剪后的局部图精炼提示词;输入框下方显示 ComfyUI 实时进度条,API 地址与工作流清单可配置。",
     "categories": [
       "生图",
       "ComfyUI",

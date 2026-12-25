@@ -446,6 +446,21 @@ const makeHarness = (opts = {}) => {
 						getBoundingClientRect: () => ({ left: 0, top: 0, width: opts.viewportWidth ?? 400, height: opts.viewportHeight ?? 320 }),
 						setPointerCapture: () => {},
 						releasePointerCapture: () => {},
+						/* 0.9.10 需求⑤：滚轮监听是【原生】注册在元素上的（非 passive），桩因此要真的记账：
+						   注册进去 / 摘掉出去，夹具才问得出「同一时刻挂着几条、注册选项是什么」。 */
+						__listeners: new Map(),
+						addEventListener(type, handler, options) {
+							const list = this.__listeners.get(type) || [];
+							list.push({ handler, options });
+							this.__listeners.set(type, list);
+						},
+						removeEventListener(type, handler) {
+							const list = this.__listeners.get(type);
+							if (list) this.__listeners.set(type, list.filter((entry) => entry.handler !== handler));
+						},
+						__attached(type) {
+							return (this.__listeners.get(type) || []).slice();
+						},
 					};
 				}
 			}
@@ -863,6 +878,24 @@ const fire = (node, handler, event) => {
 	ok(typeof fn === "function", `控件上有 ${handler}（不是禁用的死壳）`);
 	if (typeof fn === "function") fn(event);
 };
+/* 0.9.10 需求⑤（R5）：滚轮不再走 React 合成属性，而是元素上的原生非 passive 监听 ⇒ 夹具按【监听】派发。
+   真浏览器里合成 wheel 挂在文档根上、而且是 passive 的，preventDefault() 在那里无效 —— 那正是这条需求要修的洞，
+   所以这里刻意【不】再用 fire(node, "onWheel")：那条路一断（改回合成属性）这些断言当场就红（负控）。
+   「恰好一条」同时钉住 cleanup：effect 每轮先 remove 再 add，卸载走的就是这条 cleanup，漏摘就会涨到 N 条。 */
+const elOfNode = (node) => (node && node.props && node.props.ref ? node.props.ref.current : null);
+const wheelFire = (node, init) => {
+	const el = elOfNode(node);
+	const attached = el && el.__attached ? el.__attached("wheel") : [];
+	ok(attached.length === 1, `视口元素上挂着【恰好一条】原生 wheel 监听（先摘再挂 / 卸载即摘；实得 ${attached.length} 条）`);
+	const entry = attached[attached.length - 1];
+	ok(entry && entry.options && entry.options.passive === false, "0.9.10 需求⑤：注册时带 { passive: false }（passive 里 preventDefault 无效）");
+	const event = { clientX: 0, clientY: 0, __pd: 0, __sp: 0, preventDefault() { this.__pd += 1; }, stopPropagation() { this.__sp += 1; }, ...init };
+	if (entry) entry.handler(event);
+	ok(event.__pd === 1, "0.9.10 需求⑤：处理器调了 preventDefault ⇒ 画布里的滚轮不滚会话");
+	ok(event.__sp === 1, "0.9.10 需求⑤：处理器调了 stopPropagation ⇒ 不往宿主冒泡（不与外层滚动叠加）");
+	ok(node && node.props && node.props.onWheel === undefined, "0.9.10 需求⑤：视口上不再挂 React 合成 wheel 属性（单一来源，不会双缩放）");
+	return event;
+};
 const pointerEvent = (x, y, extra = {}) => ({ clientX: x, clientY: y, pointerId: 1, button: 0, buttons: 1, isPrimary: true, preventDefault: () => {}, stopPropagation: () => {}, ...extra });
 {
 	const card = await mountEditor();
@@ -875,6 +908,16 @@ const pointerEvent = (x, y, extra = {}) => ({ clientX: x, clientY: y, pointerId:
 		"行序 = 图案切换行 → 画笔参数行 → 颜色行 → 提交行（用户原文的三行 + 底部提交；画布在它们下面）",
 	);
 	ok(withAttr(tree, "data-inpaint-viewport").length === 1 && withAttr(tree, "data-inpaint-canvas").length === 1, "下方一枚网格画布视口（拖拽/缩放发生在里面）");
+	/* 0.9.10 需求⑥（R6）：画布【上方】那一行提示 —— 文案按用户原文，全卡片只印一次，DOM 序排在视口之前。 */
+	const hintNodes = withAttr(tree, "data-inpaint-hint");
+	eq(hintNodes.length, 1, "0.9.10 需求⑥：提示节点有且只有一枚");
+	eq(textOf(hintNodes[0]).join("").trim(), "按住鼠标右键拖拽画布", "0.9.10 需求⑥：提示文案就是用户点名的那句原文（一字不改）");
+	eq(
+		flatten(tree).findIndex((node) => node.props && node.props["data-inpaint-hint"]) < flatten(tree).findIndex((node) => node.props && node.props["data-inpaint-viewport"]),
+		true,
+		"0.9.10 需求⑥：提示排在视口上方（DOM 序在视口之前）",
+	);
+	eq(textOf(findNode(tree, "data-inpaint-viewport")).some((t) => String(t).includes("拖拽")), false, "0.9.10 需求⑥：那句提示不在视口内部（0.9.6「视口不印说明文字」的口径没破）");
 	ok(
 		flatten(tree).findIndex((node) => node.props && node.props["data-inpaint-viewport"]) < flatten(tree).findIndex((node) => node.props && node.props["data-inpaint-submit"]),
 		"画布在提交按钮之前（用户规格：控件在上、画布在中、提交在底）",
@@ -918,12 +961,26 @@ const pointerEvent = (x, y, extra = {}) => ({ clientX: x, clientY: y, pointerId:
 	   0.9.7 反馈轮 ②：白名单里的「取不到蒙版」删掉了 —— 蒙版格取不到现在【一个字都不打】（只留虚线占位
 	   和属性标记）。谁把那句红字写回来，这条白名单当场就把它当 stray 报出来（负控，不是顺手清仓）。
 	   产物格的「取不到这张」仍在名单里：那是用户要点开看的图，不报反而会让人对着空格子猜。 */
-	const allowed = new Set(["清空蒙版", "提交修改", "画笔半径", "羽化", "蒙版不透明度", "预览蒙版不透明度", "已提交提示词", "（没有：提交会被挡下，插件不替你填）", "取不到这张"]);
-	const promptEchoTexts = withAttr(tree, "data-inpaint-prompt-text")
-		.map((node) =>
-			textOf(node)
-				.map((t) => t.trim())
-				.filter((t) => t !== ""),
+	/* 0.9.10 需求⑥（R6）：白名单里多进的不是「插件自己编的引导句」，而是【用户点名要的那一行】原文
+	   （按住鼠标右键拖拽画布，只印一次、只印这一行）。名单仍然是逐条写死的：
+	   滚轮/缩放这类解释句、任何别的说明长句照样落进 stray，这条不是给引导句开的后门。 */
+	/* 0.9.10 需求③④（R4）：名单里多这一枚不是给引导句开口子 ——「精确描述」和「清空蒙版」「提交修改」
+	   一样是【按钮名】（无障碍兜底），卡片上仍然一句引导文字都不许有。
+	   0.9.11 R1（裁定 D1）改的正是这一行里的两枚：
+	   · 标签「已提交提示词」→「本轮提交用的提示词」——前者读起来像「已经提交过了」，正是用户看不出
+	     「精确描述」改动了什么的其中一环；换了名字，名单跟着换，不是新增引导文字。
+	   · 「已改写」是一枚【状态标】（和「已撤销X/Y步」同类），只在改写成功后出现，不是解释句。
+	   划掉的那句原句是【用户自己那句 prompt】的回显，跟 data-inpaint-prompt-text 一样排除在判定之外。 */
+	const allowed = new Set(["清空蒙版", "提交修改", "精确描述", "画笔半径", "羽化", "蒙版不透明度", "预览蒙版不透明度", "本轮提交用的提示词", "已改写", "（没有：提交会被挡下，插件不替你填）", "取不到这张", "按住鼠标右键拖拽画布"]);
+	const promptEchoTexts = ["data-inpaint-prompt-text", "data-inpaint-prompt-before"]
+		.map((attr) =>
+			withAttr(tree, attr)
+				.map((node) =>
+					textOf(node)
+						.map((t) => t.trim())
+						.filter((t) => t !== ""),
+				)
+				.flat(),
 		)
 		.flat();
 	/* 0.9.7 反馈轮 ④：撤销进度也是一枚【读数】而不是句子，格式钉死成「已撤销X/Y步」。
@@ -938,6 +995,19 @@ const pointerEvent = (x, y, extra = {}) => ({ clientX: x, clientY: y, pointerId:
 	deepEq(labelNodes.map((node) => attrOf(node, "data-inpaint-label")), ["radius", "feather", "maskOpacity", "previewOpacity"], "0.9.7 ⑩：四个控件名标签按行序挂在 data-inpaint-label 上");
 	deepEq(labelNodes.map((node) => String(textOf(node).join("").trim())), ["画笔半径", "羽化", "蒙版不透明度", "预览蒙版不透明度"], "0.9.7 ⑩：标签文字按用户原文（行2 三个、行3 一个）");
 	ok(texts.includes("清空蒙版") && texts.includes("提交修改"), "「清空蒙版」「提交修改」两枚按钮有可读名字（无障碍兜底）");
+	/* 0.9.10 需求③④（R4）验收①：新按钮排在蒙版编辑预览的提交修改按钮【旁边】—— 同一个 submit 行里、
+	   紧邻在前（flatten 是前序遍历，同一行的两枚按钮因此是相邻的两个下标）。行序钉本身（上面那条
+	   tools/brush/color/submit）没动 ⇒ 没有为此新加第四行控件。 */
+	ok(texts.includes("精确描述"), "「精确描述」这枚按钮有可读名字（无障碍兜底）");
+	ok(withAttr(tree, "data-inpaint-refine").length === 1, "整张卡只有一枚「精确描述」按钮（不复制成两枚入口）");
+	{
+		const refineFlat = flatten(tree);
+		const refineIdx = refineFlat.findIndex((node) => node.props && node.props["data-inpaint-refine"]);
+		const submitIdx = refineFlat.findIndex((node) => node.props && node.props["data-inpaint-submit"]);
+		ok(refineIdx >= 0 && submitIdx >= 0 && refineIdx < submitIdx, `「精确描述」就在「提交修改」旁边（前序下标 ${refineIdx} → ${submitIdx}）`);
+		/* 0.9.7 ⑥ 同一条纪律：这一枚也不是永远灰着的死壳 —— 读 props 而不是 attr（桩上 attr 会把布尔 stringify）。 */
+		eq(findNode(tree, "data-inpaint-refine").props.disabled, false, "空蒙版状态下「精确描述」也不是死壳（当场说明原因，不做成永远禁用）");
+	}
 	/* ---- 交互：落点算在原图里（几何自己算，避免硬编坐标），提交结果用回执 + POST 载荷验，不看 disabled 脸色 ---- */
 	const frame = { width: 400, height: 320 };
 	const geom = card.mod.inpaintViewGeomOf({ zoom: 0, panX: 0, panY: 0 }, frame, { width: SOURCE_W, height: SOURCE_H });
@@ -1009,7 +1079,7 @@ const pointerEvent = (x, y, extra = {}) => ({ clientX: x, clientY: y, pointerId:
 	ok(zoomed !== startZoom, `放大后视角读数变了（${startZoom} → ${zoomed}）`);
 	fire(withAttr(card.pass(), "data-inpaint-view").find((node) => attrOf(node, "data-inpaint-view") === "reset"), "onClick", {});
 	eq(readout(), startZoom, "「重置视图」回到挂载时的适配视角");
-	fire(viewportNode(), "onWheel", { deltaY: -120, clientX: center.x, clientY: center.y, preventDefault: () => {} });
+	wheelFire(viewportNode(), { deltaY: -120, clientX: center.x, clientY: center.y });
 	ok(readout() !== startZoom, "滚轮也缩放（只靠按钮太累）");
 	fire(withAttr(card.pass(), "data-inpaint-view").find((node) => attrOf(node, "data-inpaint-view") === "reset"), "onClick", {});
 	eq(readout(), startZoom, "滚轮缩放后还能重置");

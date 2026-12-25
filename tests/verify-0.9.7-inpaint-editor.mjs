@@ -327,8 +327,22 @@ const makeHarness = (opts) => {
 				}
 				return null;
 			},
-			addEventListener() {},
-			removeEventListener() {},
+			/* 0.9.10 需求⑤：卡片的滚轮监听改成【原生】注册在视口元素上（passive:false），
+			   桩因此必须真的记账：注册进去、摘掉出去，夹具才问得出「同一时刻挂着几条」。 */
+			__listeners: new Map(),
+			addEventListener(type, handler, options) {
+				const list = el.__listeners.get(type) || [];
+				list.push({ handler, options });
+				el.__listeners.set(type, list);
+			},
+			removeEventListener(type, handler) {
+				const list = el.__listeners.get(type);
+				if (!list) return;
+				el.__listeners.set(type, list.filter((entry) => entry.handler !== handler));
+			},
+			__attached(type) {
+				return (el.__listeners.get(type) || []).slice();
+			},
 			focus() {},
 			appendChild() {},
 		};
@@ -596,6 +610,23 @@ const fire = (node, handler, event) => {
 	if (typeof fn === "function") return fn(event);
 	return undefined;
 };
+/* 0.9.10 需求⑤：滚轮不再走合成属性，而是元素上的原生非 passive 监听 ⇒ 夹具按【监听】派发，
+   并把「非 passive / 恰好一条 / preventDefault + stopPropagation 都调了 / 合成属性已撤」一起钉住。
+   合成 wheel 在真浏览器里挂在文档根上且是 passive 的，preventDefault() 在那里无效 —— 那正是这条需求要修的洞，
+   所以这里刻意【不】再用 fire(node,"onWheel")：那条路一断，回归就红（负控）。 */
+const fireWheel = (node, init) => {
+	const el = elOf(node);
+	const attached = el && el.__attached ? el.__attached("wheel") : [];
+	ok(`视口元素上挂着原生 wheel 监听（实得 ${attached.length} 条）`, attached.length, 1);
+	const entry = attached[attached.length - 1];
+	ok("0.9.10 需求⑤：注册时带 { passive: false }（passive 里 preventDefault 无效）", entry && entry.options && entry.options.passive, false);
+	const event = { clientX: 0, clientY: 0, __pd: 0, __sp: 0, preventDefault() { this.__pd += 1; }, stopPropagation() { this.__sp += 1; }, ...init };
+	if (entry) entry.handler(event);
+	ok("0.9.10 需求⑤：处理器调了 preventDefault ⇒ 画布里滚轮不滚会话", event.__pd, 1);
+	ok("0.9.10 需求⑤：处理器调了 stopPropagation ⇒ 不往宿主冒泡（不与外层滚动叠加）", event.__sp, 1);
+	ok("0.9.10 需求⑤：视口上没有 React 合成 wheel 属性（单一来源，不会双缩放）", el && el.props && el.props.onWheel === undefined, true);
+	return event;
+};
 const pointerEvent = (x, y, extra = {}) => ({ clientX: x, clientY: y, pointerId: 1, button: 0, buttons: 1, isPrimary: true, preventDefault: () => {}, stopPropagation: () => {}, ...extra });
 const viewButton = (tree, which) => withAttr(tree, "data-inpaint-view").find((n) => attrOf(n, "data-inpaint-view") === which);
 
@@ -761,6 +792,17 @@ section("2. 挂载冒烟：撤销按钮在清空之前、四行文字标签、�
 	ok("⑩ 滑条仍是四把（0.9.6 的钉不许被改坏）", withAttr(tree, "data-inpaint-slider").length, 4);
 	ok("⑩ 标签加上去没把 aria-label 弄丢", withAttr(tree, "data-inpaint-slider").map((n) => (n.props["aria-label"] ? "y" : "n")).join("|"), "y|y|y|y");
 	ok("⑩ 标签加上去没把 title 弄丢", withAttr(tree, "data-inpaint-slider").map((n) => (n.props.title ? "y" : "n")).join("|"), "y|y|y|y");
+	/* 0.9.10 需求⑥（R6）：画布【上方】那一行提示 —— 文案按用户原文，只印一次，排在视口之前。 */
+	const hintNodes = withAttr(tree, "data-inpaint-hint");
+	ok("0.9.10 需求⑥：提示节点有且只有一枚", hintNodes.length, 1);
+	ok("0.9.10 需求⑥：提示文案就是用户点名的那句原文（一字不改）", textOf(hintNodes[0]), "按住鼠标右键拖拽画布");
+	{
+		const flatNow = flatten(tree);
+		const hintIdx = flatNow.indexOf(hintNodes[0]);
+		const vpIdx = flatNow.findIndex((n) => elOf(n) && elOf(n).getAttribute("data-inpaint-viewport") !== null);
+		ok(`0.9.10 需求⑥：提示排在视口上方（DOM 序 ${hintIdx} 在 ${vpIdx} 之前）`, hintIdx >= 0 && hintIdx < vpIdx, true);
+		ok("0.9.10 需求⑥：那句提示不在视口内部（0.9.6「视口不印说明文字」的口径没破）", flatten(findNode(tree, "data-inpaint-viewport")).some((n) => n.__text !== undefined && String(n.__text).includes("拖拽")), false);
+	}
 	ok("⑪ 编辑表下方没有「蒙版走插件注入的」那句", textOf(tree).includes("蒙版走插件注入的"), false);
 	ok("⑪ 编辑表下方没有「带 alpha 通道」那句", textOf(tree).includes("带 alpha 通道"), false);
 	ok("⑪ 编辑表下方没有 workflow 默认那条讲座", textOf(tree).includes("没有点名 workflow"), false);
@@ -825,7 +867,7 @@ section("3. ③ 光标：原图上圆圈跟半径×缩放走、空白区手形�
 	ok("① 归位后在原图内移动 ⇒ 圆圈确实可见（去掉准星没有把圆圈一起去掉）", elOf(findNode(tree, "data-inpaint-brush-ring")).style.visibility, "visible");
 	/* 滚轮缩放：圆圈直径跟着变（保留 0.9.6 的滚轮行为） */
 	const before = attrOf(findNode(tree, "data-inpaint-brush-ring"), "data-inpaint-brush-ring");
-	fire(findNode(tree, "data-inpaint-viewport"), "onWheel", { deltaY: -100, preventDefault: () => {}, stopPropagation: () => {} });
+	fireWheel(findNode(tree, "data-inpaint-viewport"), { deltaY: -100 });
 	tree = await card.repaint();
 	const after = attrOf(findNode(tree, "data-inpaint-brush-ring"), "data-inpaint-brush-ring");
 	ok("③ 滚轮放大后读数变了（0.9.6 的滚轮没被弄坏）", after !== before && attrOf(findNode(tree, "data-inpaint-view-readout"), "data-inpaint-view-readout") !== "200%", true);
@@ -1083,7 +1125,7 @@ section("6. ⑧ 视图按钮：点了要生效，且不能顺手涂点或抓走 
 	}
 	/* 滚轮缩放保留（0.9.6 的行为不许丢） */
 	const wheelBefore = attrOf(findNode(tree, "data-inpaint-view-readout"), "data-inpaint-view-readout");
-	fire(findNode(tree, "data-inpaint-viewport"), "onWheel", { deltaY: 100, preventDefault: () => {}, stopPropagation: () => {} });
+	fireWheel(findNode(tree, "data-inpaint-viewport"), { deltaY: 100 });
 	tree = await card.repaint();
 	ok("⑧ 滚轮缩放仍然有效（缩小一档）", Number(attrOf(findNode(tree, "data-inpaint-view-readout"), "data-inpaint-view-readout").replace("%", "")) < Number(wheelBefore.replace("%", "")), true);
 	/* 变异对照：把控件标记摘掉 ⇒ 老 bug 必须复现（抓走 pointer / 涂一步），否则上面那两条是白钉的 */

@@ -382,7 +382,20 @@ try {
 	eq("§4 「绝不自己拼蒙版文件名」同样 3 处（与上一行一一对应）", countOf(idxSrc, NOSELF), 3);
 	eq("§4 自动取回分段计数：常驻 1 / inspect 1 / edit 0（选型已交出去）/ inpaint 1", [discipline, inspectDesc, editDesc, inpaintDesc].map((s) => countOf(s, AUTO)).join(","), "1,1,0,1");
 	eq("§4 不自己拼路径分段计数：常驻 1 / inspect 1 / edit 0 / inpaint 1", [discipline, inspectDesc, editDesc, inpaintDesc].map((s) => countOf(s, NOSELF)).join(","), "1,1,0,1");
-	eq("§4 「不带 mask」与「才传 mask」各 2 处（只剩 inspect + inpaint 两处还写正反两面）", [countOf(idxSrc, "不带 mask"), countOf(idxSrc, "才传 mask")].join(","), "2,2");
+	/* 0.9.11 R4/R5 换钉：2/2 ⇒ 4/2。两处【调用指引】（inspect + inpaint 描述）照旧各写正反两面，
+	   多出来的两处「不带 mask」不在指引里，而在两条运行期文案（preview 未命中蒙版的 note、execute 缺 mask 的硬错）：
+	   那两句教的是「preview:true 会把蒙版编辑器长在对话里，画完保存后再省掉 mask 调一次」——
+	   R4 把取回按会话隔离之后，那是模型唯一可执行的一条出路，也是 R5 的加固点。
+	   「才传 mask」不增：只有指引写它，插件从不把「交路径」当首选路。 */
+	eq("§4 全档案「不带 mask」4 处（两处指引 + 两条 R4/R5 运行期文案）、「才传 mask」2 处（只有指引写）", [countOf(idxSrc, "不带 mask"), countOf(idxSrc, "才传 mask")].join(","), "4,2");
+	eq("§4 分段计数不漂移：inspect 的「不带 mask」1 处 / inpaint 的「不带 mask」1 处（两处指引各自齐）", [countOf(inspectDesc, "不带 mask"), countOf(inpaintDesc, "不带 mask")].join(","), "1,1");
+	/* 0.9.11 R5（用户 2026-12-24 验收⑤：模型常忘记 comfy_inpaint + preview=true 会调起蒙版编辑器）：
+	   三处模型可见面必须把这一件作用写出来，且互相同一口径 —— 常驻纪律段、comfy_inspect 选型正典、comfy_inpaint 的 preview 参数。 */
+	has("§4 R5：常驻纪律段写明 preview:true 会在对话里长出蒙版编辑器", discipline, "renders the **mask editor inside the conversation**");
+	has("§4 R5：comfy_inspect 选型正典也写明同一件事", inspectDesc, "它会把蒙版编辑器直接长在对话里");
+	has("§4 R5：comfy_inpaint 的 preview 参数描述也写明同一件事", (() => { const m = /preview: \{[^`]*`([^`]*)`/.exec(inpaintDesc) ?? []; return m[1] ?? ""; })(), "会把【蒙版编辑器】直接长在对话里");
+	has("§4 R5：execute 缺 mask 的硬错把这条路写在最前面（模型读到的第一句就是出路）", idxSrc, "最快的一条：带 preview:true 再调一次 comfy_inpaint");
+	has("§4 R4：取回按会话隔离这件事在常驻段与 inspect 正典里都有（不是只在参数里）", [discipline.includes("session-scoped"), inspectDesc.includes("按【会话】隔离")].join(","), "true,true");
 	has("§4 0.9.8 需求③：comfy_edit 把选型交出去并点名 comfy_inspect（是搬家，不是口径消失）", editDesc, "comfy_inspect");
 	has("§4 0.9.8 需求③：选型正典落在 comfy_inspect 里（kind=inpaint 不是「重绘」的默认入口那条）", inspectDesc, "默认入口");
 	has("§4 0.9.8 需求③：常驻纪律段也把选型指给 comfy_inspect（模型下一轮还在的那道门）", discipline, "comfy_inspect");

@@ -58,8 +58,9 @@ const clientBaseVocab = (() => {
 	return CLIENT.slice(start, end);
 })();
 ok("基表里没有 target_*（其余 kind 的绑定面逐字不变）", !clientBaseVocab.includes("target_mp") && !clientBaseVocab.includes("target_mult") && !clientBaseVocab.includes("target_short"));
-eq("基表仍是 34 枚（0.9.6 的 mask_name 收尾；upscale 三枚只在 UPSCALE 那一支）", (clientBaseVocab.match(/"[a-z0-9_]+"/g) ?? []).length, 34);
-eq("基表末位仍是 mask_name（0.9.6 的钉，upscale 的三枚不改表尾）", (clientBaseVocab.match(/"[a-z0-9_]+"/g) ?? []).at(-1), '"mask_name"');
+eq("基表仍是 41 枚（0.9.6 的 mask_name + 0.9.10 的七枚 resize_* 收尾；upscale 三枚只在 UPSCALE 那一支）", (clientBaseVocab.match(/"[a-z0-9_]+"/g) ?? []).length, 41);
+eq("基表里 mask_name 的位次没被 0.9.10 挪走（七枚 resize_* 追加在它后面）", (clientBaseVocab.match(/"[a-z0-9_]+"/g) ?? []).at(-8), '"mask_name"');
+eq("基表末位是 resize_multiple_of（0.9.10 的表尾追加；upscale 的三枚仍不改基表尾）", (clientBaseVocab.match(/"[a-z0-9_]+"/g) ?? []).at(-1), '"resize_multiple_of"');
 /* 三枚 ph 各自对应一个节点输入，单位不同 ⇒ 绑定是 ph→输入直写，插件不做单位换算。 */
 for (const ph of ["target_mp", "target_mult", "target_short"]) {
 	ok(`服务端 PH_VOCAB 含 ${ph}（否则面板保存时这条绑定会被拒）`, readFileSync(path.join(root, "lib", "workflows.js"), "utf8").includes(`"${ph}"`));

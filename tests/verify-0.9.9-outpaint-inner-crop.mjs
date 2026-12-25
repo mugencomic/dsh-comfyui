@@ -25,6 +25,8 @@ import {
 	OutpaintKitError,
 	chainBoardProbeClasses,
 	detectOutpaintKit,
+	outpaintBandAreaPx,
+	outpaintBandPads,
 	outpaintBoardPayload,
 	outpaintHasInnerCrop,
 	planOutpaintGraph,
@@ -273,7 +275,11 @@ eq(outpaintHasInnerCrop({ padsPx: mixedMargins }), true, "四边含负数 → �
 eq(outpaintHasInnerCrop({ padsPx: { left: 1, right: 2, top: 3, bottom: 4 } }), false, "四边都 ≥0 → 不探 ImageCrop（无负值路径不多一次往返）");
 
 section("5c. 运行期接线：提交前探一次，把三态传给 planOutpaintGraph");
-ok(RUNTIME_SRC.includes("variantNeedsPreCrop(boardVariant) && outpaintHasInnerCrop(outpaint.geometry)"), "运行期只在「这一档要预裁 + 这次真有负边距」时才联网探读数（无负值路径逐字不变、不多一次往返）");
+/* 0.9.11 R2（方案 A1）换口径：探针的前置条件从「这一档需要上游预裁」放宽成「这次有向内裁」——
+   四边全负那一发现在由插件自己插核心 ImageCrop（只裁不采样），visual / extend-canvas 两档虽然自己会裁，
+   这一发压根不经过它们。放宽只发生在【有负边距】这一支，无向内裁的路径逐字不变、仍旧不多一次往返。 */
+ok(RUNTIME_SRC.includes("if (outpaintHasInnerCrop(outpaint.geometry)) {"), "运行期只在「这次真有负边距」时才联网探读数（无向内裁的路径不多一次往返）");
+ok(RUNTIME_SRC.includes("needsPreCrop: variantNeedsPreCrop(boardVariant)"), "这一档要不要上游预裁仍旧算得出来，并留在回执 cropProbe 里（放宽的是探针，不是把档位判定丢掉）");
 ok(RUNTIME_SRC.includes("cropNodeReady = precropNodesAvailable(probe.options)"), "读数的三态直接传下去（true/false/null，不在这一步替 planOutpaintGraph 猜）");
 ok(/cropNodeReady,/.test(RUNTIME_SRC), "cropNodeReady 进了 planOutpaintGraph 的 options（漏了这一句 = 提交期永远不会拒绝，就是缺陷 D7 的复活路径）");
 ok(RUNTIME_SRC.includes("outpaint.cropProbe ="), "这一发的判定留在回执里（缺节点被拒时用户能看到是哪台、哪一档）");
@@ -297,8 +303,12 @@ ok(extMaskErr instanceof OutpaintKitError, "D5：ExtendCanvasV2 + 蒙版 → 中
 has(extMaskErr?.message, "遮罩口径与插件相反", "D5：点名真实原因，并说明向内扩照常可用（只是这一档先别画蒙版）");
 has(extMaskErr?.message, "只用四边边距", "D5：给出可执行的出路（这一档向内扩照常可用），不替用户取反改语义");
 
-/* ================= 7. visual 档回归：负值仍直写孤海画板，不插预裁 ============================== */
-section("7. 回归：孤海外补画板可视化 的向内裁一字不变（节点自己吃负数）");
+/* ================= 7. visual 档【退路】回归：这台没探到核心 ImageCrop ⇒ 负值仍直写孤海画板 ========= */
+/* 0.9.11 复测② D6 之后，visual 档的**首选**路是「上游预裁 + 守恒转边距」（§9 钉那条）；这一节钉的是
+   `cropNodeReady:false` 的退路：节点自己吃负数，四边原样写。退路上新增一条**必须印出来**的风险 note
+   （那条老路在四边含负数时遮罩会退化 = 复测②「成图和原图无关」的现场），所以 0.9.9 当年那条
+   「回执不扯预裁」改成：可以提 ImageCrop（讲清缺它才退这条），但不得用完成时态声称这一趟裁过。 */
+section("7. 退路回归：这台没有核心 ImageCrop ⇒ 孤海外补画板可视化 自己吃负数（并点名退路风险）");
 
 const visGraph = visualGraph();
 const visKit = detectOutpaintKit(visGraph);
@@ -306,7 +316,8 @@ const visPlan = plan(visGraph, visKit, geom(visKit, visGraph, mixedMargins), { c
 eq(visGraph[CROP_ID], undefined, "visual 档不插预裁（这台没有 ImageCrop 也无所谓）");
 eqJson([visGraph["49"].inputs["左"], visGraph["49"].inputs["右"], visGraph["49"].inputs["上"], visGraph["49"].inputs["下"]], [-76, 40, -120, 28], "visual：四边含负值原样写进节点（真机 -3000..3000）");
 eq(visGraph["49"].inputs["单位"], "像素", "visual：单位仍被切到「像素」（百分比会跟着原图二次取整）");
-ok(!visPlan.notes.some((n) => n.includes("ImageCrop")), "visual：回执不扯预裁（那条路没走）");
+ok(visPlan.notes.some((n) => n.includes("自己裁") && n.includes("复测②")), "0.9.11 复测② D6：退回节点自裁时，回执必须点名那条老路的遮罩退化风险与出路（跑通 ≠ 原图留住了）");
+ok(!visPlan.notes.some((n) => n.includes("已在画板上游") || n.includes("已裁掉")), "D6 负控：这条路没走，回执就不能用完成时态声称这一趟预裁过（只准说缺什么、怎么办）");
 
 /* ================= 8. 载荷与内核同源：卡片窗口说的是同一份口径 ================================= */
 section("8. 卡片载荷：padRule 就是内核那份（客户端窗口与服务端规则不会各说一套）");
@@ -324,6 +335,33 @@ eq(cardExt.padRule?.nativeCrop, true, "载荷标出「节点自己裁」，客�
 const cardDir = outpaintBoardPayload({ graph: dirGraph, entryName: "dir", source: { width: 800, height: 600 }, raw: { padsPx: { left: 10, right: 10, top: 10, bottom: 10 } }, lenient: true });
 eqJson([cardDir.padRule?.min, cardDir.padRule?.max], [0, 3000], "按方向一档的窗口仍是 0..3000（这一档真的不能向内裁，窗口不说假话）");
 eq(cardDir.padRule?.forbidCrop, true, "这一档的 forbidCrop 保留（拒绝文案由它触发，不是被屏蔽掉）");
+
+/* ================= 9. 交接 0.9.10 需求⑧（R8）：空带护栏不吞掉 0.9.9 的内扩 ================
+   0.9.10 在 GH 的 遮罩裁剪/回填 链上新加了一条护栏：四边没有一条向外补（外补带面积 < 10px）⇒ 提交前点名拒绝
+   （细则与真图取证在 tests/verify-0.9.10-outpaint-inner.mjs）。这套件要钉的是它【没有】把 0.9.9 的内扩管死：
+   core-pad / visual / extend-canvas 三档夹具都没有 GH 的 遮罩裁剪 节点 ⇒ 护栏的两个条件（吃画板遮罩的裁剪节点 +
+   带为空）只成立一半，计划照旧；而混号四边在 core-pad 一档被 0.9.9 转成 ≥0 的画板边距后，向外的带恒非空。 */
+section("9. 交接 0.9.10 R8：空带护栏只在 GH 裁剪链上生效，0.9.9 的内扩三档照旧能计划");
+const allIn = { left: -100, right: -100, top: -100, bottom: -100 };
+const coreAllGraph = coreGraph();
+const coreAllKit = detectOutpaintKit(coreAllGraph);
+eq(coreAllKit.cropId, null, "core-pad 夹具没有 GH 的遮罩裁剪节点（R8 护栏的条件之一不成立）");
+const coreAllErr = throwsKit(() => plan(coreAllGraph, coreAllKit, geom(coreAllKit, coreAllGraph, allIn), { cropNodeReady: true }));
+eq(coreAllErr, null, "core-pad 四边全负：不被 R8 拒（这条链上全黑遮罩不会像 GH 那样被换成全白，向内裁由插件预裁兑现）");
+eqJson([coreAllGraph["20"].inputs.left, coreAllGraph["20"].inputs.right, coreAllGraph["20"].inputs.top, coreAllGraph["20"].inputs.bottom], [0, 0, 0, 0], "core-pad 四边全负：画板四边写 0，裁的量全在预裁节点上（0.9.9 的落点一字未改）");
+eqJson([coreAllGraph[CROP_ID].inputs.width, coreAllGraph[CROP_ID].inputs.height], [600, 400], "core-pad 四边全负：原图 800×600 先裁成 600×400（每边各 −100）");
+eq(outpaintBandAreaPx(outpaintBandPads(allIn), { width: 600, height: 400 }), 0, "这条链上「向外的带」确实为 0 —— 护栏只在外补带会被 GH 换成全白的那条链上才拒（两个条件都要成立）");
+const visAllGraph = visualGraph();
+/* 0.9.11 复测② D6 改钉（队长 2026-12-24）：visual 档在**这一趟没取 /object_info 读数**（这里 options 缺省
+   ⇒ cropNodeReady === undefined）时改由插件在画板上游预裁 —— 与上面 :344-347 core-pad 那两条同一口径
+   （:254 的旧钉：「读数没拿到照常注入预裁」）。旧钉（负值原样直写画板）没有删，它活在 :311-315 那一支
+   `cropNodeReady:false`（这台确定缺核心节点 ⇒ 退回节点自裁的老语义）。R8 护栏仍不掺和：这套件三档夹具
+   都没有 GH 的 遮罩裁剪 节点，护栏的两个条件只成立一半。 */
+plan(visAllGraph, visKit, geom(visKit, visAllGraph, allIn));
+eqJson([visAllGraph["49"].inputs["左"], visAllGraph["49"].inputs["右"], visAllGraph["49"].inputs["上"], visAllGraph["49"].inputs["下"]], [0, 0, 0, 0], "D6：visual 四边全负 → 裁的量转进预裁节点，写进画板的四边是 ≥0（以前原样直写 -100，那条路会让画板自造的补边遮罩退化 ⇒ 整张重绘、原图不守恒）");
+eqJson([visAllGraph[CROP_ID]?.inputs?.width, visAllGraph[CROP_ID]?.inputs?.height], [600, 400], "D6：预裁节点真的插了（原图 800×600 先裁成 600×400，每边各 −100）");
+const mixedBand = outpaintBandAreaPx(outpaintBandPads(mixedMargins), { width: 764, height: 508 });
+ok(mixedBand > 0, `core-pad 的混号四边（${JSON.stringify(mixedMargins)}）在画布 764×508 上向外的带非空（${mixedBand}px²）⇒ 就算挂到 GH 链上也不会被 R8 拒`);
 
 /* ================= 收尾 =============================================================== */
 console.log(`\nverify-0.9.9-outpaint-inner-crop: ${passed} 项检查，失败 ${failures.length} 项`);

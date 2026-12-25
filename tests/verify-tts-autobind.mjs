@@ -140,17 +140,22 @@ const NON_TTS_KINDS = ["image", "edit", "outpaint", "video"];
    0.9.8 需求①给这张表开了一格受控例外：kind=edit 时，只要这张图还没有任何一条绑定拥有 width/height，
    R21 就在表尾补那两行（krea2-t2i-selector / minimax-h3-edit / minimax-h3-video 三份如此；另外五份要么早就
    带宽高行、要么图里没有宽高输入，一个字节都没动）。image / outpaint / video 三类仍是原快照，所以「R19 漏到
-   别的 kind」这条红线照旧有效 —— 例外只写在 edit 那一列里。 */
+   别的 kind」这条红线照旧有效 —— 例外只写在 edit 那一列里。
+    0.9.10 R1/R23 再开一格受控例外，而且只认这两份图，因为它们是八份示例里唯二含 R1 缩放 class 的：
+    minimax-h3-edit（#146 ImageScaleToTotalPixels ⇒ 它自己的 upscale_method 一枚 resize_algorithm）与
+    qwen2.1-t2i（#490 ImageResizeKJv2 ⇒ upscale_method / keep_proportion / divisible_by 三枚；它的 width/height
+    是连线，所以画布宽高两行仍归 R9 的标题常量）。新增行都排在 R9 之后、R21 强制宽高之前；其余六份一个字节没动，
+    tts 那一列也不受影响（R23 不在 tts 的 kind 名单里）⇒ 「R19 漏到别的 kind」与「无关示例漂移」两条红线照旧。 */
 {
 	const SNAPSHOT = {
 		"f5-tts.json": { image: "seed", edit: "seed", outpaint: "seed", video: "seed" },
 		"krea2-t2i.json": { image: "prompt,seed,steps,cfg,width,height", edit: "prompt,seed,steps,cfg,width,height", outpaint: "prompt,seed,steps,cfg,width,height", video: "prompt,seed,steps,cfg,width,height" },
 		"krea2-t2i-selector.json": { image: "prompt,seed,steps,cfg,megapixel,multiple,aspect_ratio", edit: "prompt,seed,steps,cfg,megapixel,multiple,aspect_ratio,width,height", outpaint: "prompt,seed,steps,cfg,megapixel,multiple,aspect_ratio", video: "prompt,seed,steps,cfg,megapixel,multiple,aspect_ratio" },
-		"minimax-h3-edit.json": { image: "image_name,prompt,seed,steps", edit: "image_name,image_name2,image_name3,image_name4,prompt,seed,steps,denoise,width,height", outpaint: "image_name,prompt,seed,steps", video: "image_name,image_name2,image_name3,image_name4,prompt,seed,steps" },
+		"minimax-h3-edit.json": { image: "image_name,prompt,seed,steps,resize_algorithm", edit: "image_name,image_name2,image_name3,image_name4,prompt,seed,steps,denoise,resize_algorithm,width,height", outpaint: "image_name,prompt,seed,steps,resize_algorithm", video: "image_name,image_name2,image_name3,image_name4,prompt,seed,steps,resize_algorithm" },
 		"minimax-h3-video.json": { image: "image_name,prompt,seed,steps,megapixel,multiple,aspect_ratio", edit: "image_name,image_name2,image_name3,image_name4,prompt,seed,steps,denoise,megapixel,multiple,aspect_ratio,width,height", outpaint: "image_name,prompt,seed,steps,megapixel,multiple,aspect_ratio", video: "image_name,image_name2,image_name3,image_name4,prompt,seed,steps,stage1_steps,megapixel,multiple,aspect_ratio,duration,video_name,video_name2,audio_name,audio_name2,upscale" },
 		"qwen-image-edit-4slot.json": { image: "image_name,prompt,negative,seed,cfg,width,height,steps", edit: "image_name,image_name2,image_name3,image_name4,prompt,negative,seed,cfg,denoise,width,height,steps", outpaint: "image_name,prompt,negative,seed,cfg,width,height,steps", video: "image_name,image_name2,image_name3,image_name4,prompt,negative,seed,cfg,width,height,steps" },
 		"qwen-image-edit-multi.json": { image: "image_name,prompt,prompt,negative,seed,seed,steps,cfg,width,height", edit: "image_name,prompt,prompt,negative,seed,seed,steps,cfg,denoise,width,height", outpaint: "image_name,prompt,prompt,negative,seed,seed,steps,cfg,width,height", video: "image_name,prompt,prompt,negative,seed,seed,steps,cfg,width,height" },
-		"qwen2.1-t2i.json": { image: "prompt,prompt,negative,seed,seed,steps,cfg,width,height", edit: "prompt,prompt,negative,seed,seed,steps,cfg,denoise,width,height", outpaint: "prompt,prompt,negative,seed,seed,steps,cfg,width,height", video: "prompt,prompt,negative,seed,seed,steps,cfg,width,height" },
+		"qwen2.1-t2i.json": { image: "prompt,prompt,negative,seed,seed,steps,cfg,width,height,resize_algorithm,resize_mode,resize_multiple_of", edit: "prompt,prompt,negative,seed,seed,steps,cfg,denoise,width,height,resize_algorithm,resize_mode,resize_multiple_of", outpaint: "prompt,prompt,negative,seed,seed,steps,cfg,width,height,resize_algorithm,resize_mode,resize_multiple_of", video: "prompt,prompt,negative,seed,seed,steps,cfg,width,height,resize_algorithm,resize_mode,resize_multiple_of" },
 	};
 	eq(Object.keys(SNAPSHOT).length, SHIPPED.length, "快照覆盖全部八份随包示例");
 	let groups = 0;

@@ -27,6 +27,13 @@ false、previewOnly 只有生产处 + 收款处），第 8 节按 comfy_outpaint
   0.9.6 t31（t28 复审 L1）追加第 11 节：局部重绘「谁负责 mask 路径」的四处选型指引 —— 旧「画完再把 mask
 带回来」口径归零，新「插件按条目 + 原图自动取回 / 绝不自己拼蒙版文件名」三处齐（0.9.8 需求③：comfy_edit 描述里的选型长段撤走、选型归 comfy_inspect，所以从五处收成三处），并与 lib/inpaint.js 的蒙版库
 函数签名 + 8 位摘要长度跨源对表。同样只断存在性 / 次数 / 出处，不锁措辞。
+0.9.11 t9（用户在 0.9.10 验收后复测里确认的方案）**改判**了第 12 节的一条既有钉：flux 质量词句在 index.js
+里从「恰好 3 处」改成「0 处」——那 3 处正是复测点名的病灶（质量词被静态要求塞给 minimax-h3 / qwen / krea2
+这些不吃这一套的家族）。这是有出处的改判，不是放松：质量词那句本身只剩 lib/inspect.js 一份，由
+promptQualityNoteOf 按 family==="flux" × kind ∈ image/edit/inpaint 逐条下发。第 12 节因此多出「八块各 0 句
+flux 质量词 + 三块各 1 句按条下发的指针」两组钉；第 13 节再从行为面（真 store + 真 inspectWorkflows + 真门
+函数）钉 flux 正例、非 flux 与 flux 其它 kind 的反例、复合名归族（flux-krea-distill → krea2 ⇒ 不发）。
+英文优先句那两条既有钉（EN_MARK / EN_CLAUSE 各恰好 5 处）一字未动。
 */
 
 import { readFileSync } from "node:fs";
@@ -49,6 +56,10 @@ function ok(cond, label) {
 }
 function countOf(haystack, needle) {
 	return haystack.split(needle).length - 1;
+}
+/** 0.9.11 t9（⑬）：结构化对比（数组 / 标量按 JSON 比），断言消息带上两边读数。 */
+function eq(actual, expected, label) {
+	ok(JSON.stringify(actual) === JSON.stringify(expected), `${label} —— 期望 ${JSON.stringify(expected)}，实得 ${JSON.stringify(actual)}`);
 }
 
 // 1) M2（comfy_edit）：多图能力句。needle = 段首标记。
@@ -244,15 +255,177 @@ ok(countOf(OUTPAINT_LIB_SRC, "snapMax: 20,") === 0, "⑨ 旧上限字面量不�
 	ok(countOf(IDX_SRC, "按「这条条目 + 这张原图」从插件蒙版库自动取回") === 3, `⑪ 「按条目 + 原图自动取回」恰好三处（常驻英文段 / inspect / inpaint）—— 实得 ${countOf(IDX_SRC, "按「这条条目 + 这张原图」从插件蒙版库自动取回")}`);
 	ok(countOf(IDX_SRC, "绝不自己拼蒙版文件名") === 3, `⑪ 「绝不自己拼蒙版文件名」恰好三处 —— 实得 ${countOf(IDX_SRC, "绝不自己拼蒙版文件名")}`);
 	// 每处都写了正反两面：不带 mask（默认）/ 什么时候才传 mask（用户另给路径或已上传 image_name）。
-	ok(countOf(IDX_SRC, "不带 mask") === 2 && countOf(IDX_SRC, "才传 mask") === 2, `⑪ 两处调用指引（inspect + inpaint）都同时写了「不带 mask」与「才传 mask」（2/2）—— 实得 ${countOf(IDX_SRC, "不带 mask")}/${countOf(IDX_SRC, "才传 mask")}`);
+	/* 0.9.11 R4 换钉：2/2 ⇒ 4/2。多出来的两处「不带 mask」不在调用指引里，而在两条【运行期文案】里
+	   （preview 没命中蒙版时的 note、execute 缺 mask 时的硬错）：那两句教的是「preview:true 会调起蒙版编辑器，
+	   画完保存后再不带 mask 调一次」——R5 的加固点，也是 R4 隔离后模型唯一可执行的一条出路。
+	   「才传 mask」仍旧 2 处：只有 inspect + inpaint 两处指引有它，运行期文案不把「传路径」当首选。 */
+	ok(countOf(IDX_SRC, "不带 mask") === 4 && countOf(IDX_SRC, "才传 mask") === 2, `⑪ 两处调用指引（inspect + inpaint）都同时写了「不带 mask」与「才传 mask」，另有两条运行期文案也写「不带 mask」（4/2）—— 实得 ${countOf(IDX_SRC, "不带 mask")}/${countOf(IDX_SRC, "才传 mask")}`);
 	// 跨源对表①：文案承诺的取回键 = 条目 + 原图；内核的库路径函数正是这两个参数。
-	ok(INPAINT_LIB_SRC.includes("export function inpaintMaskPathFor(storeDir, entryName, imagePath)"), "⑪ lib/inpaint.js 的库路径函数确实按 (storeDir, entryName, imagePath) 定位（文案那句「按条目 + 原图取回」有出处）");
-	ok(INPAINT_LIB_SRC.includes("export async function readInpaintMask({ storeDir, entryName, imagePath }"), "⑪ readInpaintMask 的入参形状与文案一致（不是文案自己编的一套键）");
+	/* 0.9.11 R4 换钉：键仍是「条目 + 原图」，但多了第三个键【会话】—— 文案说「自动取回」，内核就得真的按会话取，
+	   否则「库里明明有、却用的是别的会话那张」这套错位又会复活（用户 2026-12-24 验收 R4，队长裁定 3）。
+	   sessionId 一律带默认值 ""：不交会话的调用点（旧宿主 / 直调库函数）落回 0.9.10 那份命名，逐字节不变。 */
+	ok(INPAINT_LIB_SRC.includes("export function inpaintMaskPathFor(storeDir, entryName, imagePath, sessionId = \"\")"), "⑪ lib/inpaint.js 的库路径函数按 (storeDir, entryName, imagePath, sessionId) 定位（文案那句「按条目 + 原图取回」有出处，R4 起再加一段会话）");
+	ok(INPAINT_LIB_SRC.includes("export async function readInpaintMask({ storeDir, entryName, imagePath, sessionId = \"\" }"), "⑪ readInpaintMask 的入参形状与文案一致（不是文案自己编的一套键）");
+	/* R4 的两条新出处：① 文件名里那段会话哈希确实由内核拼（长度写死，换算法会被发现）；
+	   ② 「别的会话那份只点名、不自动命中」这件事有个真函数在数它，且工具路两处（preview / execute）都在调用。 */
+	ok(/export const INPAINT_MASK_SESSION_HASH_LEN = 8;/.test(INPAINT_LIB_SRC), "⑪ R4：蒙版文件名的会话段摘要长度就是 8（与 -s<8hex> 那个口径对表）");
+	ok(/export async function findForeignInpaintMasks\(\{ storeDir, entryName, imagePath, sessionId = "", limit = 5 \}/.test(INPAINT_LIB_SRC), "⑪ R4：库里有一份「不是本会话」的同条目同原图蒙版时，内核有个函数专门把它们列出来（点名用，不是自动用）");
+	ok(countOf(IDX_SRC, "findForeignInpaintMasks(") === 2, `⑪ R4：工具路 preview / execute 两处都会在未命中时点名旧蒙版 —— 实得 ${countOf(IDX_SRC, "findForeignInpaintMasks(")}`);
 	// 跨源对表②：工具路自己会读库，模型不交 mask 也拿得到 —— 生产调用点两处（预览 + 提交）。
 	ok(countOf(IDX_SRC, "readInpaintMask(") === 2, `⑪ index.js 预览与提交两处各自去蒙版库取回 —— 实得 ${countOf(IDX_SRC, "readInpaintMask(")}`);
 	// 跨源对表③：文案说「库文件名带 sha8」，内核确实把 8 位摘要拼进文件名（这条不许是编的）。
 	ok(/export const INPAINT_MASK_HASH_LEN = 8;/.test(INPAINT_LIB_SRC), "⑪ 内核里蒙版文件名的摘要长度就是 8（文案那句 sha8 与内核对表）");
 	ok(countOf(IDX_SRC, "sha8") >= 1, `⑪ 模型可见面至少一处解释了文件名带 sha8（所以别猜）—— 实得 ${countOf(IDX_SRC, "sha8")}`);
+}
+
+/* 12. 0.9.10 需求2 + 需求3：comfy_* 的提示词语言句 / flux 质量词句 / 局部重绘不再教「消除区域」。
+ *     需求2 要的是「除 TTS 与高清放大以外的生成工具（generate / edit / inpaint / outpaint / video，
+ *     comfy_inspect 不算）各一句『优先英文提示词』，其中生图 / 图像编辑 / 局部重绘 再各一句
+ *     『flux 家族要带常见质量词（masterpiece、high quality）』」。钉法沿用本文件那三条：
+ *     只断标记存在 + 断次数 + 断出处（切片按 name: 边界，逐工具算），措辞随便润、判点不会漂。
+ *     为什么按切片而不是只数全局次数：全局 ==5 挡不住「把句子塞进 TTS/upscale 描述」这种把成本
+ *     加到不该加的调用上（TTS 是中文语音、高清放大根本没有提示词）。
+ *     需求3 的负控放在这里（而不是只放在 verify-0.9.6-inpaint-server.mjs 那份数组钉里）：
+ *     旧口径「把那个色块里的东西换成什么 / 去掉那个色块里的东西」曾经同时活在数组和 index.js 两处，
+ *     只钉数组的话，index.js 那份会在下次描述重写时自己长回来。 */
+{
+	const EN_MARK = "【0.9.10 需求2】";
+	const FLUX_NEEDLE = "masterpiece、high quality";
+	const EN_CLAUSE = "优先用英文书写";
+	// 边界表：每个生成类工具的 description + parameters 整段（从自己的 name: 到下一个 name:）。
+	const BOUNDS = [
+		["comfy_inspect", "comfy_tts_form"],
+		["comfy_tts_form", "comfy_generate"],
+		["comfy_generate", "comfy_edit"],
+		["comfy_edit", "comfy_outpaint"],
+		["comfy_outpaint", "comfy_inpaint"],
+		["comfy_inpaint", "comfy_video"],
+		["comfy_video", "comfy_upscale"],
+		["comfy_upscale", null],
+	];
+	const block = new Map();
+	for (const [tool, next] of BOUNDS) {
+		const from = IDX_SRC.indexOf(`name: "${tool}",`);
+		ok(from >= 0, `⑫ index.js 里能找到 name: "${tool}"（切片边界还在，改名要连这里一起改）`);
+		const to = next === null ? IDX_SRC.length : IDX_SRC.indexOf(`name: "${next}",`, from + 1);
+		block.set(tool, from >= 0 && to > from ? IDX_SRC.slice(from, to) : "");
+	}
+	// 正钉①：五个生成类工具各一句英文优先（标记恰好 5 处，且逐块恰好 1 处）。
+	ok(countOf(IDX_SRC, EN_MARK) === 5, `⑫「${EN_MARK}」在 index.js 里恰好 5 处（generate/edit/inpaint/outpaint/video）—— 实得 ${countOf(IDX_SRC, EN_MARK)}`);
+	ok(countOf(IDX_SRC, EN_CLAUSE) === 5, `⑫「${EN_CLAUSE}」恰好 5 处（与标记同一批，不多不少）—— 实得 ${countOf(IDX_SRC, EN_CLAUSE)}`);
+	for (const tool of ["comfy_generate", "comfy_edit", "comfy_inpaint", "comfy_outpaint", "comfy_video"]) {
+		ok(countOf(block.get(tool), EN_MARK) === 1, `⑫ ${tool} 自己的描述+参数段里恰含 1 句英文优先（不是挂在共享参数块上蹭到别家）`);
+	}
+	/* 正钉②（0.9.11 t9 改判）：质量词【从静态描述里撤走】——index.js 里 flux 质量词句 0 命中，
+	   generate/edit/inpaint 三块换成一枚「按条目下发」的指针句；质量词那句话本身只剩 lib/inspect.js
+	   一份，门是 family==="flux" × kind ∈ PROMPT_QUALITY_KINDS，所以非 flux 条目（本机 store 里那几条
+	   minimax-h3 / qwen 的 image/edit 恰恰都不是 flux）拿不到它。旧的「恰好 3 处」口径作废：那 3 处
+	   正是用户在 0.9.10 验收后复测里点名的病灶（非 flux 家族被要求塞质量词）。 */
+	ok(countOf(IDX_SRC, FLUX_NEEDLE) === 0, `⑫（0.9.11 t9）flux 质量词句（${FLUX_NEEDLE}）在 index.js 里 0 处 —— 静态描述不再对任何家族要求质量词 —— 实得 ${countOf(IDX_SRC, FLUX_NEEDLE)}`);
+	for (const toolOfBound of BOUNDS.map(([nameOfBound]) => nameOfBound)) {
+		ok(countOf(block.get(toolOfBound), FLUX_NEEDLE) === 0, `⑫（0.9.11 t9）${toolOfBound} 段内 0 句 flux 质量词（八块都不许留）—— 实得 ${countOf(block.get(toolOfBound), FLUX_NEEDLE)}`);
+	}
+	const POINTER = "质量词这类按模型家族才不同的东西不在这里写死";
+	ok(countOf(IDX_SRC, POINTER) === 3, `⑫（0.9.11 t9）按条下发的指针句在 index.js 里恰好 3 处（generate/edit/inpaint）—— 实得 ${countOf(IDX_SRC, POINTER)}`);
+	for (const tool of ["comfy_generate", "comfy_edit", "comfy_inpaint"]) {
+		ok(countOf(block.get(tool), POINTER) === 1, `⑫（0.9.11 t9）${tool} 段内恰含 1 句指针（英文优先句留着、质量词改按条目下发）`);
+		ok(countOf(block.get(tool), "promptQualityNote") === 1, `⑫（0.9.11 t9）${tool} 段内点名一次 promptQualityNote（指针句指向的就是这个字段，不是含糊的「按条目」）`);
+		ok(countOf(block.get(tool), "flux") === 0, `⑫（0.9.11 t9）${tool} 段内连「flux」都不出现（谁吃质量词由 comfy_inspect 的条目门决定，不写死在参数描述里）—— 实得 ${countOf(block.get(tool), "flux")}`);
+	}
+	for (const tool of ["comfy_outpaint", "comfy_video", "comfy_tts_form", "comfy_upscale", "comfy_inspect"]) {
+		ok(countOf(block.get(tool), POINTER) === 0, `⑫（0.9.11 t9）${tool} 段内不含指针句（扩图/视频/语音/高清放大/目录查询 都不该多这一嘴）—— 实得 ${countOf(block.get(tool), POINTER)}`);
+		ok(countOf(block.get(tool), "promptQualityNote") === 0, `⑫（0.9.11 t9）${tool} 段内不出现 promptQualityNote（指针句只挂在真正会带该字段的三块上）`);
+	}
+	/* 出处单一：质量词那句话只有 lib/inspect.js 一份，且带门（family/kind 两张表都在）。 */
+	const INSPECT_SRC = readFileSync(join(ROOT, "lib", "inspect.js"), "utf8");
+	ok(countOf(INSPECT_SRC, FLUX_NEEDLE) === 1, `⑫（0.9.11 t9）flux 质量词句在 lib/inspect.js 里恰好 1 处（就是 PROMPT_QUALITY_NOTE 本体，注释里提历史不算第二份文案）—— 实得 ${countOf(INSPECT_SRC, FLUX_NEEDLE)}`);
+	ok(INSPECT_SRC.includes('export const PROMPT_QUALITY_FAMILIES = Object.freeze(["flux"])'), "⑫（0.9.11 t9）门只认 flux（家族表是一枚可读的常量，不散在各处 if）");
+	ok(INSPECT_SRC.includes('export const PROMPT_QUALITY_KINDS = Object.freeze(["image", "edit", "inpaint"])'), "⑫（0.9.11 t9）kind 边界就是 image/edit/inpaint（outpaint/video/tts/upscale 不进表）");
+	// 负钉①：TTS 与高清放大不含英文优先句（需求2 明确排除；inspect 也不该带）。
+	for (const tool of ["comfy_tts_form", "comfy_upscale", "comfy_inspect"]) {
+		ok(countOf(block.get(tool), EN_MARK) === 0, `⑫ ${tool} 段内不含「${EN_MARK}」（用户点名排除 TTS 与高清放大；inspect 只是目录查询）—— 实得 ${countOf(block.get(tool), EN_MARK)}`);
+		ok(countOf(block.get(tool), EN_CLAUSE) === 0, `⑫ ${tool} 段内也不含「${EN_CLAUSE}」的另一种写法（标记删了、句子留着也算违规）`);
+	}
+	// 负钉②（需求3）：index.js 整份不再出现「色块」教提示词的口径；蒙版极性的事实句另有措辞（channel red / 白=要重绘）。
+	ok(countOf(IDX_SRC, "色块") === 0, `⑫ index.js 里「色块」0 命中（0.9.10 需求3：那是给模型的「消除区域」式引导，已从描述与参数段删净；机制事实仍讲，用的是 LoadImageMask channel=red 那套词）—— 实得 ${countOf(IDX_SRC, "色块")} 处`);
+	ok(countOf(IDX_SRC, "去掉哪块颜色") === 0 && countOf(IDX_SRC, "那块里放什么") === 0 && countOf(IDX_SRC, "要去掉什么") === 0, "⑫ 旧口径的三段措辞（去掉哪块颜色 / 那块里放什么 / 要去掉什么）一律 0 命中");
+	ok(countOf(IDX_SRC, "【0.9.10 需求3】") === 2, `⑫「【0.9.10 需求3】」在 index.js 里 2 处（comfy_inpaint 描述的纪律② + prompt 参数段）—— 实得 ${countOf(IDX_SRC, "【0.9.10 需求3】")}`);
+	ok(countOf(block.get("comfy_inpaint"), "画面内容") >= 2, "⑫ comfy_inpaint 段内至少两处改口为「画面内容」（描述与参数段都换了）");
+	// 出处：新句只活在模型可见的 index.js 描述面，不渗进 lib（蒙版内核的数组钉在 tests/verify-0.9.6-inpaint-server.mjs §19）。
+	const INPAINT_LIB = readFileSync(join(ROOT, "lib", "inpaint.js"), "utf8");
+	ok(INPAINT_LIB.includes("【0.9.10 需求3】"), "⑫ 内核那份 INPAINT_PROMPT_DISCIPLINE 第②条带着同一枚标记（三处口径同一轮改齐，不会只改一半）");
+	ok(!INPAINT_LIB.split("export const INPAINT_PROMPT_DISCIPLINE")[1].split("])")[0].includes("色块"), "⑫ 内核数组本体里没有「色块」（注释里讲历史可以，喂给模型的那两句不行）");
+}
+
+/* ---------------------------------------------------------------- ⑬ 0.9.11 t9：质量词按条目下发（行为面）
+   上面⑫钉的是「静态描述里不再有质量词」，这一节钉的是替代方案真的按条目下发：门在 lib/inspect.js，
+   读的是 storeRow 那一枚 family（与面板/选型同源），所以 flux 家族只有 image/edit/inpaint 三条拿到
+   promptQualityNote，非 flux 家族（本机 store 里那批 minimax-h3 / qwen / krea2）一条都拿不到。
+   只喂一个临时 store，不碰 ComfyUI、不写盘外的东西。 */
+{
+	const INSPECT = await import("../lib/inspect.js");
+	const { inspectWorkflows, promptQualityNoteOf, PROMPT_QUALITY_NOTE, PROMPT_QUALITY_FAMILIES, PROMPT_QUALITY_KINDS } = INSPECT;
+	const { mkdtempSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { createWorkflowStore } = await import("../lib/workflows.js");
+	const INSPECT_13_SRC = readFileSync(join(ROOT, "lib", "inspect.js"), "utf8");
+	ok(countOf(INSPECT_13_SRC, "promptQualityNote") >= 3, `⑬ lib/inspect.js 里 promptQualityNote 至少三处（门函数 + 计算点 + 字段挂载）—— 实得 ${countOf(INSPECT_13_SRC, "promptQualityNote")}`);
+	eq(PROMPT_QUALITY_FAMILIES, ["flux"], "⑬ 质量词门只放行 flux 一族");
+	eq(PROMPT_QUALITY_KINDS, ["image", "edit", "inpaint"], "⑬ 质量词门的 kind 边界就是 image/edit/inpaint");
+	eq(promptQualityNoteOf("flux", "image"), PROMPT_QUALITY_NOTE, "⑬ 门：flux × image 放行");
+	eq(promptQualityNoteOf("flux", "outpaint"), null, "⑬ 门：flux × outpaint 不放行（扩图按「外扩那块该出现什么」写提示词）");
+	eq(promptQualityNoteOf("minimax-h3", "edit"), null, "⑬ 门：minimax-h3 × edit 不放行");
+	eq(promptQualityNoteOf("qwen", "image"), null, "⑬ 门：qwen 不放行");
+	eq(promptQualityNoteOf("FLUX", "edit"), PROMPT_QUALITY_NOTE, "⑬ 门对 family 大小写不敏感（family 口径若哪天写成大写也不会漏发）");
+	eq(promptQualityNoteOf(undefined, "image"), null, "⑬ 门：family 缺失不放行（不猜）");
+
+	const dir = mkdtempSync(join(tmpdir(), "dsh-0911-quality-pin-"));
+	const store = createWorkflowStore(dir, { log: { warn() {}, log() {} } });
+	const fluxGraph = { "5": { class_type: "FluxPipeline", inputs: { prompt: "{{prompt}}" } } };
+	const plainGraph = { "7": { class_type: "CLIPTextEncode", inputs: { text: "{{prompt}}" } } };
+	const fluxBindings = [{ node: "5", input: "prompt", ph: "prompt" }];
+	const plainBindings = [{ node: "7", input: "text", ph: "prompt" }];
+	const fluxWanted = [
+		["flux-dev-t2i", "image", fluxGraph, fluxBindings],
+		["flux-kontext-edit", "edit", fluxGraph, fluxBindings],
+		["flux-inpaint-local", "inpaint", fluxGraph, fluxBindings],
+		["flux-hires-upscale", "upscale", fluxGraph, fluxBindings],
+		["flux-video-clip", "video", fluxGraph, fluxBindings],
+		["flux-voice-tts", "tts", fluxGraph, fluxBindings],
+		["flux-wide-outpaint", "outpaint", fluxGraph, fluxBindings],
+		["flux-krea-distill", "image", fluxGraph, fluxBindings],
+	];
+	/* 门放行的是前三条；后五条都是「名字里有 flux 但门不放行」的反例（后四条形 kind 不在表里，
+	   flux-krea-distill 则是 family 归 krea2 —— 名字里的字样不算数）。 */
+	const fluxGated = ["flux-dev-t2i", "flux-kontext-edit", "flux-inpaint-local"];
+	const fluxNotGated = ["flux-hires-upscale", "flux-video-clip", "flux-voice-tts", "flux-wide-outpaint", "flux-krea-distill"];
+	const otherWanted = [
+		["image_minimax_h3_image_edit_home", "edit", plainGraph, plainBindings],
+		["image_minimax_h3_t2i_home", "image", plainGraph, plainBindings],
+		["image_qwen_image_2_1_turbo_t2i_home", "image", plainGraph, plainBindings],
+		["krea2--NVFP4-home", "image", plainGraph, plainBindings],
+	];
+	for (const [name, kind, graph, bindings] of [...fluxWanted, ...otherWanted]) {
+		store.save({ name, kind, graph, bindings, defaults: {}, tags: [], order: 1000 });
+	}
+	const rows = inspectWorkflows(store, {}, {}).entries;
+	eq(rows.length, fluxWanted.length + otherWanted.length, "⑬ 夹具条目全部被 comfy_inspect 看见");
+	const rowOf = (name) => rows.find((row) => row.name === name) ?? null;
+	eq(rowOf("flux-krea-distill").family, "krea2", "⑬ 复合名 flux-krea-distill 归 krea2（lib/families.js 的规则，门跟着 family 走、不跟着名字里的字样走）");
+	for (const [name, kindOfEntry] of fluxWanted.filter(([nameOfEntry]) => fluxGated.includes(nameOfEntry))) {
+		const row = rowOf(name);
+		ok(row !== null && Object.prototype.hasOwnProperty.call(row, "promptQualityNote"), `⑬ flux × ${kindOfEntry} 条目 ${name} 带 promptQualityNote 键`);
+		eq(row.promptQualityNote, PROMPT_QUALITY_NOTE, `⑬ ${name} 的质量词句就是 lib/inspect.js 那一份（不是第二套文案）`);
+	}
+	for (const [name, kindOfEntry] of fluxWanted.filter(([nameOfEntry]) => fluxNotGated.includes(nameOfEntry))) {
+		const row = rowOf(name);
+		ok("promptQualityNote" in row === false, `⑬ 反例 ${name}（kind=${kindOfEntry}, family=${row.family}）不带该字段（条件展开 ⇒ 键都不加）`);
+	}
+	for (const [name] of otherWanted) {
+		const row = rowOf(name);
+		ok("promptQualityNote" in row === false, `⑬ 非 flux 条目 ${name}（family=${row.family}）不带该字段 —— 质量词不会再漏给它`);
+	}
+	ok(PROMPT_QUALITY_NOTE.includes("masterpiece、high quality"), "⑬ 那一份质量词句里就是 masterpiece、high quality（⑫ 的 0 命中钉因此是真门，不是删干净）");
 }
 
 console.log(`verify-description-regression-pins: ${checks} 项检查，失败 ${failed} 项`);

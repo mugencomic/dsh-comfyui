@@ -192,7 +192,10 @@ const ROUTE_COUNTS = {
 	// 盘上的字节写成响应体。条数是 3 不是 4：0.9.6 终验（docs/0.9.6-verification.md §4.2 的 B1）查明宿主的
 	// WebServer.register 按 (kind,path) 查重、重复即 throw，当年把 mask 的 GET 与 POST 各注册一次会在插件启动
 	// 时抛错并连累后面的路由 —— 同一 path 只许注册一次，动词在 handler 里分派（口径同 lib/routes/settings.js 的 /settings）。
-	"lib/routes/inpaint.js": 3,
+	// 0.9.10 需求③④（R4）把这条变成 4：多出来的是一条【独立 path】 /comfyui/inpaint/refine（卡片上那枚「精确描述」：
+	// 只把蒙版那一小块裁给这次会话的模型换一句提示词，不提交、不跑图），【不是】把 mask 的 GET/POST 拆成两条注册 —
+	// B1 那把「同一 path 只注册一次」的尺子量的是 mask，它照旧只有一条注册，族里新增的第四条走的是自己的 path。
+	"lib/routes/inpaint.js": 4,
 };
 const SITE = /(?:webServer\.register|guardedRegister)\(\s*(?:webServer,\s*)?\{/g;
 let sites = 0;
@@ -213,16 +216,17 @@ for (const name of Object.keys(ROUTE_COUNTS)) {
 		if (!boundary && !/handler:\s*guardRoute\(/.test(window)) unguarded.push(`${name}:${code.slice(0, m.index).split("\n").length}`);
 	}
 }
-eq(sites, 36, "全插件路由注册总数（assets 7（含 0.8.0 的 thumb-src/thumb-build）+ workflows 13（含 0.9.6 的 outpaint-chain）+ tts 3 + status 4 + retry 2 + settings 3 + card-art 1 + inpaint 3（0.9.6 需求②：mask 的一条注册服务 GET/HEAD 与 POST 两个动词））");
+eq(sites, 37, "全插件路由注册总数（assets 7（含 0.8.0 的 thumb-src/thumb-build）+ workflows 13（含 0.9.6 的 outpaint-chain）+ tts 3 + status 4 + retry 2 + settings 3 + card-art 1 + inpaint 4（0.9.6 需求②：mask 的一条注册服务 GET/HEAD 与 POST 两个动词；0.9.10 R4 再加一条独立 path 的 refine））");
 	eq(unguarded.length, 0, `每条注册的 handler 都在兜底之内（直写 guardRoute 或 guardedRegister 代包）${unguarded.length ? `：未兜 ${unguarded.join(" | ")}` : ""}`);
 /* 需求⑥「崩溃不再复发」的验收面：0.6.x 里有 13 条 handler 完全裸着（workflows 10 + settings 1 +
    retry 2）—— 它们的同步抛错与 async rejection 一路冒到宿主进程。如今走 guardedRegister 的是 18 条
    （workflows 13 + settings 3 + retry 2；0.8.6 多出 workflows 的 preset 两条与 settings 的导出/导入两条，
    0.9.6 多出 workflows 的 POST /comfyui/workflows/outpaint-chain 一条），由注册边界代包；另外 18 条
    （assets 7（含 0.8.0 的 thumb-src/thumb-build）+ card-art 1 + tts 3 + status 4 + inpaint 3（0.9.6 需求②））
-   在 handler 位直写 guardRoute，因为它们还要接 streamFileResponse 的桩位；两条路合计 36 条注册。两条路都必须存在，条数必须钉死。 */
+   在 handler 位直写 guardRoute，因为它们还要接 streamFileResponse 的桩位；两条路合计 37 条注册（0.9.10 R4 的
+   inpaint/refine 走的是直写 guardRoute 那一侧，于是那一侧是 19 条）。两条路都必须存在，条数必须钉死。 */
 eq(boundarySites, 18, "曾经裸着的 handler 改走 guardedRegister，由注册边界代包（workflows 13（含 0.9.6 的 outpaint-chain）+ settings 3 + retry 2 = 18）");
-	eq(directSites, 18, "另外 18 条在 handler 位直写 guardRoute（assets 7（含 0.8.0 的 thumb-src/thumb-build）+ card-art 1 + tts 3 + status 4 + inpaint 3（0.9.6 需求②））");
+	eq(directSites, 19, "另外 19 条在 handler 位直写 guardRoute（assets 7（含 0.8.0 的 thumb-src/thumb-build）+ card-art 1 + tts 3 + status 4 + inpaint 4（0.9.6 需求② + 0.9.10 R4 的 refine））");
 	for (const name of ["lib/routes/settings.js", "lib/routes/workflows.js", "lib/routes/retry.js"]) {
 	ok(countOf(SCAN.get(name), "webServer.register(") === 0 && countOf(SCAN.get(name), "guardedRegister(webServer, {") > 0, `${name} 不再直连 webServer.register（改走 guardedRegister，handler 由边界代包）`);
 }
@@ -252,7 +256,7 @@ const dupPathReports = (code) => {
 	eq(dupPaths.length, 0, `没有任何路由文件把同一条 path 注册两次（宿主会直接 throw；违例：${dupPaths.join(" | ") || "无"}）`);
 	/* 自证这枚扫描不是空转 —— V3 的教训对刚加的钉本身同样成立：正则认不出 path 时，上面那条 eq 永远是绿的。
 	   ① 现势 inpaint 文件里三条 path 常量必须都被认出来；② 修复前那种「同一 path 注册两次」的源码必须报违例。 */
-	eq([...SCAN.get("lib/routes/inpaint.js").matchAll(ROUTE_PATH_EXPR)].map((m) => m[1]).join("|"), "INPAINT_BOARD_ROUTE_PATH|INPAINT_MASK_ROUTE_PATH|INPAINT_RUN_ROUTE_PATH", "扫描确实认得 inpaint 的三条 path（否则上面那条 eq 就是空转）");
+	eq([...SCAN.get("lib/routes/inpaint.js").matchAll(ROUTE_PATH_EXPR)].map((m) => m[1]).join("|"), "INPAINT_BOARD_ROUTE_PATH|INPAINT_MASK_ROUTE_PATH|INPAINT_REFINE_ROUTE_PATH|INPAINT_RUN_ROUTE_PATH", "扫描确实认得 inpaint 的四条 path（否则上面那条 eq 就是空转）");
 	eq(dupPathReports('register({ kind: "exact", path: INPAINT_MASK_ROUTE_PATH }); register({ kind: "exact", path: INPAINT_MASK_ROUTE_PATH });').join("|"), "INPAINT_MASK_ROUTE_PATH 注册 2 次", "负控：B1 那种「同一 path 两条注册」一定会被这枚扫描点名（修复前的源码在这里必红）");
 }
 let globalHandlers = 0;

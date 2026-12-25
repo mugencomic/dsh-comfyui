@@ -396,7 +396,7 @@ ok(idxSrc.includes("result.ttsParamDirect / ttsParamDirectSkipped / ttsParamNote
 ok(idxSrc.includes("client/index.js 不在本任务范围"), "注释写明显示那一跳属 client（elite 的文件），本腿刻意不做");
 ok(idxSrc.includes("client/index.js 不在本任务范围"), "代码注释里写明可见面缺口的边界（面板显示属另一条腿，别悄悄越界）");
 const extrasLine = sliceInner(idxSrc, "const extras = [pickNote, aspectNote,", "];", "drawSummary 的 extras 段");
-ok(extrasLine.startsWith("const extras = [pickNote, aspectNote, drawn, failed, previewNote, editNote, outpaintFactNote(value), upscaleFactNote(value), note, delivery, passthroughZhNote"), "extras 段的槽位与顺序逐字与 0.9.0 C1 之后、0.9.9 需求② 多一枚 upscaleFactNote 的形态一致（非 TTS 与无直注的回执字节不变；outpaintFactNote 对非 outpaint、upscaleFactNote 对非 upscale 恒空串）");
+	ok(extrasLine.startsWith("const extras = [pickNote, aspectNote, drawn, failed, previewNote, editNote, outpaintFactNote(value), upscaleFactNote(value), resizeFactNote(value), note, delivery, passthroughZhNote"), "extras 段的槽位与顺序逐字与 0.9.0 C1 之后、0.9.9 需求② 多一枚 upscaleFactNote、0.9.10 需求① 多一枚 resizeFactNote 的形态一致（非 TTS 与无直注的回执字节不变；outpaintFactNote 对非 outpaint、upscaleFactNote 对非 upscale、resizeFactNote 对无 resize* 字段的一发恒空串）");
 ok(!extrasLine.includes("ttsParamNote") && !extrasLine.includes("ttsParamDirect"), "extras 段里没有 TTS 直注说明：TTS 不经 drawSummary 渲染（勾选卡提交），加进去只会把 0.6.5 的槽位数钉挤红");
 
 /* ---------- §8 闸门没被绕过：越界与未知键仍然点名，直注不成为后门 ---------- */

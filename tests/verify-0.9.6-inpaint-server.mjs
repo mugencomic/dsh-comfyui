@@ -34,6 +34,7 @@ import {
 	INPAINT_MASK_BODY_FIELDS,
 	INPAINT_MASK_ROUTE_PATH,
 	INPAINT_QUERY_FIELDS,
+	INPAINT_REFINE_ROUTE_PATH,
 	INPAINT_RUN_ROUTE_PATH,
 	inpaintQueryCwd,
 	inpaintQueryError,
@@ -393,7 +394,7 @@ eq(resetSave.inpaintMask?.maskNodeId, INPAINT_MASK_NODE_ID, "复位保存把 sta
 /* 「显式 null = 删键」要在一份**专用的**条目上测：h3-inpaint 那一格是 §9 卡片断言要用的干净条目，
    在这儿把它清空会让 §9 读到的是「没有 stamp 时怎么兜底」，测出来就不是「stamp 优先」那件事了。 */
 wfStore.save({ name: "stamp-clear", kind: "inpaint", graph: clone(madeGraph), bindings: [], defaults: {}, inpaintMask: made.stamp });
-ok("inpaintMask" in wfStore.get("stamp-clear"), true, "对照：先存了 stamp 的条目，记录里本来带着它（删掉的是真存在过的一格）");
+ok("inpaintMask" in wfStore.get("stamp-clear"), "对照：先存了 stamp 的条目，记录里本来带着它（删掉的是真存在过的一格）");
 const cleared = wfStore.save({ name: "stamp-clear", kind: "inpaint", graph: clone(undone.graph), bindings: [], defaults: {}, inpaintMask: null });
 eq("inpaintMask" in cleared, false, "显式 null = 删键（撤销那条路用的就是它）");
 eq("inpaintMask" in wfStore.get("stamp-clear"), false, "删键之后 index 记录里也真的没有了（不是只从返回值里省掉这一格）");
@@ -575,9 +576,13 @@ const stubRun = async (args) => {
 /* 这枚桩就是上面那台与宿主同语义的 webServer：局部重绘那族路由若在同一 path 上注册两次，
    这里直接 throw，套件当场红（修复前 B1 就是这个形状；修复后 mask 只有一条注册，POST/GET 在 handler 里分派）。 */
 registerInpaintRoutes({ effect: (fn) => { fn(); } }, hostLikeWebServer(inpaintRegistrations), { wfStore, runInpaint: stubRun, log: quietLog });
-eq(inpaintRegistrations.length, 3, "局部重绘一共注册 3 条：board、mask（GET/HEAD 与 POST 合并在同一条里按 method 分派）、run —— B1 修复后 mask 的 path 只有一条注册");
-eqJson(inpaintRegistrations.map((r) => r.path), [INPAINT_BOARD_ROUTE_PATH, INPAINT_MASK_ROUTE_PATH, INPAINT_RUN_ROUTE_PATH], "注册顺序与路径名单（同一份常量，且没有任何 path 注册两次）");
-ok(inpaintRegistrations.every((r) => r.kind === "exact"), "三条都是 exact 注册（与扩图同款：路由表按路径精确匹配）");
+	/* 0.9.10 需求③④（R4）：局部重绘族多出第 4 条注册 —— refine（卡片上那枚「精确描述」：把蒙版那一小块
+	   裁给这次会话的模型换一句提示词，不提交、不跑图）。这一关真正要钉的两件事都没松：mask 的 path 仍只注册
+	   一条（B1 那个形状），0.9.6 那三条的相对顺序一字未动（新那条插在 mask 与 run 之间，run 仍在末位，
+	   所以 prompt 预检排在占用会话槽之前那条源码钉照旧成立）。 */
+	eq(inpaintRegistrations.length, 4, "局部重绘一共注册 4 条：board、mask（GET/HEAD 与 POST 合并在同一条里按 method 分派）、refine（0.9.10 R4）、run —— B1 修复后 mask 的 path 只有一条注册");
+	eqJson(inpaintRegistrations.map((r) => r.path), [INPAINT_BOARD_ROUTE_PATH, INPAINT_MASK_ROUTE_PATH, INPAINT_REFINE_ROUTE_PATH, INPAINT_RUN_ROUTE_PATH], "注册顺序与路径名单（同一份常量，且没有任何 path 注册两次）");
+	ok(inpaintRegistrations.every((r) => r.kind === "exact"), "四条都是 exact 注册（与扩图同款：路由表按路径精确匹配）");
 eq(new Set(inpaintRegistrations.map((r) => `${r.kind} ${r.path}`)).size, inpaintRegistrations.length, "负控：(kind,path) 组合互不重复（宿主会 throw 的那种重复在这里必须不存在）");
 /* 源码钉：合并的是【注册】，不是把 GET/POST 拆成两条 path（客户端与工具契约都用 /comfyui/inpaint/mask）。 */
 {
@@ -626,7 +631,9 @@ eq(board.body.promptDiscipline.length, 2, "两条提示词纪律（工作流默�
 eq(board.body.promptDiscipline.length, INPAINT_PROMPT_DISCIPLINE.length, "条数与内核那份一致（两条纪律，没人在卡片上多加一条）");
 ok(board.body.promptDiscipline.every((line, i) => line === INPAINT_PROMPT_DISCIPLINE[i]), "载荷里的纪律与内核那份逐字相同（四处不各写一套谓辞）");
 has(INPAINT_PROMPT_DISCIPLINE.join("|"), "默认提示词结构", "第一条纪律的内容在（照工作流自己的默认结构写）");
-has(INPAINT_PROMPT_DISCIPLINE.join("|"), "色块", "第二条纪律点到「蒙版在这条链里转成色块」，所以提示词要说画面内容而不是流程词");
+has(INPAINT_PROMPT_DISCIPLINE.join("|"), "画面内容", "第二条纪律说「只描述你希望在蒙版处出现的画面内容」（0.9.10 需求3 改了口径：不再教「去掉那块 / 换成什么」）");
+ok(!INPAINT_PROMPT_DISCIPLINE.join("|").includes("色块"), "负控（0.9.10 需求3）：两条纪律里不再出现「色块」式引导（蒙版→色块只在卡片 note 与工具描述的机制段讲，不拿它教提示词）");
+ok(!/消除|要去掉什么|去掉那个|去掉那块/.test(INPAINT_PROMPT_DISCIPLINE.join("|")), "负控（0.9.10 需求3）：没有「消除 xx 区域」式措辞回流");
 eq(board.body.promptDefault, "移除蓝色区域，该蓝色区域为红色西服", "promptDefault 取条目 defaults.prompt（卡片预填，用户照着改）");
 eqJson(board.body.limits, { count: [1, 4], mp: [0.1, 4] }, "limits 与面板一致（局部重绘没有外补那套 pads/ratios）");
 eq(board.body.source.url, null, "board：原图不在盘上 ⇒ source.url 为 null");
@@ -663,11 +670,36 @@ eq(postMaskEmpty.status, 400, "负控：没有 pngBase64 ⇒ 400（插件不替�
 const postMaskUnknownEntry = await inpaintPost(INPAINT_MASK_ROUTE_PATH, { workflow: "no-such-entry", image: srcPng, pngBase64: makePng(8, 4).toString("base64") });
 eq(postMaskUnknownEntry.status, 404, "负控：条目查无此名 ⇒ 404，并列出可用的局部重绘条目");
 const getMask = await inpaintCall(`${INPAINT_MASK_ROUTE_PATH}?workflow=h3-inpaint&image=${encodeURIComponent(srcPng)}`);
-eq(getMask.status, 200, "GET /comfyui/inpaint/mask 读回落盘位置（跨会话不丢：查询里没有 sessionId）");
-eq(getMask.body.mask.path, postMask.body.path, "GET 读回的是同一份文件（条目 + 原图两把键）");
+eq(getMask.status, 200, "GET /comfyui/inpaint/mask 读回落盘位置（POST 与 GET 都没交会话 ⇒ 两边都在 0.9.10 那份旧命名格，字节口径逐字不变）");
+eq(getMask.body.mask.path, postMask.body.path, "GET 读回的是同一份文件（条目 + 原图两把键；无 sessionId ⇒ 文件名【不带】会话段）");
 eq(getMask.body.mask.sizeMatch, true, "GET 也做尺寸核对：蒙版 8×4 与原图 8×4 ⇒ sizeMatch:true");
+/* 0.9.11 R4（用户 2026-12-24 验收④ + 队长裁定 3）换钉：这一条以前钉的是「带不带 sessionId 都读回同一格」，
+   而那正是缺陷本身 —— 卡片 A 会话画的蒙版会被 B 会话的 comfy_inpaint 静默捡走，模型和用户都没看见那张蒙版，
+   现场就是「对一张图提交 inpaint，结果按另一张图/另一次作业画的块改了」。现在按会话隔离：
+   sess-aaa 自己没有这份 ⇒ 不命中（mask:null），但库里那份旧命名的要点名交出来（foreignMasks + note），
+   旧文件【不迁移、不删除】，要沿用就显式把绝对路径当 mask 交回来。 */
 const getMaskOther = await inpaintCall(`${INPAINT_MASK_ROUTE_PATH}?workflow=h3-inpaint&sessionId=sess-aaa&image=${encodeURIComponent(srcPng)}`);
-eq(getMaskOther.body.mask.path, getMask.body.mask.path, "带不带 sessionId 都读回同一格（需求②的「持久化」是不分会话的）");
+eq(getMaskOther.status, 200, "换个 sessionId 来读仍是 200（不是错误：这一格没有【本会话】的蒙版而已）");
+eq(getMaskOther.body.mask, null, "R4：别的会话读不到那份旧命名蒙版 ⇒ 绝不自动命中");
+eq((getMaskOther.body.foreignMasks ?? []).length, 1, "R4：库里那份旧蒙版被点名（foreignMasks 一条）");
+	has(String(getMaskOther.body.foreignMasks?.[0]?.name ?? ""), String(getMask.body.mask.path).split(/[\\/]/).pop(), "R4：点名的就是那份旧命名文件（名字里【没有】会话段，取自上一节 GET 的落盘名）");
+	/* 0.9.11 R7（t3 F2）：这一枚以前写成 ok(label, cond, true) —— 本文件的 ok 是 ok(cond, what)，
+	   于是第一个参数是那条非空字符串文案，条件恒真 ⇒ 假绿：legacyNaming 到底给没给，这条一条都没验。
+	   现在按本文件形状写成条件式，并把两个旗标一起钉死（旧命名那份 ⇒ legacyNaming:true / sessionScoped:false）。 */
+	ok(getMaskOther.body.foreignMasks?.[0]?.legacyNaming === true, "R4：那份标成旧命名（legacyNaming:true，不是别的会话画的）");
+	ok(getMaskOther.body.foreignMasks?.[0]?.sessionScoped === false, "R4：同一格标 sessionScoped:false（点名器分得清「0.9.10 旧命名」与「别的会话画的」）");
+has((getMaskOther.body.notes ?? []).join("；"), "不会自动", "R4：note 明说它不会自动命中（不是插件坏了，也不是库里没东西）");
+has((getMaskOther.body.notes ?? []).join("；"), "绝对路径", "R4：note 给出可执行出路（要沿用就传它的绝对路径）");
+ok(existsSync(getMask.body.mask.path), "R4：裁定 3 的「保留在盘上」—— 旧那份既不迁移也不删除");
+const postMaskSess = await inpaintPost(INPAINT_MASK_ROUTE_PATH, { workflow: "h3-inpaint", image: srcPng, pngBase64: makePng(8, 4, (x) => (x >= 2 ? 255 : 0)).toString("base64"), overwrite: true, sessionId: "sess-aaa" });
+eq(postMaskSess.status, 200, "R4：同一个条目 + 同一张图，带 sessionId 再存一份 ⇒ 200（各会话各一格，互不覆盖）");
+ok(postMaskSess.body.path !== getMask.body.mask.path, `R4：带会话那份另起一格（旧那份还在）—— 实得 ${postMaskSess.body.path}`);
+has(String(postMaskSess.body.path), "-s", "R4：会话段就写在文件名里（-s<sha1(会话) 前 8>），人在资源管理器里认得出是谁的");
+const getMaskSess = await inpaintCall(`${INPAINT_MASK_ROUTE_PATH}?workflow=h3-inpaint&sessionId=sess-aaa&image=${encodeURIComponent(srcPng)}`);
+eq(getMaskSess.body.mask.path, postMaskSess.body.path, "R4：本会话自己画过的那份照常读得到（同会话不丢，这是 0.9.6 需求② 的「持久化」现在真正指的东西）");
+const getMaskThird = await inpaintCall(`${INPAINT_MASK_ROUTE_PATH}?workflow=h3-inpaint&sessionId=sess-ccc&image=${encodeURIComponent(srcPng)}`);
+eq(getMaskThird.body.mask, null, "R4：第三个会话也读不到前两个会话的（不是「只隔离旧命名」那种半成品）");
+eq((getMaskThird.body.foreignMasks ?? []).length, 2, "R4：两份旧蒙版都点名（按 mtime 新在前），但不自动用其中任何一份");
 const getMaskNone = await inpaintCall(`${INPAINT_MASK_ROUTE_PATH}?workflow=h3-inpaint&image=${encodeURIComponent(join(storeDir2, "brand-new.png"))}`);
 eq(getMaskNone.body.mask, null, "负控：换一张原图就没有蒙版（不是捡回上一张的）");
 const getMaskNoImage = await inpaintCall(`${INPAINT_MASK_ROUTE_PATH}?workflow=h3-inpaint`);
@@ -1167,9 +1199,15 @@ console.log("--- 19. 文案纪律：模型读到的那段话里必须有该说�
 const idxToolSrc = readSrc("index.js");
 const toolAt = idxToolSrc.indexOf('name: "comfy_inpaint",');
 const toolBlock = idxToolSrc.slice(toolAt, idxToolSrc.indexOf('name: "comfy_video",'));
-for (const needle of ["重绘", "修复", "inpaint", "扩图", "局部", "色块", "promptDefault", "[蒙版入口:", "[无蒙版入口]", "64×64", "never scales a mask", "no steps/cfg/denoise/debug knobs", "only when the user explicitly stated", "channel \\\"red\\\""]) {
+for (const needle of ["重绘", "修复", "inpaint", "扩图", "局部", "【0.9.10 需求3】", "promptDefault", "[蒙版入口:", "[无蒙版入口]", "64×64", "never scales a mask", "no steps/cfg/denoise/debug knobs", "only when the user explicitly stated", "channel \\\"red\\\""]) {
 	ok(toolBlock.includes(needle), `comfy_inpaint 的工具描述里逐字含 ${JSON.stringify(needle)}（这条纪律是给模型看的，不是给评审看的）`);
 }
+/* 0.9.10 需求3 的负控：这套描述以前教模型「把那个色块里的东西换成什么 / 去掉那个色块里的东西」，
+   用户反馈那是「消除 xx 区域」式引导（把模型往「先抹掉再重画」带），已删。蒙版→红通道这件事本身
+   还得讲（机制事实，见 INPAINT_SOURCE_EXT_NOTE 与卡片 note），讲它的地方不在提示词纪律里。 */
+ok(!toolBlock.includes("色块"), "负控（0.9.10 需求3）：comfy_inpaint 的 description + 参数段整段里没有「色块」字样（不再拿它教提示词怎么写）");
+ok(!/消除[^」]{0,6}区域|去掉那[块个]|要把[^」]{0,6}去掉/.test(toolBlock), "负控（0.9.10 需求3）：描述里没有「消除 xx 区域 / 去掉那块」式措辞回流");
+ok(toolBlock.includes("画面内容"), "正钉（0.9.10 需求3）：描述改口为「只描述你希望出现的画面内容」");
 eq(INPAINT_PROMPT_DISCIPLINE.length, 2, "两条提示词纪律是一份数组（载荷 promptDiscipline 与工具描述同一份口径，不各写一份）");
 ok(INPAINT_PROMPT_DISCIPLINE.every((line) => typeof line === "string" && line.length > 10), "两条纪律都是成句话，不是关键词");
 const discPayload = inpaintPreviewPayload({ graph: clone(H3), entryName: "h3", bindings: [], source: { name: "a.png", width: 4, height: 2 }, mask: null, landing: detectMaskLanding(H3, []), promptDefault: "移除蓝色区域", strict: false, effectiveCount: 1 });
@@ -1184,7 +1222,7 @@ eq(discPayload.mask.sizeMatch, null, "没有蒙版时尺寸核对是 null（做�
 has(readSrc("lib/inpaint.js"), "const maskInfo = mask ?? {};", "载荷内核自己对显式 null 蒙版兜底（不是指望调用方兜）");
 ok(!/mask\.alpha\s*===\s*true/.test(readSrc("lib/inpaint.js").split("export function inpaintBoardPayload")[1] ?? ""), "载荷里读 alpha 用的是兜过底的副本，不是裸 mask.alpha");
 has(INPAINT_PROMPT_DISCIPLINE[0], "默认提示词", "纪律① 说的是「按这条工作流自己的默认提示词结构写」");
-has(INPAINT_PROMPT_DISCIPLINE[1], "色块", "纪律② 说的是「别写重绘/修复这类流程词，蒙版在这条链里转成色块」");
+has(INPAINT_PROMPT_DISCIPLINE[1], "画面内容", "纪律② 说的是「别写重绘/修复这类流程词，只描述你希望出现的画面内容」（0.9.10 需求3）");
 eqJson(discPayload.promptDiscipline, INPAINT_PROMPT_DISCIPLINE, "预览载荷把这两条纪律原样交回面板（面板上用户也看得见）");
 eq(discPayload.promptDefault, "移除蓝色区域", "预览载荷把条目默认提示词交出来（纪律① 的参照物就是它）");
 const inspectDescAt = idxToolSrc.indexOf('name: "comfy_inspect",');

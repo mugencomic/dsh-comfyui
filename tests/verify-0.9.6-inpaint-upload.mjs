@@ -189,10 +189,12 @@ wfStore.save({ name: "up-entry", kind: "inpaint", graph: clone(INPAINT_GRAPH), b
 registerInpaintRoutes(ctx, webServer, { wfStore, runInpaint: async () => ({ files: [{ absPath: "x.png" }] }), log: quiet });
 /* B1 修复后 mask 只有一条注册（GET/HEAD 读回与 POST 落盘在同一条 handler 里按 method 分派），
    所以桩位从四个变三个：board、mask、run。这里断言条数与 path 唯一性 —— 谁要是再把 GET/POST 拆成两条注册，
-   上面那台 hostLikeWebServer 会先 throw，这条 eq 只是把失败原因写成中文。 */
-ok("局部重绘注册三条：board、mask（GET/HEAD + POST 合一条）、run —— mask 的 path 只注册一次（B1 的形状）", routes.length, 3);
+   上面那台 hostLikeWebServer 会先 throw，这条 eq 只是把失败原因写成中文。
+   0.9.10 需求③④（R4）再加一条：refine（卡片上那枚「精确描述」），于是桩位是四条。B1 那个形状没松 ——
+   mask 的 path 照旧只注册一次，下面那条「同一条 path 上没有第二条」就是钉这个的。 */
+ok("局部重绘注册四条：board、mask（GET/HEAD + POST 合一条）、refine（0.9.10 R4）、run —— mask 的 path 只注册一次（B1 的形状）", routes.length, 4);
 ok("同一条 path 上没有第二条注册：mask 在路由表里只出现一次", routes.filter((r) => r.path === INPAINT_MASK_ROUTE_PATH).length, 1);
-ok("三条的 (kind,path) 互不重复（宿主会 throw 的那种重复不允许存在）", new Set(routes.map((r) => `${r.kind} ${r.path}`)).size, 3);
+ok("四条的 (kind,path) 互不重复（宿主会 throw 的那种重复不允许存在）", new Set(routes.map((r) => `${r.kind} ${r.path}`)).size, 4);
 const boardGet = routes.find((r) => r.path.includes("/board"));
 const maskRoute = routes.find((r) => r.path === INPAINT_MASK_ROUTE_PATH);
 const runPost = routes.find((r) => r.path.includes("/run"));
@@ -394,35 +396,60 @@ console.log("=== 5. 尺寸核对：不替你缩放；硬拒由两条提交路负
 	ok("0 不是一种真实尺寸 ⇒ 同样算量不出来", maskSizeAudit({ mask: { width: 0, height: 0 }, source: { width: 400, height: 300 } }).sizeMatch, null);
 }
 
-console.log("=== 6. 跨会话读回（需求②说的「跨会话不丢」）=== 走 HTTP 路由，不是只走库函数");
+console.log("=== 6. 落盘读回的【会话】口径（0.9.11 R4 改的就是这一节：同会话不丢、跨会话点名不命中）=== 走 HTTP 路由，不是只走库函数");
 {
 	const png = makePng(6, 4, (x) => (x % 2 === 0 ? [255, 255, 255] : [0, 0, 0]));
 	const imgAbs = resolve("workflows/minimax-h3-edit.json"); // 只是个绝对路径夹具：蒙版库不要求原图在盘上
 	const posted = await hit(1, { method: "POST", body: { workflow: "up-entry", image: imgAbs, pngBase64: png.toString("base64"), overwrite: true, sessionId: "sessA" } });
 	ok("POST mask 200", posted.code, 200);
 	const storedPath = posted.json.path;
-	ok("回执给的 path 就是落盘位置", storedPath, inpaintMaskPathFor(storeDir, "up-entry", imgAbs));
+	/* 0.9.11 R4（用户 2026-12-24 验收④ + 队长裁定 3）：body 带了 sessionId ⇒ 落点带会话段。
+	   旧的两把键（条目 + 原图）一字未动，多出的是第三把【会话】—— 卡片画的那张只归画它的那个会话。 */
+	ok("回执给的 path 就是落盘位置（带会话段那一格）", storedPath, inpaintMaskPathFor(storeDir, "up-entry", imgAbs, "sessA"));
+	has("落盘文件名里看得见会话段（-s<8hex>，不是藏在别的索引里）", storedPath, "-s");
 	has("回执带尺寸", `${posted.json.width}×${posted.json.height}`, "6×4");
 	ok("回执带字节", posted.json.bytes, png.length);
-	// 换一个 sessionId 读回：位置只由「条目 + 原图」决定
+	/* 换一个 sessionId 读回：以前这一条钉的是「换会话读到的是同一份」（0.9.6 需求② 的「跨会话不丢」），
+	   而那条口径正是 R4 要拆的东西 —— B 会话静默捡走 A 会话画的蒙版 = 用户看着一张没关联的图被改了一块。
+	   现在：不命中 + 点名 + 给出路（显式 mask），旧文件不迁移不删除。 */
 	const again = await hit(1, { query: `workflow=up-entry&image=${encodeURIComponent(imgAbs)}&sessionId=sessB` });
-	ok("换会话 GET 读回 200", again.code, 200);
-	ok("换会话读到的是同一份", again.json.mask?.path, storedPath);
-	ok("字节也一样", again.json.mask?.bytes, png.length);
-	// 不带 sessionId 也要读得到（卡片刷新页面时可能还没会话）
+	ok("换会话 GET 读回仍是 200（没蒙版不是错误）", again.code, 200);
+	ok("R4：换会话不再读到那一格", again.json.mask ?? null, null);
+	ok("R4：但库里那份被点名（foreignMasks 一条，名字就是 sessA 那份）", JSON.stringify((again.json.foreignMasks ?? []).map((item) => item.name)), JSON.stringify([posted.json.path.split(/[\\/]/).pop()]));
+	has("R4：note 明说「不会自动」用别的会话那份", (again.json.notes ?? []).join("；"), "不会自动");
+	has("R4：note 同时给出可执行出路（绝对路径当 mask 交回来）", (again.json.notes ?? []).join("；"), "绝对路径");
+	// 不带 sessionId 的调用点（旧宿主 / 直调路由）：读的是【旧命名】那一格，这里没写过 ⇒ 没有命中，也只点名
 	const noSession = await hit(1, { query: `workflow=up-entry&image=${encodeURIComponent(imgAbs)}` });
-	ok("无 sessionId 也读得到", noSession.json.mask?.path, storedPath);
-	// 假装重启：换一个 store 对象、同一个目录
+	ok("无 sessionId 时读旧命名那一格（这一格本来没写过 ⇒ 不命中）", noSession.json.mask ?? null, null);
+	ok("无 sessionId 也把带会话那份额外点名（不静默、不假装库里干净）", (noSession.json.foreignMasks ?? []).length, 1);
+	ok("R4：点名那份标 legacyNaming:false（它不是旧命名那份，是带会话段那份）", noSession.json.foreignMasks?.[0]?.legacyNaming, false);
+	ok("R4：同一份标 sessionScoped:true", noSession.json.foreignMasks?.[0]?.sessionScoped, true);
+	// 假装重启：换一个 store 对象、同一个目录 —— 这才是要「不丢」的那件事：【同一会话】跨重启
 	const reopened = createWorkflowStore(storeDir, { log: quiet });
 	const routes2 = [];
 	registerInpaintRoutes(ctx, hostLikeWebServer(routes2), { wfStore: reopened, runInpaint: async () => ({ files: [] }), log: quiet });
 	const maskGet2 = routes2.filter((r) => r.path === INPAINT_MASK_ROUTE_PATH)[0];
 	ok("换 store 重开一次，mask 仍然只注册一条（合并后的路由表不靠注册顺序）", routes2.filter((r) => r.path === INPAINT_MASK_ROUTE_PATH).length, 1);
 	const res2 = resBox();
-	await maskGet2.handler({ method: "GET", url: `${INPAINT_MASK_ROUTE_PATH}?workflow=up-entry&image=${encodeURIComponent(imgAbs)}`, headers: {}, async *[Symbol.asyncIterator]() {} }, res2);
+	await maskGet2.handler({ method: "GET", url: `${INPAINT_MASK_ROUTE_PATH}?workflow=up-entry&image=${encodeURIComponent(imgAbs)}&sessionId=sessA`, headers: {}, async *[Symbol.asyncIterator]() {} }, res2);
 	const back2 = JSON.parse(res2.body);
-	ok("重启后同一张图捡回同一份蒙版（不靠内存）", back2.mask?.path, storedPath);
+	ok("重开 store 后，同一会话同一张图照常捡回同一份蒙版（不靠内存）", back2.mask?.path, storedPath);
 	ok("重启后字节还在", back2.mask?.bytes, png.length);
+	// 旧命名那一格（不带 sessionId 写的）与带会话那一格并存：0.9.10 的字节口径不被改写
+	const legacy = await writeInpaintMask({ storeDir, entryName: "up-entry", imagePath: imgAbs, pngBase64: png.toString("base64"), overwrite: true });
+	ok("R4：不带 sessionId 直调库函数 = 落回旧命名那一格", legacy.path, inpaintMaskPathFor(storeDir, "up-entry", imgAbs));
+	ok("R4：并存不覆盖（带会话那份字节还在）", readFileSync(storedPath).equals(png), true);
+	const legacyBack = await hit(1, { query: `workflow=up-entry&image=${encodeURIComponent(imgAbs)}` });
+	ok("R4：此后无 sessionId 的读回命中旧命名那份（旧宿主的卡片刷新照旧不丢）", legacyBack.json.mask?.path, legacy.path);
+	ok("R4：命中了就不再端 foreignMasks（命中就是命中，不夹带别的会话那一格）", JSON.stringify(legacyBack.json.foreignMasks ?? []), "[]");
+	/* 换一个谁都没画过的会话来读：两格都要点名，且要能分清「旧命名那份」与「别的会话画的」——
+	   点名是给用户/模型当出路用的，标错就会让人以为那是同一次作业的东西。 */
+	const bothForeign = await hit(1, { query: `workflow=up-entry&image=${encodeURIComponent(imgAbs)}&sessionId=sessZ` });
+	ok("R4：陌生会话这一格看不见东西（mask:null）", bothForeign.json.mask ?? null, null);
+	ok("R4：两格都点名（按 mtime 新在前：后写的旧命名那份在前，sessA 那份在后）", JSON.stringify((bothForeign.json.foreignMasks ?? []).map((item) => item.name)), JSON.stringify([legacy.path.split(/[\\/]/).pop(), storedPath.split(/[\\/]/).pop()]));
+	ok("R4：其中旧命名那份标 legacyNaming:true / sessionScoped:false", (() => { const hitLegacy = (bothForeign.json.foreignMasks ?? []).find((item) => item.name === legacy.path.split(/[\\/]/).pop()); return hitLegacy?.legacyNaming === true && hitLegacy?.sessionScoped === false; })(), true);
+	ok("R4：sessA 那份标 legacyNaming:false / sessionScoped:true", (() => { const hitSess = (bothForeign.json.foreignMasks ?? []).find((item) => item.name === storedPath.split(/[\\/]/).pop()); return hitSess?.legacyNaming === false && hitSess?.sessionScoped === true; })(), true);
+	ok("R4：同一条目下【别的原图】的蒙版不端出来当出路（foreignMasks 只含这张图那几格）", (bothForeign.json.foreignMasks ?? []).every((item) => /minimax-h3-edit-[0-9a-f]{8}/.test(item.name)), true);
 	// 蒙版字节绝不进 index.json（条目索引不装像素）
 	const indexRaw = readFileSync(join(resolve(storeDir), "index.json"), "utf8");
 	has("index.json 里没有 base64 也没有 png 像素引用", indexRaw.includes("iVBOR"), false);
