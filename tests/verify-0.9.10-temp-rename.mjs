@@ -103,6 +103,40 @@ const counter = "00042";
 eq("口径等式：temp 改名 == 保留副本模式 ComfyUI 写出的 basename（同 stem、同 counter、同扩展名）",
 	name(`ComfyUI_temp_zzzzz_${counter}_.png`), `${E}_${counter}_.png`);
 
+/* ══════════════════ §2b F-R7-2（1.0.0 t6）：认不出计数器尾段时的兜底 ══════════════════
+   登记：docs/0.9.x-backlog.md（F-R7-2，出处 docs/0.9.10-review-r8-followup.md §F-R7-2）。
+   病根：TEMP_LANDED_COUNTER_RE 认不出 4–10 位计数器时，以前【原样留着】——`ComfyUI_temp_<5 随机>…` 那串噪声
+   直接落进产物与 debug 步骤图；debug 那一路里同一步同抽数的两颗探针还会撞成同一个名字，只能靠 saveUnique 的
+   -dshN 区分。兜底只对【带 ComfyUI_temp_ 前缀】的名字生效：§2 :94-96 那三条形状钉（无扩展名 / VHS / 日期尾巴）
+   正是这条边界，动到边界就会红在这里。 */
+const fbName = name("ComfyUI_temp_x.png");
+ok(typeof fbName === "string" && new RegExp(`^${E}_[0-9a-z]{6}\\.png$`).test(fbName),
+	`§2b 畸形 temp 名不再原样漏出：换成「条目 stem + 原名短哈希」（实得 ${JSON.stringify(fbName)}）`);
+eq("§2b 短哈希稳定可复现：同一个原名两次调用得到同一个名字", name("ComfyUI_temp_x.png"), fbName);
+ok(fbName !== name("ComfyUI_temp_y.png"), "§2b 不同原名的兜底名互不相同（两抽/两节点的探针不会全靠 -dshN 区分）");
+eq("§2b 幂等：兜底改过一次之后第二次不再套第二层（新名不带噪声前缀 ⇒ 判定回 null）", name(fbName), null);
+eq("§2b 边界：不带 ComfyUI_temp_ 前缀的名字即使认不出计数器也照旧原样", name("weird_export_name.png"), null);
+eq("§2b 边界：VHS 那种带短数字尾巴的名字仍不动（前缀闸先挡掉）", name("tmp_00001-audio.mp4"), null);
+/* debug 探针那一路：同一个兜底口径，且不再有「把噪声原样带出去」的分支 */
+ok(typeof rt.debugProbeStem === "function", "§2b debugProbeStem 可测（导出只为离线套件，调用点仍只有一处）");
+const probeA = rt.debugProbeStem({ filename: "ComfyUI_temp_x.png", entryName: ENTRY });
+const probeB = rt.debugProbeStem({ filename: "ComfyUI_temp_zz.png", entryName: ENTRY });
+ok(new RegExp(`^${E}_[0-9a-z]{6}$`).test(probeA), `§2b 畸形 temp 的探针 stem 换成条目 stem + 短哈希（实得 ${JSON.stringify(probeA)}）`);
+ok(probeA !== probeB, "§2b 同一步两颗探针的畸形 temp 名兜底后不同名（原来只能靠 saveUnique 的 -dshN）");
+eq("§2b 条目名取不到时兜底词仍是 probe（不冒充 upload）", /^probe_[0-9a-z]{6}$/.test(rt.debugProbeStem({ filename: "ComfyUI_temp_x.png", entryName: null })), true);
+eq("§2b 正常形状（带计数器）一字未改：counter 与尾下划线原样保留",
+	rt.debugProbeStem({ filename: "ComfyUI_temp_qwerty_00007_.png", entryName: ENTRY }), `${E}_00007_`);
+eq("§2b 不是 temp 形状的探针名仍原样（out_00001.png ⇒ out_00001；0.9.1 那条功能钉的口径）",
+	rt.debugProbeStem({ filename: "out_00001.png", entryName: ENTRY }), "out_00001");
+/* 源码面：兜底只在两处使用点各一次，且交付出口那处仍先过前缀闸（不放宽成「任何名字」） */
+eq("§2b tempLandedFallbackTail 的定义 + 两处使用点，共三处", (RUNTIME_SRC.match(/tempLandedFallbackTail\(/g) ?? []).length, 3);
+const sinkBody = RUNTIME_SRC.slice(RUNTIME_SRC.indexOf("export function tempSinkLandedName("), RUNTIME_SRC.indexOf("function applyTempSinkLandedName"));
+has("§2b 交付出口的兜底前先过前缀闸（不带噪声前缀一律 null = 原样）", sinkBody, `if (!base.startsWith(TEMP_LANDED_NOISE_PREFIX)) return null;`);
+ok(!/if \(tail === null\) return null;/.test(sinkBody), "§2b 「认不出就整个不动」那条单边分支已换成前缀闸 + 兜底");
+const probeBody = RUNTIME_SRC.slice(RUNTIME_SRC.indexOf("export function debugProbeStem("), RUNTIME_SRC.indexOf("export function debugProbeStem(") + 900);
+has("§2b 探针那处也走同一兜底", probeBody, "return `${entryStem}${tempLandedFallbackTail(stem)}`;");
+ok(!probeBody.includes("if (tail === null) return stem;"), "§2b 探针不再把畸形 temp 噪声原样带出去");
+
 /* ══════════════════ §3 端到端：假 ComfyUI + 真 submitAndTrack ══════════════════ */
 const PNG = (fill) => {
 	const rows = [];
@@ -245,11 +279,15 @@ const scratch = mkdtempSync(join(tmpdir(), "dsh-0910-rename-"));
 	eq("§3.1 artifacts 里的 path 跟着改名 ⇒ seed sidecar / 回合尾画廊 / 实时带看见同一个名字", outcome.artifacts.map((row) => [basename(row.path), row.kind]), [[wantName, "image"]]);
 	eq("§3.1 seed sidecar 的配对名跟着最终名（<产物名>.json 同目录）", basename(rt.artifactSidecarPath(outcome.files[0])), `${stem}_00001_.json`);
 	eq("§3.1 可拖缩略图的候选名跟着最终名", basename(assets.thumbPathFor(outcome.files[0])), `${stem}_00001_.png`);
-	/* 托盘：落点闸与扫盘都按最终名看得见（写一份 sidecar 进去，证配对不断） */
+	/* 托盘：落点闸与扫盘都按最终名看得见（写一份 sidecar 进去，证配对不断）。
+	   1.0.0 起这两个助手都按【根】判形状：扫的地方可以是 <根>/<会话>，判的是相对根的那三段
+	   <会话>/<kind>/<文件>（正是上面 tempDir 造的那个形状）——所以这里把根显式传进去，
+	   别让助手拿会话目录当根、把三段判成两段。RESIDUAL-1（tmp/<kind>/<文件> 那种两段的越界落点）
+	   就是被这条收紧拦掉的，判据钉在 tests/verify-1.0.0-longterm.mjs §B。 */
 	writeFileSync(rt.artifactSidecarPath(outcome.files[0]), "{}");
-	const seen = [...assets.walkPluginAssets(sidRoot)].map((p) => basename(p)).sort();
+	const seen = [...assets.walkPluginAssets(sidRoot, scratch)].map((p) => basename(p)).sort();
 	eq("§3.4 托盘看得见改名后的产物与它的 sidecar（tmp/<sid>/<kind>/ 的目录形状没变）", seen, [`${stem}_00001_.json`, wantName].sort());
-	ok(assets.pluginLandingFile(sidRoot, outcome.files[0]) === true, "§3.4 落点闸认这个名字（改名没把文件掉出插件的落点约定）");
+	ok(assets.pluginLandingFile(scratch, outcome.files[0]) === true, "§3.4 落点闸认这个名字（改名没把文件掉出插件的落点约定）");
 
 	/* ---- §3.2 两抽撞名 ---- */
 	const clash = tempDir("image-clash", "image");

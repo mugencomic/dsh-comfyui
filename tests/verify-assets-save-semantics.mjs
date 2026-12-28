@@ -161,7 +161,8 @@ const SID = "sess-1";
 const routes = register({ tmpRoot: TMP_STUB, sessionsRoot: SESSIONS_STUB });
 const LIST = `${ROUTE_BASE}/assets`;
 const SAVE = `${ROUTE_BASE}/assets/save`;
-eq(routes.size, 7, "七条路由（列表 / save / delete / raw / reveal + 0.8.0 的 thumb-src(prefix) / thumb-build）—— 除 0.8.0 那两条外没增删");
+eq(routes.size, 10, "路由现势十条（列表 / save / delete / raw / reveal + 0.8.0 的 thumb-src(prefix) / thumb-build + 1.0.0 的 ingest / resolve / strays）—— 除点名的那几批外没增删");
+// 上一行改于 1.0.0 M3：添了 ingest / resolve / strays ⇒ 现势 10（同 0.8.0 那批的先例，添的由 verify-1.0.0-longterm.mjs §D 钉）。
 ok(routes.has(`exact ${LIST}`) && routes.has(`exact ${SAVE}`), "列表与 save 都以 kind:exact 注册（测试桩替换的是 root，不是注册形状）");
 
 const tmpImage = join(TMP_STUB, SID, "image", "shot.png");
@@ -394,7 +395,7 @@ const listItems = async (query) => {
 	eq(renameCallLines[0] ?? "", "renameSync(temp, dest);", "切片自证:那唯一一行就是 renameSync(temp, dest)——副本先写 <dest>.tmp 再换名；0.7.1 需求⑥ 的禁令（rename 搬原图）照旧成立");
 	ok(ROUTES_SRC.includes("insideRoot(tmpRoot, abs)"), "保存入口的门禁换成 root 变量但判定不变（insideRoot 本体没动）");
 	eq((ROUTES_SRC.match(/isManaged\(/g) ?? []).length >= 3, true, "切片自证:delete / raw / reveal 三条仍走 isManaged（本次不放宽任何门禁）");
-	ok(ROUTES_SRC.includes("savedSessionSibling(abs, owner, sessionsRoot)"), "切片自证:去重就是拿 savedSessionSibling 判定（不是靠 mtime 或 size 猜）");
+	ok(ROUTES_SRC.includes("savedSessionSibling(abs, owner, root.pairRoot ?? sessionsRoot)"), "切片自证:去重就是拿 savedSessionSibling 判定（不是靠 mtime 或 size 猜）；1.0.0 T24 需求3 起配对根按【同一代】取（旧根那一行配旧 sessions 根，新根的行缺省仍是 sessionsRoot ⇒ 0.7.1 需求⑥ 那条语义一字未动）");
 	ok(/const seenPaths = new Set\(\);/.test(ROUTES_SRC), "切片自证:去重按 path 集合跑（不是按 name，避免不同会话同名被错并）");
 	ok(ROUTES_SRC.includes("row.name = basename(sibling);"), "切片自证:改写行连 name 一起换（卡片显示的名字与它真正指向的文件一致）");
 	eq(CLIENT_SRC.includes("next.add(dest)"), true, "客户端把服务端返回的 dest 记进按钮态（需求点名的「不再只记旧 tmp 路径」）");

@@ -35,7 +35,7 @@ tests/verify-prompt-sections.mjs 钉，本套件钉文案与回执形态：
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { TMP_ROOT, isManaged } from "../lib/assets.js";
+import { TMP_ROOT, assetRoots, isManaged } from "../lib/assets.js";
 import { drawSummary, receiptText, editRetryNote, EDIT_RETRY_NOTE, VIDEO_SELFREVIEW_NOTE } from "../index.js";
 
 const ROOT = join(import.meta.dirname, "..");
@@ -523,7 +523,10 @@ for (const kind of ["image", "outpaint", "tts"]) {
 /* ═══════════════════════════ 7. 落盘与文件操作零改动（本任务只做措辞） ═══════════════════════════ */
 
 {
-	eq(TMP_ROOT, join(ROOT, "tmp"), "TMP_ROOT 仍是仓库根下的 tmp/（产物落盘位置没被改动）");
+	/* 1.0.0 长期目标 M1：产物落盘的 tmp 根从插件包搬到数据目录下的 assets/v1/tmp（升级不再被整包替换抹掉）。
+	   这条钉要守的原意——产物落盘位置不是模型工作区、也不是随手改出来的——仍由下面两条守着；
+	   这里只把"家在哪儿"跟着现势写对（判据见 tests/verify-1.0.0-longterm.mjs §A）。 */
+	ok(TMP_ROOT === assetRoots().tmpRoot && TMP_ROOT !== join(ROOT, "tmp"), "TMP_ROOT 现势在资产根下的 tmp（1.0.0 M1 搬出插件包；不再指向仓库根下的 tmp/）");
 	ok(isManaged(join(TMP_ROOT, "s1", "edit", "a.png")), "插件 tmp 内的产物仍判为已托管（自动交付的前提不变）");
 	ok(!isManaged(join(ROOT, "workspace-artifact.png")), "工作区里的文件不被判为已托管（禁令针对的正是模型自己复制出来的那份）");
 	eq(countOf(RT_SRC, "const outDir = join(TMP_ROOT, sessionIdOf(exec), kind);"), 1, "outDir 计算式未改（每 kind 一个目录）");

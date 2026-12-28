@@ -25,7 +25,7 @@
  * 运行：node tests/verify-0.9.11-rework.mjs → 末行 ALL PASS
  */
 
-import { readFileSync, mkdtempSync, writeFileSync, readdirSync } from "node:fs";
+import { readFileSync, mkdtempSync, writeFileSync, readdirSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -460,6 +460,19 @@ section("6. R4 蒙版库按「条目 + 原图 + 会话」：旧那份只点名�
 	eq(foreign.filter((f) => f.legacyNaming).length, 1, "其中一份标 legacyNaming = 0.9.10 旧命名那一格（队长裁定：留盘、不迁移、不删除）");
 	eq(foreign.filter((f) => f.sessionScoped).length, 1, "另一份是别的会话画的（sess-A），同样只点名");
 	eq(foreign[0].mtimeMs >= foreign[1].mtimeMs, true, "按 mtime 从新到旧（点名时先说最近那份）");
+	/* 1.0.0 t15（t20 交账报的「三跑一红」）：上面那两格是【连续】写的，文件系统把 mtime 取整到同一个 tick 时
+	   「新的在前」以前会退化成读目录的名字序（跨平台不同）⇒ 同一枚断言三跑一红。服务端现在给相等那一档定了
+	   次序（按名字升序，与仓里其它排序同一个写法）。这里把两格 mtime 钉成【完全相同】再连读两遍：相等时必须
+	   给出确定且可预测的次序，而不是随读目录顺序漂 —— 这才是在验 tie-break，不是在验 mtime 排序本身。 */
+	const tiedStamp = new Date("2026-01-01T00:00:00Z");
+	utimesSync(wLegacy.path, tiedStamp, tiedStamp);
+	utimesSync(wA.path, tiedStamp, tiedStamp);
+	const tiedFirst = await findForeignInpaintMasks({ storeDir: dir, entryName: entry, imagePath: imageA, sessionId: "sess-B" });
+	const tiedSecond = await findForeignInpaintMasks({ storeDir: dir, entryName: entry, imagePath: imageA, sessionId: "sess-B" });
+	eq(tiedFirst.length, 2, "相等那两格照样都点名（tie-break 不改「点名几条」）");
+	eq(tiedFirst.every((f) => f.mtimeMs === tiedFirst[0].mtimeMs), true, "两格的 mtimeMs 确实被钉成同一个值（不然这两枚就退化成在验 mtime 排序）");
+	eqJson(tiedFirst.map((f) => f.name), tiedSecond.map((f) => f.name), "mtime 完全相等时连读两遍，次序逐字节相同（不再随读目录顺序漂）");
+	eqJson(tiedFirst.map((f) => f.name), [...tiedFirst.map((f) => f.name)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)), "相等那一档的次序 = 名字升序（写断言的人不必再猜读目录顺序）");
 	ok(foreign.every((f) => f.path.startsWith(inpaintMaskDir(dir))), "点名给的是绝对路径（用户/模型据此可以显式传 mask，走「显式 mask 仍有效」那条）");
 	const foreignOther = await findForeignInpaintMasks({ storeDir: dir, entryName: entry, imagePath: imageB, sessionId: "sess-B" });
 	eq(foreignOther.length, 0, "同一条目下【别的原图】的蒙版绝不被端出来（那等于建议用错图的蒙版）");

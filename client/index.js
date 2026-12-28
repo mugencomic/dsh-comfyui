@@ -222,7 +222,7 @@ window.__ModuleLoader__.load({
 		const GALLERY_TOOL_NAMES = new Set(["comfy_generate", "comfy_edit", "comfy_outpaint", "comfy_inpaint", "comfy_video", "comfy_upscale"]);
 		/* 0.7.8：客户端自报的版本号，只用于真机诊断（启动时打一行、合成拖动时带上）。
 		   它必须与 package.json 的 version 同步——tests/verify-client-report.mjs 钉着这条。 */
-const CLIENT_DIAG_VERSION = "0.9.10";
+const CLIENT_DIAG_VERSION = "1.0.0";
 		/* 0.7.7 真机诊断：把「客户端自己看到的事实」（本包版本、拖动时那份 File 的 name/type/size）
 		   记到服务端环形表里（GET /comfyui/client-report 读回）。宿主按 File.type 分桶，而 synthetic
 		   File 的 type 在浏览器侧与宿主侧未必一致，只有把实际塞进 DataTransfer 的那份记下来，才能
@@ -248,7 +248,12 @@ const CLIENT_DIAG_VERSION = "0.9.10";
 		/* 0.9.9 需求②：comfy_upscale 同样可回放 —— 它的 image 是本地原图路径、targetMp 是这次说的目标，
 		   重放同一发就是「同一张图、同一个目标」再来一次，语义与扩图回放同参数一致。 */
 		const REPLAYABLE_TOOL_NAMES = new Set(["comfy_generate", "comfy_edit", "comfy_outpaint", "comfy_inpaint", "comfy_video", "comfy_upscale"]);
-		const GALLERY_TOOL_LABELS = { comfy_generate: "生成", comfy_edit: "编辑", comfy_outpaint: "扩图", comfy_inpaint: "局部重绘", comfy_tts: "语音", comfy_video: "视频", comfy_upscale: "高清放大" };
+		/* 1.0.0 t7（收 t6 守卫件 `tests/verify-no-dead-tool-names.mjs` §5c 那条观察项）：这张标签表当时只有
+		   旧 key `comfy_tts`（0.5.0 m02190 删掉、0.8 换名成 `comfy_tts_form`），现势那一族语音轮次因此查不到
+		   标签、退回裸工具名（消费面就是下面那行 `GALLERY_TOOL_LABELS[round.toolName] ?? round.toolName ?? "生成"`，
+		   不会崩，只是画廊上少一个中文词）。旧 key 有意留着：老会话 jsonl 里的记录带的就是那个名字，
+		   删了会把历史轮次的标签也一起退回裸名。改这张表要同步 §5c 那两枚同源钉。 */
+		const GALLERY_TOOL_LABELS = { comfy_generate: "生成", comfy_edit: "编辑", comfy_outpaint: "扩图", comfy_inpaint: "局部重绘", comfy_tts_form: "语音", comfy_tts: "语音", comfy_video: "视频", comfy_upscale: "高清放大" };
 		// 合成节点相对首条 Match（正常就是 turn/start）的 seq 余量。宿主自己那组余量（CHAT:7648-7654）
 		// 用了 -0.9 / -0.8 / -0.1 / +0.05 / +0.1，0.025 谁都不撞，位置正好落在用户输入行之后、助手行之前。
 		const GALLERY_ANCHOR_OFFSET = 0.025;
@@ -2430,7 +2435,7 @@ const CLIENT_DIAG_VERSION = "0.9.10";
 		素材版本号：换图（或改了 cards/*.webp 的内容）就把这里 bump 一次，浏览器自然当新资源取。
 		tests/verify-card-art.mjs 断言它等于 package.json 的 version，等于把「发版时别忘」变成断言。
 		路由只读 family 这个 query key，多带一个 v 对它完全透明（那边没动，也不在本轮改动范围内）。 */
-const CARD_ART_ASSET_REV = "0.9.10";
+const CARD_ART_ASSET_REV = "1.0.0";
 		const FAMILY_RULES = [
 			{ family: "index-tts", tokens: [], joinedPrefixes: ["indextts"] },
 			{ family: "minimax-h3", tokens: ["minimax", "hailuo"], joinedPrefixes: ["minimax", "hailuo"] },
@@ -5018,6 +5023,168 @@ const CARD_ART_ASSET_REV = "0.9.10";
 				["upscale", "高清放大"],
 			];
 
+		/* ---- 0.9.6 #4（1.0.0 t7）：老的 LEGACY `timeoutMs` 覆盖，在界面里给一个【撤销入口】 ----------
+		登记见 docs/0.9.x-backlog.md 的 0.9.6 表第 4 行；审计的处置写的是「一处校验 + 面板一个『撤销旧上限』
+		动作 + 一条判据」。本轮先核对现势，**要更正登记的一句话**：服务端早就收 `timeoutMs: null`（判据在
+		tests/verify-0.9.5-timeout-window.mjs §G「清除后 GET 回显 null = 未设置（档位接手）」），所以「校验只
+		收正整数」已经不成立，真缺口是【界面发不出那一发 null】——导入过老参数的用户在界面里没法回到两档。
+		这一节因此只做三件事：读信封判有无、把「覆盖来自哪一层」分清楚、给一发 `{ timeoutMs: null }`。
+		· 覆盖可能来自两层，撤销只对其中一层有效，必须分开显示，否则按钮按下去数值不变就是假修：
+		  ① settings.json 里存的那份（界面写的 / 导入带来的）⇒ 能撤；
+		  ② profile 里的 Config.timeoutMs（cordis.patch.yml）⇒ 界面清不掉，文案直接点名去哪儿清。
+		· 裁决顺序不在客户端复制：`存储 > profile > 无覆盖` 只在 lib/settings.js 的 resolveTimeoutMsOverride
+		  一处判；这里只读 GET 信封的 stored / effective，不做算术、不换算分钟、不复制任何毫秒字面量。
+		· 读不到信封就明说读不到，不猜一个数冒充生效值（与下面两档行同一条口径）。
+		· 位置刻意写在下面那块 0.9.5 #20 banner【之前】，也就是 tests/verify-0.9.5-client-settings.mjs 的
+		  bandSlice（BAND_BANNER → GeneralPanel）之外：那块切片的 §A20 钉着「面板块不出现老的 timeoutMs 键」，
+		  那是 0.9.5 当时决定「本页不管老参数」的口径。本条把那个产品口径改了，但【不去翻历史钉】——
+		  新判据在同一套件的 §Y 自己钉，§A20 继续管它那一片。 ---- */
+		const TIMEOUT_LEGACY_KEY = "timeoutMs";
+		const TIMEOUT_LEGACY_FROM_LABELS = {
+			stored: "界面保存的值（settings.json 里的 timeoutMs）",
+			config: "profile 里的 Config.timeoutMs（cordis.patch.yml）",
+		};
+		/* 判据（单独抽出来是为了能被测试钉住：分清层级这件事写错，用户就会按一枚没用的按钮）。
+		stored 里有 ⇒ 可撤销；只有 effective 里有 ⇒ 那份来自 profile，界面清不掉；两边都没有 ⇒ 整行不出现。 */
+		const timeoutLegacyOverrideOf = (payload) => {
+			const storedMs = payload && payload.stored ? Number(payload.stored[TIMEOUT_LEGACY_KEY]) : Number.NaN;
+			const effectiveMs = payload && payload.effective ? Number(payload.effective[TIMEOUT_LEGACY_KEY]) : Number.NaN;
+			if (Number.isInteger(storedMs) && storedMs > 0) return { present: true, revocable: true, from: "stored", ms: storedMs };
+			if (Number.isInteger(effectiveMs) && effectiveMs > 0) return { present: true, revocable: false, from: "config", ms: effectiveMs };
+			return { present: false, revocable: false, from: null, ms: null };
+		};
+		const timeoutLegacyRowBody = () => {
+			const { useEffect, useState } = React;
+			const [got, setGot] = useState(null); // null = 还没读到服务端信封（不是「没有覆盖」）
+			const [note, setNote] = useState("");
+			const [busy, setBusy] = useState(false);
+			/* 撤销成功之后覆盖确实没了 ⇒ 整行本该消失。但那一发的回执得让用户看见，所以留一行短句：
+			   没有这一枚 state，「已撤销 ✓」会在同一帧被自己抹掉（用户看不到结果，只有格子突然不见）。 */
+			const [doneNote, setDoneNote] = useState("");
+			const read = () => {
+				void window
+					.fetch("/comfyui/settings", { cache: "no-store" })
+					.then((response) => (response.status === 404 ? Promise.reject(new Error("404")) : response.json()))
+					.then((payload) => {
+						setGot(timeoutLegacyOverrideOf(payload));
+						setNote("");
+					})
+					.catch(() => setNote("读不到设置信封（/comfyui/settings 没应答）：这一行不猜有没有旧上限"));
+			};
+			useEffect(read, []);
+			const revoke = () => {
+				if (busy === true) return;
+				setBusy(true);
+				setNote("撤销中…");
+				void window
+					.fetch("/comfyui/settings", {
+						method: "POST",
+						headers: { "content-type": "application/json" },
+						body: JSON.stringify({ [TIMEOUT_LEGACY_KEY]: null }),
+					})
+					.then((response) => {
+						if (response.ok) return response.json();
+						// 服务端 400 的载荷是 { error: 中文 }（lib/http.js sendError）：原样转述，不自己编原因。
+						return response.json().then((body) => Promise.reject(new Error(String((body && body.error) || `HTTP ${response.status}`)))).catch((error) => Promise.reject(error && error.message ? error : new Error(`HTTP ${response.status}`)));
+					})
+					.then((payload) => {
+						setBusy(false);
+						const next = timeoutLegacyOverrideOf(payload);
+						setGot(next);
+						// 撤销之后还看见覆盖在 ⇒ 那是 profile 那一份，界面确实清不掉：说实话，不写「已撤销」。
+						next.present === true
+							? setNote(`没清干净：还剩一份来自${TIMEOUT_LEGACY_FROM_LABELS[next.from] || "别处"}，界面这一发只清 settings.json 那一份`)
+							: setDoneNote("已撤销 ✓：这一发不再有显式毫秒覆盖，下一次提交按两档说话（不用重启）");
+					})
+					.catch((error) => {
+						setBusy(false);
+						setNote(`没撤销成功：${String((error && error.message) || error).slice(0, 240)}`);
+					});
+			};
+			if (got === null && note === "") return h("span", { "data-comfyui-timeout-legacy": "reading", style: labelStyle }, "旧上限（timeoutMs）：读取中…");
+			if (got === null) return h("span", { "data-comfyui-timeout-legacy": "unreadable", style: labelStyle }, note);
+			// 没有覆盖在生效：整行默认不出现（凭空多一格是噪音）。唯一例外是刚撤销完那一发 ——
+			// 那一发的回执得让用户看见，否则「已撤销 ✓」会在同一帧被自己抹掉，用户只看到格子突然消失。
+			if (got.present !== true) {
+				if (doneNote === "") return null;
+				return h("span", { "data-comfyui-timeout-legacy": "revoked", "data-comfyui-timeout-legacy-note": "1", style: labelStyle }, doneNote);
+			}
+			return h(
+				"div",
+				{
+					"data-comfyui-timeout-legacy": got.revocable ? "revocable" : "config-only",
+					style: { display: "flex", flexDirection: "column", gap: "4px", border: "1px solid var(--dsw-alias-border-l1)", borderRadius: "8px", padding: "8px 12px" },
+				},
+				h(
+					"span",
+					{ style: labelStyle },
+					`还有一条【旧的显式毫秒上限】在生效（${got.ms} ms，来自${TIMEOUT_LEGACY_FROM_LABELS[got.from] || "别处"}）：它盖在两档之上，作业一超过它就交回执。`,
+				),
+				got.revocable === true
+					? h(
+							"div",
+							{ style: { display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
+							h("button", { type: "button", onClick: revoke, disabled: busy === true, "data-comfyui-timeout-legacy-revoke": "1" }, "撤销旧上限"),
+							h("span", { "data-comfyui-timeout-legacy-note": "1", style: labelStyle }, note),
+						)
+					: h(
+							"span",
+							{ "data-comfyui-timeout-legacy-note": "1", style: labelStyle },
+							"这一份来自 profile，界面撤销只清 settings.json 那一份、清不到它：要停它请在 cordis.patch.yml 里删掉 Config.timeoutMs（这一行不给按钮，免得按下去没反应）",
+						),
+			);
+		};
+		function ComfyTimeoutLegacyRow() {
+			return timeoutLegacyRowBody();
+		}
+		/* 1.0.0 清理轮（收 0.9.6 待办 #7 的「面板那一半」）：数据目录住在哪儿，此前只有激活日志里念得到一次，
+		   面板读不到 ⇒ 用户和排查的人都不知道设置到底落在哪个目录、退路（<包>/data）里有没有没收编的残留、
+		   迁移标记是不是旧格式、主目录是不是建不起来（那种轮次里设置写在退路上）。
+		   这一行【只读】：它读 GET /comfyui/settings 载荷里新挂的那枚 dataDir —— 判据与摊平都在
+		   lib/data-dir.js 的 dataDirStatus（经 index.js 的 dataDirSurface 注入到路由），客户端不重拼路径、
+		   不自己判退路，也不复制「什么叫旧标记」。载荷里没有这一枚（服务端没注入 / 老服务端）⇒ 整行不渲染：
+		   宁可不说，也不在界面里凭猜说一句。挂在插件自己那张设置卡里、不注册宿主槽（同上面 #4 那节的裁定）。 */
+		const comfyDataDirReadoutOf = (payload) => {
+			const plane = payload && payload.dataDir;
+			if (!plane || typeof plane !== "object") return { present: false, broken: false, text: "", title: "" };
+			const dir = typeof plane.dir === "string" && plane.dir !== "" ? plane.dir : "（没解析出来）";
+			const source = typeof plane.source === "string" && plane.source !== "" ? plane.source : "未点名";
+			const fb = plane.fallback;
+			const fbText = !fb ? "退路未判（服务端没给包目录）" : fb.present === true ? `退路 ${fb.dir}（待收编 ${Number(fb.pending) || 0} 个文件）` : "退路无残留";
+			const mark = plane.mark;
+			const markText = !mark ? "无迁移标记" : `${mark.migratedAt || "?"} @ v${mark.pluginVersion || "?"}${mark.legacyMarker === true ? " ·旧格式（没有语义戳，不能当版本证据）" : ""}`;
+			const broken = !!(plane.activate && plane.activate.ok === false);
+			return {
+				present: true,
+				broken,
+				text: `数据目录 ${dir}（来源 ${source}）· ${fbText} · 迁移标记 ${markText}`,
+				title: broken
+					? `主目录 ${plane.activate.primaryDir || "（没解析出来）"} 建不起来：${plane.activate.primaryError || "未点名"} —— 这一轮写在退路 ${dir}，恢复可写后下次载入会自动收编。这一行只读：它不移动数据、也不改设置`
+					: "只读一行：这一行不移动数据、不改设置；口径取自服务端 dataDirStatus",
+			};
+		};
+		function ComfyDataDirRow() {
+			const { useEffect, useState } = React;
+			const [readout, setReadout] = useState(null); // null = 还没读到信封（不是「没有数据目录」）
+			useEffect(() => {
+				void window
+					.fetch("/comfyui/settings", { cache: "no-store" })
+					.then((response) => (response.status === 404 ? Promise.reject(new Error("404")) : response.json()))
+					.then((payload) => setReadout(comfyDataDirReadoutOf(payload)))
+					.catch(() => setReadout({ present: false, broken: false, text: "", title: "读不到设置信封（/comfyui/settings 没应答）：这一行不猜数据目录在哪" }));
+			}, []);
+			if (!readout || readout.present !== true) return null;
+			return h(
+				"div",
+				{
+					key: "comfyui-datadir",
+					"data-comfyui-datadir": readout.broken === true ? "fallback" : "ok",
+					title: readout.title,
+					style: { fontSize: "11px", lineHeight: "16px", color: readout.broken === true ? "var(--dsw-alias-state-warn-primary, inherit)" : "var(--dsw-alias-text-tertiary, inherit)" },
+				},
+				readout.text,
+			);
+		}
 		/* ---- 0.9.5 #20（用户 m00001）：通用设置里的【两档作业时间窗】，单位＝分钟 ------------------
 		服务端那一半（t2）已经把设置做成两枚整数分钟键（键名见下面那枚 TIMEOUT_BAND_KEYS，只此一处），
 		默认值与毫秒换算都在服务端一处（lib/settings.js）；读写走插件自己的 GET/POST /comfyui/settings
@@ -5025,7 +5192,8 @@ const CARD_ART_ASSET_REV = "0.9.10";
 		· 客户端只做显示与写入：只发分钟。这里【不换算毫秒、不引用服务端的分钟常量、也不复制那两枚
 		  默认分钟数】（tests/verify-0.9.5-timeout-window.mjs §L 按这条钉，抄了默认值就是第二个真源）；
 		  当前值一律从信封现读，读不到就明说读不到，不自己编一个数冒充生效值。
-		  也不再出现那枚老的 timeoutMs（它是显式覆盖，走 Config / settings.json，不是本页要管的东西）。
+		  这一节自己【不】出现那枚老的 timeoutMs：它是显式覆盖，走 Config / settings.json，由上面
+		  0.9.6 #4 那一节管（撤销入口在那一节，两枚分钟键名仍然各只写一次，两层不混）。
 		· 一份组件、两处挂载：① 宿主通用设置页的 settings.general.item 槽（registerComfyuiTimeoutRows，
 		  接线在 apply() 里）；② 插件自己那张设置卡的「通用」分页（GeneralPanel 里那两行）——槽不可用
 		  （旧宿主没这个 key、或 inject 抛）时用户照样能配到，这就是兜底，两份永远同时存在。
@@ -5078,10 +5246,13 @@ const CARD_ART_ASSET_REV = "0.9.10";
 			if (Number.isInteger(fromStored) && fromStored > 0) return { value: fromStored, source, known: true };
 			return { value: null, source, known: false };
 		};
-		/* 提示文案的着色判据：空 / 读取中 / 保存中 / 已保存 / 「这一档没改动」都不是错误，其余按错误着色。
+		/* 提示文案的着色判据：空 / 读取中 / 保存中 / 已保存 / 「这一档没改动」/ 「另一处刚保存过」都不是错误，其余按错误着色。
 		单独抽出来是为了这套判据能被测试钉住（着色写错，用户就看不出那是报错）。 */
 		const timeoutBandNotePendingOf = (note) => note === "" || note.indexOf("读取中") === 0 || note.indexOf("保存中") === 0;
-		const timeoutBandNoteErrorOf = (note) => !timeoutBandNotePendingOf(note) && note.indexOf("已保存") !== 0 && note.indexOf("这一档没改动") !== 0;
+		/* T9-TWOMOUNT：跨挂载那句回执【不是报错】——它只是说另一处把这一档写进去了、这里的读数跟上了。
+		没有这一支，那行会被上面的判据刷成错误色，用户会以为保存出了问题。 */
+		const timeoutBandNoteCrossMountOf = (note) => note.indexOf("另一处刚保存过这一档") === 0;
+		const timeoutBandNoteErrorOf = (note) => !timeoutBandNotePendingOf(note) && !timeoutBandNoteCrossMountOf(note) && note.indexOf("已保存") !== 0 && note.indexOf("这一档没改动") !== 0;
 		/* 提交前自查：整数 + 落在服务端那一扇窗里。文案点名「整数」「分钟」「范围」，
 		并且说清算的是哪一档；不写「请重试」那种把人支开的废话。 */
 		const timeoutBandDraftOf = (raw, band) => {
@@ -5092,6 +5263,33 @@ const CARD_ART_ASSET_REV = "0.9.10";
 			if (!Number.isInteger(parsed)) return { ok: false, message: `${band === "video" ? "视频档" : "图片档"}只收整数分钟（服务端同一判据：lib/settings.js 的 validTimeout），「${text}」不是整数。` };
 			if (parsed < limits.min || parsed > limits.max) return { ok: false, message: `${band === "video" ? "视频档" : "图片档"}要在 ${limits.min}–${limits.max} 分钟之间（服务端同一扇窗），“${text}”发过去也是 400。` };
 			return { ok: true, value: parsed };
+		};
+		/* 1.0.0 清理轮 · 0.9.6 待办 T9-TWOMOUNT：「一份组件、两处挂载」在 0.9.5 #8 之后是【两个实例】——
+		宿主通用设置页那一格与插件自己那张设置卡里的两行同时存在，各 GET 一次、各存各的读数。用户在 A 里
+		保存成功，B 那句「当前生效：N 分钟」不会动（B 只在挂载时读过一次）⇒ 同一档在两页显示两个数，用户
+		不知道哪份是真的。修法：把【从服务端读回来的生效值】做成这一节里的一处共享，谁读/写谁广播，两个实例
+		都订阅 ⇒ 另一处当场跟上。口径：
+		· 共享的是「服务端信封里的事实」，不是输入框里正在敲的字符 —— 两边的 draft 仍各管各的，否则用户在
+		  另一页敲到一半的字会被盖掉（回填只在输入框空着时做，跟 GET 那一条同一判据）。
+		· 自己那次读/写不重放给自己（每个实例一枚身份）。
+		· 这份共享只活在同一个插件运行时里（同一份 client 模块）。两个窗口各是一份模块，那还是各读各的，
+		  但两边都从同一个服务端信封读数，不会互相写坏 —— 这一发修的是「同一个运行时里的两处」。
+		· 不引入第三处挂载、也不动槽里那两行：宿主槽的 inject 次数与行数仍按 §C1/§C6 那两枚钉的形状。 ---- */
+		const timeoutBandShared = { image: null, video: null };
+		const timeoutBandSubscribers = { image: new Set(), video: new Set() };
+		const publishTimeoutBandReadback = (band, got, from, kind) => {
+			if (!timeoutBandShared[band]) timeoutBandShared[band] = { value: null, source: "", known: false };
+			const shared = timeoutBandShared[band];
+			shared.value = got.value;
+			shared.source = got.source;
+			shared.known = got.known;
+			for (const notify of timeoutBandSubscribers[band] || []) notify(from, kind);
+		};
+		const subscribeTimeoutBandReadback = (band, notify) => {
+			if (!timeoutBandSubscribers[band]) timeoutBandSubscribers[band] = new Set();
+			const subscribers = timeoutBandSubscribers[band];
+			subscribers.add(notify);
+			return () => subscribers.delete(notify);
 		};
 		/* 一行组件的本体（band 由外层那两枚具名组件绑死）：自己 GET 一次、自己 POST 写回，
 		所以槽那一侧不需要任何 props，插件设置卡那一侧也只是 h(...) 挂上，不给 GeneralPanel 加参数
@@ -5107,12 +5305,15 @@ const CARD_ART_ASSET_REV = "0.9.10";
 			const [known, setKnown] = useState(false);
 			const [readSource, setReadSource] = useState("");
 			const [note, setNote] = useState("读取中…"); // 读取中… | "" | 保存中… | 已保存… | 错误中文
+			const selfToken = {}; // 这一枚实例的身份：广播要认得出自己（自己那次读/写不重放给自己）
 			useEffect(() => {
 				void window
 					.fetch("/comfyui/settings", { cache: "no-store" })
 					.then((response) => (response.status === 404 ? Promise.reject(new Error("404")) : response.json()))
 					.then((payload) => {
 						const got = timeoutBandValueOf(payload, band);
+						// T9-TWOMOUNT：这一处读到的生效值同时广播给另一处挂载（kind="read"：只同步读数，不写「已保存」那句）。
+						publishTimeoutBandReadback(band, got, selfToken, "read");
 						setSaved(got.value);
 						setKnown(got.known);
 						setReadSource(got.source);
@@ -5121,6 +5322,25 @@ const CARD_ART_ASSET_REV = "0.9.10";
 						setNote(got.known ? "" : "服务端信封里没带这一档：不猜值，填了再保存");
 					})
 					.catch(() => setNote("读不到当前值（/comfyui/settings 没应答）：这一格先空着，填一个整数分钟再保存"));
+			}, []);
+			/* T9-TWOMOUNT：订阅这一节的共享读数 —— 【另一处】挂载（宿主通用设置页那格 / 插件设置卡那一行）读或写
+			之后，这里的「当前生效」跟着走。自己那次不重放（`from === selfToken` 直接回）；输入框只在空着时回填
+			（跟上面 GET 那一条同一判据：不盖用户正在敲的数）；正在显示的报错不被这句盖掉（错误着色比「已刷新」重要）。 */
+			useEffect(() => {
+				const refresh = (from, kind) => {
+					if (from === selfToken) return;
+					const shared = timeoutBandShared[band];
+					if (!shared) return;
+					setSaved(shared.value);
+					setKnown(shared.known);
+					setReadSource(shared.source);
+					setDraft((current) => (current === "" && shared.value !== null ? String(shared.value) : current));
+					if (kind === "write") setNote((current) => (timeoutBandNoteErrorOf(current) ? current : "另一处刚保存过这一档：这里的读数已跟着刷新（两处挂载是同一个值，不是两份设置）"));
+				};
+				const unsubscribe = subscribeTimeoutBandReadback(band, refresh);
+				return () => {
+					if (typeof unsubscribe === "function") unsubscribe();
+				};
 			}, []);
 			const commit = () => {
 				const checked = timeoutBandDraftOf(draft, band);
@@ -5151,6 +5371,7 @@ const CARD_ART_ASSET_REV = "0.9.10";
 						setKnown(got.known);
 						setReadSource(got.source);
 						// 回显里带着生效值就以它为准；读不到也保住用户刚提交的那个数，别把它抹成空。
+						publishTimeoutBandReadback(band, got, selfToken, "write");
 						setDraft(String(got.value === null ? checked.value : got.value));
 						setNote(`已保存 ✓：下一次提交就按 ${got.value === null ? checked.value : got.value} 分钟计时（不用重启，也不用改 profile）`);
 					})
@@ -5314,6 +5535,10 @@ const CARD_ART_ASSET_REV = "0.9.10";
 				（settings.general.item 槽）用的是【同一对组件】，这里这份就是槽不可用时的兜底。 */
 				h(ComfyTimeoutImageRow),
 				h(ComfyTimeoutVideoRow),
+				/* 0.9.6 #4：老的显式毫秒覆盖那一行（没有覆盖在生效时它自己渲染成空，
+				   所以两档那一页不会凭空多出一格）。 */
+				h(ComfyTimeoutLegacyRow),
+				h(ComfyDataDirRow),
 				/* 0.8.6 需求③（用户 m00001）：通用设置卡里这一行「导出设置 / 导入设置」。整块能力（端点、
 				文件名、包校验、逐项中文报告、下载）都在模块级那块 t6 区里（那一行组件 + 它旁边那几枚
 				纯函数），这里只挂一行 —— GeneralPanel 的签名与调用点字面量都被测试钉死，不能给它加参数。 */
@@ -6471,6 +6696,10 @@ const CARD_ART_ASSET_REV = "0.9.10";
 		const ASSET_PATH_REF_NOTE_FAILED = "剪贴板这一发没写进去（浏览器要用户手势或权限）。引用没丢：点下面「复制」再试一次，或直接选中这条路径自己复制。";
 		const ASSET_PATH_REF_NOTE_UNSAFE = "这一条的原图路径里带引号或换行，按宿主 @ 引用的写法会有歧义，所以没有生成引用（拖拽本身不受影响）。";
 		const ASSET_PATH_REF_NOTE_MISSING = "这一条认不出原图绝对路径，没有生成引用（拖拽本身不受影响）。";
+		/* 1.0.0 t24 需求1：卡片「发送到对话」遇到同一种病（路径带引号/换行 ⇒ @ 引用有歧义）。
+		   上面那枚 ASSET_PATH_REF_NOTE_UNSAFE 的括号句写的是「拖拽本身不受影响」——
+		   在按按钮的场景里那句话不相干，会误导，所以这里另给一枚，措辞按这一发实际没写进输入框来写。 */
+		const ASSET_CARD_SEND_NOTE_UNFORMATTABLE = "这一条的路径里带引号或换行，按宿主 @ 引用的写法会有歧义，所以【没有写进输入框】（文件还在，用「定位」找到它）。";
 		/* 0.9.11 t7（复测⑥ F9，队长 m01836 + 用户确认）：拖一张【不会被宿主归一化】的图，插件不再顺手写剪贴板。
 		   0.9.10 发版前收尾：正常小图（within-limits）连提示行也不发，拖拽完全静默（用户复测的那张 1.7MB 图）。
 		   只有「为什么没抄」不是正常结论（阈值/事实读不出）时才发下面这一行说明。 */
@@ -6554,10 +6783,13 @@ const CARD_ART_ASSET_REV = "0.9.10";
 		const ASSET_PATH_REF_ROW_COPIED = "原图路径已复制到剪贴板 · 在输入框按 Ctrl+V";
 		const ASSET_PATH_REF_ROW_FAILED = "剪贴板没写进去 · 点「复制」再试";
 		const ASSET_PATH_REF_ROW_UNKNOWN = "尺寸/阈值读不出 · 没有写剪贴板 · 需要路径点「复制」";
+		/* 1.0.0：程序化插入成功后那一句（长句在 note，进 title）。仍然一行，D7 的口径不变。 */
+		const ASSET_PATH_REF_ROW_INSERTED = "已写进输入框 · 没发送 · Ctrl+Z 可撤销";
 		const assetPathRefRowTextOf = (entry) => {
 			if (!entry || typeof entry !== "object") return "";
 			if (entry.kind === "armed") return ASSET_PATH_REF_ROW_ARMING;
 			if (entry.kind === "copied") return ASSET_PATH_REF_ROW_COPIED;
+			if (entry.kind === "inserted") return ASSET_PATH_REF_ROW_INSERTED;
 			if (entry.kind === "failed") return ASSET_PATH_REF_ROW_FAILED;
 			/* kind:"ready" 现在只剩「读不出」：正常小图（within-limits）已经不发布这一行。 */
 			if (entry.kind === "ready") return ASSET_PATH_REF_ROW_UNKNOWN;
@@ -6768,6 +7000,488 @@ const CARD_ART_ASSET_REV = "0.9.10";
 			};
 		};
 		/* ---- /0.9.11 t5 原图路径引用 ---- */
+
+		/* ---- 1.0.0 t8 输入托盘引用注入（M2/M3） ----------------------------------------------
+		   这一格换掉上面 0.9.11 那段的【结论】，不换它做的【事】。取证更正（docs/1.0.0-input-chain-recon.md、
+		   docs/1.0.0-longterm-design.md §2）：当年那批 needle（insertMention / setComposerDraft / setDraftText /
+		   stageDroppedText）在宿主源码里确实 0 命中，但命中的名字不是这些。当前宿主构建的会话输入门面就摆着
+		   公开通道：SessionInput（dsh-client-ui-conversation/src/client/contract/input.ts:185-238）与
+		   InputActions（同文件 :277-306，注释写的是「every session-scope slot component 的公开输入动作面」），
+		   并且会话作用域的槽位 occupants 免费拿到它们：apply.ts:318-334 把 hooks:['conversation','input']、
+		   props:['inputActions'] 提供给所有会话作用域槽位，conversation/contract/slots.ts:409-425 把
+		   inputActions 写进 SessionStandardProps。宿主自己那份门面（input/facade.ts:183-197）里
+		   insertText(text, span) 就在其中。
+		   ⇒ 所以「把原图引用送进正在编辑的那条消息」从【只能靠用户粘贴】升级成【插件程序化插入】：
+		     插件在 conversation.input.dock 里放一枚不可见的桥接 occupant（id comfyui.input-bridge），
+		     按 sessionId 存住宿主给的 inputActions；托盘上那颗「引用到输入框」按 sessionId 取回来，
+		     一次 captureInsertion() + insertText() 同步相邻地写进去。
+		   三条硬边界（缺一条就退回剪贴板那条老路，绝不硬写宿主 DOM）：
+		     ① 只经 inputActions 这一道公开门面，绝不 querySelector 宿主编辑器、绝不 dispatch 合成事件；
+		     ② captureInsertion 与 insertText 必须【同步相邻】—— 门面按 span.draftRev 比版本，中间隔一次
+		        await 就必然 false（facade.ts:186-190）；
+		     ③ 插不进去（相位冻结 / rev 过期 / 这一发没给门面）就如实降级：写剪贴板 + 让用户粘贴，
+		        并把降级原因显示出来，绝不谎报「已插入」。
+		   判定全在这几个纯函数里，组件只接线：tests/verify-1.0.0-longterm.mjs §3 直接驱动它们
+		   （夹具用宿主门面的手写替身，照 facade.ts:183-197 的语义写：rev 不符即 false）。 */
+		/* 插入的文本 = 引用 + 一个尾随空格。空格不是装饰：宿主编辑器 insertReference（editor/runtime.ts:333-342）
+		   给引用后补空格是为了不让光标停在引用尾巴上触发 @ 菜单；我们插的是纯文本（不是 chip），
+		   少了这个空格，用户接着打字就会把下一个词并进引用里。 */
+		const ASSET_INSERT_TRAILING = " ";
+		const assetInsertTextOf = (ref) => {
+			const value = typeof ref === "string" ? ref.trim() : "";
+			return value === "" ? "" : `${value}${ASSET_INSERT_TRAILING}`;
+		};
+		/* 会话作用域 occupant → 托盘之间的盒子（模块级，跟 assetPathRefBox 同一个理由：
+		   两边不是同一棵组件树，useState 传不过去）。只存宿主给的那份 actions，插件不复制、不包装、不改写。 */
+		const comfyInputBridgeBox = { bySession: new Map(), subs: new Set() };
+		const comfyInputBridgeNotify = (box, sessionId) => {
+			for (const fn of box.subs instanceof Set ? Array.from(box.subs) : []) {
+				try {
+					fn(sessionId);
+				} catch (error) {
+					console.warn(`dsh-comfyui client: 输入桥接的订阅者抛了（actions 本身已存好）—— ${error && error.message ? error.message : error}`);
+				}
+			}
+		};
+		const comfyInputBridgeSetOf = (box, sessionId, actions) => {
+			const id = typeof sessionId === "string" ? sessionId : "";
+			if (id === "" || !actions || typeof actions.captureInsertion !== "function" || typeof actions.insertText !== "function") {
+				return false;
+			}
+			box.bySession.set(id, actions);
+			comfyInputBridgeNotify(box, id);
+			return true;
+		};
+		const comfyInputBridgeGetOf = (box, sessionId) => {
+			const id = typeof sessionId === "string" ? sessionId : "";
+			return id === "" ? null : box.bySession.get(id) ?? null;
+		};
+		const comfyInputBridgeDropOf = (box, sessionId) => {
+			const id = typeof sessionId === "string" ? sessionId : "";
+			if (id === "") return false;
+			const had = box.bySession.delete(id);
+			if (had) comfyInputBridgeNotify(box, id);
+			return had;
+		};
+		/* 一次插入。三个返回值都说得清发生了什么：
+		   ok:true = 文本已进正在编辑的那条消息（用户还没发送，插件绝不替他按发送）；
+		   ok:false + reason:"no-channel" = 这一发没有 inputActions（托盘没桥接 / 会话没绑定）→ 走剪贴板；
+		   ok:false + reason:"rejected" = 门面收了但拒了（相位在 adjudicating/submitting/sending，或 rev 过期）
+		   → 也走剪贴板，且【不重试第二次】：门面拒的就是这一刻，重试只会把同一发插两遍。 */
+		const ASSET_INSERT_NOTE_OK = "已把原图引用写进输入框（发送前可随时改）";
+		const ASSET_INSERT_NOTE_NO_CHANNEL = "这一会话没有可用的输入通道（桥接未就位），已退回剪贴板：在输入框按一次 Ctrl+V";
+		const ASSET_INSERT_NOTE_REJECTED = "输入框此刻不收插入（正在提交/发送，或草稿刚变），已退回剪贴板：按 Ctrl+V 即可";
+		const assetPathRefInsertOf = (ref, actions) => {
+			const text = assetInsertTextOf(ref);
+			if (text === "") return { ok: false, reason: "empty", text: "", note: ASSET_INSERT_NOTE_REJECTED };
+			if (!actions || typeof actions.captureInsertion !== "function" || typeof actions.insertText !== "function") {
+				return { ok: false, reason: "no-channel", text, note: ASSET_INSERT_NOTE_NO_CHANNEL };
+			}
+			let span = null;
+			try {
+				span = actions.captureInsertion();
+			} catch (error) {
+				return { ok: false, reason: "threw", text, note: ASSET_INSERT_NOTE_REJECTED, error: error && error.message ? error.message : String(error) };
+			}
+			if (!span || typeof span.draftRev !== "number") return { ok: false, reason: "no-span", text, note: ASSET_INSERT_NOTE_REJECTED };
+			let inserted = false;
+			try {
+				inserted = actions.insertText(text, span) === true;
+			} catch (error) {
+				return { ok: false, reason: "threw", text, note: ASSET_INSERT_NOTE_REJECTED, error: error && error.message ? error.message : String(error) };
+			}
+			if (inserted !== true) return { ok: false, reason: "rejected", text, note: ASSET_INSERT_NOTE_REJECTED };
+			return { ok: true, reason: "", text, note: ASSET_INSERT_NOTE_OK };
+		};
+		/* 托盘收下（ingest）：把用户经托盘交出来的【输入原图】整份字节交给插件服务（POST /comfyui/assets/ingest）。
+		   走的是【并行入口】，不是接管宿主粘贴/拖拽：宿主的 composer 粘贴与附件轨抢不过来（附件轨是 single 席位、
+		   没有 hoc 包裹位；composer-bar 注入面没有「送一张图但别归一化」的通道），而宿主收图必过
+		   normalizationPolicy（2048×2048 / 8192 边 / 4 MiB），附件 id 就是归一化字节的 sha256 ⇒ 聊天那条路
+		   根本不保留原件。所以这一发只在插件自己的面板里长一颗入口。
+		   ⚠ 这句尾在 1.0.0 t24 需求2 被用户明确要求改了一半：托盘【在场】时确实挂了一条 document 捕获相的
+		   操作系统文件总闸（见下面 ASSET_TRAY_DROP_SURFACE_ATTR 那段：拦的是 Files、不是宿主自己的
+		   application/x-dsh* 与 text/plain 链路，托盘卸载就什么都不拦）。入口仍然只有面板那一颗。 */
+		/* 客户端这一道只是【早报】：真正的帽在服务端（lib/assets.js 的 INGEST_MAX_FILE_BYTES），
+		   超限时服务端回 413 并把两个数字写进回执，界面把服务端那句原样显示 —— 两边各自硬编码会漂。 */
+		const ASSET_INGEST_MAX_HINT_BYTES = 32 * 1024 * 1024;
+		/* ---- 1.0.0 t24 需求3（用户 m04553/m04554，经队长 m04555 转述）：「上传任意文件」这个说法要说清楚 ----
+		   服务端只认【图片】（`lib/assets.js` 的 `INGEST_ALLOWED_KINDS = ["image"]`；`sniffImageExt` 认不出来的直接回 400）。
+		   所以在【上传之前】先按 MIME 挡一道：挡下来的那一项一个字节都没上 ⇒ 界面报的字节数是真实的，
+		   不是「传到一半被掐」的猜测。没有 MIME 的项不在这里挡（资源管理器里改过扩展名的文件 type 常是空串），
+		   让服务端去认，认不出来它会回 400，那条回执照样点名这一项。 */
+		/* 只有 image 这一族：服务端 `lib/assets.js` 的 `INGEST_ALLOWED_KINDS = ["image"]` + `sniffImageExt`
+		   认 png/jpg/gif/webp/bmp 五族字节。「收下」存的是给 ComfyUI 的 LoadImage 当输入的【原图】，
+		   音频/视频不是这条路的输入 —— 它们在【提交前】就被挡下，回执点名「这一项没上传」，
+		   并把该走的路说清楚（宿主自己的文件附件通道，0.9.11 起插件不冒充那条）。 */
+		const ASSET_INGEST_MIME_PREFIXES = ["image/"];
+		const assetIngestMimeAcceptedOf = (file) => {
+			const type = String(file?.type ?? "").toLowerCase();
+			if (type === "") return true;
+			return ASSET_INGEST_MIME_PREFIXES.some((prefix) => type.startsWith(prefix));
+		};
+		/* 请求体的帽也搬到客户端算一遍（真正的帽在 `lib/assets.js`：
+		   INGEST_BODY_BASE64_FACTOR = 4/3、INGEST_BODY_SLACK_BYTES = 8192、INGEST_MAX_FILE_BYTES = 32 MiB）。
+		   两边各自写死会漂，所以这里把那两个数原样抄成常量并在注释里点名它们。
+		   在【提交之前】挡下来，用户看到的「没上传」才是真话：那一发根本没发出去。 */
+		const ASSET_INGEST_BODY_FACTOR = 4 / 3;
+		const ASSET_INGEST_BODY_SLACK_BYTES = 8192;
+		const ASSET_INGEST_BODY_CAP_BYTES = Math.ceil(ASSET_INGEST_MAX_HINT_BYTES * ASSET_INGEST_BODY_FACTOR) + ASSET_INGEST_BODY_SLACK_BYTES;
+		const assetIngestBodyFitsOf = (base64Length) => Number(base64Length) + ASSET_INGEST_BODY_SLACK_BYTES <= ASSET_INGEST_BODY_CAP_BYTES;
+		/* 整批被服务端在进门处按 Content-Length 拒掉（413）时说的那一句。它必须点明「这一发没成」，
+		   否则用户会以为是 ComfyUI 拒绝了、或者渲染坏了。 */
+		const ingestBodyCapExceededNoteOf = (status) =>
+			`这一发【没有上传】：一次要送的体积超过了请求体的帽子（服务端在进门处就拒了，不是 ComfyUI 拒绝、也不是渲染坏了）。分成几次收就行。` +
+			(Number(status) === 413 ? "（服务端回 413。）" : "");
+		const assetIngestBase64Of = (view) => {
+			const bytes = view instanceof Uint8Array ? view : new Uint8Array(view);
+			if (bytes.length === 0) return "";
+			/* 分块 btoa：一次 String.fromCharCode(...bytes) 在 4K PNG（≈8 MiB）上会撞参数上限（栈溢出），
+			   64KB 一块是把 8 MiB 变成 128 次调用，浏览器和 Electron 都吃得下。 */
+			const chunk = 64 * 1024;
+			let binary = "";
+			for (let i = 0; i < bytes.length; i += chunk) {
+				binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+			}
+			return typeof btoa === "function" ? btoa(binary) : "";
+		};
+		const assetIngestBodyOf = (sessionId, file, base64, origin = "tray") => ({
+			sessionId: typeof sessionId === "string" ? sessionId : "",
+			name: file && typeof file.name === "string" ? file.name : "",
+			data: base64,
+			origin,
+		});
+		/* 回执怎么读，只在这一个函数里判：状态码 + 服务端的 reason/note → 界面那一行说什么。
+		   服务端【没给】的字段一律不猜（413 的 bytes/maxBytes 有就用，没有就把整句 error 端出来）。 */
+		const assetIngestVerdictOf = (status, json) => {
+			const body = json && typeof json === "object" ? json : {};
+			if (status === 200 && body.ok === true && typeof body.path === "string" && body.path !== "") {
+				/* 内容指纹端给用户：M4 认 `asset:<sha16>` 这种引用形态，可若不印出来，这条形态就只有
+				   失败文案里见过一次，用户与模型都没法主动用它（服务端那个 sha 是原图字节的摘要，
+				   换名字、换目录都不影响它 —— 路径会坏，内容身份不会）。 */
+				const sha = typeof body.sha256 === "string" && /^[0-9a-f]{16,64}$/i.test(body.sha256) ? body.sha256.toLowerCase() : "";
+				const fingerprint = sha === "" ? "" : ` · asset:${sha.slice(0, 16)}`;
+				return {
+					ok: true,
+					path: body.path,
+					sha,
+					deduped: body.deduped === true,
+					extAdjusted: body.extAdjusted === true,
+					note: (body.deduped === true
+						? "同一张图已经收过了，复用已有那一份（没有重复落盘）"
+						: body.extAdjusted === true
+							? "已按字节实际格式改正扩展名（像素一字未动）"
+							: "原图已收下（字节未改）") + fingerprint,
+				}
+			}
+			if (status === 413 || body.reason === "too-large") {
+				const size = Number(body.bytes) > 0 ? Number(body.bytes) : 0;
+				const max = Number(body.maxBytes) > 0 ? Number(body.maxBytes) : 0;
+				/* 服务端给了那两个数字就原样端出来（0.9.11 的口径：两边各自硬编码会漂）；
+				   没给就用这句【说清谁拒的】的替位文案 —— 旧的「原图太大（0 > 0 字节）」那种空数字
+				   比「没上传」这句话更难读，1.0.0 t24 需求3 把它换掉。 */
+				return {
+					ok: false,
+					reason: "too-large",
+					path: "",
+					note: typeof body.error === "string" && body.error !== ""
+						? `${body.error}（这一发【没有上传】：是服务端在进门处按体积拒的，不是 ComfyUI 拒的）`
+						: size > 0 && max > 0
+							? `原图太大（${size} > ${max} 字节）`
+							: ingestBodyCapExceededNoteOf(status),
+				};
+			}
+			if (status === 400 && body.error === "sessionId is required and must be the current session id") {
+				return { ok: false, reason: "no-session", path: "", note: "这一发没带会话 id：托盘所在的会话没绑定，重开托盘再试" };
+			}
+			if (body.reason === "sidecar-write-failed") {
+				return { ok: false, reason: "sidecar", path: "", note: `元数据没写进去，这次收下按失败处理（原图${body.originalKept === true ? "留在盘上没删，请手动清" : "已撤回"}）：${typeof body.error === "string" ? body.error : "未知原因"}` };
+			}
+			return { ok: false, reason: typeof body.reason === "string" && body.reason !== "" ? body.reason : `http-${status}`, path: "", note: typeof body.error === "string" && body.error !== "" ? body.error : `服务没答清楚（HTTP ${status}）` };
+		};
+		/* 托盘上那颗「引用到输入框」按 sessionId 取桥接；取不到就退回复制。
+		   一次点击只做一件事：先试插入，插不进去才写剪贴板（绝不又插又贴，那会出两份引用）。 */
+		const assetInsertOrCopyOf = async (ref, actions, copyFn) => {
+			const attempt = assetPathRefInsertOf(ref, actions);
+			if (attempt.ok === true) return { ...attempt, via: "insert" };
+			const copy = typeof copyFn === "function" ? await copyFn(attempt.text !== "" ? attempt.text : ref) : { ok: false, reason: "no-copy-fn" };
+			return { ...attempt, via: "clipboard", copyOk: copy && copy.ok === true, copyReason: copy && typeof copy.reason === "string" ? copy.reason : "unknown" };
+		};
+		/* 一次「插入到输入框」的点击，那一行该长成什么形状（T20 #3，T12 的 medium finding）。
+		   这一格【必须按真结果分档】，不能一律报「已复制」：
+		     via:"insert" + ok:true         → kind "inserted"：文本进草稿（没发送，Ctrl+Z 可撤销）。
+		     via:"clipboard" + copyOk:true  → kind "copied"：降级出口，用户自己去按 Ctrl+V。
+		     via:"clipboard" + copyOk:false → kind "failed"：两条出口都没走通 —— 必须报错，
+		       并把【插入为什么没走】(attempt.reason) 与【剪贴板为什么没写】(copyReason) 都点名，
+		       用户才知道下一步该干什么（重试点「复制」，或直接选中那行路径自己复制）。
+		   根因记在这里，免得再犯：assetInsertOrCopyOf 是 async（剪贴板那半要 await），
+		   旧写法在 onClick 里直接读它返回的【Promise】上的 .via ⇒ 永远 undefined ⇒ 永远落 "copied"，
+		   连 note/copyReason 都是 undefined。调用点因此必须在 .then 里 publish（先例：拖拽那格
+		   assetPathRefDragStartOf 早就是 .then 里按 copy.ok 分 copied/failed 的）。
+		   failedNote 由调用点把 ASSET_PATH_REF_NOTE_FAILED 递进来：这个纯函数不引外部的常量，
+		   套件才能单独切出来喂假 outcome 钉这一格（本仓手法：切片 + 手搭替身，不装 jsdom）。 */
+		const assetInsertPublishOf = (outcome, deps) => {
+			const via = outcome && typeof outcome.via === "string" ? outcome.via : "";
+			const inserted = via === "insert" && outcome.ok === true;
+			const copied = via === "clipboard" && outcome.copyOk === true;
+			const copyReason = outcome && typeof outcome.copyReason === "string" && outcome.copyReason !== "" ? outcome.copyReason : "unknown";
+			const insertReason = outcome && typeof outcome.reason === "string" && outcome.reason !== "" ? outcome.reason : "unknown";
+			const failedNote = typeof deps?.failedNote === "string" && deps.failedNote !== "" ? deps.failedNote : "这一发两条出口都没走通。";
+			return {
+				kind: inserted ? "inserted" : copied ? "copied" : "failed",
+				ref: typeof deps?.ref === "string" ? deps.ref : "",
+				path: typeof deps?.path === "string" ? deps.path : "",
+				note: inserted || copied
+					? typeof outcome?.note === "string" && outcome.note !== "" ? outcome.note : ""
+					: `${failedNote}（插入没走通的原因：${insertReason}；剪贴板没写进去的原因：${copyReason}）`,
+				copyReason,
+				insertReason,
+				via,
+				stamp: Number.isFinite(deps?.stamp) ? deps.stamp : 0,
+			};
+		};
+		/* 托盘区域内的 OS 文件拖入才当「收下」处理：in-app 的资产拖动带的是宿主自己的
+		   application/x-dsh… 令牌（dsh-client-ui-file-drag/src/client/transfers.ts），那份东西已经在插件根里，
+		   再吞一次就是自己复制自己。 */
+		const assetIngestDropWantsOf = (dataTransfer) => {
+			if (!dataTransfer) return false;
+			const types = typeof dataTransfer.types === "object" && dataTransfer.types !== null
+				? Array.from(dataTransfer.types).map((t) => String(t).toLowerCase())
+				: [];
+			if (types.some((t) => t.startsWith("application/x-dsh"))) return false;
+			return types.includes("files");
+		};
+		/* ---- 1.0.0 t24 需求2（用户 m04708，经队长 m04710 转述）：整块托盘接受外部文件拖入 + 取消宿主的拖拽接收 ----
+		   落点只有一处：document 的【捕获相】。两个方向在同一处办完：
+		     · 目标在托盘根（带 ASSET_TRAY_DROP_SURFACE_ATTR 那层）内 → preventDefault + stopPropagation，drop 时交给 runIngest；
+		     · 目标在托盘根【外】（对话框、宿主编辑区、别的地方）→ 同样 preventDefault + stopPropagation，只是不 ingest。
+		   宿主 attachment/src/client/drop-events.ts 的四个监听挂在 document 的【冒泡相】⇒ 捕获相在这儿掐掉，
+		   它一次都收不到：没有全屏接受态、没有 onAddFiles。
+		   为什么不在托盘根上挂 React 的 onDragOver/onDrop：React 的合成事件挂在宿主容器上，位置比 document 捕获相【更靠后】——
+		   在这儿 stopPropagation 之后那些 handler 根本不会跑，挂了就是自欺（1.0.0 t24 之前的写法就是这么挂的，所以只在行内有效）。
+		   只认【操作系统拖进来的文件】：宿主自己的 in-app 拖动带 application/x-dsh* 令牌、把宿主资产格拖进输入框用 text/plain，
+		   两种都不满足 assetIngestDropWantsOf ⇒ 宿主既有的拖动链路一律不受影响。
+		   生命周期：随【托盘挂载】装、随卸载卸 ⇒ 托盘不在场时什么都不拦，宿主行为原样。 */
+		const ASSET_TRAY_DROP_SURFACE_ATTR = "data-asset-drop-surface";
+		/* 收图高亮时的两处样式（1.0.0 t24 需求2）。写成纯函数是为了能被单独钉住：
+		   样式必须整个装在 style: 里（0.7.0 需求⑦ A1：裸键 flex/minHeight 不进 CSS），
+		   而「高亮」这件事要能在测试里断出「热态只是多了一圈描边，布局一格没动」，
+		   写在 JSX 里就没法干净地取到两态做差集（verify-assets-panel-ux.mjs 与
+		   verify-no-bare-style-props.mjs 钉的就是这两枚）。
+		   ⚠ 描边一律走【内侧 box-shadow】，不写 outline：全仓纪律（verify-card-hover-ring.mjs 把
+		   client/index.js 全文的 outline 钉成 0 命中 —— 外轮廓是宿主焦点环的地盘，插件在里面画一圈
+		   就会跟宿主的焦点环打架）。内侧描边对「往哪放」这个提示一样管用，且不占布局、不压宿主。 */
+		const ASSET_TRAY_BASE_STYLE = { display: "flex", flexDirection: "column", gap: "10px", padding: "10px", minHeight: 0, flex: "1 1 auto" };
+		const trayRootStyleOf = (hot) => (hot === true
+			? { ...ASSET_TRAY_BASE_STYLE, boxShadow: "inset 0 0 0 2px var(--dsw-alias-brand-primary)" }
+			: { ...ASSET_TRAY_BASE_STYLE });
+		const ASSET_INGEST_ROW_BASE_STYLE = { display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center", padding: "8px 10px", borderRadius: "10px", background: "var(--dsw-alias-bg-layer-2)" };
+		const ingestRowStyleOf = (hot) => (hot === true
+			? { ...ASSET_INGEST_ROW_BASE_STYLE, border: "2px solid var(--dsw-alias-brand-primary)" }
+			: { ...ASSET_INGEST_ROW_BASE_STYLE, border: "1px dashed var(--dsw-alias-border-l1)" });
+		/* 「仅显示上传」这一枚筛选（1.0.0 t24 需求4）。写成模块级纯函数是为了能真跑：
+		   判据本体在服务端（lib/assets.js 的 assetUploadLandingOf ⇒ 行上的 upload 布尔），
+		   客户端【只消费那个布尔】，绝不在这儿重写「第二段是不是 input」——重写一份就会漂。
+		   两条要钉住的口径：① 没这个键的行当 false（旧缓存 / 别的根来的行一律不进这个视角）；
+		   ② 关掉时一行都不筛（切换开关本身不改变列表顺序，也不 sort）。 */
+		const assetUploadFilterOf = (rows, onlyUpload) => (onlyUpload === true
+			? (Array.isArray(rows) ? rows.filter((row) => row && row.upload === true) : [])
+			: rows);
+		/* 事件落点在哪一层里面。假 DOM 里 contains 由夹具提供；没有 contains 就只认同一个节点。 */
+		const assetDropTargetInTrayOf = (eventLike, rootEl) => {
+			if (!rootEl) return false;
+			const target = eventLike && typeof eventLike === "object" ? eventLike.target ?? null : null;
+			if (target === null) return false;
+			if (target === rootEl) return true;
+			if (typeof rootEl.contains === "function") return rootEl.contains(target) === true;
+			return false;
+		};
+		/* 高亮该不该亮。dragleave 的 target 是【被离开的那层】，光看 target 会在「子元素之间移动」时装死；
+		   所以 dragleave 看 relatedTarget（要去的那层），拿不到 relatedTarget（拖出窗口）时按「离开的是托盘」处理。 */
+		const assetDropHoverActiveOf = (eventLike, kind, rootEl) => {
+			if (kind === "dragleave") {
+				const related = eventLike && typeof eventLike === "object" ? eventLike.relatedTarget ?? null : null;
+				if (related !== null) return assetDropTargetInTrayOf({ target: related }, rootEl);
+				return assetDropTargetInTrayOf(eventLike, rootEl) !== true;
+			}
+			return assetDropTargetInTrayOf(eventLike, rootEl);
+		};
+		const installAssetTrayFileDropGuard = (deps) => {
+			const doc = deps && typeof deps === "object" ? deps.documentLike ?? null : null;
+			if (doc === null || typeof doc.addEventListener !== "function" || typeof doc.removeEventListener !== "function") {
+				/* SSR / 测试桩里没有 document：什么都不装，也不报错（这条守卫是增强项，不是前置条件）。 */
+				return () => {};
+			}
+			const attr = deps && typeof deps.surfaceAttr === "string" && deps.surfaceAttr !== "" ? deps.surfaceAttr : ASSET_TRAY_DROP_SURFACE_ATTR;
+			const trayRootOf = () => (typeof doc.querySelector === "function" ? doc.querySelector(`[${attr}]`) : null);
+			const transferOf = (eventLike) => (eventLike && typeof eventLike === "object" ? eventLike.dataTransfer ?? null : null);
+			const block = (eventLike) => {
+				if (typeof eventLike.preventDefault === "function") eventLike.preventDefault();
+				if (typeof eventLike.stopPropagation === "function") eventLike.stopPropagation();
+				const transfer = transferOf(eventLike);
+				if (transfer && typeof transfer === "object") {
+					try {
+						transfer.dropEffect = "copy";
+					} catch {
+						/* 假 DataTransfer 没有可写字段：拦不拦跟这个无关。 */
+					}
+				}
+			};
+			const hover = (eventLike, kind) => {
+				if (typeof deps.onSurfaceChange !== "function") return;
+				deps.onSurfaceChange(assetDropHoverActiveOf(eventLike, kind, trayRootOf()) === true);
+			};
+			const onEnterOrOver = (kind) => (eventLike) => {
+				if (assetIngestDropWantsOf(transferOf(eventLike)) !== true) return;
+				block(eventLike);
+				hover(eventLike, kind);
+			};
+			const onLeave = (eventLike) => {
+				if (assetIngestDropWantsOf(transferOf(eventLike)) !== true) return;
+				block(eventLike);
+				hover(eventLike, "dragleave");
+			};
+			const onDrop = (eventLike) => {
+				const transfer = transferOf(eventLike);
+				if (assetIngestDropWantsOf(transfer) !== true) return;
+				const inTray = assetDropTargetInTrayOf(eventLike, trayRootOf());
+				block(eventLike);
+				hover(eventLike, "dragleave");
+				if (inTray === true && typeof deps.onFiles === "function") {
+					deps.onFiles(transfer.files ?? []);
+				}
+			};
+			const handlers = [
+				["dragenter", onEnterOrOver("dragenter")],
+				["dragover", onEnterOrOver("dragover")],
+				["dragleave", onLeave],
+				["drop", onDrop],
+			];
+			for (const [kind, handler] of handlers) {
+				doc.addEventListener(kind, handler, true);
+			}
+			return () => {
+				for (const [kind, handler] of handlers) {
+					doc.removeEventListener(kind, handler, true);
+				}
+			};
+		};
+		/* 一次收下多张：串行，不并行。理由是字节：四张 4K PNG 并行读进内存 = 一次性 60 MB 起，
+		   而 base64 还会再膨胀 4/3；串行让峰值只有一份，界面上一张一张报也更好读。 */
+		const assetIngestFilesOf = async (files, deps) => {
+			const list = files instanceof Array ? files : Array.from(files ?? []);
+			const sessionId = deps && typeof deps.sessionId === "string" ? deps.sessionId : "";
+			const fetchImpl = deps && typeof deps.fetchImpl === "function" ? deps.fetchImpl : (typeof fetch === "function" ? fetch : null);
+			const readBytes = deps && typeof deps.readBytes === "function" ? deps.readBytes : null;
+			const url = deps && typeof deps.url === "string" ? deps.url : "/comfyui/assets/ingest";
+			const outcomes = [];
+			if (fetchImpl === null) {
+				return { ok: false, outcomes: [], note: "这一发没有可用的 fetch，没动任何字节" };
+			}
+			for (const file of list) {
+				const name = file && typeof file.name === "string" ? file.name : "";
+				try {
+					/* 需求3：类型不对就在【上传之前】挡掉，并在这一项的 note 里说清「没上传」。
+					   这一项的字节数因此是真实的（它压根没出门），不是猜的。 */
+					if (assetIngestMimeAcceptedOf(file) !== true) {
+						outcomes.push({
+							name,
+							ok: false,
+							reason: "unsupported-type",
+							note: `不是插件收的类型（收到「${String(file?.type ?? "") || "空"}」；「收下」只存【图片】原图给 ComfyUI 当输入，音视频请用宿主自己的文件附件），这一项【没有上传】，它的字节没动`,
+						});
+						continue;
+					}
+					if (ASSET_INGEST_MAX_HINT_BYTES > 0 && file && Number(file.size) > ASSET_INGEST_MAX_HINT_BYTES) {
+						outcomes.push({ name, ok: false, reason: "too-large", note: `这张 ${file.size} 字节，超过单次收下的上限 ${ASSET_INGEST_MAX_HINT_BYTES} 字节 —— 这一项【没有上传】（上传前就挡下了，不是传到一半被掐）` });
+						continue;
+					}
+					const bytes = readBytes !== null ? await readBytes(file) : await (typeof file.arrayBuffer === "function" ? file.arrayBuffer() : fileToBytesOf(file));
+					const base64 = assetIngestBase64Of(bytes);
+					if (base64 === "") {
+						outcomes.push({ name, ok: false, reason: "no-btoa", note: "这台运行环境没有 btoa，没能把字节交出去" });
+						continue;
+					}
+					/* 单条没超 32 MiB，可整份请求体（base64 + JSON + 表头）还可能超服务端那顶帽子。
+					   在提交前算一次：超了就【不发】，免得用户看到一条来自服务端的 413 去猜是谁拒的。 */
+					if (assetIngestBodyFitsOf(base64.length) !== true) {
+						outcomes.push({
+							name,
+							ok: false,
+							reason: "body-too-large",
+							note: `这张 ${Number(file?.size ?? 0)} 字节，编成 base64 是 ${base64.length} 字节，加上信封会超过单次请求 ${ASSET_INGEST_BODY_CAP_BYTES} 字节的帽 —— 这一发【没提交】（不是服务端掐的）。单独收它一次，或先压一张。`,
+						});
+						continue;
+					}
+					const res = await fetchImpl(url, {
+						method: "POST",
+						headers: { "content-type": "application/json" },
+						body: JSON.stringify(assetIngestBodyOf(sessionId, file, base64)),
+					});
+					let json = null;
+					try {
+						json = await res.json();
+					} catch {
+						json = null;
+					}
+					const verdict = assetIngestVerdictOf(res.status ?? 0, json);
+					outcomes.push({ name, ...verdict });
+				} catch (error) {
+					outcomes.push({ name, ok: false, reason: "threw", note: error && error.message ? error.message : String(error) });
+				}
+			}
+			const failed = outcomes.filter((o) => o.ok !== true);
+			return {
+				ok: outcomes.length > 0 && failed.length === 0,
+				outcomes,
+				note: outcomes.length === 0 ? "没收到任何文件" : failed.length === 0 ? `已收下 ${outcomes.length} 张（字节未改）` : `收下 ${outcomes.length - failed.length} 张，${failed.length} 张没成：${failed.map((f) => `${f.name || "?"}（${f.note || f.reason}）`).join("；")}`,
+			};
+		};
+		/* FileReader 兜底：老宿主里 File 可能没有 arrayBuffer()。没有 FileReader 就明说，不猜。 */
+		const fileToBytesOf = (file) => new Promise((resolve, reject) => {
+			const Reader = typeof FileReader === "function" ? FileReader : null;
+			if (Reader === null || !file) {
+				reject(new Error("这一发读不到文件字节（没有 File.arrayBuffer，也没有 FileReader）"));
+				return;
+			}
+			const reader = new Reader();
+			reader.onload = () => resolve(reader.result);
+			reader.onerror = () => reject(reader.error instanceof Error ? reader.error : new Error("FileReader 读失败了"));
+			reader.readAsArrayBuffer(file);
+		});
+		/* 1.0.0 t24（需求2/需求3）：按钮文案改成「上传资产」；选择框从五行枚举放宽成 `image/*` 整族 ——
+		   枚举那五行漏掉的是同族里没列出的类型（服务端 `lib/assets.js` 按【字节】认 png/jpg/gif/webp/bmp），
+		   放宽到 image/* 之后由服务端去认、认不出来逐条回 400，比在选择框外面就被拦掉好解释。
+		   【不】放开 video/audio：`INGEST_ALLOWED_KINDS = ["image"]`，那两族不是这条路的输入（上面 MIME 那道闸写着）。
+		   名字不改（是被钉的标识符），改的只有【值】。 */
+		const ASSET_INGEST_ACCEPT = "image/*";
+		const ASSET_INGEST_BUTTON_TEXT = "上传资产";
+		const assetIngestNoticeTextOf = (report) => {
+			if (!report || typeof report !== "object") return "";
+			const lines = [String(report.note || "")];
+			for (const outcome of report.outcomes ?? []) {
+				if (outcome.ok === true && outcome.deduped === true) lines.push(`${outcome.name || "?"}：${outcome.note}`);
+			}
+			return lines.filter((line) => line !== "").join(" · ");
+		};
+		/* ---- /1.0.0 t8 输入托盘引用注入 ---- */
+
+		/* 1.0.0 M2 输入桥接的组件那一半：只接线，判定全在上面那段纯函数里（测试切的是那段，不是这里）。
+		   宿主把 inputActions 当【会话作用域槽位的标准 props】交下来：
+		   conversation/src/client/apply.ts:318-334 把 shell.actions 塞进 props.inputActions，
+		   类型面见 conversation/src/client/contract/slots.ts:409-425（SessionStandardProps）。
+		   我们不索取、不构造，只按 sessionId 存进盒子，让另一棵组件树（资产托盘在
+		   sidebar.right.pane.tab，跟 composer 根本不在同一棵树）拿得到。
+		   它【不渲染任何东西】，也不主动写宿主编辑器——写不写、什么时候写，由托盘那颗「插入到输入框」决定。 */
+		function ComfyInputBridge(props) {
+			const { useEffect } = React;
+			const bridgeSessionId = props && typeof props.sessionId === "string" ? props.sessionId : "";
+			const bridgeActions = props ? props.inputActions : undefined;
+			useEffect(() => {
+				if (comfyInputBridgeSetOf(comfyInputBridgeBox, bridgeSessionId, bridgeActions) !== true) return undefined;
+				return () => comfyInputBridgeDropOf(comfyInputBridgeBox, bridgeSessionId);
+			}, [bridgeSessionId, bridgeActions]);
+			return null;
+		}
 
 		/* ---- 0.8.6 t6 设置导出/导入 + GitHub 预设技能（需求③④ 的客户端一侧） ----
 		   两处 UI（通用设置卡里那一行、技能抽屉里那一颗按钮）都放得下纯函数：
@@ -7177,6 +7891,14 @@ const CARD_ART_ASSET_REV = "0.9.10";
 			const [brokenMedia, setBrokenMedia] = useState({});
 			const markMediaBroken = (path) => () => setBrokenMedia((current) => (current[path] === true ? current : { ...current, [path]: true }));
 			const [kindFilter, setKindFilter] = useState(bootPrefs.kindFilter);
+			/* 1.0.0 T24 需求4：「仅显示上传」是一枚与 kind 筛选【取交集】的独立开关（用户 m04797：
+			   原来那枚「列出越界文件」被读成了「列出我上传的」，其实两回事 —— 未登记文件是「扩展名像资产、
+			   但不落在插件落点约定里」的残留，上传原图走的是普通资产行）。
+			   它【不进】上面那份 localStorage 偏好回路（那里只有 scope/cardSize/ratioIdx/kindFilter，
+			   键数组被 tests/verify-sidebar-start-entry.mjs:154 按字面钉着）：这一枚是【一次性的看盘视角】，
+			   面板重开回到「全部」——刻意如此，免得用户关掉托盘再回来时列表莫名少一半。
+			   判据也不在这里：行上的 upload 由服务端按 lib/assets.js 的 assetUploadLandingOf 打。 */
+			const [uploadOnly, setUploadOnly] = useState(false);
 			// (0.4.0 需求 8) 自动刷新要记三本账：轮询状态机（lastTickAt/owed/inFlight）、
 			// 列表镜像（判断哪些卡片是新增的，避免每次刷新都闪高亮）、新卡片高亮表。
 			/* 0.7.0 需求⑦ A1：panelRef 现在挂在内层滚动层上（0.4.x 挂在面板根、只能去祖先里找滚动器），
@@ -7451,6 +8173,143 @@ const CARD_ART_ASSET_REV = "0.9.10";
 			useEffect(() => {
 				load();
 			}, [load]);
+
+			/* ---- 1.0.0 t8 M3：托盘「上传资产」（1.0.0 t24 需求2 把按钮文案从「收下输入原图」改成「上传资产」，
+			   因为这一条现在收的是整块托盘任意区域拖进来的文件；接线那半，判定与请求构造在上面的纯函数块里）----
+			   原图落到 sessions/<sid>/input/，字节一个不改（不像宿主 composer 那条路先按
+			   normalizationPolicy 压成 ≤2048×2048 / ≤4MiB，也不像 0.9.10 那样靠拖拽时现场压一张）。
+			   回执带回来的绝对路径随后能被「插入到输入框」带进草稿。
+			   【这一段的口径在 1.0.0 t24 需求2 上翻了面，翻得很明确，别再改回去】
+			   t8 当年写的是「绝不绑 document」：那时要保的是宿主 composer 的附件链路
+			   （conversation/src/input/file-intake.ts 与 attachment/src/client/drop-events.ts）。
+			   用户 m04708（经队长 m04710 转述）明确要的是另一件事：
+			       ① 整块托盘这一页都接受外部文件拖入（行为与「上传资产」那颗按钮完全一致）；
+			       ② 拖到对话框 / 宿主编辑区时【不要】出现全屏接受态、不要 onAddFiles。
+			   ② 只能在 document 上办（那四个监听就挂在 document 的冒泡相）。于是现在装一份【捕获相总闸】：
+			   落在托盘内 → 拦下宿主 + 交给 runIngest；落在托盘外 → 只拦宿主、什么都不收。
+			   宿主的 in-app 拖动（带 application/x-dsh* 令牌，或把宿主资产格拖进输入框那条 text/plain）
+			   过不了 assetIngestDropWantsOf ⇒ 一条都不受影响，composer 的附件链路照旧。
+			   守卫随托盘挂载/卸载装卸 ⇒ 托盘不在场时什么都不拦，宿主行为原样（docs/1.0.0-longterm-design.md）。 */
+			const [ingestReport, setIngestReport] = useState(null);
+			const [ingestBusy, setIngestBusy] = useState(false);
+			const ingestInputRef = React.useRef(null);
+			const runIngest = useCallback(
+				(files) => {
+					const list = Array.from(files || []);
+					if (list.length === 0) return Promise.resolve(null);
+					// 没有会话 id 就不收：落进哪个会话都不确定（服务端也会 400，先在这侧把话说清楚）。
+					if (typeof sessionId !== "string" || sessionId.trim() === "") {
+						setIngestReport({
+							summary: "还没有会话 id：托盘先不收下这一发（否则原图该算哪个会话的不确定）。先发一条消息让会话跑起来。",
+							results: list.map((file) => ({ name: file && file.name ? String(file.name) : "（无名）", ok: false, note: "没有会话 id" })),
+						});
+						return Promise.resolve(null);
+					}
+					setIngestBusy(true);
+					return assetIngestFilesOf(list, {
+						sessionId,
+						post: async (body) => {
+							const response = await window.fetch("/comfyui/assets/ingest", {
+								method: "POST",
+								headers: { "content-type": "application/json" },
+								body: JSON.stringify(body),
+							});
+							let json = null;
+							try {
+								json = await response.json();
+							} catch {
+								json = null;
+							}
+							return { status: response.status, json };
+						},
+					})
+						.then((report) => {
+							setIngestReport(report);
+							if (report && report.ok !== false) load(); // 收下之后列表要长出来
+							return report;
+						})
+						.catch((error) => {
+							setIngestReport({ summary: `收下失败（请求发不出去：${String((error && error.message) || error)}）`, results: [] });
+							return null;
+						})
+						.finally(() => setIngestBusy(false));
+				},
+				[sessionId, load],
+			);
+			/* 1.0.0 t24 需求2：托盘整页收图 + 取消宿主的拖拽接收。守卫装在 document 的【捕获相】，
+			   只有托盘挂载期间在场（卸载就卸）。它要的是【当前这一版 runIngest】——那个 callback 随
+			   sessionId/load 变，所以拿 ref 递进去，effect 本身只在挂载时装一次（依赖数组是空的）。
+			   原来挂在 ingest 行上的那对 React 钩子（t8 的写法）已删：合成事件挂在宿主容器上，
+			   位置比 document 捕获相更靠后，总闸拦下之后它们根本不会跑——留着就是假接线。 */
+			const runIngestRef = React.useRef(runIngest);
+			runIngestRef.current = runIngest;
+			const [trayDropHot, setTrayDropHot] = useState(false);
+			useEffect(
+				() =>
+					installAssetTrayFileDropGuard({
+						documentLike: typeof document === "undefined" ? null : document,
+						onFiles: (files) => void runIngestRef.current(files),
+						onSurfaceChange: (active) => setTrayDropHot(active === true),
+					}),
+				[],
+			);
+			/* 收下之后那一步「插入到输入框」的小回执（一次点击一句，跟着那一行活） */
+			const [ingestInsertNote, setIngestInsertNote] = useState("");
+			/* 0.9.7 未决项 #9（RESIDUAL-2）的接线：只读取那份清单，动作只有「定位」。
+			   服务端那句 handling 原样端出来，客户端不改写它的口径（不保存 / 不删除 / 不交给模型）。 */
+			const [strays, setStrays] = useState(null);
+			const [strayBusy, setStrayBusy] = useState(false);
+			const [strayNote, setStrayNote] = useState("");
+			const loadStrays = useCallback(async () => {
+				setStrayBusy(true);
+				setStrayNote("");
+				try {
+					const response = await window.fetch("/comfyui/assets/strays", { cache: "no-store" });
+					const payload = await response.json().catch(() => null);
+					if (!response.ok || !payload || payload.ok !== true) {
+						setStrays(null);
+						setStrayNote(`未登记文件读不出来（HTTP ${response.status}）`);
+						return;
+					}
+					setStrays({
+						/* 服务端那条路由的字段名是 strays（不是 rows）：这里按它的档读，
+						   两边名字对不上就等于「永远空列表」—— 0.9.7 那种「看不见」的老毛病会换个地方复发。
+						   截断不是布尔，是服务端给的 notes（哪根截在哪、扫到第几个候选就停了），原样端出来。 */
+						rows: Array.isArray(payload.strays) ? payload.strays : [],
+						notes: Array.isArray(payload.notes) ? payload.notes : [],
+						handling: typeof payload.handling === "string" ? payload.handling : "",
+					});
+				} catch (error) {
+					setStrays(null);
+					setStrayNote(`未登记文件读不出来（请求发不出去：${String((error && error.message) || error)}）`);
+				} finally {
+					setStrayBusy(false);
+				}
+			}, []);
+			/* 「定位」走 0.7.0 那条 /comfyui/assets/reveal：托管闸门在服务端，
+			   这里不自己拼 shell、不用 window.open（0.7.0 需求③ 的口径）。 */
+			const revealPath = useCallback(async (path) => {
+				setStrayNote("");
+				try {
+					const response = await window.fetch(ASSET_REVEAL_ROUTE, {
+						method: "POST",
+						headers: { "content-type": "application/json" },
+						body: JSON.stringify(assetRevealBodyOf(path)),
+					});
+					if (response.ok) return;
+					let detail = "";
+					try {
+						const payload = await response.json();
+						detail = payload && typeof payload.error === "string" ? payload.error : "";
+					} catch {
+						detail = "";
+					}
+					setStrayNote(assetRevealFailureNote(response.status, detail));
+				} catch {
+					setStrayNote(assetRevealTransportNote());
+				}
+			}, []);
+			/* ---- /1.0.0 t8 M3 ---- */
 
 			// (0.4.0 需求 8) items 的镜像：silentRefresh 要拿旧列表跟新列表比，才能只给
 			// 真正新增的卡片描高亮，而不是每次刷新都闪一遍。
@@ -7766,7 +8625,11 @@ const CARD_ART_ASSET_REV = "0.9.10";
 			};
 
 			const ratio = ASSET_RATIOS[ratioIdx] || "1:1";
-			const visible = kindFilter === "all" ? items : items.filter((item) => item.kind === kindFilter);
+			const kindFiltered = kindFilter === "all" ? items : items.filter((item) => item.kind === kindFilter);
+			/* 与类型筛选是【并且】的关系：两枚筛选各自收窄同一份列表，不是互斥的两套视角。
+			   只消费服务端那枚布尔标记（upload===true），客户端不重写落点判据；
+			   抽成模块级纯函数是为了把「缺键的行当 false、关掉时一行都不筛」这两条单独钉住（t24 需求4）。 */
+			const visible = assetUploadFilterOf(kindFiltered, uploadOnly);
 			const gridStyle = {
 				display: "grid",
 				gridTemplateColumns: assetGridTemplate(cardSize), // (0.4.0 需求 10a) 定宽轨道：每一档都换个排布
@@ -7836,19 +8699,17 @@ const CARD_ART_ASSET_REV = "0.9.10";
 				   onError 占位块；下一次列表读取时服务端 attachThumbFacts 会把 scaled 改成 false，卡片自动
 				   退回原图，所以这里不需要额外的重试状态。 */
 				/* 0.8.6 t6（队长 m00031 补的范围）：dock 卡片这处 <img> 的拖拽以前【没有】闸门。
-				   0.8.0 之后它的 src 通常已经是副本，但「副本还没建好」那一小段时间里回退的就是原图 ——
-				   这时拖出去，几十 MB 直接进宿主（用户报的报错面之二）。判定与文案都在模块级的
-				   assetDragGateOf 里，这里只接线：拦下时 preventDefault + 一行 console.warn，并把理由写进
-				   title（hover 就知道为什么拖不动）。依旧不写 draggable:false（0.7.3 那次换来的教训钉在
-				   两份套件里：别把图片变成文件名芯片）；未超限的图也不因为这次修复被关掉。
-				   注意这一行的形状是钉住的：verify-thumb-display 认的是 `if (item.kind === "image") return
-				   h("img", { src: assetDisplaySrcOf(item), alt: item.name, draggable: true` 这一串，
-				   所以闸门只能提前算、属性只能往后加，不能把这句拆成块。 */
-				if (item.kind === "image") return h("img", { src: assetDisplaySrcOf(item), alt: item.name, draggable: true, ...assetDragGuardPropsOf(item, dragLimitsRef.current.value, thumbTryRef.current), "data-asset-bytes": String(Number(item.scaled === true ? item.displayBytes : item.size) || 0), style: previewStyle, loading: "lazy", onError: markMediaBroken(item.path) });
+				   0.8.0 那套「拖动闸门」（assetDragGateOf / assetDragGuardPropsOf / 预缩副本）在托盘这一页
+				   【整体下线】：1.0.0 t24 需求2（用户 m04708，经队长 m04710 转述）要求托盘不再发起任何拖拽，
+				   所以这里写死 draggable:false，也不挂 guardProps —— 闸门本身留着（会话画廊那一侧还在用）。
+				   历史口径留一句，免得下一轮被改回去：0.7.3 那次「图片变文件名芯片」的教训 + 「别写 draggable:false」
+				   那两份钉，前提是【这一页还在拖】；这一页现在不拖了，写 false 才是正解。
+				   这一行的开头形状仍被 verify-thumb-display 与 verify-asset-drag-resize 按字面钉着（改这一行要去同步那两套）。 */
+				if (item.kind === "image") return h("img", { src: assetDisplaySrcOf(item), alt: item.name, draggable: false, "data-asset-bytes": String(Number(item.scaled === true ? item.displayBytes : item.size) || 0), style: previewStyle, loading: "lazy", onError: markMediaBroken(item.path) });
 				if (item.kind === "video")
 					return h("video", {
 						src: assetRawSrcOf(item.path),
-						draggable: true,
+						draggable: false, // 1.0.0 t24 需求2：同上，托盘不发起拖拽（0.8.x 的「video 由外层拖」一并撤掉）
 						style: previewStyle,
 						preload: "metadata",
 						onError: markMediaBroken(item.path),
@@ -7863,7 +8724,7 @@ const CARD_ART_ASSET_REV = "0.9.10";
 						{ style: { ...previewStyle, display: "flex", alignItems: "center", justifyContent: "center", flexDirection: "column", gap: "6px" } },
 						h("span", { style: { fontSize: "28px", lineHeight: 1 } }, "♪"),
 						h("span", { style: { fontSize: "11px", color: "var(--dsw-alias-label-secondary)" } }, durations[item.path] !== undefined ? formatDuration(durations[item.path]) : "音频"),
-						h("audio", { src: assetRawSrcOf(item.path), draggable: true, preload: "metadata", onError: markMediaBroken(item.path), onLoadedMetadata: (event) => noteDuration(item.path, event.target), style: { display: "none" } }),
+						h("audio", { src: assetRawSrcOf(item.path), draggable: false, preload: "metadata", onError: markMediaBroken(item.path), onLoadedMetadata: (event) => noteDuration(item.path, event.target), style: { display: "none" } }), // draggable: 1.0.0 t24 需求2 —— 托盘不发起拖拽（这一枚是隐藏的时长探针）
 					);
 				return h("div", { style: previewStyle });
 			};
@@ -7967,10 +8828,16 @@ const CARD_ART_ASSET_REV = "0.9.10";
 								assetMediaBrokenOf(brokenMedia, open.path)
 									? assetMediaFallback(open, ASSET_MEDIA_BROKEN_NOTE)
 									: open.kind === "image"
-										? h("img", { src: assetDisplaySrcOf(open), alt: open.name, draggable: true, ...assetDragGuardPropsOf(open, dragLimitsRef.current.value, thumbTryRef.current), onError: markMediaBroken(open.path), "data-asset-bytes": String(Number(open.scaled === true ? open.displayBytes : open.size) || 0), style: { display: "block", maxWidth: "100%", maxHeight: "64vh", margin: "0 auto" } })
+										/* 1.0.0 t24 需求2（用户 m04708，经队长 m04710 转述）：托盘自己的灯箱媒体同样【不可拖出】；
+										   需求1 那句「灯箱原样」说的是按钮组/翻页/键盘，不等于保留 draggable（队长 m04886 第 1 条裁定）。
+										   guardProps（拖动闸门）在这里一并摘掉，闸门本身留着 —— 会话画廊那张 <img> 还在用它，
+										   那一侧照旧可拖（tests/verify-gallery-actions.mjs 钉的是画廊）。
+										   按钮组、📂、关闭、翻页一个字没动；tests/verify-asset-drag-resize.mjs 里
+										   原先那几枚「灯箱媒体可拖」的正向钉按这个口径同批改（交账里披露）。 */
+										? h("img", { src: assetDisplaySrcOf(open), alt: open.name, draggable: false, onError: markMediaBroken(open.path), "data-asset-bytes": String(Number(open.scaled === true ? open.displayBytes : open.size) || 0), style: { display: "block", maxWidth: "100%", maxHeight: "64vh", margin: "0 auto" } })
 										: open.kind === "video"
-											? h("video", { src: assetRawSrcOf(open.path), draggable: true, controls: true, autoPlay: true, onError: markMediaBroken(open.path), onLoadedMetadata: (event) => noteVideoDims(open.path, event.target), style: { display: "block", maxWidth: "100%", maxHeight: "64vh", margin: "0 auto" } })
-											: h("audio", { src: assetRawSrcOf(open.path), draggable: true, controls: true, autoPlay: true, onError: markMediaBroken(open.path), style: { width: "100%", padding: "16px" } }),
+											? h("video", { src: assetRawSrcOf(open.path), draggable: false, controls: true, autoPlay: true, onError: markMediaBroken(open.path), onLoadedMetadata: (event) => noteVideoDims(open.path, event.target), style: { display: "block", maxWidth: "100%", maxHeight: "64vh", margin: "0 auto" } })
+											: h("audio", { src: assetRawSrcOf(open.path), draggable: false, controls: true, autoPlay: true, onError: markMediaBroken(open.path), style: { width: "100%", padding: "16px" } }),
 							),
 							/* (8) 删除/保存/另存已经搬到卡片上，灯箱只留 📂（0.7.0 需求③：在资源管理器中显示）与关闭。 */
 							h(
@@ -8053,6 +8920,22 @@ const CARD_ART_ASSET_REV = "0.9.10";
 					["audio", "音频"],
 					["video", "视频"],
 				].map(([value, label]) => h("button", { key: value, type: "button", onClick: () => setKindFilter(value), style: segmentStyle(kindFilter === value) }, label)),
+				/* 需求4 的新控件：kind 组右边、独立一枚开关（不是第五个 kind 档）。
+				   data-asset-upload-only 写 on/off，aria-pressed 给读屏；选中态复用 segmentStyle，
+				   跟旁边四档一个视觉语言，用户不用重新学「按下是什么样子」。 */
+				h(
+					"button",
+					{
+						key: "upload-only",
+						type: "button",
+						"data-asset-upload-only": uploadOnly === true ? "on" : "off",
+						"aria-pressed": uploadOnly === true ? "true" : "false",
+						title: "只看你交给插件的原图（托盘「上传资产」或拖进来的那一份，落在会话的 input/ 里）；与左边的类型筛选是【并且】的关系",
+						onClick: () => setUploadOnly((current) => current !== true),
+						style: segmentStyle(uploadOnly === true),
+					},
+					"仅显示上传",
+				),
 			);
 			const controls = h(
 				"div",
@@ -8064,7 +8947,16 @@ const CARD_ART_ASSET_REV = "0.9.10";
 
 			return h(
 				"div",
-				{ style: { display: "flex", flexDirection: "column", gap: "10px", padding: "10px", minHeight: 0, flex: "1 1 auto" } }, // 0.7.0 需求⑦ A1：根只负责高度分配（flex 1 1 auto + minHeight:0 必须在 style 里，掉出来就只是 DOM prop、不进 CSS），滚动交给下面的内层滚动层
+				{
+					/* 1.0.0 t24 需求2：这层就是「整块托盘」的收图面 —— 它只是【命中测试的标记】，
+					   真正的钩子在 document 捕获相（installAssetTrayFileDropGuard），这层自己不挂 onDrop：
+					   总闸在捕获相 stopPropagation 之后，React 的合成事件根本跑不到这里（挂了就是假接线）。
+					   0.7.0 需求⑦ A1 那条纪律照旧：根只负责高度分配，样式只能装在 style 里
+					   （flex 1 1 auto + minHeight:0 掉出来就只是 DOM prop、不进 CSS），所以这层的 props 第一层
+					   只多这一枚 data-* 标记，由 tests/verify-assets-panel-ux.mjs 与 verify-no-bare-style-props.mjs 一起钉。 */
+					"data-asset-drop-surface": "tray",
+					style: trayRootStyleOf(trayDropHot),
+				},
 				h(
 					"div",
 					{ style: { display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "center" } },
@@ -8112,12 +9004,16 @@ const CARD_ART_ASSET_REV = "0.9.10";
 							h("button", { type: "button", onClick: load, style: buttonStyle, title: "重新读取资产列表" }, "刷新列表"),
 						)
 					: null,
-				/* 0.9.11 t5（A 方案）：这一行就是「待引用」——拖起手时备好的原图路径引用摆在这儿，
-				   整条路径可见、可一键复制、并写清怎么把它带进消息（用户自己粘一次）。
-				   为什么不是自动写进输入框：宿主 composer 的文本态由编辑器自持，也没有对插件开放的草稿 API
-				   （全 bundle 扫 insertMention / setComposerDraft / setDraftText 均 0 命中），唯一能写文本的
-				   sendUserMessage 会新增一轮对话（队长裁定不走）。所以这一行只做「看得见 + 一次粘贴」：
-				   不自动发送、不自动调工具、不碰宿主编辑器。放在滚动层之外，跟 A3 那条错误行同一个理由。 */
+				/* 0.9.11 t5（A 方案）：这一行就是「待引用」——拖起手时备好的原图路径引用摆在这儿，整条路径可见、可复制。
+				   0.9.11 当时的取证写的是：扫 insertMention / setComposerDraft / setDraftText 均 0 命中，
+				   而插件唯一能写文本的通道 sendUserMessage 会【新增一轮对话】（队长裁定不走），所以只能让用户粘一次。
+				   【这条结论在 1.0.0 被推翻】：那三个 needle 不是宿主真正的入口——真入口在
+				   dsh-client-ui-conversation/src/client/contract/input.ts:185-238（SessionInput）与 :277-306
+				   （InputActions），会话作用域槽位的 occupants 会自动收到 inputActions
+				   （conversation/src/client/apply.ts:318-334）。1.0.0 因此加了下面那个「插入到输入框」：
+				   程序化写入，不再要求用户动手粘一次。剪贴板那条留着做【降级出口】——
+				   通道拿不到、或宿主拒绝了这次插入（phase 冻结 / draftRev 过期）时照旧能复制。
+				   放在滚动层之外，跟 A3 那条错误行同一个理由；本行不参与尺寸闸门（闸门归 assetDragGateOf）。 */
 				pathRef
 					? h(
 							"div",
@@ -8168,8 +9064,36 @@ const CARD_ART_ASSET_REV = "0.9.10";
 										"button",
 										{
 											type: "button",
+											"data-asset-path-ref-insert": "1",
+											title: "把这条原图引用直接写进当前会话的输入框：不发送、不动别的文本，Ctrl+Z 可撤销（走的是宿主 InputActions.insertText）",
+											style: { ...buttonStyle, fontWeight: 600 },
+											onClick: () => {
+												// 桥接在不在都能点：拿不到通道就自动落到剪贴板，一次点击只走一条路。
+												// async 的那半在剪贴板里 ⇒ 必须等它回来再 publish（T20 #3：旧写法读的是 Promise）。
+												void assetInsertOrCopyOf(
+													pathRef.ref,
+													comfyInputBridgeGetOf(comfyInputBridgeBox, sessionId),
+													(value) => assetPathRefCopyOf(value, {}),
+												).then((outcome) => {
+													assetPathRefPublish(assetPathRefBox, assetInsertPublishOf(outcome, {
+														ref: pathRef.ref,
+														path: pathRef.path,
+														stamp: Date.now(),
+														failedNote: ASSET_PATH_REF_NOTE_FAILED,
+													}));
+												});
+											},
+										},
+										"插入到输入框",
+									)
+								: null,
+							pathRef.ref
+								? h(
+										"button",
+										{
+											type: "button",
 											"data-asset-path-ref-copy": "1",
-											title: "把这条原图路径引用复制到剪贴板，然后在输入框粘贴（Ctrl+V）",
+											title: "把这条原图路径引用复制到剪贴板，然后在输入框粘贴（Ctrl+V）——1.0.0 之后这是降级出口：插入通道拿不到、或宿主拒绝这次插入时才用它",
 											style: buttonStyle,
 											onClick: () => {
 												void assetPathRefCopyClickOf(pathRef.ref, {}).then((copy) => {
@@ -8188,6 +9112,173 @@ const CARD_ART_ASSET_REV = "0.9.10";
 									)
 								: null,
 							pathRef.ref ? h("button", { type: "button", "data-asset-path-ref-clear": "1", title: "关掉这一行（不影响拖拽，也不影响已经复制好的东西）", style: buttonStyle, onClick: () => assetPathRefClear(assetPathRefBox) }, "知道了") : null,
+						)
+					: null,
+				/* 1.0.0 M3：「输入原图」的入口。点按钮选文件，或把文件拖到这一页（1.0.0 t24 需求2：整块托盘都收）。
+				   收下的原图进 sessions/<会话>/input/：那是持久根，插件载入时的清扫不碰它，
+				   字节不改、不缩尺寸，旁边附一份 <name>.meta.json（sha256 + 尺寸 + 来历）。
+				   为什么要在托盘里再开一条输入路：宿主 composer 的图片附件先按 normalizationPolicy 过一遍
+				   （dsh-attachment-local/src/index.ts:56/58/60 = 2048×2048 / 8192 / 4MiB），
+				   原图在交给模型之前就被重编码了（store.ts:108-114 的 attachmentId 是【归一化后】字节的摘要）；
+				   0.9.10 的拖拽只把「显示用副本」压小，原图那条路一直没打开。 */
+				h(
+					"div",
+					{
+						"data-asset-ingest-row": "1",
+						/* 这枚标记在 1.0.0 t24 之后只表示「这里是收图【入口】」（按钮 + 选文件框那一行），
+						   不再是拖放的落点边界 —— 落点是整块托盘（根上那枚 data-asset-drop-surface），
+						   钩子在 document 捕获相。t8 当年把落点收在这一行、并写「绝不绑 document」，
+						   那条口径被用户 m04708 明确翻掉了（要整页收 + 宿主不要全屏接受态），
+						   翻的理由与边界写在上面 runIngest 那段注释里，别按旧注释改回去。 */
+						"data-asset-ingest-drop": "1",
+						/* 拖到哪都亮：整页收图时，这一行给出「会收在这」的落点感（边框实线 + 高亮）。 */
+						style: ingestRowStyleOf(trayDropHot),
+					},
+					h(
+						"button",
+						{
+							type: "button",
+							"data-asset-ingest": "1",
+							disabled: ingestBusy,
+							title: `把本机文件原样收进本会话的资产区（sessions/<会话>/input/，单条最大 ${Math.round(ASSET_INGEST_MAX_HINT_BYTES / 1048576)} MiB）：只收【图片】（按字节认 png/jpg/gif/webp/bmp），不改字节、不缩尺寸；也可以把文件拖到本页任意位置（音视频会逐条点名「没上传」）。之后一键写进输入框，模型吃的是原图，不是宿主归一化后的那张`,
+							style: { ...buttonStyle, fontWeight: 600, opacity: ingestBusy ? 0.55 : 1 },
+							onClick: () => {
+								if (ingestInputRef.current) ingestInputRef.current.click();
+							},
+						},
+						ingestBusy ? "上传中…" : ASSET_INGEST_BUTTON_TEXT,
+					),
+					h("input", {
+						type: "file",
+						multiple: true,
+						accept: ASSET_INGEST_ACCEPT,
+						ref: ingestInputRef,
+						style: { display: "none" },
+						// 选完就把 value 清掉：同一张图改过之后再选一次也得收得到（不清就被浏览器当成没变化）。
+						onChange: (event) => {
+							const picked = event && event.target ? Array.from(event.target.files || []) : [];
+							if (event && event.target) event.target.value = "";
+							void runIngest(picked);
+						},
+					}),
+					h("span", { style: { flex: "1 1 auto", minWidth: "160px", fontSize: "11px", lineHeight: "15px", color: "var(--dsw-alias-label-secondary)" } }, "可以把文件拖到本页面。"),
+				),
+				ingestReport
+					? h(
+							"div",
+							{
+								"data-asset-ingest-note": "1",
+								role: "status",
+								"aria-live": "polite",
+								style: {
+									display: "flex",
+									flexDirection: "column",
+									gap: "6px",
+									padding: "8px 10px",
+									borderRadius: "10px",
+									border: `1px solid ${ingestReport.ok === false ? "var(--dsw-alias-state-error-primary)" : "var(--dsw-alias-border-l1)"}`,
+									background: "var(--dsw-alias-bg-layer-2)",
+									fontSize: "11px",
+									lineHeight: "15px",
+								},
+							},
+							h("span", { style: { fontWeight: 600, color: ingestReport.ok === false ? "var(--dsw-alias-state-error-primary)" : "var(--dsw-alias-label-primary)" } }, assetIngestNoticeTextOf(ingestReport)),
+							/* 逐条说明：`assetIngestFilesOf` 交回的是 outcomes（走服务端那一条），
+							   没有会话 id 那一条自己搭的是 results。两边都读，用户才真的看到「哪一项为什么没收下」。
+							   被类型/体积挡下来的那些【一个字节都没上传】，note 里那句是真的。 */
+							...(Array.isArray(ingestReport.results) ? ingestReport.results : Array.isArray(ingestReport.outcomes) ? ingestReport.outcomes : []).map((one) =>
+								h(
+									"div",
+									{ key: `${one.name}:${one.path || ""}`, style: { display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "center" } },
+									h("span", { style: { color: one.ok ? "var(--dsw-alias-label-secondary)" : "var(--dsw-alias-state-error-primary)" } }, one.ok ? `${one.name}：${one.deduped ? "已经收过同一张（去重，没多存）" : "已收下"}${one.extAdjusted && one.ext ? "（扩展名按字节改成 ." + one.ext + "）" : ""}` : `${one.name}：${one.note || "没收下"}`),
+									one.ok && one.path
+										? h(
+												"code",
+												{ title: "收下的是这张原图的绝对路径：模型在 comfy_* 的 image 里吃它的原图字节", style: { fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace", fontSize: "11px", wordBreak: "break-all", padding: "2px 6px", border: "1px dashed var(--dsw-alias-border-l1)", borderRadius: "6px" } },
+												String(one.path),
+											)
+										: null,
+									one.ok && one.path
+										? h(
+												"button",
+												{
+													type: "button",
+													"data-asset-ingest-insert": "1",
+													title: "把这张原图的引用直接写进当前会话的输入框（不发送、Ctrl+Z 可撤销）",
+													style: buttonStyle,
+													onClick: () => {
+														const ref = assetPathReferenceOf(one.path);
+														if (ref === null) {
+															setIngestInsertNote("这条路径带引号或换行，写不成 @ 引用（服务端那份原图还在，可以用「定位」找到它）。");
+															return;
+														}
+														// 同一把尺子：插入没走通就按剪贴板的真结果分 copied / failed，不假装「已复制」。
+														void assetInsertOrCopyOf(
+															ref,
+															comfyInputBridgeGetOf(comfyInputBridgeBox, sessionId),
+															(value) => assetPathRefCopyOf(value, {}),
+														).then((outcome) => {
+															setIngestInsertNote(assetInsertPublishOf(outcome, { ref, path: one.path, stamp: Date.now(), failedNote: ASSET_PATH_REF_NOTE_FAILED }).note);
+														});
+													},
+												},
+												"插入到输入框",
+											)
+										: null,
+								),
+							),
+							ingestInsertNote ? h("span", { "data-asset-ingest-insert-note": "1", style: { color: "var(--dsw-alias-label-secondary)" } }, ingestInsertNote) : null,
+						)
+					: null,
+				/* 0.9.7 未决项 #9（RESIDUAL-2）：0.9.7 F1 的落点闸把「不是本插件写出的文件」从托盘与
+				   删除闸里排除之后，这些文件就【隐形】了 —— 用户不知道它们还在占盘。这里补一双只读的眼睛：
+				   只列路径与大小 + 定位，绝不 save/delete/send（那条判断写在服务端的 strays 回执里）。
+				   1.0.0 t24 需求4（用户 m04797 经队长转述）：这条入口原来叫「列出越界文件」，名字会让人以为
+				   它列的就是「用户上传的东西」——【不是】。它列的是「扩展名像资产、但不落在插件三段落点里」的文件
+				   （手动放进来的、旧版留下的）；托盘收下的上传原图落在 sessions/<会话>/input/，那是【合法落点】，
+				   走的是普通资产行。要筛「我上传的」请用旁边那枚「仅显示上传」。路由与 data-asset-strays* 锚点没动，
+				   改的只有给人看的措辞。 */
+				h(
+					"div",
+					{ style: { display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" } },
+					h(
+						"button",
+						{
+							type: "button",
+							"data-asset-strays": "1",
+							title: "列出资产根里【不是本插件写出或收下】的图片文件（可能是你手动放进来的，或旧版留下的）：只读，只给路径与大小，不保存、不删除、也不会交给模型",
+							style: buttonStyle,
+							onClick: () => void loadStrays(),
+						},
+						strayBusy ? "读取中…" : "列出未登记文件",
+					),
+					strays && strays.rows.length === 0 ? h("span", { style: { fontSize: "11px", color: "var(--dsw-alias-label-secondary)" } }, "资产根里没有未登记文件。") : null,
+					strays && strays.rows.length > 0
+						? h("span", { "data-asset-strays-count": String(strays.rows.length), style: { fontSize: "11px", color: "var(--dsw-alias-label-secondary)" } }, `${strays.rows.length} 个未登记文件（${strays.rows.reduce((sum, one) => sum + (Number(one.bytes) || 0), 0)} 字节）`)
+						: null,
+					strayNote ? h("span", { "data-asset-strays-note": "1", role: "status", style: { fontSize: "11px", color: "var(--dsw-alias-state-error-primary)" } }, strayNote) : null,
+				),
+				strays && strays.rows.length > 0
+					? h(
+							"div",
+							{ "data-asset-strays-list": "1", style: { display: "flex", flexDirection: "column", gap: "4px", fontSize: "11px", lineHeight: "15px" } },
+							h("span", { style: { color: "var(--dsw-alias-label-secondary)" } }, strays.handling || "这些文件不是本插件写出或收下的资产：托盘只提供定位。"),
+							...strays.rows.map((one) =>
+								h(
+									"div",
+									{ key: one.path, style: { display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap" } },
+									h("code", { style: { fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace", fontSize: "11px", wordBreak: "break-all" } }, String(one.path)),
+									one.bytes !== undefined ? h("span", { style: { color: "var(--dsw-alias-label-secondary)" } }, `${Math.round(Number(one.bytes) / 1024)} KB`) : null,
+									h("button", { type: "button", style: buttonStyle, title: "在文件管理器中定位这个文件", onClick: () => void revealPath(one.path) }, "定位"),
+								),
+							),
+							strays.notes.length > 0
+								? h(
+										"span",
+										{ "data-asset-strays-notes": "1", style: { color: "var(--dsw-alias-label-secondary)" } },
+										strays.notes.join(" · "),
+									)
+								: null,
 						)
 					: null,
 				/* 0.7.0 需求⑦ A1：0.4.x 把 panelRef 挂在根节点上、只能去祖先里找滚动容器，可这个宿主发的
@@ -8212,16 +9303,20 @@ const CARD_ART_ASSET_REV = "0.9.10";
 										className: "dsh-comfyui-asset-card", // (0.4.0 需求 9) CSS 靠它判断 × 的显隐
 										role: "button",
 										tabIndex: 0,
-										/* 0.8.0 验收⑥：图片卡片外层不再声明 draggable —— 图片唯一的拖动源是
-										   内部那张 <img>（它带的是被服务的显示副本字节）。外层那条 draggable 留着
-										   就会让「从卡片留白处按下拖一下」也发起一次拖动，而那次 dragstart 在
-										   startDrag 里对图片直接 return，于是 DataTransfer 是空的：用户得到一个
-										   没有字节的空拖动。video/audio 仍由外层发起（它们走合成 File 落普通文件）。 */
-										draggable: item.kind === "image" ? undefined : "true",
+										/* 1.0.0 t24 需求2（用户 m04708 经队长 m04710 转述）：托盘这一页【不再发起任何拖拽】——
+										   0.8.0 验收⑥ 那套「图片由内部 <img> 拖、video/audio 由外层拖」的安排整条撤掉，
+										   外层与媒体都写 draggable:false，startDrag 也随之删。
+										   要送路径去输入框改走卡片上的「发送到对话」（走宿主 InputActions.insertText，
+										   插不进去降级到剪贴板并如实回显）。
+										   【会话画廊那边照旧可拖】：那是另一棵组件树（assetLightbox / 画廊卡片），
+										   它自己带 onDragStart，用户没说要动它；
+										   tests/verify-gallery-actions.mjs 钉的就是画廊那侧，别拿这页的改动去解释它。
+										   历史口径也在这儿留一句：`draggable:false` 计数为 0 那类旧钉源自 0.7.3
+										   「图片变文件名芯片」那次事故，那条教训只对【仍在拖】的场景成立。 */
+										draggable: false,
 										onClick: () => setOpen(item),
 										onPointerEnter: () => prefetchBlob(item),
 										onFocus: () => prefetchBlob(item),
-										onDragStart: (event) => startDrag(event, item),
 										onKeyDown: (event) => {
 											if (event.target !== event.currentTarget) return; // 卡内按钮自己处理按键，别顺手开灯箱
 											if (event.key === "Enter" || event.key === " ") setOpen(item);
@@ -8229,28 +9324,33 @@ const CARD_ART_ASSET_REV = "0.9.10";
 										// (0.4.0 需求 8) 后台刷新带出来的新卡片描一圈品牌色，1s 后自己褪掉
 										style: highlight.has(item.path) ? { ...cardStyle, boxShadow: "0 0 0 2px var(--dsw-alias-brand-primary)" } : cardStyle,
 									},
-									h(
-										"div",
-										{ style: previewWrapStyle },
-										preview(item),
 										h(
-											"button",
-											{
-												type: "button",
-												className: "dsh-comfyui-asset-del", // (0.4.0 需求 9) 显隐／加深全在这条 class 的规则里
-												"aria-label": "删除",
-												title: "删除",
-												disabled: busy === item.path,
-												onClick: (event) => {
-													event.stopPropagation(); // 删除不能同时打开灯箱
-													if (busy === item.path) return;
-													void remove(item); // remove 内部有 confirm（0.7.0 需求⑧：确认后先释放句柄，再发 DELETE）
-												},
-												style: cardDeleteStyle(busy === item.path),
-											},
-											"×",
-										),
-									),
+											"div",
+											{ style: previewWrapStyle },
+											preview(item),
+											/* 1.0.0 t24 需求3：搬家前那代根里的文件【不提供删除】——
+											   写门（landingRootOf）只认新根，删它要么被服务端拒、要么越过闸，
+											   两种都不如干脆不给按钮，改成一行「旧位置」说明。 */
+											item.legacy === true
+												? null
+												: h(
+														"button",
+														{
+															type: "button",
+															className: "dsh-comfyui-asset-del", // (0.4.0 需求 9) 显隐／加深全在这条 class 的规则里
+															"aria-label": "删除",
+															title: "删除",
+															disabled: busy === item.path,
+															onClick: (event) => {
+																event.stopPropagation(); // 删除不能同时打开灯箱
+																if (busy === item.path) return;
+																void remove(item); // remove 内部有 confirm（0.7.0 需求⑧：确认后先释放句柄，再发 DELETE）
+															},
+															style: cardDeleteStyle(busy === item.path),
+														},
+														"×",
+												  ),
+											),
 									h(
 										"div",
 										{ style: cardMetaStyle },
@@ -8291,7 +9391,10 @@ const CARD_ART_ASSET_REV = "0.9.10";
 										h(
 											"div",
 											{ style: cardActionRowStyle },
-											!item.saved
+											/* 1.0.0 t24 需求3：搬家前那代根里的文件不提供「保存到会话」——
+											   那是往【当前插件根】写一份，旧位置那份既删不掉也不该被当成两回事；
+											   要接着用它在下方那行「旧位置」说明里指路（用「发送到对话」引用它）。 */
+											!item.saved && item.legacy !== true
 												? h(
 														"button",
 														{
@@ -8323,6 +9426,66 @@ const CARD_ART_ASSET_REV = "0.9.10";
 												},
 												"另存为…",
 											),
+											/* 1.0.0 t24 需求1（用户 m04553 原话：「原本有保存到会话、另存为…，
+											   那再加一个发送到对话」）：这枚就是原来那张预览图「拖进输入框」那条路的
+											   按按钮版本 —— 走宿主 InputActions.insertText 把 @"路径" 写进当前会话输入框，
+											   【不发送消息】、不动已有文本；插入通道拿不到或宿主拒绝时自动降级到剪贴板，
+											   回显走下面那行 data-asset-path-ref（同一条 publish 通道，不新增状态）。
+											   边界：灯箱【没改】—— 用户 m04554 明确「不是要加那三个按钮」，
+											   托盘灯箱原样，也不加「保存到会话/另存为…/发送到对话」三件套。
+											   旧位置（legacy）的行照样能发：M4 的引用换算认旧根（runtime.js 的
+											   resolveImageReferenceValue / imageRefLandingOf 已把旧根归成 legacy 落点）。 */
+											h(
+												"button",
+												{
+													type: "button",
+													"data-asset-card-send": "1",
+													disabled: busy === item.path,
+													title: '把这条资产的路径以 @"…" 写进当前会话的输入框：不发送、不动别的文本，Ctrl+Z 可撤销；插入通道拿不到时自动复制到剪贴板并如实回显',
+													onClick: (event) => {
+														event.stopPropagation(); // 点按钮不能同时打开灯箱
+														const sendRef = assetPathReferenceOf(item.path);
+														if (sendRef === null) {
+															// 路径里有引号或换行 ⇒ 写不成 @ 引用。这一发不走任何通道，如实说清（文件还在，用「定位」找它）。
+															assetPathRefPublish(assetPathRefBox, assetInsertPublishOf({ ok: false, reason: "unformattable", copyOk: false, copyReason: "skipped" }, {
+																ref: null,
+																path: item.path,
+																stamp: Date.now(),
+																failedNote: ASSET_CARD_SEND_NOTE_UNFORMATTABLE,
+															}));
+															return;
+														}
+														// async 的那半在剪贴板里 ⇒ 必须在 .then 里 publish（T20 #3：旧写法读的是 Promise）。
+														void assetInsertOrCopyOf(
+															sendRef,
+															comfyInputBridgeGetOf(comfyInputBridgeBox, sessionId),
+															(value) => assetPathRefCopyOf(value, {}),
+														).then((outcome) => {
+															assetPathRefPublish(assetPathRefBox, assetInsertPublishOf(outcome, {
+																ref: sendRef,
+																path: item.path,
+																stamp: Date.now(),
+																failedNote: ASSET_PATH_REF_NOTE_FAILED,
+															}));
+														});
+													},
+													style: cardTinyButtonStyle,
+												},
+												"发送到对话",
+											),
+											/* 1.0.0 t24 需求3：旧位置那代根里的文件给一行说明（不给保存/删除按钮）：
+											   它已经在资产根里、能被引用、能定位，只是不在当前这一代根下。 */
+											item.legacy === true
+												? h(
+														"span",
+														{
+															"data-asset-card-legacy": "1",
+															title: "搬家前那代资产根里的文件：可以引用、可以定位，不提供保存与删除（写门只认当前根）。要清掉它请在文件管理器里删，或把它另存到别处。",
+															style: { flex: "1 1 auto", minWidth: "120px", fontSize: "11px", lineHeight: "15px", color: "var(--dsw-alias-label-secondary)" },
+														},
+														"旧位置（升级前的那代根）",
+													)
+												: null,
 										),
 										/* 0.7.0 需求⑤ / 0.8.1 需求1c：这一枚走共用的 AssetStage2Button —— 判定（kind=video
 										且 stage 未知/1）与文案从此只有一份，灯箱和两个画廊跟着同步；点击是直跑
@@ -8855,6 +10018,22 @@ const CARD_ART_ASSET_REV = "0.9.10";
 			   卡内两个入口也还在。已作为观察项写进交付说明。 */
 			const CARD_FORM_TOOL_NAME = "comfy_outpaint"; // 与上面 OUTPAINT_FORM_TOOL_NAME 同源，钉在两支测试里
 			const CARD_FORM_NODE_KIND = "comfyui-outpaint-form"; // 与上面 OUTPAINT_FORM_NODE_KIND 同源，同上
+			/* 0.9.11 复测（backlog:50-51 局部重绘一）：判据①与②各再扩一张卡 —— 局部重绘的蒙版卡。
+			   卡里本来就有「精确描述」与「提交修改」两枚入口，而「多轮提交修改」本质就是重抽（用户原话：
+			   「控件内『精确描述』『提交修改』已覆盖，多轮提交修改本质也是重抽」）⇒ 局部重绘回合底部那两枚
+			   「再次重抽 / 改变提示词重抽」同样多余，判据扩到它。
+			   仍是【回合级】两半判据，也仍是同一枚已知代价：一个回合里既有 comfy_generate 之类的可重抽调用、
+			   【又】物化了任意一张卡（扩图或局部重绘）时，底部那组整体消失，卡内各自的按钮不受影响。
+			   两张卡各留一对字面量、不引用文件里那两对同名常量，理由与上面那段一字不差（extractComfyTurn
+			   被 new Function 求值，夹具注入表固定 ⇒ 多一枚裸常量就是在别人夹具里 ReferenceError）；
+			   同源由钉锁：tests/verify-0.9.3-client.mjs §16 与 tests/verify-gallery-actions.mjs 都断言
+			   这四枚字面量与 OUTPAINT_FORM_* / INPAINT_FORM_* 的声明值一字不差。 */
+			const CARD_INPAINT_TOOL_NAME = "comfy_inpaint"; // 与文件后半卡片段那枚 INPAINT_FORM_TOOL_NAME 同源
+			const CARD_INPAINT_NODE_KIND = "comfyui-inpaint-form"; // 与同一处的 INPAINT_FORM_NODE_KIND 同源
+			/* 1.0.0 t7（收 t9 报的注释债）：这两条注释原先写「与上面 INPAINT_FORM_TOOL_NAME（:16102）/
+			   INPAINT_FORM_NODE_KIND（:16101）同源」——方向反了（那两枚声明在文件后半，不在上面），行号也已经漂过
+			   （0.9.11 复测与 t5 之后各挪了一截）。按本仓纪律，注释里引用远处的符号一律只写符号名、不写行号。
+			   同源本身的钉在 tests/verify-0.9.3-client.mjs §16 与 tests/verify-gallery-actions.mjs。 */
 			let cardFormCall = false;
 			let cardFormPublished = false;
 			let hasResult = false;
@@ -8883,7 +10062,9 @@ const CARD_ART_ASSET_REV = "0.9.10";
 					/* 0.9.4 #21 判据①：卡工具的调用名。注意它【不】动 nodeRetryable / retryable ——
 					   comfy_outpaint 仍在 GALLERY_TOOL_NAMES 里，retryable 的语义一字未改（队长 acceptance ③：
 					   不许把 retryable 本身改成 false），关掉底部那组靠的是下面那条独立事实。 */
-					if (name === CARD_FORM_TOOL_NAME) cardFormCall = true;
+					/* 0.9.11 复测①：局部重绘卡工具的判据并进来（判据仍是「这一回合有没有卡工具的调用」，
+					   不分是哪张卡；comfy_inpaint 同样在 GALLERY_TOOL_NAMES 里，retryable 语义一字未改）。 */
+					if (name === CARD_FORM_TOOL_NAME || name === CARD_INPAINT_TOOL_NAME) cardFormCall = true;
 					// Result-shaped candidate = the tool already answered. Even when its
 					// text names no file (a failed run) this turn produced nothing to show,
 					// and the time-window band must NOT run on top of that.
@@ -8897,7 +10078,11 @@ const CARD_ART_ASSET_REV = "0.9.10";
 				   `if (!data) continue` 已经被跳过，所以走到这里的一定是 buildViewNode :871-881 那条
 				   visibility:"visible" + data:value 的分支 ⇒ 等价于「该回合 store 里发布了
 				   OUTPAINT_FORM_NODE_KIND 的 value」。 */
-				if (node.kind === CARD_FORM_NODE_KIND && typeof data === "object") cardFormPublished = true;
+				/* 0.9.11 复测①：局部重绘卡的可见节点（comfyui-inpaint-form）算同一枚事实的另一半 ——
+				   它同样是 buildViewNode 在 store 没值时交 visibility:"hidden" + data:null 的占位，
+				   于是被循环开头那行 `if (!data) continue` 挡掉 ⇒ 「那次 comfy_inpaint 调用失败所以不出卡」
+				   的回合不会被误关掉（判据与扩图那半一字同理）。 */
+				if ((node.kind === CARD_FORM_NODE_KIND || node.kind === CARD_INPAINT_NODE_KIND) && typeof data === "object") cardFormPublished = true;
 				if (Array.isArray(data.blocks)) {
 					for (const block of data.blocks) consider(block);
 				}
@@ -10635,6 +11820,57 @@ const CARD_ART_ASSET_REV = "0.9.10";
 		const outpaintPadIntOf = (value) => Math.max(-OUTPAINT_FORM_PAD_ABS, Math.min(OUTPAINT_FORM_PAD_ABS, Math.round(outpaintNumOf(value, 0))));
 		const outpaintRatioExpandOf = (value) => Math.max(0, Math.min(OUTPAINT_FORM_RATIO_EXPAND_MAX, outpaintNumOf(value, 0)));
 		const outpaintResIntOf = (value) => Math.max(OUTPAINT_FORM_RES_MIN, Math.min(OUTPAINT_FORM_RES_MAX, Math.round(outpaintNumOf(value, OUTPAINT_FORM_RES_MIN))));
+		/* 0.9.11 复测④（docs/0.9.x-backlog.md:47「目标分辨率护栏 —— 当前输入无 `>0` 护栏，期望最小 64」）：
+		   上面那枚 outpaintResIntOf 是【夹取】口径（64..4096），它挡不住一个非法残值：
+		   框里打 0、负数、或键入到一半的「abc」，落到线上会被静默夹成 64 —— 用户看到的是框里的 0，
+		   实际提交的是 64×64（t14 F-c 那条回写只在失焦/Enter 时做，键入过程中不兜）。
+		   这一枚是【护栏】：只判「这一格今天能不能交」，不改数值。
+		   · 空串 / null / undefined ⇒ 合法（0.9.2 ⑨ 的联动语义：留空＝跟其它档联动，占位就是联动值）；
+		   · 不是数（abc / 1.2.3 / Infinity 字面量）⇒ 拦；
+		   · ≤0 ⇒ 拦（用户要的正是「>0 护栏」；0 既不是「不填」也不是一个可提交的边长）；
+		   · 1~63 ⇒ 放行 —— 那一档走 t14 F-c 的【可见回写】（夹到 64 并把框里改成 64），是规范化不是猜。
+		   命名故意不带 OUTPAINT_FORM_ 前缀：card-render §6 会对 OUTPAINT_FORM_* 做引用对账，
+		   这不是样式/表常量，不该进那份账。 */
+		const outpaintResGuardIssueOf = (value) => {
+			const raw = value === null || value === undefined ? "" : String(value).trim();
+			if (raw === "") return "";
+			const num = Number(raw);
+			if (!Number.isFinite(num)) return "不是数";
+			if (num <= 0) return "必须大于 0";
+			return "";
+		};
+		const outpaintResGuardBadOf = (width, height) =>
+			["width", "height"]
+				.map((side) => {
+					const raw = side === "width" ? width : height;
+					return { side, raw: raw === null || raw === undefined ? "" : String(raw), issue: outpaintResGuardIssueOf(raw) };
+				})
+				.filter((row) => row.issue !== "");
+		const outpaintResGuardLabels = { width: "目标宽", height: "目标高" };
+		/* 卡片那一行读数与 submit 拦下时那句 note【共用这一份】措辞（两处各写一遍迟早漂）。 */
+		const outpaintResGuardTextOf = (bad) =>
+			bad.length === 0
+				? ""
+				: `这次没提交：${bad.map((row) => `「${outpaintResGuardLabels[row.side]}」${row.issue}（收到「${String(row.raw ?? "").slice(0, 12)}」）`).join("、")} —— 目标宽/高必须是一个大于 0 的数（最小 ${OUTPAINT_FORM_RES_MIN}）；填一个数，或清空这一格回到联动（1~${OUTPAINT_FORM_RES_MIN - 1} 会被夹到 ${OUTPAINT_FORM_RES_MIN} 并回写框里，那是看得见的规范化，不是替你猜）`;
+		/* 0.9.6 §F-A4 的卡片侧（1.0.0 t7）：登记原文写的是「卡片把 refused===null 渲染成错话」—— 现势取证不准：
+		   卡片对载荷里那枚三态【一个都没读】，缺的是另一件事。服务端那句「这种四边【提交时会不会被挡，预览这里
+		   说不准】」在 board 载荷的 notes 里（lib/outpaint.js 的 lenientNotes 那一段），卡片其实【拿到了】它，
+		   但只在开发模式那一行显示 notes（data-outpaint-board-notes）⇒ 默认视图里用户看不见「这一发可能被空带
+		   护栏挡」，要等提交后的回执才看见。
+		   修法因此只是搬运：把带 ⚠ 的那几条默认显示一行（limit 与截断兜住别把整段日志灌进卡片）。
+		   卡片【不读】那枚 refused 三态、也不重算空带判据：措辞与判据唯一来源都在服务端 —— 在客户端重算一遍
+		   就是第二套口径，迟早漂开（那才是 F-A4 登记要防的事）。 */
+		const outpaintBandWarnLinesOf = (payload, limit = 3) => {
+			const notes = payload && Array.isArray(payload.notes) ? payload.notes : [];
+			const lines = [];
+			for (const note of notes) {
+				const line = typeof note === "string" ? note.trim() : "";
+				if (line === "" || line.includes("⚠") !== true) continue;
+				lines.push(line.length > 420 ? `${line.slice(0, 420)}…` : line);
+				if (lines.length >= limit) break;
+			}
+			return lines;
+		};
 		/* ratios → 像素：服务端 ratioExpandToPixels（lib/outpaint.js:221）就是 trunc(边长 × 比例)。 */
 		const outpaintRatioPxOf = (side, ratio) => {
 			const edge = Number(side);
@@ -13648,6 +14884,35 @@ const CARD_ART_ASSET_REV = "0.9.10";
 				setFitReset((current) => ({ key: boardKey, n: current.n + 1 }));
 				setView({ ...OUTPAINT_FORM_VIEW_RESET });
 			};
+			/* 0.9.11 retest 复测②（docs/0.9.x-backlog.md:45「画布内滚轮 — 期望只缩放视图、不滚动会话；
+			   复用局部重绘的滚轮捕获逻辑」）：扩图卡的画布【原先根本没有滚轮这条】—— 视角只有 ＋/－/复位
+			   三枚按钮，滚轮落在画布上什么也不做，于是浏览器把默认动作交出去 = 整条会话被顺手滚走
+			   （用户读成「画布不但不响应滚轮，还把对话推走」）。
+			   现在照搬局部重绘那一对（0.9.10 需求⑤ R5，见下面局部重绘卡里那对 wheelLayoutEffect）：
+			   在画布元素上挂【原生】wheel 监听并把 passive 显式关成 false ——
+			   React 的合成滚轮属性在文档根上是 passive 注册的，passive 监听里 preventDefault() 不生效，
+			   那是 R5 已经结掉的同一个根因，这里不再走合成属性那条路。
+			   preventDefault 挡住会话滚动、stopPropagation 挡住往宿主冒的那一层，然后走【同一枚 zoomBy】
+			   （与 ＋/－ 按钮完全同一条路径：只动 view，一个扩图参数都不发、不请求服务端）。
+			   画布【外】的滚轮一个字节都不动，照常滚会话。
+			   effect 不给 deps ⇒ 每次渲染先 remove 再 add：处理器因此永远闭包到当下的 vg / view
+			   （不会拿旧倍率去算新倍率），组件卸载时 cleanup 必定跑到（监听不残留）。
+			   夹具里没有真 DOM：canvasRef 那份桩没有 addEventListener ⇒ 上面那道 typeof 闸门直接返回，
+			   渲染层测试因此不受影响（滚轮的行为级证据只能真机看，见审计 §6）。 */
+			const outpaintWheelLayoutEffect = React.useLayoutEffect || useEffect;
+			outpaintWheelLayoutEffect(() => {
+				const el = canvasRef.current;
+				if (!el || typeof el.addEventListener !== "function") return undefined;
+				const onCanvasWheel = (event) => {
+					if (typeof event.preventDefault === "function") event.preventDefault();
+					if (typeof event.stopPropagation === "function") event.stopPropagation();
+					zoomBy(Number(event.deltaY) > 0 ? -1 : 1);
+				};
+				el.addEventListener("wheel", onCanvasWheel, { passive: false });
+				return () => {
+					if (typeof el.removeEventListener === "function") el.removeEventListener("wheel", onCanvasWheel);
+				};
+			});
 			/* 0.9.11 R3（队长裁定 D2 = 方案 ii）：那颗「挪裁框」开关的落点。它只动一个【交互布尔】+
 			   一句人话：不碰 draft、一个扩图参数都不发、不请求服务端 —— 与 ＋/－/复位视角 同一类控件。
 			   顺手清掉上一拖留下的那行警示回执（它讲的是【上一次拖动】的结果，开关都改了还挂着会读成
@@ -13671,6 +14936,8 @@ const CARD_ART_ASSET_REV = "0.9.10";
 			/* 需求②-九的方向标识先在这里算好（与状态行「四边 L… R… T… B…」同一份 preview.pads，不另起一张表）；
 			   t4 的控件表把标识挂到行标签上时直接复用这一份。 */
 			const directionLabel = preview && preview.pads ? outpaintDirectionOf(preview.pads) : "";
+			/* F-A4：board 载荷里带 ⚠ 的那几句的搬运（理由见上面 outpaintBandWarnLinesOf 那段注释）。 */
+			const bandWarnLines = outpaintBandWarnLinesOf(board);
 			/* t41-2) 服务端签得出原图 URL（source.url 非空）就把预览里的「原图」文字换成真图；签不出
 			   （image 是相对路径 / BMP 不在白名单 / 读不出文件头）保留带尺寸标注的占位框，不会白屏。
 			   拖拽仍挂在外层 data-outpaint-source-box 上，img 自己 pointerEvents:false 不抢事件。 */
@@ -13905,6 +15172,16 @@ const CARD_ART_ASSET_REV = "0.9.10";
 					setNote(blockedReason);
 					return;
 				}
+				/* 0.9.11 复测④（docs/0.9.x-backlog.md:47「目标分辨率护栏 —— 当前输入无 >0 护栏，期望最小 64」）：
+				   失焦那道夹取（outpaintResIntOf）管不到【打完结账前直接按提交】这条路径，所以这里再判一次。
+				   只挡【非法】那两种（不是数 / ≤0）：1~63 是合法输入，按 t14 F-c 的口径让失焦回写把它写成 64，
+				   不在这里把一次本来正常的提交挡死。空值不算非法（联动语义：留空 = 这一发不带 width/height）。
+				   这一发【不发】：不发出去挨服务端 400，也不让轮次先开出来（上面那行 seq/roundAppend 都不执行）。 */
+				const resGuard = outpaintResGuardBadOf(outpaintResTypedSideOf("width"), outpaintResTypedSideOf("height"));
+				if (resGuard.length > 0) {
+					setNote(outpaintResGuardTextOf(resGuard));
+					return;
+				}
 				/* 0.9.3 ⑤⑦（真机⑤⑦）：每一次提交 = 内联画廊里【新开的一轮】，旧轮一个字都不删。
 				   轮次键 = 自己造的 cardRun：t2 把 cardRun 加进 run body 白名单（OUTPAINT_RUN_FIELDS
 				   / OUTPAINT_CARD_RUN_PATTERN，lib/outpaint.js:2104/:2116），回执原样回显 payload.cardRun
@@ -14118,6 +15395,18 @@ const CARD_ART_ASSET_REV = "0.9.10";
 				delete next[key];
 				return next;
 			});
+			/* 0.9.11 复测④（docs/0.9.x-backlog.md:47「目标分辨率护栏 —— 当前输入无 >0 护栏，期望最小 64」）：
+			   护栏判的是【用户当下在这格里看着的东西】——正在键入的那份（inputBuffer）优先，没在键入才看 draft 里那份归一值。
+			   为什么必须看 buffer 而不是只看 draft：outpaintResIntOf 是【夹取】口径，打「abc」被 outpaintNumOf 兜成 64、
+			   打 0 被夹到 64 ⇒ 「非法」这条路在 draft 上根本看不见，于是框里是 abc、线上交的却是 64 ——
+			   这正是 backlog:47 抱怨的那种「没有护栏」。看 buffer 之后：0 / 负数 / 不是数 当场点名并挡下提交。
+			   留空仍是联动语义（不算非法）；1~63 走 t14 F-c 的【可见回写】（夹到 64 并回写框里），也不在这里拦。 */
+			/* 缓冲的键是【控件键】（res-w / res-h），护栏的键是【参数键】（width / height）⇒ 这里做一次映射；
+			   映射写在这一处，卡片读数与 submit 拦下那两关因此吃的就是同一份当下值。 */
+			const outpaintResTypedSideOf = (key) => {
+				const bufferKey = key === "width" ? "res-w" : "res-h";
+				return bufferHas(bufferKey) ? inputBuffer[bufferKey] : draft[key];
+			};
 			const numberInput = (value, onInput, key, label, step, options) => {
 				const optionsOfInput = options ?? {};
 				const off = optionsOfInput.disabled === true;
@@ -14293,7 +15582,12 @@ const CARD_ART_ASSET_REV = "0.9.10";
 					rowLabel("pixels"),
 					[
 						...padControls,
-						h("span", { key: "px-hint", style: { opacity: 0.7 } }, "px · 负数向内裁"),
+						/* 0.9.11 复测③（backlog:46「预览表信息过密 —— 去掉…四类外扩控件的有效范围提示」）：
+						   这四行末尾那几段【有效范围】灰字（px·负数向内裁 / %·上限 / px·长边≤4096）不再常显 ——
+						   同一份口径本来就在每格控件自己的 title 里（键入时才需要看），默认视图因此少三行长尾。
+						   没有把它们删掉：开发模式（devMode）原样端回来，老的那句「留单位与负数语义」在 dev 下
+						   仍然成立（verify-0.9.3-client.mjs §C 的口径按这轮裁定同步改了，见那两枚钉的注释）。 */
+						devMode ? h("span", { key: "px-hint", "data-outpaint-row-hint": "pixels", style: { opacity: 0.7 } }, "px · 负数向内裁") : null,
 					],
 					"row-pixels",
 				),
@@ -14301,7 +15595,7 @@ const CARD_ART_ASSET_REV = "0.9.10";
 					rowLabel("ratio"),
 					[
 						...ratioPadControls,
-						h("span", { key: "rt-hint", style: { opacity: 0.7 } }, `% · 上限 ${OUTPAINT_FORM_RATIO_PERCENT_MAX}%`),
+						devMode ? h("span", { key: "rt-hint", "data-outpaint-row-hint": "ratios", style: { opacity: 0.7 } }, `% · 上限 ${OUTPAINT_FORM_RATIO_PERCENT_MAX}%`) : null,
 					],
 					"row-ratios",
 				),
@@ -14327,10 +15621,28 @@ const CARD_ART_ASSET_REV = "0.9.10";
 				outpaintFormRow(
 					rowLabel("resolution"),
 					[
-						numberInput(draft.width ?? "", (value) => patchSide("width", value), "res-w", "目标宽", 32, { placeholder: equivalent && equivalent.canvas ? String(equivalent.canvas.width) : "需原图尺寸", hint: "0.9.2 ⑨：留空＝这一格跟其它档联动（占位就是联动出来的等效宽高，提交也交这一份）· 输入即时夹到 64–4096（R1）· 0.9.3 ⑩：输入框不再被「像素吸附」折格点（打 100 就留 100），吸附只剩提交时的「贴边归零」；目标画布那侧的 ceil 吸附口径不变 · t14 F-c：失焦 / Enter 把框里回写成规范化值（打 50 失焦就是 64，不再框里 50、线上 64）· 0.9.11 复测③：这一格拥有的是【画布】—— Enter / 失焦 结算时先按「像素吸附」向上吸到格点（打 1300 · 吸附 16px ⇒ 1312），再把四边按内核居中式摊开（每边 = 画布差 ÷ 2，奇数余数给右/下），于是「外扩边距」「外扩比例」两行与 MP 当场跟着联动；吸附多出来的那几像素在提示行点名（不是丢边距，「像素吸附」调 0 就不吸）", live: (value) => patchSide("width", value), commit: (value) => patchSide("width", value, true), arrow: (next) => String(outpaintInputSideOf(next, draft.snap)) }),
+						numberInput(draft.width ?? "", (value) => patchSide("width", value), "res-w", "目标宽", 32, { placeholder: equivalent && equivalent.canvas ? String(equivalent.canvas.width) : "需原图尺寸", hint: "0.9.2 ⑨：留空＝这一格跟其它档联动（占位就是联动出来的等效宽高，提交也交这一份）· 输入即时夹到 64–4096（R1）· 0.9.3 ⑩：输入框不再被「像素吸附」折格点（打 100 就留 100），吸附只剩提交时的「贴边归零」；目标画布那侧的 ceil 吸附口径不变 · t14 F-c：失焦 / Enter 把框里回写成规范化值（打 50 失焦就是 64，不再框里 50、线上 64）· 0.9.11 复测③：这一格拥有的是【画布】—— Enter / 失焦 结算时先按「像素吸附」向上吸到格点（打 1300 · 吸附 16px ⇒ 1312），再把四边按内核居中式摊开（每边 = 画布差 ÷ 2，奇数余数给右/下），于是「外扩边距」「外扩比例」两行与 MP 当场跟着联动；吸附多出来的那几像素在提示行点名（不是丢边距，「像素吸附」调 0 就不吸）· 0.9.11 复测④：这一格有护栏 —— 打 0 / 负数 / 不是数（含「abc」这种键入残值）都不会被当成「64」悄悄提交：那一行下方出「目标宽/高必须是一个大于 0 的数（最小 64）」，提交被挡下，等你把它填成一个数或清空回到联动（1–63 仍然按 t14 F-c 夹到 64 并回写框里，那是可见的规范化，不是猜）", live: (value) => patchSide("width", value), commit: (value) => patchSide("width", value, true), arrow: (next) => String(outpaintInputSideOf(next, draft.snap)) }),
 						h("span", { key: "x", style: { opacity: 0.7 } }, "×"),
-						numberInput(draft.height ?? "", (value) => patchSide("height", value), "res-h", "目标高", 32, { placeholder: equivalent && equivalent.canvas ? String(equivalent.canvas.height) : "需原图尺寸", hint: "0.9.2 ⑨：留空＝联动（所见占位 == 所交宽高），输入过就以输入为准，清空回到联动 · 输入即时夹到 64–4096（R1）· 0.9.3 ⑩：和「目标宽」同一口径 —— 输入框不再被「像素吸附」折格点（打 100 就留 100），吸附只剩提交时的「贴边归零」；目标画布那侧的 ceil 吸附口径不变 · t14 F-c：失焦 / Enter 把框里回写成规范化值（打 50 失焦就是 64）· 0.9.11 复测③：与「目标宽」同一口径 —— 这一格动的是画布，失焦 / Enter 按「像素吸附」结算并把四边按内核居中式摊开（守恒式：画布 = 原图(含缩放) + 四边），四行读数一次对齐", live: (value) => patchSide("height", value), commit: (value) => patchSide("height", value, true), arrow: (next) => String(outpaintInputSideOf(next, draft.snap)) }),
-						h("span", { key: "res-hint", style: { opacity: 0.7 } }, `px · 长边 ≤${OUTPAINT_FORM_RES_MAX}`),
+						numberInput(draft.height ?? "", (value) => patchSide("height", value), "res-h", "目标高", 32, { placeholder: equivalent && equivalent.canvas ? String(equivalent.canvas.height) : "需原图尺寸", hint: "0.9.2 ⑨：留空＝联动（所见占位 == 所交宽高），输入过就以输入为准，清空回到联动 · 输入即时夹到 64–4096（R1）· 0.9.3 ⑩：和「目标宽」同一口径 —— 输入框不再被「像素吸附」折格点（打 100 就留 100），吸附只剩提交时的「贴边归零」；目标画布那侧的 ceil 吸附口径不变 · t14 F-c：失焦 / Enter 把框里回写成规范化值（打 50 失焦就是 64）· 0.9.11 复测③：与「目标宽」同一口径 —— 这一格动的是画布，失焦 / Enter 按「像素吸附」结算并把四边按内核居中式摊开（守恒式：画布 = 原图(含缩放) + 四边），四行读数一次对齐 · 0.9.11 复测④：这一格也有护栏 —— 打 0 / 负数 / 不是数（含「abc」这种键入残值）都不会被当成「64」悄悄提交：那一行下方出「目标宽/高必须是一个大于 0 的数（最小 64）」，提交被挡下，等你把它填成一个数或清空回到联动", live: (value) => patchSide("height", value), commit: (value) => patchSide("height", value, true), arrow: (next) => String(outpaintInputSideOf(next, draft.snap)) }),
+						devMode ? h("span", { key: "res-hint", "data-outpaint-row-hint": "resolution", style: { opacity: 0.7 } }, `px · 长边 ≤${OUTPAINT_FORM_RES_MAX}`) : null,
+						/* 0.9.11 复测④：护栏读数就挂在【这一行下方】（不是最底下那行灰字），
+						   它说清是哪一格、收到的是什么、以及要怎么办（填一个数或清空回到联动）。
+						   这一枚只在真的非法时出现；submit 那一关用的是同一份措辞（outpaintResGuardTextOf），
+						   所以「看得见的那句」与「拦下时那句」不会各写一遍再漂。 */
+						outpaintResGuardBadOf(outpaintResTypedSideOf("width"), outpaintResTypedSideOf("height")).length > 0
+							? h(
+									"span",
+									{
+										key: "res-guard",
+										"data-outpaint-res-guard": "bad",
+										role: "status",
+										"aria-live": "polite",
+										title: "这一行只判「这一格今天能不能交」：留空算联动、1~63 会夹到 64 并回写框里（t14 F-c），只有 0 / 负数 / 不是数才拦 —— 那种残值以前会被静默夹成 64 交出去。",
+										style: { ...OUTPAINT_FORM_DRAG_STYLE, color: "var(--dsw-alias-state-warn-primary, inherit)", fontWeight: 600 },
+									},
+									outpaintResGuardTextOf(outpaintResGuardBadOf(outpaintResTypedSideOf("width"), outpaintResTypedSideOf("height"))),
+								)
+							: null,
 					],
 					"row-resolution",
 				),
@@ -14500,12 +15812,28 @@ const CARD_ART_ASSET_REV = "0.9.10";
 				   （只有 1–4 四档，弹性宽没有意义，反而会把 label 顶走）。 */
 				h(
 					"div",
-					{ key: "count-row", "data-outpaint-count-row": "true", style: OUTPAINT_FORM_COUNT_ROW_STYLE },
-					h("span", { style: OUTPAINT_FORM_COUNT_LABEL_STYLE }, "抽数"),
-					slider(draft.count, OUTPAINT_FORM_COUNT_MIN, OUTPAINT_FORM_COUNT_MAX, 1, (value) => patch({ count: Math.round(value) }), "count-slider", "抽数", { style: OUTPAINT_FORM_COUNT_SLIDER_STYLE, hint: "一次跑几张（1–4，与 comfy_outpaint 的 count 同义；默认走条目/全局设置）" }),
-					h("span", { key: "count-readout", "data-outpaint-count-readout": "true", style: { fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" } }, `${draft.count}`),
-				),
-				h(
+						{ key: "count-row", "data-outpaint-count-row": "true", style: OUTPAINT_FORM_COUNT_ROW_STYLE },
+						h("span", { style: OUTPAINT_FORM_COUNT_LABEL_STYLE }, "抽数"),
+						slider(draft.count, OUTPAINT_FORM_COUNT_MIN, OUTPAINT_FORM_COUNT_MAX, 1, (value) => patch({ count: Math.round(value) }), "count-slider", "抽数", { style: OUTPAINT_FORM_COUNT_SLIDER_STYLE, hint: "一次跑几张（1–4，与 comfy_outpaint 的 count 同义；默认走条目/全局设置）" }),
+						h("span", { key: "count-readout", "data-outpaint-count-readout": "true", style: { fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" } }, `${draft.count}`),
+					),
+					/* 0.9.11 retest 复测②（docs/0.9.x-backlog.md:45「画布内滚轮 —— 期望只缩放视图、不滚动会话；
+					   复用局部重绘的滚轮捕获逻辑」）：扩图卡这边【从来没有】滚轮处理，所以滚轮在画布上
+					   完全交给了会话（用户原话：滚轮把整段会话卷走）。局部重绘在 0.9.10 R5 已经结清同一件事，
+					   这里【复用那一套】而不是新造一条：
+			   ① 必须原生 addEventListener + 显式关掉 passive —— React 的合成滚轮属性在文档根上是 passive
+						  注册的，preventDefault 在它里面【无效】（现势口径与根因写在局部重绘那对注释里，
+						  不在这里再抄一份，避免两处口径漂）；
+					   ② handler 复用本卡自己的 zoomBy（与「－ / ＋」两枚按钮同一条路、同一枚 outpaintZoomStepOf
+						  步进口径）⇒ 滚轮与按钮产生的视角完全一致，不会两套缩放常量；
+					   ③ 两个方向都要 preventDefault + stopPropagation ⇒ 向上不滚会话、向下也不冒到祖先滚动容器；
+					   ④ effect 不带 deps、依赖 canvasRef.current ⇒ 每次 pass 都先卸后挂，不重复登记（0.9.10 R5
+						  同一条口径）；
+					   ⑤ 闸门：canvas 没有 addEventListener（渲染层夹具的桩元素没有方法）⇒ 整段跳过，
+						  渲染层用例不受影响。这一条的【行为级】证据只能在真机看（离线 harness 里没有滚轮事件），
+						  离线能钉的只有「挂点与形状对得上」那一条，交付里如实点名。 */
+					/* 0.9.11 retest 复测② 的滚轮挂载写在组件体里（resetView 之后那一段），不在 children 里调 hook。 */
+					h(
 					"div",
 					{ key: "preview-area", style: OUTPAINT_FORM_PREVIEW_STYLE },
 					/* 0.9.1 需求②-二：画布上方只有视角控件（缩小 / 放大 / 复位），点击一次都不发扩图参数；
@@ -14534,14 +15862,22 @@ const CARD_ART_ASSET_REV = "0.9.10";
 								"data-outpaint-reposition": reposition === true ? "on" : "off",
 								"aria-pressed": reposition === true ? "true" : "false",
 								"aria-label": "按住原图 = 挪裁框（目标画布尺寸不变）",
-								title: "只改这张预览表的拖拽语义，一个扩图参数都不发：开（0.9.11 复测③ 起的默认）= 按住原图块把目标裁框在原图里挪，每一轴两条边距之和守恒 ⇒ 目标画布尺寸不变，那一行控件表会切到「固定像素」并明说；关 = 「目标比例」「目标分辨率」两档按住原图块退回平移视角（0.9.3 ② 的老语义，用户明确要退回时才关；关掉只在这一张卡里生效，刷新后回到打开）。",
+								title: "只改这张预览表的拖拽语义，一个扩图参数都不发：开（0.9.11 复测③ 起的默认）= 按住原图块【移动的是目标裁框】——把裁框在原图里挪位置，每一轴两条边距之和守恒 ⇒ 目标画布尺寸不变，那一行控件表会切到「固定像素」并明说；关 = 按住原图块【移动的是原图本身】（「目标比例」「目标分辨率」两档的老语义，0.9.3 ②，用户明确要退回时才关；关掉只在这一张卡里生效，刷新后回到打开）。0.9.11 复测①：状态现在写在按钮字面上（开 / 关），不再靠底色反色 —— 反色那两枚宿主色变量在真机上会让这四个字看不见。",
 								onClick: toggleReposition,
 								style: {
 									...OUTPAINT_FORM_BUTTON_STYLE,
-									...(reposition === true ? { background: "var(--dsw-alias-brand-primary, inherit)", color: "var(--dsw-alias-brand-contrast, inherit)", fontWeight: 600 } : null),
+									/* 0.9.11 retest 复测①（docs/0.9.x-backlog.md:44「裁框挪动按钮 — 功能不明；激活态文字消失」）：
+									   旧写法打开态把 background 换成 --dsw-alias-brand-primary、color 换成 --dsw-alias-brand-contrast，
+									   两枚都带 `inherit` 兜底 —— 真机上那对变量要么解析成同一色系、要么兜回 inherit，
+									   结果就是「底色变了、那四个字没了」。这条不再碰 color，底色只叠一层中性半透明
+									   （任何主题下文字都还在），并把【状态写进字面】—— 于是「功能不明」与「文字消失」
+									   一次结清：开=挪裁框、关=挪原图，字面自己说清楚，不靠脸色。
+									   （tests/verify-outpaint-card-render.mjs §8 那条「两态只差 background/color/fontWeight」
+									   的样式口径钉随这条同步改，逐条披露在实现报告里。） */
+									...(reposition === true ? { background: "rgba(127, 127, 127, 0.28)", fontWeight: 700 } : null),
 								},
 							},
-							"挪裁框",
+							reposition === true ? "挪裁框 开" : "挪裁框 关",
 						),
 						h("span", { key: "view-readout", "data-outpaint-view-readout": "true", style: { fontVariantNumeric: "tabular-nums", opacity: 0.8 } }, `视角 ${Math.round(view.zoom * 100)}%`),
 						devMode
@@ -14766,16 +16102,41 @@ const CARD_ART_ASSET_REV = "0.9.10";
 					h(
 						"div",
 						{ key: "preview-text", style: { display: "flex", flexDirection: "column", gap: "2px" } },
-						h("span", { style: { fontWeight: 600 } }, preview ? `目标画布 ${preview.canvas.width}×${preview.canvas.height} · latent ${preview.latent.width}×${preview.latent.height}` : "画布待取原图尺寸"),
+						/* 0.9.11 retest 复测⑤（docs/0.9.x-backlog.md:48「尺寸提示排序 —— 一行集中显示：原图尺寸、
+						   原图缩放后尺寸、目标尺寸、latent 尺寸；下一行放扩图方向提示」）：
+						   旧写法这四枚数【散在三行】—— 目标画布+latent 在第一行、四边在第二行、原图+缩放后在第三行
+						   （中间还夹着原图路径）⇒ 同一发的四个数要横跨三行去对。现在按用户点名的顺序并成一枚读数：
+						   原图 → 缩放后 → 目标画布 → latent。
+						   「目标画布 W×H · latent W×H」这个子串【原样保留】，不是顺手改口径：
+						   tests/verify-outpaint-card-render.mjs:694 / :866 / :1129 / :1136 / :1636、
+						   tests/probe-0.9.2-card.mjs:166、tests/verify-0.9.3-client.mjs:479 的 canvasReadout
+						   都按这枚子串取数 ⇒ 这一行只是在它【前面】并上原图与缩放后两枚。 */
 						h(
 							"span",
-							{ key: "pads-line", style: { opacity: 0.8, fontVariantNumeric: "tabular-nums" } },
+							{ key: "sizes-line", "data-outpaint-sizes": "true", style: { fontWeight: 600, fontVariantNumeric: "tabular-nums" } },
+							preview
+								? `原图 ${board.source ? `${board.source.width}×${board.source.height}` : "—"} · 缩放后 ${preview.scaledSource ? `${preview.scaledSource.width}×${preview.scaledSource.height}` : "—"} · 目标画布 ${preview.canvas.width}×${preview.canvas.height} · latent ${preview.latent.width}×${preview.latent.height}`
+								: "画布待取原图尺寸",
+						),
+						h(
+							"span",
+							{ key: "pads-line", "data-outpaint-pads-line": "true", style: { opacity: 0.8, fontVariantNumeric: "tabular-nums" } },
 							preview && preview.pads
-								? `四边 L${preview.pads.left} R${preview.pads.right} T${preview.pads.top} B${preview.pads.bottom} · 方向 ${directionLabel || "无"} · 吸附 ${preview.snap}px · 边距来源：${OUTPAINT_FORM_PADS_SOURCE_LABELS[preview.padsSource] ?? preview.padsSource}`
+								? `四边 L${preview.pads.left} R${preview.pads.right} T${preview.pads.top} B${preview.pads.bottom} · 方向 ${directionLabel || "无"} · 吸附 ${preview.snap}px`
 								: "四边待算（没有原图尺寸时只有「按比例」画板能自算）",
 						),
+						/* 复测③（docs/0.9.x-backlog.md:46「去掉重复的原图路径 … 原图路径与黄字一起折叠进 debug；
+						   边距来源提示去掉（当前版本四类控件已共享一套来源）」）：
+						   原图【尺寸】已经在上面那一行，这一行于是只剩一条路径 —— 而同一发的路径在卡顶与回执里
+						   已经报过一遍，默认视图里它是重复信息。现在：读到原图 ⇒ 默认不显示这一行，路径整行挪进 dev；
+						   还没读到原图（loading / missing / error）⇒ 状态行【照旧常显】，那种时候它不是重复，是真话。
+						   下面那枚 dev 行把「边距来源」也从默认视图挪了过来（措辞一字未改）——
+						   OUTPAINT_FORM_PADS_SOURCE_LABELS 这枚查表因此仍在源码里出现一次
+						   （tests/outpaint_form_fixture_test.cjs:151 按字符串钉它，挪进 dev 行正好满足）。 */
 						board.source
-							? h("span", { key: "src", style: { opacity: 0.8 } }, `原图 ${board.source.width}×${board.source.height}${board.source.name ? ` · ${board.source.name}` : ""} · 缩放后 ${preview ? `${preview.scaledSource.width}×${preview.scaledSource.height}` : "—"}`)
+							? devMode
+								? h("span", { key: "src", "data-outpaint-src": "true", style: { opacity: 0.7, fontSize: "11px" } }, `原图 ${board.source.width}×${board.source.height}${board.source.name ? ` · ${board.source.name}` : ""} · 缩放后 ${preview ? `${preview.scaledSource.width}×${preview.scaledSource.height}` : "—"}`)
+								: null
 							: h("span", { key: "missing", style: { opacity: 0.8 } }, board.status === "loading"
 								? "正在读取原图尺寸…"
 								: board.status === "missing"
@@ -14783,6 +16144,9 @@ const CARD_ART_ASSET_REV = "0.9.10";
 									: board.error !== ""
 										? board.error
 										: "原图 / 画板读取失败（服务端 /comfyui/outpaint/board 没有回应可读的 error 字段）"),
+						devMode && preview && preview.pads
+							? h("span", { key: "pads-source", "data-outpaint-pads-source": "true", style: { opacity: 0.7, fontSize: "11px" } }, `边距来源：${OUTPAINT_FORM_PADS_SOURCE_LABELS[preview.padsSource] ?? preview.padsSource}`)
+							: null,
 						/* t41-3) board 失败时把服务端那句真话显示在上面，并给一条重试（只 +1 计数，
 						   走的就是同一条 effect 取数路径）；缺省解析出的条目说明也照 board.notes 显示。 */
 						/* t51：签名 URL 作废时 board.status 还是 "ready"（原图尺寸是上一轮读到的真值），
@@ -14918,7 +16282,11 @@ const CARD_ART_ASSET_REV = "0.9.10";
 							? h(
 								"span",
 								{ key: "direction-line", "data-outpaint-direction": directionLabel, style: OUTPAINT_FORM_DRAG_STYLE },
-								`方向：${directionLabel}${outpaintDirectionCountOf(preview.pads) === 1 ? "（只有这一侧外扩：模型看到的裁剪框会退化成这一条带，参考会失真 —— 把另一侧也给一点，或改用四边都有外扩的设法）" : ""}`,
+								/* 复测③（backlog:46「黄字信息量过大」）：单侧外扩那条【事实】留着，只是把「怎么办」
+								   那半句挪进 dev；默认视图只说「会退化成一条带」这件事。
+								   tests/verify-outpaint-card-render.mjs 取的是 data-outpaint-direction 那枚 attr，
+								   attr 值就是 directionLabel，一字未动 ⇒ 那枚钉不受影响。 */
+								`方向：${directionLabel}${outpaintDirectionCountOf(preview.pads) === 1 ? `（只有这一侧外扩：裁剪框会退化成一条带${devMode ? "，参考会失真 —— 把另一侧也给一点，或改用四边都有外扩的设法" : ""}）` : ""}`,
 							)
 							: null,
 						geom && geom.cropped
@@ -14939,7 +16307,18 @@ const CARD_ART_ASSET_REV = "0.9.10";
 									};
 									const clamped = ["left", "right", "top", "bottom"].map(cutText).filter((t) => t !== "").join("；");
 									const cut = (edgeA, edgeB) => Math.abs(Math.min(0, preview.pads[edgeA])) + Math.abs(Math.min(0, preview.pads[edgeB]));
-									return `向内裁：原图块有 ${cut("left", "right")}×${cut("top", "bottom")}px 落在目标框外（图上那截虚线半透明 = 会被裁掉的像素；这一发按生效值画）。${clamped === "" ? "" : `被夹小的轴：${clamped}。`}${clamped === "" ? "「孤海外补画板（可视化）」每轴保底 10% 原图：这一次没触到上限。" : "这台 ComfyUI 有核心 ImageCrop 时，向内裁由插件在画板上游预裁原图完成（成图里裁框之外不再留原图，画布尺寸不变）；缺该节点才退回画板自己裁（每轴保底 10% 原图）。"}`;
+									/* 复测③（backlog:46「黄字信息量过大 … 折叠进 debug」）：默认视图只留两件事——
+									   ①「有多少像素会被裁掉」这一句短读数；②被夹小的轴那三数（请求 / 生效 / 差）：
+									   那三数是 0.9.11 复测② D2「所见即所得」要求【必须看得见】的（那 53px 不能像凭空消失），
+									   所以它不折叠。折叠掉的是后面那段机制解释（画板每轴保底 10% / 有核心 ImageCrop 时
+									   由插件在画板上游预裁…），整段原样挪进 dev 分支，一个字没改。
+									   ⇒ docs/0.9.11-final-verify.md §5② 那条真机要看的东西不会因为减负而看不到。 */
+									const head = `向内裁：原图块有 ${cut("left", "right")}×${cut("top", "bottom")}px 落在目标框外（图上虚线 = 会被裁掉的像素）。`;
+									const numbers = clamped === "" ? "" : `被夹小的轴：${clamped}。`;
+									const devTail = clamped === ""
+										? "这一发按生效值画；「孤海外补画板（可视化）」每轴保底 10% 原图：这一次没触到上限。"
+										: "这台 ComfyUI 有核心 ImageCrop 时，向内裁由插件在画板上游预裁原图完成（成图里裁框之外不再留原图，画布尺寸不变）；缺该节点才退回画板自己裁（每轴保底 10% 原图）。";
+									return `${head}${numbers}${devMode ? devTail : ""}`;
 								})(),
 							)
 							: null,
@@ -14948,6 +16327,20 @@ const CARD_ART_ASSET_REV = "0.9.10";
 								"span",
 								{ key: "latent-gap", style: { ...OUTPAINT_FORM_DRAG_STYLE, color: "var(--dsw-alias-state-warn-primary, inherit)" } },
 								`latent 与画布差 ${preview.cropGap}px：编码器 cover-crop 超过服务端容差 ${OUTPAINT_FORM_CROP_TOL}px 会以 400 拒绝（把「像素吸附」调到 8/16/32/64 即可对齐）。`,
+							)
+							: null,
+						/* F-A4（1.0.0 t7）：服务端预览给的那句「说不准」进卡片 —— 之前它只在工具回执里，
+						   用户在这张表上看不见「这一发提交时可能被空带护栏挡」。文案原样搬运，不改写。 */
+						bandWarnLines.length > 0
+							? h(
+								"span",
+								{
+									key: "band-warn",
+									"data-outpaint-band-warn": String(bandWarnLines.length),
+									title: "这一句是服务端预览给的：卡片不重写措辞，也不自己判「会不会被挡」（那要在客户端重算一遍服务端的判据，两套口径迟早漂）",
+									style: { fontSize: "11px", lineHeight: "15px", color: "var(--dsw-alias-state-warn-primary, inherit)" },
+								},
+								bandWarnLines.join(" "),
 							)
 							: null,
 					),
@@ -16501,6 +17894,15 @@ const CARD_ART_ASSET_REV = "0.9.10";
 			for (const key of ["seed", "count", "mp", "width", "height"]) {
 				if (draft[key] !== undefined && draft[key] !== null && Number.isFinite(Number(draft[key]))) body[key] = Number(draft[key]);
 			}
+			/* 0.9.11 复测⑦（backlog:51-52）：降噪只在这一次真的交了一个数时才带这一键。
+			   没碰滑杆 / 那条条目没绑 ⇒ draft.denoise 是 undefined ⇒ 【不带】，服务端因此不写那个输入，
+			   按「条目 defaults > 工作流图里那份」跑（= 用户口径的「默认取该工作流导入值」）。
+			   形状在这里只兜一层（是不是个数），范围归服务端判：卡片 submit 那关已经先按载荷范围拦过一次，
+			   这一层是给「夹具/旧页面」兜底，越界的数交出去会被 400 点名，不会被静默改写。 */
+			if (draft.denoise !== undefined && draft.denoise !== null && draft.denoise !== "") {
+				const denoiseNum = Number(draft.denoise);
+				if (Number.isFinite(denoiseNum)) body.denoise = denoiseNum;
+			}
 			if (draft.strict === true) body.strict = true;
 			if (INPAINT_CARD_RUN_PATTERN.test(String(cardRun || ""))) body.cardRun = cardRun;
 			for (const key of inpaintRefSlotKeysOf(refs).map((n) => `image${n}`)) {
@@ -16517,6 +17919,56 @@ const CARD_ART_ASSET_REV = "0.9.10";
 			const mp = inpaintNumArgOf(args, "mp");
 			if (mp !== undefined) draft.mp = mp;
 			return draft;
+		};
+		/* ---- 0.9.11 复测⑦（docs/0.9.x-backlog.md:51-52）：卡上的降噪（denoise）滑杆 ------------------
+		   用户原话：「新增局部重绘工作流的降噪参数绑定；局部重绘控件提供 slider（0–1、步进 0.01、
+		   默认取该工作流导入值），位置在「提交修改」上方。」
+		   数据只有一份来源：服务端 /board 载荷里那把 additive 的 `denoise`（lib/inpaint.js 的
+		   inpaintDenoiseReportOf 一次算清三态）。客户端【不】自己翻 bindings、【不】自己测算默认值、
+		   【不】在本地写死第二份范围 —— 载荷给什么就用什么，最终裁判是服务端那一发 400。
+		   三态（队长 m00652 裁定 1）：
+		     ① 已绑 + 读得出可预填值 ⇒ 出滑杆，停在「这条工作流导入时那份值」上；但【没碰过就不发这一键】。
+		     ② 已绑 + 读不出数值（那一处是连线 / 不是 0~1 的数）⇒ 出滑杆但不预填，仍然【拖了才发】。
+		     ③ 未绑 ⇒ 滑杆禁住、读数写「未绑定」，并且【不发这一键】（这一键在图里没有落点）。 */
+		const inpaintDenoiseViewOf = (payload) => {
+			const rawIn = payload !== null && typeof payload === "object" && !Array.isArray(payload) ? payload.denoise : null;
+			/* 载荷里【没有】这一键时是 undefined 而不是 null（旧服务端 / 服务端没绑定时也可能整个不给）⇒
+			   先归一成 null，否则下面 raw.range 会在 undefined 上炸（0.9.6 编辑器夹具的旧桩就没有这一键，
+			   当场崩给我看了：Cannot read properties of undefined (reading 'range')）。 */
+			const raw = rawIn === undefined ? null : rawIn;
+			const rangeOk = raw !== null && Array.isArray(raw.range) && raw.range.length === 2 && Number.isFinite(Number(raw.range[0])) && Number.isFinite(Number(raw.range[1])) && Number(raw.range[0]) < Number(raw.range[1]);
+			const range = rangeOk ? [Number(raw.range[0]), Number(raw.range[1])] : [0, 1];
+			const step = raw !== null && Number.isFinite(Number(raw.step)) && Number(raw.step) > 0 ? Number(raw.step) : 0.01;
+			const bound = raw !== null && raw.bound === true;
+			const value = raw !== null && raw.value !== undefined && raw.value !== null && Number.isFinite(Number(raw.value)) ? Number(raw.value) : null;
+			const note = raw !== null && typeof raw.note === "string" ? raw.note : "";
+			const where = raw !== null && typeof raw.node === "string" && raw.node !== "" ? `#${raw.node}.${typeof raw.input === "string" ? raw.input : "?"}` : "";
+			return { present: raw !== null, bound, range, step, value, note, where };
+		};
+		/* 提交那一次的三态出口：要不要带这一键、要不要当场把话说明白（不发 + 点名）。
+		   判据顺序固定：未绑 ⇒ 不发（连「非法」都谈不上）；没碰过 ⇒ 不发（这就是「默认取该工作流导入值」的实现）；
+		   碰过但不是数 ⇒ 不发 + 点名；超出载荷给的范围 ⇒ 不发 + 点名（插件不替用户夹到边界）。 */
+		const inpaintDenoiseSendOf = (view, touched, value) => {
+			if (view.bound !== true) return { send: null, error: null };
+			if (touched !== true) return { send: null, error: null };
+			const n = Number(value);
+			if (value === null || value === undefined || value === "" || !Number.isFinite(n)) {
+				return { send: null, error: `降噪那一格这次不是一个数（收到「${String(value)}」）⇒ 没有提交，插件不替你猜一个值：把滑杆拖一下再提交，或按「不调」回到「按这条工作流自己那份跑」。` };
+			}
+			if (n < view.range[0] || n > view.range[1]) {
+				return { send: null, error: `降噪这次是 ${n}，超出这条条目给的范围 ${view.range[0]}~${view.range[1]} ⇒ 没有提交（插件不替你夹到边界）：把滑杆拖回范围内，或按「不调」回到按工作流那份跑。` };
+			}
+			return { send: n, error: null };
+		};
+		/* 读数那一枚的可见文字：只有短标签与数值（0.9.6 ⑥「编辑器内不得有文字引导说明」那条仍然生效，
+		   整句解释放在 title 里）。三种读数：有值未调 / 已调（带这次值）/ 未绑定；外加「绑了但读不出预填值」。 */
+		const inpaintDenoiseReadoutOf = (view, touched, value) => {
+			if (view.bound !== true) return "未绑定";
+			if (touched === true) {
+				const n = Number(value);
+				return Number.isFinite(n) ? String(n) : "不是数";
+			}
+			return view.value === null ? "未预填" : `按 ${view.value}`;
 		};
 		const inpaintFormErrorOf = (status, data) => {
 			if (data && typeof data === "object") {
@@ -17444,6 +18896,15 @@ const CARD_ART_ASSET_REV = "0.9.10";
 			/* 回显与提交读同一枚真值 ⇒ 不会出现「看到的是 A、提交出去的是 B」。 */
 			const effectivePrompt = refinedPrompt !== "" ? refinedPrompt : promptArg;
 			const [maskSavedAt, setMaskSavedAt] = useState(0);
+			/* 0.9.11 复测⑦（backlog:51-52）：这一格的两个状态合起来才是「要不要发 denoise 这一键」——
+			   denoiseTouched = 用户在这张卡上【动过】滑杆没有（没动过 ⇒ 不发这一键，让服务端按工作流那份跑，
+			   这就是「默认取该工作流导入值」的实现方式：插件从不替用户测算）；
+			   denoiseValue = 滑杆当前那个数（只在 touched 之后有意义）。
+			   不进本卡快照（inpaintCardPrefs）：刷新回来回到「未调整」是有意为之——降噪是【这一发】的参数，
+			   而快照里那份笔迹/提示词是【这一轮】的现场；把它记进快照会让下一次提交悄悄带上上一次的降噪。 */
+			const [denoiseTouched, setDenoiseTouched] = useState(false);
+			const [denoiseValue, setDenoiseValue] = useState(null);
+			const denoiseView = inpaintDenoiseViewOf(board.payload);
 			/* 0.9.7 ⑤：画廊某一格取不到图时（票过期 / 文件被移走）就地标 broken，别让整排缩略图一起没。 */
 			const [galleryBroken, setGalleryBroken] = useState({});
 			/* 0.9.7 ⑥：内联画廊里那一格蒙版预览。真值只有两个来源：这次 submit 的落盘回执，
@@ -18128,6 +19589,14 @@ const CARD_ART_ASSET_REV = "0.9.10";
 					);
 					return;
 				}
+				/* 0.9.11 复测⑦（backlog:51-52）：降噪那一关排在【连蒙版都不落盘】之前 —— 非法值当场点名、
+				   这一发一个请求都不发（与 strict 尺寸、prompt 必填那两关同一条纪律：别先干活再报错）。
+				   三态里 send:null 的两种（没绑 / 没碰过）⇒ body 不带这一键 ⇒ 服务端按这条工作流自己那份跑。 */
+				const denoiseOut = inpaintDenoiseSendOf(denoiseView, denoiseTouched, denoiseValue);
+				if (denoiseOut.error !== null) {
+					setNote(denoiseOut.error);
+					return;
+				}
 				setBusy(true);
 				flushPrefs();
 				/* 0.9.11 R1：那行回执写的是「还没有提交」，真提交出去了就不该继续挂在卡上。
@@ -18157,6 +19626,8 @@ const CARD_ART_ASSET_REV = "0.9.10";
 						maskPath,
 						prompt: effectivePrompt,
 						negative: negativeArg,
+						/* 0.9.11 复测⑦：这一发真的要带的降噪值（没绑 / 没碰过 ⇒ 不带这一键）。 */
+						...(denoiseOut.send === null ? {} : { denoise: denoiseOut.send }),
 						...optional,
 					};
 					const body = inpaintRunBodyOf({ sessionId, cwd, workflow: workflowArg, image }, draft, refs, cardRun);
@@ -18259,6 +19730,14 @@ const CARD_ART_ASSET_REV = "0.9.10";
 						if (exported.ink === true && exported.dataUrl !== "") {
 							const maskSaved = await jsonPostStatus(INPAINT_FORM_MASK_ROUTE, inpaintMaskSaveBodyOf({ sessionId, workflow: workflowArg, image }, exported.dataUrl));
 							if (maskSaved && maskSaved.ok === true && maskSaved.data && typeof maskSaved.data.path === "string" && maskSaved.data.path !== "") {
+								/* 1.0.0 t7（收 t9 复核的 (c)）：入栈必须排在换 maskPathRef【之前】。pushHistory 存的
+								   是「改动之前」那四件套（笔迹 / 回捡层 / 清空标记 / 蒙版路径 —— 见 pushHistory 那一段），
+								   而早先的写法把入栈放在下面 copied===true 那一格里：那时 maskPathRef 已经被换成
+								   刚落盘的新那份 ⇒ 撤销只回笔迹与图层，蒙版路径停在新的那一枚，注释里那句
+								   「旧蒙版路径跟着回去」就成了空话。挪到这一格之前，撤销一步整份还原改写前那四件套
+								   （旧蒙版文件仍在插件蒙版库里，不删盘上任何东西）。tests/verify-0.9.10-refine.mjs
+								   §15/§15b 按这条同步（桩件在入栈那一刻记下面具里的 maskPath）。逐条披露。 */
+								pushHistory("refine");
 								maskPathRef.current = maskSaved.data.path;
 								setMaskTile({
 									url: typeof maskSaved.data.url === "string" ? maskSaved.data.url : "",
@@ -18275,10 +19754,17 @@ const CARD_ART_ASSET_REV = "0.9.10";
 						// 落盘这一步失败不吞掉改写好的提示词：那才是用户按这枚按钮要拿的东西
 					}
 					if (copied === true) {
+						/* 0.9.10 轮 F2（CHANGELOG.md 0.9.10 段登记的真机观感：「复制到新编辑区」之后那枚「撤销」
+						   按钮变灰）+ 1.0.0 复测 T5 收口：旧写法把 historyRef 直接清空 ⇒ 用户刚画的那几笔
+						   从撤销栈里消失，按完这枚按钮就【撤不回去】了 —— 而这一步本来就是一次对画布的改动。
+						   入栈【不在这一格】：它在上面蒙版落盘成功那一格里、换 maskPathRef 之前（t9 复核的 (c)：
+						   放在这里的话快照里的蒙版路径已经是新那份，撤销回不去）。这一格只做换层与清redo。
+						   redoRef 仍然清空：换层之后「重做」指向的是一条已经不存在的笔迹，留着是假希望
+						   （0.9.7 裁定：重做没有按钮，Ctrl+Y 才用得上它）。
+						   tests/verify-0.9.10-refine.mjs §15/§15b 那几枚钉按这条同步，逐条披露。 */
 						strokesRef.current = [];
 						layersRef.current = seedLayer === null ? [] : [seedLayer];
 						redoRef.current = [];
-						historyRef.current = [];
 						clearedRef.current = false;
 						setHistoryTick((n) => n + 1);
 						/* 0.9.11 复测 [1]（队长裁定 D1 ①）：不再 bump boardTick 等回捡链，改成【就地换层】——
@@ -18708,6 +20194,73 @@ const CARD_ART_ASSET_REV = "0.9.10";
 							},
 							refineFeedback.text,
 						),
+				/* 0.9.11 复测⑦（docs/0.9.x-backlog.md:51-52，用户规格逐字：slider「0–1、步进 0.01、默认取该
+				   工作流导入值」，「位置在「提交修改」上方」）：这一行就排在那枚按钮正上方。
+				   三态（队长裁定 1）：已绑 ⇒ 滑杆可用并预填在「这条工作流自己那份」上；已绑但读不出数值 ⇒
+				   滑杆可用、停在范围下沿当占位、读数写「未预填」（绝不替用户猜一个数）；未绑 ⇒ 滑杆禁用、
+				   读数写「未绑定」，并且这一发【不发】denoise 这一键。可见文字只有标签与数值读数
+				   （0.9.6 ⑥「编辑器内不得有文字引导说明」仍然生效），整句解释放在 title 与卡上那行 note。 */
+				h(
+					"div",
+					{
+						"data-inpaint-row": "denoise",
+						"data-inpaint-denoise-state":
+							denoiseView.bound !== true ? "unbound" : denoiseView.value === null ? "no-default" : denoiseTouched === true ? "adjusted" : "workflow-default",
+						"data-inpaint-denoise-touched": denoiseTouched === true ? "1" : "0",
+						title: denoiseView.note,
+						style: INPAINT_FORM_ROW_STYLE,
+					},
+					h("span", { "data-inpaint-denoise-label": "1", style: INPAINT_FORM_LABEL_STYLE }, "降噪"),
+					h("input", {
+						type: "range",
+						"data-inpaint-denoise-slider": "1",
+						min: String(denoiseView.range[0]),
+						max: String(denoiseView.range[1]),
+						step: String(denoiseView.step),
+						value: String(
+							denoiseTouched === true
+								? Number.isFinite(Number(denoiseValue))
+									? Number(denoiseValue)
+									: denoiseView.range[0]
+								: denoiseView.value === null
+								? denoiseView.range[0]
+								: denoiseView.value,
+						),
+						disabled: denoiseView.bound !== true,
+						"aria-label": "降噪强度（denoise）",
+						title: denoiseView.note,
+						style: INPAINT_FORM_SLIDER_STYLE,
+						onChange: (event) => {
+							setDenoiseTouched(true);
+							setDenoiseValue(event && event.target ? event.target.value : "");
+						},
+					}),
+					h("span", { "data-inpaint-denoise-value": "1", style: INPAINT_FORM_READOUT_STYLE }, inpaintDenoiseReadoutOf(denoiseView, denoiseTouched, denoiseValue)),
+					/* 未绑那一态要说得出【为什么】——措辞照 0.9.11 提示词那行的空值占位那种短句式（一行内、
+					   不写成段落、不引导用户去插件外面操作）；完整解释（怎么办：面板重绑/重存）放在 title。 */
+					denoiseView.bound !== true
+						? h("span", { "data-inpaint-denoise-hint": "1", style: INPAINT_FORM_NOTE_STYLE }, denoiseView.present ? "这条条目没接降噪" : "服务端没交降噪信息")
+						: null,
+					/* 「不调」只在用户真的动过滑杆之后出现：按下去回到「未调整」那一态 = 这一发不发这一键
+					   （不是把降噪设成 0 —— 那需要用户自己把滑杆拖到 0，两回事）。 */
+					denoiseTouched === true && denoiseView.bound === true
+						? h(
+								"button",
+								{
+									"data-inpaint-denoise-reset": "1",
+									type: "button",
+									title: "回到「不调整」：这一发不发降噪这一键，插件按这条工作流自己那份跑",
+									"aria-label": "不调整降噪",
+									onClick: () => {
+										setDenoiseTouched(false);
+										setDenoiseValue(null);
+									},
+									style: INPAINT_FORM_BUTTON_STYLE,
+								},
+								"不调",
+						  )
+						: null,
+				),
 				/* 底部：提交修改（插件把原图与蒙版交给对应工作流） */
 				h(
 					"div",
@@ -18828,6 +20381,30 @@ const CARD_ART_ASSET_REV = "0.9.10";
 						};
 					},
 					"comfyui: composer dock progress bar",
+				);
+				/* 1.0.0 M2 输入桥接：【无条件】注册，跟上面那条「进度面板换座」完全无关 ——
+				   用户把进度面板挪到 sidebar 时，会话里没有那个座位，但输入桥必须在：
+				   它不渲染任何可见东西，只是接住宿主交下来的 inputActions（宿主把它作为
+				   会话作用域槽位的标准 props 发下来：conversation/src/client/apply.ts:318-334
+				   把 shell.actions 塞进 props.inputActions，类型面见 conversation/src/client/contract/slots.ts:409-425）。
+				   座位选 conversation.input.dock（scope:session，conversation/src/client/contract/slots.ts:309）：
+				   我们自己已经在同一颗槽上放过 comfyui.progress，list 槽按 id 认格子，两个 id 互不遮蔽。
+				   inject 只要 sessionId —— inputActions 不需要我们索取，宿主自己给。 */
+				ctx.effect(
+					() =>
+						slots.inject("conversation.input.dock", () => {
+							const unregister = slots.register(
+								{
+									name: "conversation.input.dock",
+									id: "comfyui.input-bridge",
+									order: 5,
+									inject: (sessionId) => (typeof sessionId === "string" && sessionId.trim() !== "" ? { sessionId } : {}),
+								},
+								ComfyInputBridge,
+							);
+							return unregister;
+						}),
+					"comfyui: session input bridge (1.0.0 M2)",
 				);
 				/* Plugin-card embedded settings panel (tabs/config area), same
 				key-slot shape as dsh-cost-meter's plugins.bundle.config row. */
@@ -19154,6 +20731,12 @@ const CARD_ART_ASSET_REV = "0.9.10";
 						toolviewKeys: keysOf("tool.call.toolview"),
 						chatNodeKeys: keysOf("conversation.chat.node"),
 						dockKeys: keysOf("conversation.composer.dock"),
+						/* 1.0.0 M2 的装载回执（设计 §5 L4）：这里该看得见 comfyui.input-bridge 与
+						   comfyui.progress 两行（list 席位按 id 分格，两个并存不冲突）。
+						   席位在不在是一回事，inputActions 有没有到手只有运行时才知道 ——
+						   桥接实例是按 sessionId 建的，没有模块级 box 可查，所以这里不报 present/absent 假数；
+						   到手没有由托盘插入按钮的回执说真话（写进输入框 / 没有可用输入通道）。 */
+						inputDockKeys: keysOf("conversation.input.dock"),
 						uiConversationVisible: !!(
 							typeof ctx.get === "function" ? ctx.get("uiConversation") : ctx.uiConversation
 						),

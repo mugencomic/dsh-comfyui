@@ -13,7 +13,7 @@
 import { inflateSync } from "node:zlib";
 import { deflateSync } from "node:zlib";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -439,6 +439,12 @@ console.log("=== 6. 落盘读回的【会话】口径（0.9.11 R4 改的就是�
 	const legacy = await writeInpaintMask({ storeDir, entryName: "up-entry", imagePath: imgAbs, pngBase64: png.toString("base64"), overwrite: true });
 	ok("R4：不带 sessionId 直调库函数 = 落回旧命名那一格", legacy.path, inpaintMaskPathFor(storeDir, "up-entry", imgAbs));
 	ok("R4：并存不覆盖（带会话那份字节还在）", readFileSync(storedPath).equals(png), true);
+	/* 1.0.0 t15（t20 交账报的「三跑一红」）：上面那两格是【连续】写的，文件系统把 mtime 取整到同一个 tick 时
+	   「新的在前」就退化成读目录的名字序（跨平台不同）⇒ 下面那条次序断言以前三跑一红。这里给两格钉死明确的
+	   时间戳（旧命名那格晚于 sessA 那格），次序从此确定；服务端也补了「相等按名字升序」的 tie-break
+	   （那一半钉在 tests/verify-0.9.11-rework.mjs 里，用 mtime 完全相等的两格验）。 */
+	utimesSync(storedPath, new Date("2026-01-01T00:00:00Z"), new Date("2026-01-01T00:00:00Z"));
+	utimesSync(legacy.path, new Date("2026-01-01T00:10:00Z"), new Date("2026-01-01T00:10:00Z"));
 	const legacyBack = await hit(1, { query: `workflow=up-entry&image=${encodeURIComponent(imgAbs)}` });
 	ok("R4：此后无 sessionId 的读回命中旧命名那份（旧宿主的卡片刷新照旧不丢）", legacyBack.json.mask?.path, legacy.path);
 	ok("R4：命中了就不再端 foreignMasks（命中就是命中，不夹带别的会话那一格）", JSON.stringify(legacyBack.json.foreignMasks ?? []), "[]");

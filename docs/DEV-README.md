@@ -75,7 +75,7 @@
 | `{{seed}}` | 未指定时自动随机 |
 | `{{width}}` `{{height}}` | `size`，如 `"1024x768"` |
 | `{{steps}}` `{{cfg}}` | `steps` / `cfg` |
-| `{{denoise}}` | `denoise`（edit） |
+| `{{denoise}}` | `denoise`（edit；**1.0.0 起 inpaint 条目也会自动绑这一枚**——`lib/workflows.js` 的 autoBind R7 门放宽成 `kind === "edit" || kind === "inpaint"`。局部重绘的降噪值由蒙版卡滑条走 `/run` 提交，`comfy_inpaint` 的**工具参数表仍不带** `denoise`） |
 | `{{left}} {{right}} {{top}} {{bottom}}` | outpaint 四边像素 |
 | `{{text}}` `{{voice}}` | tts 文本与音色 |
 | `{{image_name}}` `{{image_subfolder}}` | `image`（本地路径会先 POST `/upload/image` 上传），填进 LoadImage 节点；多参考编辑另有 `{{image_name2}} {{image_name3}} {{image_name4}}`（见下节） |

@@ -201,7 +201,7 @@ const clientSrc = fs.readFileSync(path.join(ROOT, "client", "index.js"), "utf8")
 const clientHits = scanBareStyleProps(clientSrc);
 for (const hit of clientHits) console.error(`  client/index.js:${hit.line} <${hit.tag}> 裸键: ${hit.bare.join(", ")}`);
 eq(clientHits.length, 0, "client/index.js 里没有第二处掉了 style: 包装键的 h(...)（0.7.0 现场那一处已修，这里防回归）");
-ok(clientSrc.includes('{ style: { display: "flex", flexDirection: "column", gap: "10px", padding: "10px", minHeight: 0, flex: "1 1 auto" } }'), "A1 根节点那条样式确实装在 style 里（托盘根 = 列向 flex + flex:1 1 auto + minHeight:0）");
+ok(clientSrc.includes('const ASSET_TRAY_BASE_STYLE = { display: "flex", flexDirection: "column", gap: "10px", padding: "10px", minHeight: 0, flex: "1 1 auto" };') && clientSrc.includes("style: trayRootStyleOf(trayDropHot)"), "A1 根节点那条样式确实装在 style 里（1.0.0 t24 起六条样式在 ASSET_TRAY_BASE_STYLE 里、根的 props 读的是 trayRootStyleOf(trayDropHot) ⇒ 列向 flex + flex:1 1 auto + minHeight:0 一格没少）");
 ok(clientSrc.includes("{ ref: panelRef, style: { overflowY: \"auto\""), "A1 滚动层的 overflowY:auto 也在 style 里（panelRef 挂在这一层）");
 /* 结构求值那一层由 verify-assets-panel-ux.mjs §4 负责（它断 props 对象的形状）；这里只兜全文件的同类回归。 */
 

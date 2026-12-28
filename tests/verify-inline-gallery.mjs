@@ -623,7 +623,15 @@ ok(String(H.assetDisplaySrcOf(noCopy5)).startsWith("/comfyui/assets/raw?path="),
 eq(H.inlineTileDragBlockOf(noCopy5), H.INLINE_THUMB_PENDING_NOTE, "但没副本就要拦下这一次拖拽：几十 MB 的原图不进宿主剪贴板（0.8.5「temp 出图后拖动大图触发客户端报错」那一半）");
 ok(H.inlineTileDragBlockOf(noCopy5).includes("副本未就绪"), "拦下的理由本身就是可观察的文案（渲染器把它拼进这一格的 title，hover 看得到为什么暂时拖不动）");
 eq(H.inlineTileDragBlockOf(null), H.INLINE_THUMB_PENDING_NOTE, "脏 item / 查不到事实也照样拦（闸门默认成立，不默认放行）");
-eq((clientSrc.match(/draggable: false/g) || []).length, 0, "但全文件不出现 draggable:false —— 0.7.3 那轮把可拖属性关掉换来的是「图片变文件名芯片」，verify-thumb-display:158 与 verify-asset-drag-resize:754/:851 钉死它；这次靠拦 dragstart，不靠关属性");
+{
+	/* 1.0.0 t24 需求2 之后，「全文件不许出现 draggable:false」这条老规矩的作用面收窄了：
+	   托盘那一面整块停拖、显式写 false（见 verify-thumb-display §9 与 verify-asset-drag-resize §16）；
+	   【仍在拖的这一面】—— 内联画廊 / 回合尾画廊 —— 照旧不靠关属性，靠拦 dragstart。
+	   0.7.3 那轮「关掉可拖属性换来图片变文件名芯片」的教训在这一面一字不改。 */
+	const tileAt = clientSrc.indexOf('h("img", { src: assetDisplaySrcOf(item), alt: name, loading: "lazy"');
+	const tileWindow = tileAt > 0 ? clientSrc.slice(tileAt, tileAt + 400) : "";
+	ok(tileWindow.length >= 400 && !tileWindow.includes("draggable: false"), "内联画廊那一格仍然不写 draggable:false（现势全文件有 draggable:false，但都在已停拖的托盘那一面）：这一面靠拦 dragstart，0.7.3 那轮教训照旧生效");
+}
 ok(/h\("img", \{ src: assetDisplaySrcOf\(item\), alt: name, loading: "lazy"/.test(clientSrc), "内联画廊那张 <img> 的属性顺序保住那两份套件的片段钉（新增的 onDragStart 排在 loading 之后，不挤进它们钉住的那一段）");
 
 /* 接线形状：账本从两个入口喂、事实表跟着这一轮的文件集合走、还是那一处请求 */

@@ -18,8 +18,12 @@
  *   ④ 纪律：扫盘本体 walkAssetFiles 一字未改（孤儿副本回收与取证探针仍吃它）；路由不许直连裸扫盘；
  *      白名单与 runtime 的 kind / OUTPAINT_DEBUG_SUBDIR 对齐（漂移就红）；assets.js 不 import
  *      runtime/workflows（防环）；判据只长在服务端，client 不参与。
- * 本轮【不收口】raw / reveal / delete 三扇门（它们按 isManaged 认两根，见 §4 的现状钉）：把「列不出来」
- * 和「点不到」分开收口，避免同一轮里改四种门禁语义；三扇门的收口建议写进任务报告留给 T5。
+ * 门禁语义（1.0.0 t7 收 F9 措辞债：原先这段写「本轮【不收口】raw / reveal / delete 三扇门」，而 delete
+ * 早就挂上了落点闸 ⇒ 读起来像没做完的 TODO，其实是一条设计裁定）：【会改盘的两扇门】save / delete 走
+ * `pluginLandingFile` 落点闸（§4 钉死恰两处调用）；【只读的三扇门】raw / reveal / thumb-meta 按 `isManaged`
+ * 认新旧两根，这是【有意】的——旧会话收据里的旧根路径必须仍可读，收紧就等于把历史轮次的图点不开。
+ * 真正没关闭的是 RESIDUAL-1：这把闸【只认形状不认来源】（`tmp/inpaint/x.png` 这种缺 session 层的形状仍放行），
+ * 按 sidecar / 登记清单认账留给 1.0.0 输入方案（`docs/1.0.0-longterm-design.md`），不在本轮。
  *
  * 现场：列表用 os.tmpdir() 下的桩根（tmpRoot / sessionsRoot 只喂 LIST —— verify-asset-latent-companions
  * 与 verify-asset-thumbnails 的既有做法，不碰真实 TMP_ROOT）；真实 tmp 只做【只读】探针（§5）。
@@ -154,7 +158,12 @@ section("1. 判据：只有插件自己写下的落点形状才放行");
 	for (const kind of Object.keys(KIND_TOOL_NAME)) ok(`白名单含 kind「${kind}」（KIND_TOOL_NAME 的键）`, ASSET_LANDING_SUBDIRS.includes(kind));
 	ok(`白名单含 runtime 的步骤探针目录「${OUTPAINT_DEBUG_SUBDIR}」（0.9.1 需求② 契约要求它出现在侧边栏）`, ASSET_LANDING_SUBDIRS.includes(OUTPAINT_DEBUG_SUBDIR));
 	ok(`白名单含 thumb 目录名（与 THUMB_DIR_NAME 同一个常量）`, ASSET_LANDING_SUBDIRS.includes(THUMB_DIR_NAME));
-	eq("白名单就是这份表，没被别人偷偷加目录（十项：七 kind + audio + outpaint-debug + thumb；0.9.9 需求② 多了 upscale）", ASSET_LANDING_SUBDIRS.length, 10);
+	/* 1.0.0 长期目标 M3 起这份表是【十一项】：多了 "input" —— 托盘「收下」的输入原图住在
+	   sessions/<sid>/input/<name>（docs/1.0.0-longterm-design.md §3.1/§3.3）。这不是漂出去的目录：
+	   它由 lib/assets.js 里那条注释命名，tests/verify-1.0.0-longterm.mjs §2 钉着它的落点与 sidecar。
+	   计数 10→11 是【明改】：这一条钉的是「不许有人偷偷加目录」，加了就要在这里点名 ——
+	   0.9.9 加 upscale、0.9.1 加 outpaint-debug 走的也是同一条路。 */
+	eq("白名单就是这份表，没被别人偷偷加目录（十一项：七 kind + audio + outpaint-debug + thumb；0.9.9 需求② 多了 upscale；1.0.0 M3 多了 input）", ASSET_LANDING_SUBDIRS.length, 11);
 	ok("白名单是只读的（Object.freeze）", Object.isFrozen(ASSET_LANDING_SUBDIRS));
 }
 
@@ -279,8 +288,9 @@ section("4. 纪律：闸只长在列表这一层，扫盘本体与别的门禁�
 	notHas("判据只长在服务端：client 不知道 ASSET_LANDING_SUBDIRS", "ASSET_LANDING_SUBDIRS", CLIENT_SRC);
 	notHas("判据只长在服务端：client 不知道 walkPluginAssets", "walkPluginAssets", CLIENT_SRC);
 	notHas("预览根没有被扯进来（预览件仍不进托盘）", "PREVIEW_ROOT", ROUTES_SRC);
-	/* 会改盘的两扇门（save / delete）已经上同一把落点尺子；只读的三扇（raw / reveal / thumb-meta）本轮
-	   【不收口】——钉住现状，下一轮要收口就是明改，不是顺手改（建议与行号在任务报告里）。 */
+	/* 会改盘的两扇门（save / delete）上同一把落点尺子；只读的三扇（raw / reveal / thumb-meta）按 isManaged
+	   认新旧两根 —— 这是【设计裁定】不是待办（旧会话收据里的旧根路径必须点得开，收紧等于把历史轮次的图锁死）。
+	   下一轮要改这条语义就是明改：先改上面那段门禁说明，再动这两枚钉。 */
 	eq("save + delete 两条路由各有一道落点闸（pluginLandingFile 在 routes 里恰两处调用）", countOf(ROUTES_SRC, "pluginLandingFile("), 2);
 	ok("闸的 400 文案只有一份（两条路由共用 NOT_LANDING）", countOf(ROUTES_SRC, "NOT_LANDING") >= 3);
 	has("isManaged 本体一字未动（raw/reveal 仍按两根判定）", "export function isManaged(abs) {", ASSETS_SRC);

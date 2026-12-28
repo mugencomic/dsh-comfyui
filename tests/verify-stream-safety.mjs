@@ -178,7 +178,12 @@ ok(/function ensureDir\(\) \{\s*try \{/.test(SCAN.get("lib/retry-store.js")), "r
 
 /* ---------- 5. 每条 handler 都被兜住；不得有进程级错误兜底 ---------- */
 const ROUTE_COUNTS = {
-	"lib/routes/assets.js": 7, // GET 列表 / save / delete / raw / reveal + 0.8.0 thumb-src(prefix) / thumb-build
+	/* 1.0.0 长期目标 M3/M4：assets 族 7 → 10，多出的是三条【各自独立 path】的新注册
+	   （POST /comfyui/assets/ingest 收下输入原图、GET /comfyui/assets/resolve 只读存在性、
+	   GET /comfyui/assets/strays 只读列「根内非本插件文件」，docs/1.0.0-longterm-design.md §3.5）。
+	   这条钉子拦的是【顺手增删】，不是新增能力：加了路由就在这里点名，
+	   0.8.0（thumb-src/thumb-build）、0.9.10 R4（inpaint/refine）走的也是同一条路。 */
+	"lib/routes/assets.js": 10, // GET 列表 / save / delete / raw / reveal + 0.8.0 thumb-src(prefix) / thumb-build + 1.0.0 ingest / resolve / strays
 	// 0.9.6 需求①：POST /comfyui/workflows/outpaint-chain（普通编辑工作流「增链为扩图」的增/撤）= 第 13 条
 	"lib/routes/workflows.js": 13,
 	"lib/routes/tts.js": 3,
@@ -216,17 +221,18 @@ for (const name of Object.keys(ROUTE_COUNTS)) {
 		if (!boundary && !/handler:\s*guardRoute\(/.test(window)) unguarded.push(`${name}:${code.slice(0, m.index).split("\n").length}`);
 	}
 }
-eq(sites, 37, "全插件路由注册总数（assets 7（含 0.8.0 的 thumb-src/thumb-build）+ workflows 13（含 0.9.6 的 outpaint-chain）+ tts 3 + status 4 + retry 2 + settings 3 + card-art 1 + inpaint 4（0.9.6 需求②：mask 的一条注册服务 GET/HEAD 与 POST 两个动词；0.9.10 R4 再加一条独立 path 的 refine））");
+eq(sites, 40, "全插件路由注册总数（assets 10（含 0.8.0 的 thumb-src/thumb-build、1.0.0 的 ingest/resolve/strays）+ workflows 13（含 0.9.6 的 outpaint-chain）+ tts 3 + status 4 + retry 2 + settings 3 + card-art 1 + inpaint 4（0.9.6 需求②：mask 的一条注册服务 GET/HEAD 与 POST 两个动词；0.9.10 R4 再加一条独立 path 的 refine））");
 	eq(unguarded.length, 0, `每条注册的 handler 都在兜底之内（直写 guardRoute 或 guardedRegister 代包）${unguarded.length ? `：未兜 ${unguarded.join(" | ")}` : ""}`);
 /* 需求⑥「崩溃不再复发」的验收面：0.6.x 里有 13 条 handler 完全裸着（workflows 10 + settings 1 +
    retry 2）—— 它们的同步抛错与 async rejection 一路冒到宿主进程。如今走 guardedRegister 的是 18 条
    （workflows 13 + settings 3 + retry 2；0.8.6 多出 workflows 的 preset 两条与 settings 的导出/导入两条，
    0.9.6 多出 workflows 的 POST /comfyui/workflows/outpaint-chain 一条），由注册边界代包；另外 18 条
    （assets 7（含 0.8.0 的 thumb-src/thumb-build）+ card-art 1 + tts 3 + status 4 + inpaint 3（0.9.6 需求②））
-   在 handler 位直写 guardRoute，因为它们还要接 streamFileResponse 的桩位；两条路合计 37 条注册（0.9.10 R4 的
-   inpaint/refine 走的是直写 guardRoute 那一侧，于是那一侧是 19 条）。两条路都必须存在，条数必须钉死。 */
+    在 handler 位直写 guardRoute，因为它们还要接 streamFileResponse 的桩位；两条路合计 40 条注册（0.9.10 R4 的
+    inpaint/refine 走的是直写 guardRoute 那一侧；1.0.0 长期目标 M3/M4 在 assets 族再加三条（ingest/resolve/strays），
+    同样直写 guardRoute，于是那一侧是 22 条）。两条路都必须存在，条数必须钉死。 */
 eq(boundarySites, 18, "曾经裸着的 handler 改走 guardedRegister，由注册边界代包（workflows 13（含 0.9.6 的 outpaint-chain）+ settings 3 + retry 2 = 18）");
-	eq(directSites, 19, "另外 19 条在 handler 位直写 guardRoute（assets 7（含 0.8.0 的 thumb-src/thumb-build）+ card-art 1 + tts 3 + status 4 + inpaint 4（0.9.6 需求② + 0.9.10 R4 的 refine））");
+ 	eq(directSites, 22, "另外 22 条在 handler 位直写 guardRoute（assets 10（含 0.8.0 的 thumb-src/thumb-build、1.0.0 的 ingest/resolve/strays）+ card-art 1 + tts 3 + status 4 + inpaint 4（0.9.6 需求② + 0.9.10 R4 的 refine））");
 	for (const name of ["lib/routes/settings.js", "lib/routes/workflows.js", "lib/routes/retry.js"]) {
 	ok(countOf(SCAN.get(name), "webServer.register(") === 0 && countOf(SCAN.get(name), "guardedRegister(webServer, {") > 0, `${name} 不再直连 webServer.register（改走 guardedRegister，handler 由边界代包）`);
 }

@@ -239,7 +239,9 @@ ok(
 		"OUTPAINT_FORM_TOOL_NAME",
 		/* 0.9.6 t27（需求① 的「出路」那一半）：卡上那颗「增链为扩图」要能被 §14 打到，
 		   所以这条链的路由常量与三枚纯 helper 也得从同一次求值里递出来 —— 不在测试里抄第二份。 */
-		`${BASE_SRC}\n${regionSrc}\nreturn { ComfyOutpaintFormCard, ComfyOutpaintFormCardSafe, ComfyOutpaintFormBoundary, ComfyOutpaintFormNode, OUTPAINT_FORM_BOARD_ROUTE, OUTPAINT_FORM_RUN_ROUTE, OUTPAINT_FORM_CHAIN_ROUTE, outpaintChainAddBodyOf, outpaintChainOutcomeOf, outpaintChainNoteOf, outpaintFormToolArgs, outpaintPreviewFlagOf, outpaintPreviewOf, getNoteStyle: () => OUTPAINT_FORM_NOTE_STYLE };`,
+		/* 0.9.11 复测④（backlog:47）：目标分辨率那三枚纯函数也要从【同一次求值】里递出来，
+		   §3f 才拿得到真身（测试里不抄第二份口径）。 */
+		`${BASE_SRC}\n${regionSrc}\nreturn { ComfyOutpaintFormCard, ComfyOutpaintFormCardSafe, ComfyOutpaintFormBoundary, ComfyOutpaintFormNode, OUTPAINT_FORM_BOARD_ROUTE, OUTPAINT_FORM_RUN_ROUTE, OUTPAINT_FORM_CHAIN_ROUTE, outpaintChainAddBodyOf, outpaintChainOutcomeOf, outpaintChainNoteOf, outpaintFormToolArgs, outpaintPreviewFlagOf, outpaintPreviewOf, getNoteStyle: () => OUTPAINT_FORM_NOTE_STYLE, outpaintResGuardIssueOf, outpaintResGuardBadOf, outpaintResGuardTextOf, outpaintResGuardLabels, outpaintBandWarnLinesOf };`,
 	);
 	const api = factory(
 		harness.ReactStub,
@@ -670,9 +672,174 @@ section("3d. 开发模式：debug=true 时那些说明文字原样回来，且�
 	eq(dev.instance.harness.fetchCalls.length, 1, "②-①) 开发模式不多要一次 board 数据（同一份 payload，一次请求）");
 }
 
+/* ---------- §3g 0.9.11 复测①③④⑤（docs/0.9.x-backlog.md:44-48，2026-12-25 用户真机复测）----------
+   ①「裁框挪动按钮 — 功能不明；激活态文字消失」⇒ 状态写进【字面】，样式不再改 color；
+   ③「预览表信息过密 — 去掉重复的原图路径、四类外扩控件的有效范围提示；黄字…折叠进 debug；边距来源提示去掉」；
+   ④「目标分辨率护栏 — 当前输入无 >0 护栏，期望最小 64」；
+   ⑤「尺寸提示排序 — 一行集中：原图 / 缩放后 / 目标 / latent；下一行放扩图方向提示」。
+   滚轮那一枚（②）在 tests/verify-0.9.10-inpaint-canvas.mjs 按源码钉（那是一处元素级注册，不是渲染态）。 */
+section("3g. 0.9.11 复测①③④⑤：挪裁框状态写在字面上 / 预览表默认视图减负 / 目标分辨率护栏 / 尺寸一行集中");
+{
+	const plain = await renderBoardCard({ args: { ...FULL_ARGS }, response: { ok: true, status: 200, json: async () => BOARD_PAYLOAD } });
+	const dev = await renderBoardCard({ args: { ...FULL_ARGS, debug: true }, response: { ok: true, status: 200, json: async () => BOARD_PAYLOAD } });
+	eq(plain.instance.harness.errors.length, 0, "①③④⑤) 默认视图那一路没有错误落进边界");
+	eq(dev.instance.harness.errors.length, 0, "①③④⑤) 开发模式那一路没有错误落进边界");
+
+	/* —— ⑤) 尺寸一行集中（backlog:48）—— */
+	const sizes = withAttr(plain.second, "data-outpaint-sizes");
+	eq(sizes.length, 1, `⑤) 集中那一行尺寸的读数只有一枚（实得 ${sizes.length}）`);
+	const sizesText = textOf(sizes[0] ?? null);
+	ok(/^原图 \d+×\d+ · 缩放后 \d+×\d+ · 目标画布 \d+×\d+ · latent \d+×\d+/.test(sizesText), `⑤) 四个值按用户点名的顺序排在同一行：${sizesText}`);
+	for (const pair of [["原图 ", "缩放后 "], ["缩放后 ", "目标画布 "], ["目标画布 ", "latent "]]) {
+		ok(sizesText.indexOf(pair[0]) >= 0 && sizesText.indexOf(pair[0]) < sizesText.indexOf(pair[1]), `⑤) 「${pair[0].trim()}」排在「${pair[1].trim()}」之前（顺序不许再打乱）`);
+	}
+	ok(!sizesText.includes("方向："), "⑤) 扩图方向不在这一行里（用户要的是【下一行】单独给）");
+	eq(withAttr(plain.second, "data-outpaint-direction").length, 1, "⑤) 方向提示单独一枚（data-outpaint-direction）");
+	ok(/目标画布 \d+×\d+ · latent \d+×\d+/.test(textOf(plain.second)), "⑤) 「目标画布 … · latent …」这半句原样还在（§3 / §7 / probe 都按这个形状取数 ⇒ 重排没把旧读数拆散）");
+
+	/* —— ③) 预览表减负（backlog:46）：默认视图收起来，debug 原样回来（收起 ≠ 删文案）—— */
+	eq(withAttr(plain.second, "data-outpaint-src").length, 0, "③) 默认视图不再把原图路径常显（backlog:46「去掉重复的原图路径 … 折叠进 debug」）");
+	eq(withAttr(dev.second, "data-outpaint-src").length, 1, "③) 同一枚路径行在开发模式原样回来");
+	eq(withAttr(plain.second, "data-outpaint-pads-source").length, 0, "③) 默认视图没有「边距来源」（backlog:46「边距来源提示去掉（四类控件已共享一套来源）」）");
+	eq(withAttr(dev.second, "data-outpaint-pads-source").length, 1, "③) 边距来源在开发模式仍然看得到（排查要看服务端那一份来源判定）");
+	ok(!textOf(plain.second).includes("边距来源："), "③) 默认视图可见文案里没有「边距来源：」");
+	ok(textOf(dev.second).includes("边距来源："), "③) 那句话在开发模式一字未改地回来");
+	const padsLine = withAttr(plain.second, "data-outpaint-pads-line");
+	eq(padsLine.length, 1, "③) 四边 / 方向 / 吸附那一行仍然常显（减负减的是重复信息与解释，不是把读数收走）");
+	ok(textOf(padsLine[0] ?? null).includes("四边 L"), "③) 那一行的读数本身没被动过");
+	ok(!textOf(padsLine[0] ?? null).includes("边距来源"), "③) 那一行末尾的「· 边距来源：…」已摘掉");
+	eq(withAttr(plain.second, "data-outpaint-row-hint").length, 0, "③) 默认视图不常显四类控件的有效范围提示（backlog:46）");
+	eq(withAttr(dev.second, "data-outpaint-row-hint").length, 3, "③) 三处范围提示在开发模式各回来一枚（像素 / 比例 / 分辨率）");
+	ok(!textOf(plain.second).includes("px · 负数向内裁"), "③) 「px · 负数向内裁」不在默认视图");
+	ok(textOf(dev.second).includes("px · 负数向内裁"), "③) 同一句在开发模式仍在（措辞一字未改，只是折叠）");
+	ok(!textOf(plain.second).includes("px · 长边 ≤"), "③) 「px · 长边 ≤…」不在默认视图");
+	ok(textOf(dev.second).includes("px · 长边 ≤"), "③) 同一句在开发模式仍在");
+
+	/* —— ①) 挪裁框：状态写在字面上（backlog:44「功能不明；激活态文字消失」）—— */
+	const rpNodes = withAttr(plain.second, "data-outpaint-reposition");
+	eq(rpNodes.length, 1, "①) 视角工具条上有「挪裁框」那枚按钮（data-outpaint-reposition）");
+	const rp = rpNodes[0];
+	const rpText = textOf(rp ?? null);
+	ok(rpText.includes("挪裁框"), `①) 文案点名它管的是什么（实得「${rpText}」）`);
+	ok(/挪裁框\s*[开关]/.test(rpText), `①) 开/关写在【字面】上，不靠底色反色（旧样式把 color 换成宿主对比色 ⇒ 真机上那四个字看不见）：实得「${rpText}」`);
+	eq(rp ? rp.props["aria-pressed"] : undefined, "true", "①) 默认打开（0.9.11 复测③ 起的默认态），aria-pressed 与字面一致");
+	if (rp && typeof rp.props.onClick === "function") rp.props.onClick();
+	const afterOff = plain.instance.harness.pass(cardRoot(plain.instance.api));
+	const offNode = withAttr(afterOff, "data-outpaint-reposition")[0];
+	ok(/挪裁框\s*关/.test(textOf(offNode ?? null)), `①) 点一下 ⇒ 字面翻到「关」（实得「${textOf(offNode ?? null)}」）`);
+	eq((offNode ?? {}).props ? offNode.props["aria-pressed"] : undefined, "false", "①) aria-pressed 与字面同步（读屏器与眼睛看到的是同一件事）");
+	/* 复测①「激活态文字消失」的根因就是旧写法把 color 换成 --dsw-alias-brand-contrast（带 inherit 兜底）。
+	   这条钉的是【两态之差】只剩底色与加粗：谁往这两态之间塞回 color，谁就红。 */
+	const onStyle = (rp.props ?? {}).style ?? {};
+	const offStyle = (offNode ?? {}).props ? (offNode.props.style ?? {}) : {};
+	const styleDiff = Object.keys({ ...onStyle, ...offStyle }).filter((key) => JSON.stringify(onStyle[key]) !== JSON.stringify(offStyle[key])).sort();
+	/* 本套件没有 deepEq（那是 inpaint-editor 夹具那套的助手）⇒ 这里用 join 比字符串，口径一样。 */
+	eq(styleDiff.join("|"), "background|fontWeight", "①) 两态样式只差 background / fontWeight（排序后比）—— 【不再差 color】：复测① 的根因结清，放回旧写法必红");
+	ok(!JSON.stringify(onStyle).includes("brand-contrast") && !JSON.stringify(offStyle).includes("brand-contrast"), "①) 两态都不引用 --dsw-alias-brand-contrast（真机上那对变量会让文字与底色同色）");
+	eq(onStyle.fontWeight, 700, "①) 打开态靠加粗 + 中性半透明底色区分（文字始终看得见）");
+	ok(rp && "color" in onStyle && JSON.stringify(onStyle.color) === JSON.stringify(offStyle.color), "①) 按钮仍然有 color，但两态【同一个】color（继承按钮基样式 ⇒ 换态不闪字）");
+
+	/* —— ④) 目标分辨率护栏（backlog:47）—— */
+	const g = plain.instance.api;
+	for (const name of ["outpaintResGuardIssueOf", "outpaintResGuardBadOf", "outpaintResGuardTextOf", "outpaintResGuardLabels"]) {
+		ok(name in g, `④) ${name} 从同一次求值里递得出来（测试里不抄第二份口径）`);
+	}
+	if (typeof g.outpaintResGuardIssueOf === "function") {
+		eq(g.outpaintResGuardIssueOf(""), "", "④) 留空 = 联动语义，不是非法（backlog:47 要的是 >0 护栏，不是把清空当错误）");
+		ok(g.outpaintResGuardIssueOf("0").includes("大于 0"), `④) 0 判非法：${g.outpaintResGuardIssueOf("0")}`);
+		ok(g.outpaintResGuardIssueOf("-300").includes("大于 0"), "④) 负数判非法");
+		ok(g.outpaintResGuardIssueOf("abc").includes("不是数"), `④) 键入残值判「不是数」：${g.outpaintResGuardIssueOf("abc")}（这一路以前被静默夹成 64 交出去）`);
+		eq(g.outpaintResGuardIssueOf("64"), "", "④) 用户要的那个下沿 64 本身合法");
+		eq(g.outpaintResGuardIssueOf("4096"), "", "④) 上沿 4096 合法");
+		eq(g.outpaintResGuardIssueOf("50"), "", "④) 1~63 不在这里拦：那一档走 t14 F-c 的可见回写（夹到 64 并回写框里），是规范化不是猜");
+	}
+	if (typeof g.outpaintResGuardBadOf === "function" && typeof g.outpaintResGuardTextOf === "function") {
+		eq(g.outpaintResGuardBadOf("", "64").map((row) => row.side).join("|"), "", "④) 一空一合法 ⇒ 没有非法项（不误伤联动）");
+		eq(g.outpaintResGuardBadOf("0", "abc").map((row) => row.side).join("|"), "width|height", "④) 两格都非法时两格都点名（不是只报第一格）");
+		const guardText = g.outpaintResGuardTextOf(g.outpaintResGuardBadOf("0", "abc"));
+		ok(guardText.includes("目标宽") && guardText.includes("目标高"), `④) 那句话点名是哪一格：${guardText}`);
+		ok(guardText.includes("最小 64"), "④) 句子里给了用户要的下沿（最小 64）");
+		ok(guardText.includes("不是替你猜"), "④) 句子把两条出路说清（填一个数 / 清空回联动）");
+		eq(g.outpaintResGuardTextOf([]), "", "④) 没有非法项 ⇒ 那句是空串（卡片那一格因此不渲）");
+	}
+	/* 卡片读数与 submit 拦下那句共用同一份措辞；两处判的是【同一份】当下值（正在键入的那份优先）。 */
+	eq((REGION_SRC.match(/outpaintResGuardTextOf\(/g) || []).length, 2, "④) 共用措辞：调用点两处（卡片那一行读数 + submit 拦下那句），定义处不再写第二份文案（自己写第二份 ⇒ 这条与下面那枚同源钉一起红）");
+	ok(REGION_SRC.includes('outpaintResGuardBadOf(outpaintResTypedSideOf("width"), outpaintResTypedSideOf("height"))'), "④) 渲染那一格判的是用户当下这一格里的东西（含未结账的键入残值），不是被夹取后的 draft 值");
+	ok(REGION_SRC.includes('const resGuard = outpaintResGuardBadOf(outpaintResTypedSideOf("width"), outpaintResTypedSideOf("height"));'), "④) submit 那一关与卡片读数是同一口径（同一枚 helper、同一份当下值）");
+
+	/* 行为级：往「目标宽」里打 0 ⇒ 当场给护栏读数，点提交【不发】那一发；改回合法值 ⇒ 护栏消失、提交放行。 */
+	const resInputs = nodes(plain.second).filter((node) => node.tag === "input" && String((node.props ?? {}).title ?? "").includes("复测④"));
+	ok(resInputs.length >= 2, `④) 「目标宽 / 目标高」两格的 title 里都带护栏说明（实得 ${resInputs.length} 枚）`);
+	if (resInputs[0] && typeof resInputs[0].props.onChange === "function") resInputs[0].props.onChange({ target: { value: "0" } });
+	const badFrame = plain.instance.harness.pass(cardRoot(plain.instance.api));
+	const guardNodes = withAttr(badFrame, "data-outpaint-res-guard");
+	eq(guardNodes.length, 1, "④) 打 0 ⇒ 卡片当场给出护栏读数（不用等提交、也不用等失焦）");
+	ok(textOf(guardNodes[0] ?? null).includes("必须大于 0"), `④) 读数点名为什么非法：${textOf(guardNodes[0] ?? null)}`);
+	const submitBtn = withAttr(badFrame, "data-outpaint-submit")[0];
+	ok(Boolean(submitBtn), "④) 这一帧提交按钮还在（护栏不是把整张卡拆掉）");
+	if (submitBtn && typeof submitBtn.props.onClick === "function") submitBtn.props.onClick();
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	eq(plain.instance.postCalls.filter((call) => call.path === plain.instance.api.OUTPAINT_FORM_RUN_ROUTE).length, 0, "④) 非法值点提交 ⇒【一发都不发】（不开轮次、不挨服务端 400）");
+	const afterBlocked = plain.instance.harness.pass(cardRoot(plain.instance.api));
+	ok(textOf(afterBlocked).includes("这次没提交"), "④) 拦下那一刻在卡上看得见（那句 note 与护栏读数是同一份措辞）");
+	const resInputs2 = nodes(afterBlocked).filter((node) => node.tag === "input" && String((node.props ?? {}).title ?? "").includes("复测④"));
+	if (resInputs2[0] && typeof resInputs2[0].props.onChange === "function") resInputs2[0].props.onChange({ target: { value: "1024" } });
+	const fixedFrame = plain.instance.harness.pass(cardRoot(plain.instance.api));
+	eq(withAttr(fixedFrame, "data-outpaint-res-guard").length, 0, "④) 改回一个合法的数 ⇒ 护栏读数当场消失（不是常驻吓人的红字）");
+	const submitBtn2 = withAttr(fixedFrame, "data-outpaint-submit")[0];
+	if (submitBtn2 && typeof submitBtn2.props.onClick === "function") submitBtn2.props.onClick();
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	ok(plain.instance.postCalls.filter((call) => call.path === plain.instance.api.OUTPAINT_FORM_RUN_ROUTE).length >= 1, "④) 合法的数仍然照常提交（护栏不是把这条路堵死）");
+}
+
 /* ---------- §7 视角动作（0.9.1 需求②-二/三）：现点一次、现拖一次，看画布与读数怎么变 ----------
    这套 React 桩的 useState 把值存进跨 pass 的槽里，所以「点一下 → 再 pass 一遍」就是真 React 里
    setState 之后的那一帧。这一节要证明的是：视角三值只动画布，不动扩图几何，也一次请求都不发。 */
+/* ---------- §3i 0.9.6 §F-A4 卡片侧（1.0.0 t7）：预览那句「会不会被挡」进卡片 ---------- */
+section("3i. F-A4：载荷里带 ⚠ 的那句进卡片（只搬运，绝不在客户端重算第二套判据）");
+{
+	/* 登记口径（docs/0.9.x-backlog.md §0.9.10 轮残留 F-A4）：0.9.10 把 alpha 取证做成了结构（result.outpaintMaskAlpha
+	   + 回执一行），但【卡片】当时对 band/notes 零读取 ⇒ 用户在这张表上看不到「这一发提交时可能被空带护栏挡」那句
+	   话，只在工具回执里看得见。这一节钉的就是搬运契约：卡片读载荷里带 ⚠ 的 note，原样显示；同时钉住卡片
+	   【没有】自己读 band.refused / 重算空带 —— 那会变成第二套判据（F-A4 真正要防的是两套口径漂开）。 */
+	const warnMarker = "⚠ SENTINEL-F-A4 这种四边【提交时会不会被挡，预览这里说不准】";
+	const shapeOf = (notes) => ({
+		workflow: "flux-outpaint",
+		workflowDefaulted: true,
+		source: { name: "in.png", width: 1024, height: 768, url: "/comfyui/assets/raw?path=assets/in.png&sig=abc" },
+		kit: { detected: true, level: "board" },
+		padRule: { min: -3000, max: 3000 },
+		limits: { marginAbs: 3000, maxSingleSideCrop: 4096 },
+		notes,
+		padColor: "#7f7f7f",
+	});
+	const pureInst = instantiate(REGION_SRC, { fetch: () => Promise.resolve({ ok: true, status: 200, json: async () => ({}) }) });
+	const warnOf = pureInst.api.outpaintBandWarnLinesOf;
+	eq(warnOf(null).length, 0, "3i.1) 载荷还没到 ⇒ 空数组（不炸，也不谎报有一句）");
+	eq(warnOf({ notes: "不是数组" }).length, 0, "3i.2) notes 不是数组 ⇒ 空数组（脏载荷不炸卡片）");
+	eq(JSON.stringify(warnOf({ notes: [warnMarker, "这条不带警示符号，不进卡片", "", null, 7, {}] })), JSON.stringify([warnMarker]), "3i.3) 只挑带 ⚠ 的那几条，脏条目一条条兜住");
+	eq(warnOf({ notes: [warnMarker, warnMarker, warnMarker, warnMarker] }).length, 3, "3i.4) 最多三条（不把整段日志灌进卡片）");
+	eq(String(warnOf({ notes: [`⚠ ${"长".repeat(500)}`] })[0]).length, 421, "3i.5) 超长那句截到 420 字符 + 一枚省略号");
+	eq(warnOf({ notes: [`   ${warnMarker}   `] })[0], warnMarker, "3i.6) 首尾空白抹掉再显示（不留一行看起来缩进的怪句子）");
+	const withWarn = await renderBoardCard({
+		args: { image: "assets/in.png", workflow: "" },
+		response: { ok: true, status: 200, json: async () => shapeOf([warnMarker, "这条不带警示符号"]) } });
+	eq(withWarn.instance.harness.errors.length, 0, "3i.7) 这一路零错误落进边界");
+	eq(withAttr(withWarn.second, "data-outpaint-band-warn").length, 1, "3i.8) 卡片渲出那一句（不是只有工具回执里看得见）");
+	ok(textOf(withWarn.second).includes(warnMarker), "3i.9) 原样搬运：卡片不改写、不缩写那句服务端话");
+	ok(!textOf(withWarn.second).includes("这条不带警示符号"), "3i.10) 不带 ⚠ 的 note 不跟着一起进这一行（默认视图减负的口径不变）");
+	const noWarn = await renderBoardCard({
+		args: { image: "assets/in.png", workflow: "" },
+		response: { ok: true, status: 200, json: async () => shapeOf(["普通 note，这一条不含那枚警示符号"]) } });
+	eq(withAttr(noWarn.second, "data-outpaint-band-warn").length, 0, "3i.11) 没有带 ⚠ 的 note ⇒ 这一行不出现（不是常驻一行）");
+	eq(noWarn.instance.harness.errors.length, 0, "3i.12) 干净载荷同样零错误");
+	eq((REGION_SRC.match(/"data-outpaint-band-warn"/g) || []).length, 1, "3i.13) 这枚读数属性全段只此一处（不留第二处各写一遍）");
+	ok(!REGION_SRC.includes("band.refused"), "3i.14) 卡片【不读】band.refused ⇒ 判据仍在服务端一处（F-A4 要防的是两套口径漂开）");
+	ok(!REGION_SRC.includes("outpaintBandIsEmpty") && !REGION_SRC.includes("bandEmpty"), "3i.15) 卡片也不自己判空带（同上：不复制判据）");
+	ok(REGION_SRC.includes("outpaintBandWarnLinesOf(board)"), "3i.16) 组件读的是【已经拿到的那份 board 载荷】，不是为这一行另发一次请求");
+	ok(!REGION_SRC.includes("outpaintBandWarnLinesOf(preview)"), "3i.17) 组件【不读】那份本地重算的 preview：它由 outpaintPreviewOf 现算，里面根本没有 notes（读它就是永远为空）");
+}
+
 section("7. 视角动作：＋/－/复位 只改视角（图与网格一起缩放）、拖空白平移、全程零扩图请求");
 {
 	const instance = instantiate(REGION_SRC, {

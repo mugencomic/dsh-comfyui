@@ -91,6 +91,8 @@ import {
 	registerOutpaintRoutes,
 	outpaintSourceGuard,
 	outpaintSourceRoots, outpaintSourceSign, outpaintSourceUrl, outpaintSourceVerify,
+	readOrCreateSourceSignSecret,
+	SOURCE_SIGN_SECRET_FILE,
 	rankOutpaintEntries, resolveOutpaintEntry,
 	OUTPAINT_ATTACHMENTS_ROOT,
 	OUTPAINT_BOARD_ROUTE_PATH,
@@ -2220,6 +2222,67 @@ try {
 		await new Promise((qClose) => qServer.close(qClose));
 	} finally {
 		rmSync(qDir, { recursive: true, force: true });
+	}
+}
+
+/* ---------------- §R 取图票密钥随数据目录活（1.0.0 t7 收 0.9.7 二轮未决项 ②-A）---------------- */
+/* 旧口径：SOURCE_SIGN_SECRET = randomUUID() 只活在进程里 ⇒ 宿主/插件重启后卡片里那些取图 URL
+   （原图预览、蒙版格）全部 403，真机现象就是「恢复之后蒙版格仍裂」。
+   现在密钥住在 <数据目录>/.dsh-comfyui-source-sign-secret：重启后同一把 ⇒ 旧票仍验得过。
+   票的安全面没动：仍绑 size+mtime（见 §L 那两枚「换文件票就废」的钉）。 */
+{
+	const rDir = mkdtempSync(joinPath(tmpdir(), "dsh-outpaint-R-"));
+	const rQuiet = { log: () => {}, warn: () => {}, error: () => {} };
+	try {
+		const first = readOrCreateSourceSignSecret(rDir, { log: rQuiet });
+		ok(/^[0-9a-f]{64}$/.test(first), `§R 首次生成是一把 64 位 hex —— 实得「${first}」`);
+		const secretFile = joinPath(rDir, SOURCE_SIGN_SECRET_FILE);
+		eq(existsSync(secretFile), true, "§R 密钥落到数据目录里那份文件（0.9.5 #19 之后数据目录不随升级蒸发 ⇒ 重启也还在）");
+		eq(readFileSync(secretFile, "utf8").trim(), first, "§R 盘上那份就是本次在用的那份");
+		eq(readOrCreateSourceSignSecret(rDir, { log: rQuiet }), first, "§R 再读一次（模拟重启后）拿到同一把 ⇒ 旧的取图 URL 不会因重启 403");
+		/* 1.0.0 t15（t11 复核 T11-4）：这把钥匙泄出去 = 任何人都能伪造「这张图是这个文件的原样副本」那张凭证
+		   （0.9.7 二轮 ②-A 那整块机制就是靠它签名的）。0600 在 Windows 上看不出差别（NTFS ACL 不理这个位，
+		   本机没法行为级验证），所以这里钉的是【源码形状】：写那一发必须带 mode，而且模式挂在建目录那一发上 ——
+		   `writeFileSync` 对【已存在】的文件不改权限，把它挂在 writeFileSync 上只是安慰剂。 */
+		ok(/writeFileSync\(file, fresh, \{ encoding: "utf8", mode: 0o600 \}\)/.test(lRT), "§R 写密钥那一发带 mode 0o600（NAS/Linux/SMB 上别把这把钥匙摊给整机读）");
+		ok(lRT.includes('writeFileSync(file, fresh, { encoding: "utf8" })') === false, "§R 这条路径只有一处落盘，旧的不带 mode 写法没有留在别处");
+		/* 接线：注册时给了 dataDirOf ⇒ 默认签名用的就是盘上那把（不是进程随机那份）。
+		   这一步把「读到了但没人用」那种假修挡在门外。注册必须排在下面那几段【之前】：
+		   那几段会故意把密钥文件写坏，注册要是排在后面，读到的就是坏文件 ⇒ 另铸一把 ⇒
+		   下面两枚「默认签名 == 盘上那把」会假红（本机实测过一次）。 */
+		const rRoutes = [];
+		registerOutpaintRoutes({ effect: (fn) => fn() }, { register: (r) => rRoutes.push(r) }, {
+			wfStore: { get: () => null, graphOf: () => null },
+			runOutpaint: async () => ({}),
+			dataDirOf: () => rDir,
+			log: rQuiet,
+		});
+		ok(rRoutes.length > 0, "§R 假 deps 下路由照常注册（这段测试没有改变注册契约）");
+		const rStat = statSync(secretFile);
+		eq(outpaintSourceSign(secretFile, rStat), outpaintSourceSign(secretFile, rStat, first), "§R 注册过 dataDirOf 之后，默认签名用的就是数据目录里那把 ⇒ 重启前后铸出的票一致");
+		eq(outpaintSourceVerify(secretFile, rStat, outpaintSourceSign(secretFile, rStat, first)), true, "§R 用盘上那把铸的票，默认口径验得过");
+		eq(outpaintSourceVerify(secretFile, rStat, "0000000000000000"), false, "§R 换一把钥匙之前，伪造签名照样验不过（持久化没有把门放宽）");
+		/* 坏文件：不静默复用、也不许被覆盖（可能有人在对着那份查），但要 warn 说清旧票会失效。 */
+		const rWarns = [];
+		writeFileSync(secretFile, "not-a-secret-at-all");
+		const repaired = readOrCreateSourceSignSecret(rDir, { log: { warn: (m) => rWarns.push(String(m)) } });
+		ok(repaired !== first && /^[0-9a-f]{64}$/.test(repaired), "§R 内容不像密钥 ⇒ 重新生成一份，不复用坏值");
+		ok(rWarns.some((m) => m.includes("不是 hex")), "§R 这种情况要 warn 并说清原因（不静默换钥匙）");
+		eq(readFileSync(secretFile, "utf8").trim(), "not-a-secret-at-all", "§R 不覆盖那份坏文件（留给人查）");
+		/* 写不进去 ⇒ 本轮照样给一把自洽的密钥，并 warn 说清「重启后会换」，不假装已修。 */
+		const rBlocker = joinPath(rDir, "blocker.txt");
+		writeFileSync(rBlocker, "i am a file");
+		const rBlockedWarns = [];
+		const blocked = readOrCreateSourceSignSecret(joinPath(rBlocker, "nested"), { log: { warn: (m) => rBlockedWarns.push(String(m)) } });
+		ok(/^[0-9a-f]{64}$/.test(blocked), "§R 建不了目录也要给一把（不抛，插件不能因为一把钥匙起不来）");
+		ok(rBlockedWarns.some((m) => m.includes("②-A")), `§R 写不进去要点名这是 ②-A 那条现象仍在（重启后旧票会失效），不许静默 —— 实得「${rBlockedWarns.join(" | ").slice(0, 200)}」`);
+		/* 没给数据目录（离线套件的假 deps）⇒ 给一把临时的，不写盘也不 warn 刷屏。 */
+		const rSilent = [];
+		const ephemeral = readOrCreateSourceSignSecret(null, { log: { warn: (m) => rSilent.push(String(m)) } });
+		ok(typeof ephemeral === "string" && ephemeral.length > 0, "§R 没给数据目录也照样给一把");
+		eq(rSilent.length, 0, "§R 测试形状不刷 warn（那是别人的计数面）");
+	} finally {
+		rmSync(rDir, { recursive: true, force: true });
 	}
 }
 

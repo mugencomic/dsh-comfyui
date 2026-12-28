@@ -154,7 +154,7 @@
 | `{{prompt}}` / `{{negative}}` | 工具参数 |
 | `{{seed}}` | 未指定时随机 |
 | `{{width}}` `{{height}}` | `size`，如 `"1024x768"` |
-| `{{steps}}` `{{cfg}}` / `{{denoise}}` | 同名参数（`denoise` 用于 edit） |
+| `{{steps}}` `{{cfg}}` / `{{denoise}}` | 同名参数（`denoise` 用于 edit；**局部重绘的降噪**从 1.0.0 起走蒙版卡里的滑条 → `/run`，它**不是** `comfy_inpaint` 的工具参数） |
 | `{{left}} {{right}} {{top}} {{bottom}}` | 扩图四边像素 |
 | `{{text}}` `{{voice}}` | TTS 文本与音色 |
 | `{{image_name}}` `{{image_subfolder}}` | 参考图（本地路径会先 `POST /upload/image` 上传） |

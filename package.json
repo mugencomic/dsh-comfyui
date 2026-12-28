@@ -1,6 +1,6 @@
 {
   "name": "@mugencomic/dsh-comfyui",
-  "version": "0.9.10",
+  "version": "1.0.0",
   "description": "把 ComfyUI 工作流接进 DeepSeek Harness：模型侧生图 / 编辑 / 扩图 / 生视频 / TTS 工具，工作流按占位符驱动，进度条与产物画廊常驻输入框下方。",
   "repository": {
     "type": "git",
@@ -54,7 +54,7 @@
       "platform": "web"
     },
     "compatibility": {
-      "dsh": ">=0.2.0-rc.1 <0.3.0-0"
+      "dsh": ">=0.2.0-rc.1 <0.4.0-0"
     }
   },
   "dshhub": {
@@ -72,7 +72,7 @@
       "web"
     ],
     "compatibility": {
-      "dsh": ">=0.2.0-rc.1 <0.3.0-0",
+      "dsh": ">=0.2.0-rc.1 <0.4.0-0",
       "node": ">=20"
     },
     "permissions": {

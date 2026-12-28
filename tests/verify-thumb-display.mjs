@@ -136,8 +136,10 @@ eq("懒生成请求体只带原图 path（闸门与配额全在服务端）", T.
 section("9. 装配点：四处显示副本、视频/音频沿用原路径、卡片外层不再 draggable");
 const imgCalls = (clientSrc.match(/src: assetDisplaySrcOf\(/g) || []).length;
 ok(`四处 <img> 的 src 都出自 assetDisplaySrcOf（实得 ${imgCalls} 处 ≥4）`, imgCalls >= 4);
-has("托盘卡片预览（可拖）", 'if (item.kind === "image") return h("img", { src: assetDisplaySrcOf(item), alt: item.name, draggable: true', clientSrc);
-has("托盘自己的灯箱（可拖）", 'h("img", { src: assetDisplaySrcOf(open), alt: open.name, draggable: true', clientSrc);
+  /* 1.0.0 t24 需求2（用户 m04708，队长 m04710/m04886 转述）：托盘这一面的拖拽整体下线 ⇒ 这两处从
+     「显式可拖」改成「显式不可拖」。显示地址仍是显示副本（assetDisplaySrcOf），这一点一格没动。 */
+  has("托盘卡片预览（1.0.0 起不可拖）", 'if (item.kind === "image") return h("img", { src: assetDisplaySrcOf(item), alt: item.name, draggable: false', clientSrc);
+  has("托盘自己的灯箱（1.0.0 起不可拖）", 'h("img", { src: assetDisplaySrcOf(open), alt: open.name, draggable: false', clientSrc);
 has("共享灯箱（两处画廊点开的那张）", "h(\"img\", { src: assetDisplaySrcOf(item), alt: item.name, onError: actions ? actions.onMediaError : undefined", clientSrc);
 has("内联画廊图片格", 'h("img", { src: assetDisplaySrcOf(item), alt: name, loading: "lazy"', clientSrc);
 has("回合尾画廊图片格", 'h("img", { src: assetDisplaySrcOf(item), alt: item.name, loading: "lazy"', clientSrc);
@@ -152,10 +154,10 @@ has("徽标只由 thumbBadgeVisible 决定", "thumbBadgeVisible(item)", clientSr
 has("徽标那颗 chip 的 title 就是原图/副本两边的量级", 'h("span", { style: chipStyle, title: thumbBadgeTitleOf(item) }, "缩图")', clientSrc);
 has("reveal 读 originPath", "const target = assetOriginPathOf(item);", clientSrc);
 has("「另存为…」下载原图字节（绝不下载副本）", 'window.fetch(assetRawSrcOf(assetOriginPathOf(item) || item.path), { cache: "no-store" })', clientSrc);
-has("图片卡片外层不再声明 draggable", 'draggable: item.kind === "image" ? undefined : "true",', clientSrc);
+  eq("卡片外层不再按 kind 分档声明可拖（1.0.0 t24：整块托盘都不发起拖拽）", clientSrc.includes('draggable: item.kind === "image" ? undefined : "true",'), false);
 has("startDrag 对图片仍然直接 return（只保留原生拖拽）", 'if (item.kind === "image") return;', clientSrc);
 eq("0.7.8 的剪贴板绕行不留痕迹：按钮文案 / 实现 / 提示状态全文件 0 命中", ["复制缩略图", "copyShrunkForPaste", "pasteNotes", "setPasteNote"].map((needle) => clientSrc.includes(needle)), [false, false, false, false]);
-eq("全文件依旧没有 draggable:false", (clientSrc.match(/draggable: false/g) || []).length, 0);
+  ok(`托盘这一面显式关掉拖拽：draggable:false 至少七处（实得 ${(clientSrc.match(/draggable: false/g) || []).length}）`, (clientSrc.match(/draggable: false/g) || []).length >= 7);
 
 console.log(`\n${pass}/${pass + failures.length} assertions passed`);
 if (failures.length > 0) {

@@ -187,7 +187,8 @@ const call = async (routes, body, path) => {
 	/* 3a. 前两次 EPERM、第三次成功 → 200，而且三次都拿同一个 abs。 */
 	const stub = rmStub(["EPERM", "EPERM", "ok"]);
 	const routes = register({ removeFile: stub });
-	eq(routes.size, 7, "assets 七条路由（列表 / save / delete / raw / reveal + 0.8.0 的 thumb-src(prefix) / thumb-build）—— 除 0.8.0 那两条外没再增删");
+	// 1.0.0 M3 添了 ingest / resolve / strays 三条 ⇒ 7 变 10（添的那三条由 verify-1.0.0-longterm.mjs §D 钉住）。
+	eq(routes.size, 10, "assets 路由现势十条（列表 / save / delete / raw / reveal + 0.8.0 两条 thumb + 1.0.0 三条 input）—— 除点名的那几批外没再增删");
 	ok(routes.has(`exact ${DELETE_ROUTE_PATH}`), "delete 以 kind:exact 注册");
 	const res = await call(routes, { path: png });
 	eq(res.statusCode, 200, "锁了两次后删成功 → 200（重试把窗口期内占用吸收掉了）");

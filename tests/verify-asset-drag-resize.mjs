@@ -767,15 +767,23 @@ ok(/if \(item\.kind === "image"\) return;/.test(CLIENT_SRC), "0.7.8：图片在 
 ok(/eagerShrinkRef/.test(CLIENT_SRC) && /pumpEagerShrink/.test(CLIENT_SRC), "列表到手就排后台预缩队列（不再只靠 hover 到 dragstart 那几帧）");
 ok(/for \(const row of items\)[\s\S]{0,500}dragItemTooLarge\(row, limits\)[\s\S]{0,800}pumpEagerShrink\(\)/.test(CLIENT_SRC), "排队入口用行自带的 size/width/height 判超限（不多打请求）");
 
-section("16. 0.7.8 回退：媒体元素恢复原生可拖，图片不再由我们合成 File");
+section("16. 1.0.0 t24 需求2：托盘整面停拖（属性关掉 + 外层不再按 kind 分档），会话画廊那一侧照旧");
+/* 口径翻面的理由写在这（不是随手删钉）：0.7.3「图片变文件名芯片」那轮之后，本仓立过一条
+   「全文件不许出现 draggable:false」的规矩 —— 它的前提是【这一页还在拖】。
+   1.0.0 t24 需求2（用户 m04708，经队长 m04710 转述）明确把托盘这一面的拖拽下线：
+   卡片外层、卡片预览的 img/video/audio、托盘自己灯箱的 img/video/audio 一律显式 draggable:false，
+   并在 document 捕获相掐掉文件拖拽（见 tests/verify-1.0.0-assets-followup.mjs 的行为级证明）。
+   ⇒ 这条规矩的作用面从「全文件」收窄到「仍在拖的那几处」：内联画廊 / 回合尾画廊 / 共享灯箱
+   仍然不写 draggable:false（它们靠 assetDragGuardPropsOf 把图片交还原生拖拽，见 verify-inline-gallery 与 verify-gallery-actions）。
+   startDrag / prepareDragShrink 那套实现按裁定先留着（六枚语义钉仍读它内部），已登记为 2.0.0 清理项。 */
 const draggableFalse = (CLIENT_SRC.match(/draggable: false/g) || []).length;
-eq(draggableFalse, 0, "全文件不再有 draggable:false —— 0.7.3 关掉原生可拖正是「图片变文件名芯片」那轮破坏的起点");
+ok(draggableFalse >= 7, `托盘这一面至少七处显式 draggable:false（卡片外层 + 卡片预览 img/video/audio + 托盘灯箱 img/video/audio，实得 ${draggableFalse} 处）`);
 const draggableTrue = (CLIENT_SRC.match(/draggable: true/g) || []).length;
-ok(draggableTrue >= 6, `卡片预览 img/video/audio 与灯箱 img/video/audio 都显式 draggable:true（实得 ${draggableTrue} 处）`);
-ok(/if \(item\.kind === "image"\) return h\("img", \{ src: assetDisplaySrcOf\(item\), alt: item\.name, draggable: true/.test(CLIENT_SRC), "卡片预览图自己可拖：从图片本体发起才是「真实文件带 path/type」那条路（0.8.0：src 走 assetDisplaySrcOf ⇒ 被服务的那份字节就是拖出去的那份）");
-ok(/h\("video", \{ src: assetRawSrcOf\(open\.path\), draggable: true, controls: true/.test(CLIENT_SRC), "灯箱 video 也可拖");
-ok(/h\("img", \{ src: assetDisplaySrcOf\(open\), alt: open\.name, draggable: true/.test(CLIENT_SRC), "灯箱大图也可拖（0.8.0：灯箱显示的就是显示副本，拖动携带的也是它）");
-ok(/event\.dataTransfer\.items\.add\(file\);/.test(CLIENT_SRC) && /if \(item\.kind === "image"\) return;/.test(CLIENT_SRC), "合成 File 只剩视频/音频这一条（图片在第一行就 return）");
+eq(draggableTrue, 0, `托盘与灯箱不再有任何显式 draggable:true（0.7.x 那种正向声明全部撤掉，实得 ${draggableTrue} 处）`);
+ok(/if \(item\.kind === "image"\) return h\("img", \{ src: assetDisplaySrcOf\(item\), alt: item\.name, draggable: false/.test(CLIENT_SRC), "卡片预览图不再自己可拖：显示仍是显示副本（assetDisplaySrcOf），只是不从它发起拖拽");
+ok(/h\("video", \{ src: assetRawSrcOf\(open\.path\), draggable: false, controls: true/.test(CLIENT_SRC), "托盘灯箱 video 也不可拖（0.8.x 的「video 由卡片外层发起」一并撤掉）");
+ok(/h\("img", \{ src: assetDisplaySrcOf\(open\), alt: open\.name, draggable: false/.test(CLIENT_SRC), "托盘灯箱大图也不可拖（队长 m04886/m04915 裁定：需求1 的「灯箱原样」指按钮组，不等于保留 draggable）");
+ok(/event\.dataTransfer\.items\.add\(file\);/.test(CLIENT_SRC) && /if \(item\.kind === "image"\) return;/.test(CLIENT_SRC), "startDrag 那套合成 File 的实现还在（现势已是无人调用的死码 ⇒ 这两条只钉它没被改坏，真正的现势钉是本节上面几条）");
 
 section("18. 0.7.6：DataTransfer 里那份 File 的 type 自己按文件名算，不信 blob.type（真机：<20 MB 的图拖进去也变文件名芯片）");
 eq(H.dragMimeOfName("krea2-t2i_00070_.png"), "image/png", "png 原图 ⇒ image/png");
@@ -863,9 +871,9 @@ section("21. 0.8.0：四处显示地址优先显示副本；另存为／reveal �
 	ok(/thumbBadgeVisible\(item\)/.test(CLIENT_SRC) && /"缩图"/.test(CLIENT_SRC), "卡片有「缩图」徽标，且由 thumbBadgeVisible 把关");
 	ok(/const thumbBadgeVisible = \(row\) => !!row && typeof row === "object" && row\.scaled === true;/.test(CLIENT_SRC), "徽标的唯一判据是 scaled===true（scaled=false 既不出现也不提示）");
 	ok(/title: thumbBadgeTitleOf\(item\)/.test(CLIENT_SRC), "徽标的 title 带原图字节/像素与副本字节/长边");
-	/* 验收⑥：图片卡片外层不再声明 draggable（唯一拖动源是内部 <img>）。 */
-	ok(/draggable: item\.kind === "image" \? undefined : "true",/.test(CLIENT_SRC), "图片卡片外层不再 draggable：留白处按下拖一下不会得到一个空拖动（video/audio 仍由外层发起）");
-	eq((CLIENT_SRC.match(/draggable: false/g) || []).length, 0, "全文件依旧没有 draggable:false（0.7.3 那轮破坏的起点不许回来）");
+	/* 验收⑥（1.0.0 t24 需求2 改写）：卡片外层不再按 kind 分档声明可拖 —— 整块托盘都不发起拖拽。 */
+	ok(!/draggable: item\.kind === "image" \? undefined : "true"/.test(CLIENT_SRC), "卡片外层不再出现「image 交原生、video/audio 由外层发起」那套分档声明（1.0.0 t24 需求2 把托盘拖拽整体下线）");
+	ok((CLIENT_SRC.match(/draggable: false/g) || []).length >= 7, "托盘这一面显式 draggable:false（旧规矩「全文件不许写 draggable:false」的前提是这一页还在拖，现势不成立了；仍在拖的画廊那一侧由 verify-inline-gallery / verify-gallery-actions 各自钉住）");
 	/* 懒生成：超限又没有副本的行才去 POST thumb-build，且绝不在 GET 里生成。 */
 	ok(/ASSET_THUMB_BUILD_ROUTE = "\/comfyui\/assets\/thumb-build"/.test(CLIENT_SRC), "懒生成的地址是服务端那条 exact 路由（ASSET_THUMB_BUILD_ROUTE_PATH）");
 	ok(/row\.kind !== "image" \|\| row\.scaled === true/.test(CLIENT_SRC), "只对「是图片且还没有副本」的行排队生成（已有副本绝不重跑一次 mini-run）");

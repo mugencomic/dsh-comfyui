@@ -776,7 +776,11 @@ section("2. 挂载冒烟：撤销按钮在清空之前、四行文字标签、�
 	const card = await mountEditor();
 	const tree = card.tree;
 	styleOk(tree, "编辑器整棵树");
-	listEq("行序不变（图案行 / 画笔行 / 颜色行 / 提交行）", withAttr(tree, "data-inpaint-row").map((n) => attrOf(n, "data-inpaint-row")), ["tools", "brush", "color", "submit"]);
+	/* 0.9.11 复测⑦（docs/0.9.x-backlog.md:51-52）：这条行序钉【改口径】而不是删 ——
+	   颜色行与提交行之间多了一行「降噪」（用户规格：滑杆「位置在「提交修改」上方」）。
+	   0.9.7 那四行的相对顺序一字未动（tools→brush→color→…→submit），只是在 submit 之前插了一行；
+	   这条钉仍然把整条序列写死，所以将来谁再把降噪行挪到 submit 之后、或再塞别进行，照样当场红。 */
+	listEq("行序不变（图案行 / 画笔行 / 颜色行 / 降噪行 / 提交行）", withAttr(tree, "data-inpaint-row").map((n) => attrOf(n, "data-inpaint-row")), ["tools", "brush", "color", "denoise", "submit"]);
 	const undoNodes = withAttr(tree, "data-inpaint-undo");
 	const clearNodes = withAttr(tree, "data-inpaint-clear");
 	ok("⑦ 撤销按钮只有一枚", undoNodes.length, 1);

@@ -96,7 +96,15 @@ const cutAfter = (src, needle, from) => {
 
 const pinApplyHead = (src) => countOf(regionOf(src), APPLY_HEAD) === 1;
 const pinLayoutPick = (src) => countOf(src, LAYOUT_PICK) === 1;
-const pinNonPassiveAttach = (src) => countOf(src, ADD_CALL) === 1 && countOf(src, "{ passive: false }") === 1;
+/* 0.9.11 复测②（docs/0.9.x-backlog.md:45「扩图画布内滚轮期望只缩放视图、不滚动会话；复用局部重绘的滚轮捕获逻辑」）：
+   自 0.9.10 之后，client/index.js 里【元素级】非 passive wheel 注册从一处变成两处 ——
+   局部重绘视口（onViewportWheel，本套件钉的那一条）+ 扩图画布（onCanvasWheel，0.9.11 复测② 新加、照搬同一对写法）。
+   这里把「恰好一处」的口径改成「视口这一处仍然恰好一处 + 全文件两处、且两处都是元素级」：
+   本条需求真正的不变量从来不是【全文件只注册一次 wheel】，而是【只挂在画布元素上、window/document 上一处都不挂】
+   ⇒ 画布外的滚轮照旧滚会话。window / document 那两枚负控一字未松（下面 §2/§5 都还在数）。
+   改动逐条披露：pinNonPassiveAttach / pinElementScoped / removeEventListener 计数 / GUARD_EL 计数 / §5 的 MINE 名单。 */
+const WHEEL_OUTPAINT_ADD = 'el.addEventListener("wheel", onCanvasWheel, { passive: false });';
+const pinNonPassiveAttach = (src) => countOf(src, ADD_CALL) === 1 && countOf(src, "{ passive: false }") === 2 && countOf(src, WHEEL_OUTPAINT_ADD) === 1;
 const pinHandlerContract = (src) => {
 	const body = handlerBody(src);
 	return body.includes("event.preventDefault()") && body.includes("event.stopPropagation()") && body.includes("applyWheelZoom(event)");
@@ -113,9 +121,12 @@ const pinNoDeps = (src) => {
 };
 const pinElementScoped = (src) => {
 	const body = effectBody(src);
-	return body.includes("const el = viewportRef.current;") && countOf(src, 'addEventListener("wheel"') === 1 && countOf(src, 'window.addEventListener("wheel"') === 0 && countOf(src, 'document.addEventListener("wheel"') === 0;
+	return body.includes("const el = viewportRef.current;") && countOf(src, 'el.addEventListener("wheel"') === 2 && countOf(src, 'addEventListener("wheel"') === 2 && countOf(src, 'window.addEventListener("wheel"') === 0 && countOf(src, 'document.addEventListener("wheel"') === 0;
 };
-const pinNoSyntheticWheel = (src) => countOf(src, "onWheel") === 0;
+/* 这一枚按【代码】数，不按注释数：0.9.11 复测② 在扩图卡里写的根因说明会提到那个合成属性的名字，
+   数原始源码会把注释当代码（假红）。产品侧也顺手把那两处注释里的字面 token 换成中文说法，两边都干净；
+   §6 的自变异把 onWheel: 属性加回代码里，剥注释之后照样红 ⇒ 这枚钉不 vacuous。 */
+const pinNoSyntheticWheel = (src) => countOf(src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, ""), "onWheel") === 0;
 const pinHintOnce = (src) => countOf(src, `"${HINT_TEXT}"`) === 1;
 const pinHintAboveViewport = (src) => {
 	const region = regionOf(src);
@@ -146,7 +157,7 @@ ok(pinLayoutPick(SRC), "选 layout effect 的那行全文件只有一处，写�
 ok(pinNonPassiveAttach(SRC), `注册调用恰好一处且带 { passive: false }：passive 监听里 preventDefault() 无效，这是本条需求的根因（实得 add=${countOf(SRC, ADD_CALL)} / passive=${countOf(SRC, "{ passive: false }")}）`);
 ok(pinHandlerContract(SRC), "handler 体里 preventDefault + stopPropagation + 调用缩放处理，三件事都在（少了 preventDefault 就还是会把会话滚走）");
 ok(pinGuardsOnce(SRC), "两件事各带一次判空（假 DOM 桩 / 非标准事件不该把 handler 炸掉）；只在 handler 体内数，别的卡片里也有同名判空");
-ok(pinElementScoped(SRC), `监听只挂在视口元素上（全文件 addEventListener("wheel" 恰好一处；window / document 上零处）⇒ 画布【外】的滚轮一个字节都没被动，照常滚会话（实得 viewport=${countOf(SRC, 'addEventListener("wheel"')} / window=${countOf(SRC, 'window.addEventListener("wheel"')} / document=${countOf(SRC, 'document.addEventListener("wheel"')})`);
+ok(pinElementScoped(SRC), `监听只挂在视口元素上（全文件 el.addEventListener("wheel" 恰好【两处】= 局部重绘视口 + 扩图画布，两个挂载都在 0.9.11 复测② 收口；window / document 上零处）⇒ 画布【外】的滚轮一个字节都没被动，照常滚会话（实得 viewport=${countOf(SRC, 'addEventListener("wheel"')} / window=${countOf(SRC, 'window.addEventListener("wheel"')} / document=${countOf(SRC, 'document.addEventListener("wheel"')})`);
 ok(!/\{\s*passive:\s*false\s*,\s*capture/.test(SRC) && !/addEventListener\("wheel",[^\n]*,\s*true\s*\)/.test(SRC), "注册不带 capture（捕获阶段抢在宿主之前、把别人的滚动挡掉不是本条需求要的）");
 ok(countOf(regionOf(SRC), "inpaintZoomStepOf(") === 2 && countOf(SRC, "const inpaintZoomStepOf = (view, frame, size, direction) => {") === 1, "滚轮与 +/- 按钮共用同一套缩放纯函数（卡片里调用恰好 2 处 + 纯函数定义恰好 1 处）⇒ 搬监听没搬出第二套缩放算法");
 ok(countOf(SRC, "window.setTimeout(() => writePrefs(), 400)") === 2, "滚轮仍走原来那档 400ms 偏好防抖（与另一处调用者同源，不是新写一份）");
@@ -154,9 +165,11 @@ ok(countOf(SRC, "window.setTimeout(() => writePrefs(), 400)") === 2, "滚轮仍�
 /* ---------- §3 R5：卸载与不重不漏 ---------- */
 section("3. R5：cleanup 必定摘掉监听；effect 不给 deps（每轮先摘再挂，处理器不闭包旧 view）");
 ok(pinCleanup(SRC), `effect 返回 cleanup，且 cleanup 里真的摘掉 wheel 监听（注册在 return 之前）⇒ 组件销毁时监听不残留（实得 remove=${countOf(SRC, REMOVE_CALL)}）`);
-ok(countOf(SRC, 'removeEventListener("wheel"') === 1, "摘听证的调用全文件只有一处（两处就会有一处是没人调的假把式）");
-ok(pinNoDeps(SRC), "effect 调用不带 deps 数组 ⇒ 每次渲染先 remove 再 add：handler 永远闭包到当下的 view / frame / size（不会拿旧倍率算新倍率），也不会同时挂上两条");
-ok(countOf(SRC, GUARD_EL) === 1, "元素不在 / 桩上没有 addEventListener 时直接返回 undefined（不炸渲染，也不留半条监听）");
+	/* 0.9.11 复测②：两处【元素级】注册（视口 / 扩图画布）⇒ 摘听证的调用也各一处，配成一对。
+	   真正的口径是「每条注册都有自己的摘证」，不是「全文件只摘一次」：数一下就是 2 配 2。 */
+	ok(countOf(SRC, 'removeEventListener("wheel"') === 2 && countOf(SRC, REMOVE_CALL) === 1 && countOf(SRC, 'if (typeof el.removeEventListener === "function") el.removeEventListener("wheel", onCanvasWheel);') === 1, "每条元素级 wheel 注册都配一条摘证（视口一条 + 扩图画布一条）⇒ 组件销毁时监听不残留（实得 remove=" + countOf(SRC, 'removeEventListener("wheel"') + "）");
+	ok(pinNoDeps(SRC), "effect 调用不带 deps 数组 ⇒ 每次渲染先 remove 再 add：handler 永远闭包到当下的 view / frame / size（不会拿旧倍率算新倍率），也不会同时挂上两条");
+	ok(countOf(SRC, GUARD_EL) === 2, "元素不在 / 桩上没有 addEventListener 时直接返回 undefined（不炸渲染，也不留半条监听）：两处注册各带一条同样的判空（实得 2 = 视口 + 扩图画布）");
 ok(pinNoSyntheticWheel(SRC), `负控：client/index.js 里 onWheel 全局零命中（合成属性与原生监听并存 = 一条死路径 + 漏 stopPropagation 就双缩放 ⇒ 单一来源是硬要求；实得 ${countOf(SRC, "onWheel")}）`);
 ok(countOf(SRC, '"data-inpaint-viewport": "1",') === 1 && countOf(regionOf(SRC), "ref: viewportRef,") >= 1, "挂监听靠的就是视口那个 ref（没有第二条隐藏元素被挂）");
 
@@ -175,15 +188,21 @@ ok(!HINT_TEXT.includes("滚轮") && !HINT_TEXT.includes("缩放"), "印出来的
 ok(pinRightDragUntouched(SRC), "右键拖拽本身一行没改：卡片里 onContextMenu preventDefault / beginPan / panRef 各自仍在（本条只加一行提示）");
 
 /* ---------- §5 这张卡片之外没有第二处滚轮（视口外不受影响的源码级根据） ---------- */
-section("5. 画布外没有第二条滚轮路径：全文件 wheel 注册只有视口这一条");
+section("5. 全文件 wheel 注册只有【画布元素】那两处：视口 / 扩图画布之外没有第二条滚轮路径");
 {
 	/* 先把注释剥掉再逐行数：注释里的中文说明也带 "wheel" 这个词，不该被当成代码。 */
 	const CODE = SRC.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
 	const wheelish = CODE.split("\n").filter((line) => /[Ww]heel/.test(line));
-	const MINE = ["wheelLayoutEffect", "applyWheelZoom", "onViewportWheel", '"wheel"'];
+	/* 0.9.11 复测②（backlog:45）把局部重绘那对写法【照搬】到扩图画布 ⇒ 带 wheel 的代码行从一处变两处。
+	   这里把扩图那一对的三个标识符列进白名单（outpaintWheelLayoutEffect / onCanvasWheel + 共用的 "wheel" 字面量），
+	   外来行仍然必须为零 ⇒ 仍然没有任何 window / document 级或第三处卡内的滚轮代码。 */
+	const MINE = ["wheelLayoutEffect", "applyWheelZoom", "onViewportWheel", '"wheel"', "outpaintWheelLayoutEffect", "onCanvasWheel"];
 	const foreign = wheelish.filter((line) => !MINE.some((k) => line.includes(k)));
 	ok(wheelish.length >= 4, `代码里带 wheel 的行都在（实得 ${wheelish.length} 行：处理函数 + effect 选择 + 注册 + 摘除）`);
-	ok(foreign.length === 0, `每一条 wheel 代码行都归属视口那条监听（卡片内外都没有第二处滚轮代码，视口外的滚轮自然照旧滚会话；外来行：${JSON.stringify(foreign.slice(0, 3))}）`);
+	ok(foreign.length === 0, `每一条 wheel 代码行都归属那【两条】画布元素级监听（局部重绘视口 + 扩图画布；卡片之外、画布之外的滚轮照旧滚会话；外来行：${JSON.stringify(foreign.slice(0, 3))}）`);
+	/* 新增的两处扩图 wheel 代码必须【成对】：注册一条、摘证一条、判空一条 —— 少一条就是半条监听留在页面上。 */
+	ok(countOf(CODE, "onCanvasWheel") === 3, `扩图那一对的 onCanvasWheel 恰好出现三处（声明 + 注册 + 摘证；实得 ${countOf(CODE, "onCanvasWheel")}）`);
+	ok(countOf(CODE, "outpaintWheelLayoutEffect") === 2, `扩图那对 effect 的选型与调用各一处（实得 ${countOf(CODE, "outpaintWheelLayoutEffect")}）`);
 }
 
 /* ---------- §6 自变异：把修好的几条各改坏一次，验针真的会红 ---------- */

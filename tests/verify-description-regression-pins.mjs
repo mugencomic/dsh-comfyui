@@ -149,8 +149,12 @@ ok(outpaintFlag("banana", "preview").value === false, "② 表外拼写按 false
 // 8) 0.9.2 t2（backlog 0.9.2 待办①）：comfy_outpaint 的描述里不再出现「先问用户 / 先出空表让用户填」。
 //    真机现象（backlog:198-216 第 1 条）：旧文案的「不猜」让模型一边提问一边出预览表、用户答完再二次调用。
 //    裁定：含糊尺寸这一枪就带 preview: true + 预填一档猜测几何，把可编辑表一次交给用户。
-//    必须按 comfy_outpaint 块切片断言 —— index.js 另一处 "ask the user"（:876 附近）是 comfy_resize 的
-//    resolution 停止闸门描述，属 comfy_generate，不在本次范围，全文件断会误伤。
+//    必须按 comfy_outpaint 块切片断言 —— index.js 里另一处 "ask the user" 在 comfy_generate 自己的
+//    resolution 停止闸门描述里（按句首 `Resolution stop gate for comfy_generate` 找那枚 .description），
+//    不属 comfy_outpaint，不在本次范围，全文件断会误伤。
+//    （1.0.0 t6 F-T22-3 顺手修的两处：旧注释给那一处安了一枚【本插件从未存在过】的工具名当定语，
+//     还写着一个早已漂移的行号（「:876 附近」现在落在一条路由注册上）；现在改成按句找。
+//     那个假名字就此从仓里消失 —— 守它的钉在 tests/verify-no-dead-tool-names.mjs §3。）
 const TOOL_AT = IDX_SRC.indexOf('name: "comfy_outpaint",');
 const TOOL_END = IDX_SRC.indexOf('name: "comfy_video",');
 ok(TOOL_AT > 0 && TOOL_END > TOOL_AT, "① comfy_outpaint 描述块可切片（两个 name 标记都在，切片顺序正确）");

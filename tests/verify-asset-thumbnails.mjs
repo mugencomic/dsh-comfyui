@@ -619,7 +619,8 @@ try {
 	const BUILD = `exact ${ASSET_THUMB_BUILD_ROUTE_PATH}`;
 	{
 		const routes = register();
-		eq(routes.size, 7, "七条路由（列表/save/delete/raw/reveal + thumb-src/thumb-build）");
+		// 1.0.0 M3 添三条 ⇒ 7 变 10（列表/save/delete/raw/reveal + thumb-src/thumb-build + input 三条）。
+		eq(routes.size, 10, "路由现势十条（列表/save/delete/raw/reveal + thumb-src/thumb-build + 1.0.0 的 ingest/resolve/strays）");
 		ok(routes.has(SRC), "thumb-src 注册成【prefix】：URL 里要带一个真文件名段（契约⑤，Q1；宿主 match() 先 exact 再最长 prefix 命中，11-27 实测）");
 		ok(routes.has(BUILD), "thumb-build 是 exact（POST 不需要文件名段）");
 		eq(ASSET_THUMB_SRC_ROUTE_PATH, `${ROUTE_BASE}/assets/thumb-src`, "thumb-src 的路径就是契约里那条");

@@ -63,12 +63,14 @@ import {
 	PACKAGE_NAME,
 	PLUGIN_DATA_SUBPATH,
 	adoptFallbackWrites,
+	ADOPT_BACKUP_SUBDIR,
 	bundleFallbackDir,
 	dataDirDriftNote,
 	dataDirOfSettings,
 	dataDirStatus,
 	ensureDataDir,
 	hostDshHomeOf,
+	MIGRATION_COMPLETION_SEMANTICS,
 	migrateFromBundle,
 	migrationMarkerPath,
 	pendingAdoptFiles,
@@ -82,6 +84,7 @@ import {
 import { createSettingsStore } from "../lib/settings.js";
 import { createWorkflowStore } from "../lib/workflows.js";
 import { RETRY_DIR_NAME, createRetryStore } from "../lib/retry-store.js";
+import { registerSettingsRoutes } from "../lib/routes/settings.js";
 
 let checks = 0;
 let failed = 0;
@@ -609,6 +612,163 @@ try {
 		}
 	}
 
+	/* ---------------- §Y 覆盖前备份 / 形状判断 / 标记语义戳（1.0.0 t7 收 0.9.6 #5/#6/#13/#7）---------------- */
+	{
+		/* #5（T16-F1 风险最高那条）：adoptTree「两边都在取 mtime 新的」在迁移场景没有别的先后信息，
+		   而 mtime 会被回拨、被取整到秒、被备份工具改写 ⇒ 判反一次的代价原先是【不可恢复】。
+		   现在覆盖【之前】把被覆盖那份存进 <数据目录>/.dsh-adopt-backups/<时间戳>/。 */
+		const yb = mk("dsh-dd-backup-bundle-");
+		const yd = mk("dsh-dd-backup-data-");
+		mkdirSync(bundleFallbackDir(yb), { recursive: true });
+		writeFileSync(join(yd, "settings.json"), "OLD-IN-DATADIR");
+		writeFileSync(join(bundleFallbackDir(yb), "settings.json"), "NEW-IN-FALLBACK");
+		utimesSync(join(yd, "settings.json"), new Date("2020-01-01T00:00:00Z"), new Date("2020-01-01T00:00:00Z"));
+		utimesSync(join(bundleFallbackDir(yb), "settings.json"), new Date("2024-01-01T00:00:00Z"), new Date("2024-01-01T00:00:00Z"));
+		const up = adoptFallbackWrites({ dataDir: yd, bundleDir: yb, log: quiet });
+		eq(up.overwritten, 1, "§Y 前置：这一轮确实发生了覆盖（否则下面测不到备份）");
+		eq(up.backups, 1, `§Y 覆盖前先存了一份备份 —— 实得 ${up.backups}`);
+		eq(typeof up.backupDir, "string", "§Y 备份落在哪儿要能点名（日志与状态里给绝对路径，不让人猜）");
+		ok(String(up.backupDir ?? "").includes(ADOPT_BACKUP_SUBDIR), `§Y 备份住在独立子目录里，不跟用户数据混在同一层 —— 实得 ${up.backupDir}`);
+		eq(readFileSync(join(String(up.backupDir), "settings.json"), "utf8"), "OLD-IN-DATADIR", "§Y 备份内容就是被覆盖掉的【那一份旧值】，不是收编后的新值");
+		eq(readFileSync(join(yd, "settings.json"), "utf8"), "NEW-IN-FALLBACK", "§Y 备份不改变收编结果：数据目录里仍是新值");
+		ok((up.backupPaths ?? []).some((row) => row.includes("settings.json")), "§Y 备份也要点名（哪一格被存到哪）");
+		eq(existsSync(join(bundleFallbackDir(yb), ADOPT_BACKUP_SUBDIR)), false, "§Y 备份只写数据目录侧 ⇒ 收编遍历不会把备份目录自己当残留搬来搬去");
+
+		/* 两侧一字不差 ⇒ 覆盖与备份都多余；这条也让面板那格「待收编 N」不再虚报。 */
+		const yib = mk("dsh-dd-identical-bundle-");
+		const yid = mk("dsh-dd-identical-data-");
+		mkdirSync(bundleFallbackDir(yib), { recursive: true });
+		writeFileSync(join(yid, "settings.json"), "SAME-BYTES");
+		writeFileSync(join(bundleFallbackDir(yib), "settings.json"), "SAME-BYTES");
+		utimesSync(join(yid, "settings.json"), new Date("2020-01-01T00:00:00Z"), new Date("2020-01-01T00:00:00Z"));
+		utimesSync(join(bundleFallbackDir(yib), "settings.json"), new Date("2024-01-01T00:00:00Z"), new Date("2024-01-01T00:00:00Z"));
+		const ident = adoptFallbackWrites({ dataDir: yid, bundleDir: yib, log: quiet });
+		eq(ident.overwritten, 0, "§Y 内容相同 ⇒ 不覆盖（mtime 在这一支没有意义）");
+		eq(ident.backups, 0, "§Y 也不留备份（否则白留一份一样的东西）");
+		eq(ident.backupDir, null, "§Y 没有备份就【不该】点名一个备份目录");
+		eq(ident.identical, 1, `§Y 相同要单独计数，好让日志说一句「其中 N 份一字不差」—— 实得 ${ident.identical}`);
+		ok((ident.identicalPaths ?? []).some((row) => row.includes("settings.json")), "§Y 相同也要点名是哪一格");
+		eq(pendingAdoptFiles(bundleFallbackDir(yib), yid), 0, "§Y 一字不差那一格不报「待收编」（否则面板那格永远亮着）");
+
+		/* #6（T16-F2）：形状判断 —— 收编侧「目标同名但不是普通文件」旧代码记成 kept（数字会说谎）。 */
+		const ysb = mk("dsh-dd-shape-bundle-");
+		const ysd = mk("dsh-dd-shape-data-");
+		mkdirSync(bundleFallbackDir(ysb), { recursive: true });
+		writeFileSync(join(bundleFallbackDir(ysb), "settings.json"), "FB-VALUE");
+		mkdirSync(join(ysd, "settings.json"), { recursive: true });
+		writeFileSync(join(ysd, "settings.json", "inside.txt"), "SOMETHING-USER-PUT");
+		const shapeWarns = [];
+		const shape = adoptFallbackWrites({ dataDir: ysd, bundleDir: ysb, log: { ...quiet, warn: (m) => shapeWarns.push(String(m)) } });
+		eq(shape.overwritten, 0, "§Y 目标那格不是普通文件 ⇒ 不覆盖");
+		eq(shape.backups, 0, "§Y 也没备份（没动过就不留）");
+		eq(shape.shapeMismatch, 1, `§Y 形状不符要计数，不能混进 kept —— 实得 ${shape.shapeMismatch}（kept=${shape.kept}）`);
+		ok((shape.shapeMismatchPaths ?? []).some((row) => row.includes("settings.json")), "§Y 形状不符要点名是哪一格");
+		eq(readFileSync(join(ysd, "settings.json", "inside.txt"), "utf8"), "SOMETHING-USER-PUT", "§Y 既不删也不塞：用户那一格原样留着");
+		eq(existsSync(join(ysd, "settings.json", "settings.json")), false, "§Y 也不会把文件塞进那个同名目录里去");
+		ok(shapeWarns.some((m) => m.includes("形状不符")), "§Y 形状不符必须 warn（不静默）");
+		eq(pendingAdoptFiles(bundleFallbackDir(ysb), ysd), 0, "§Y 形状不符那一格不报「待收编」（收编根本不碰它，报了就是催人去清一个清不掉的东西）");
+
+		/* #6 的另一半：迁移的合并式补拷（copyTreeMerged）同一条形状判据；它【不记 error】——
+		   那一格要靠人去清，重试同一格没有意义，所以不能让半迁移被卡成永久失败。 */
+		const ymb = mk("dsh-dd-mshape-bundle-");
+		const ymd = mk("dsh-dd-mshape-data-");
+		mkdirSync(join(ymb, "store", "workflows"), { recursive: true });
+		writeFileSync(join(ymb, "store", "workflows", "a.json"), "BUNDLE-A");
+		writeFileSync(join(ymb, "settings.json"), "BUNDLE-SETTINGS");
+		mkdirSync(join(ymd, "store", "workflows", "a.json"), { recursive: true });
+		writeFileSync(join(ymd, "store", "index.json"), "{}");
+		writeFileSync(join(ymd, "settings.json"), "USER-SETTINGS");
+		const mWarns = [];
+		const mig = migrateFromBundle({ dataDir: ymd, bundleDir: ymb, version: "1.0.0-t7", log: { ...quiet, warn: (m) => mWarns.push(String(m)) } });
+		eq(mig.errors.length, 0, "§Y 形状不符不记 error（不写完成标记下次重试同一格没意义）");
+		const mergedRow = (mig.items ?? []).find((row) => row.path === "store");
+		eq(mergedRow?.action, "merged", "§Y 目标已存在的目录仍走合并式补拷（t6 F1 的语义不变）");
+		eq(mergedRow?.shapeMismatch, 1, `§Y merged 行要把形状不符透出（否则这一格在回执里是隐形的）—— 实得 ${mergedRow?.shapeMismatch}`);
+		ok(mWarns.some((m) => m.includes("形状不符")), "§Y 迁移侧也要 warn 点名");
+		eq(readFileSync(join(ymd, "settings.json"), "utf8"), "USER-SETTINGS", "§Y 用户现值仍不被包内副本盖（这条形状判断没改「不覆盖」语义）");
+		eq(existsSync(join(ymd, "store", "workflows", "a.json", "a.json")), false, "§Y 也不会把包内文件塞进那个同名目录");
+
+		/* #13（T17）：迁移标记的语义戳 —— 版本号不能当「按哪一版语义迁移完成」的证据。 */
+		eq(MIGRATION_SCHEMA, 1, "§Y 【没有】抬 schema：抬了会让真机那份 schema=1 的标记被判「没迁移过」⇒ 整台机器重跑迁移，那是行为变化，不是卫生");
+		eq(readMigrationRecord(ymd)?.completionSemantics, MIGRATION_COMPLETION_SEMANTICS, "§Y 新写的标记带上语义戳（= 那一轮收尾没有失败项）");
+		const stampedStatus = dataDirStatus({ dir: ymd, source: "test", bundleDir: ymb });
+		eq(stampedStatus?.mark?.legacyMarker, false, "§Y 新标记 ⇒ 不算 legacy");
+		// 旧标记（真机那份的样子：schema 对、没有语义戳）照样认，但状态出口要说清它不能当版本证据。
+		const ykd = mk("dsh-dd-legacy-data-");
+		writeFileSync(join(ykd, MIGRATION_MARKER_FILE), JSON.stringify({ schema: MIGRATION_SCHEMA, migratedAt: "2025-01-01T00:00:00.000Z", pluginVersion: "0.9.4", sourceBundleDir: ymb, items: [], copied: 2, bytes: 12 }));
+		const legacyRecord = readMigrationRecord(ykd);
+		eq(legacyRecord !== null, true, "§Y 旧格式标记仍被认账（不能因为加语义戳就把老安装判成没迁移）");
+		const legacyStatus = dataDirStatus({ dir: ykd, source: "test", bundleDir: null });
+		eq(legacyStatus?.mark?.legacyMarker, true, "§Y 没有语义戳的标记要在状态里标 legacy");
+		eq(legacyStatus?.mark?.completionSemantics, null, "§Y 语义戳缺失就报 null，不替旧标记编一个");
+		has(String(legacyStatus?.mark?.markerNote ?? ""), "不能当作", "§Y 还要给一句话说明这份标记断言的是什么（排查时最容易踩的就是拿版本号当证据）");
+
+		/* 源码口径：备份必须在覆盖之前，且只此一处；#7 的两个出口在生产里真被消费。 */
+		const adoptSrc = readFileSync(join(ROOT, "lib", "data-dir.js"), "utf8");
+		const backAt = adoptSrc.indexOf("copyFileSync(dst, backupPath)");
+		const overAt = adoptSrc.indexOf("cannot overwrite-with-newer");
+		ok(backAt > -1 && overAt > -1 && backAt < overAt, "§Y 备份那次 copy 在覆盖那次 copy【之前】（顺序翻了就等于没备份）");
+		eq(countOf(adoptSrc, "copyFileSync(dst, backupPath)"), 1, "§Y 备份只此一处（别在别处再存一份，两份口径迟早脱节）");
+		eq(countOf(adoptSrc, "export const ADOPT_BACKUP_SUBDIR"), 1, "§Y 备份子目录名只有一个真源");
+		const idxY = readFileSync(join(ROOT, "index.js"), "utf8");
+		has(idxY, "dataDirStatus({ ...dataPlan, bundleDir: BUNDLE_DIR })", "§Y #7：dataDirStatus 在生产激活路径上真被消费（此前只有测试调它）");
+		eq(countOf(idxY, "dataDirStatus("), 1, "§Y 数据面摊平只此一处（口径真源在 lib/data-dir.js，不在 index.js 重拼）");
+		ok(idxY.includes("if (dataPlan.ok === false && log?.warn)"), "§Y #7：退路那一轮的 ok=false 必须把「主目录为什么建不起来」念出来");
+		ok(idxY.includes("settings=${settingsFileFor(dataPlan.dir)}"), "§Y #7：settingsFileFor 也进了生产日志（同一道理，别再当只有测试在用的出口）");
+	}
+
+	/* ---- §Y2 1.0.0 清理轮（0.9.6 #7 的面板那一半）：数据面摘要挂到 GET /comfyui/settings -------------
+	   登记点名的是「面板读不到」——所以判据不是收口，【载荷里有没有、客户端读不读得到】才是。
+	   这里驱动真路由（不 mock 路由本身），因为要钉的正是「注入 → 挂」「不注入 → 载荷一字不变」这一对。 */
+	console.log("— §Y2 数据面经 GET /comfyui/settings 出口（注入 / 不注入）—");
+	{
+		const fakeRes = () => ({
+			statusCode: 0,
+			headers: null,
+			text: "",
+			writeHead(status, headers) {
+				this.statusCode = status;
+				this.headers = headers;
+			},
+			end(data) {
+				if (data !== undefined) this.text += String(data);
+			},
+		});
+		const stubSettings = { view: () => ({ stored: {}, effective: { timeoutMs: null }, source: "config" }) };
+		const surfaceStub = {
+			dir: "D:/data/dsh-comfyui",
+			source: "env",
+			dshHome: null,
+			fallback: { dir: "D:/bundle/data", current: false, present: true, pending: 3 },
+			mark: { migratedAt: "2025-01-01T00:00:00.000Z", pluginVersion: "0.9.4", sourceBundleDir: "D:/bundle", copied: 2, bytes: 12, completionSemantics: null, legacyMarker: true, markerNote: "旧格式：不能当作按哪一版语义迁移完成的证据" },
+			activate: { ok: false, primaryDir: "D:/data", primaryError: "EPERM: 主目录不可写" },
+			settingsFile: "D:/data/dsh-comfyui/settings.json",
+		};
+		let route = null;
+		registerSettingsRoutes({ effect: (fn) => { fn(); } }, { register: (r) => { route = r; } }, {}, stubSettings, { dataDirSurfaceOf: () => surfaceStub });
+		ok(route !== null, "§Y2 注入了依赖仍然注册到路由（第五参没把注册搅掉）");
+		const resA = fakeRes();
+		await route.handler({ method: "GET" }, resA);
+		eq(resA.statusCode, 200, "§Y2 GET → 200");
+		const payloadA = JSON.parse(resA.text);
+		eq(payloadA.source, "config", "§Y2 既有设置信封照旧在（新字段是 additive，不是换载荷）");
+		eqJson(payloadA.dataDir, surfaceStub, "§Y2 数据面摘要挂在同一发载荷上（面板不必再猜路径）");
+		eq(payloadA.dataDir.activate.primaryError, "EPERM: 主目录不可写", "§Y2 「主目录为什么建不起来」要跟着到面板（登记点名的正是这一枚看不见）");
+
+		let routeBare = null;
+		registerSettingsRoutes({ effect: (fn) => { fn(); } }, { register: (r) => { routeBare = r; } }, {}, stubSettings);
+		const resB = fakeRes();
+		await routeBare.handler({ method: "GET" }, resB);
+		eq(JSON.parse(resB.text).dataDir, undefined, "§Y2 不注入就不挂这一枚：可选依赖，既有载荷形状一字不变（离线套件与老调用方的形状钉不受影响）");
+
+		const idxWire = readFileSync(join(ROOT, "index.js"), "utf8");
+		has(idxWire, "registerSettingsRoutes(ctx, webServer, config, settings, { dataDirSurfaceOf: dataDirSurface });", "§Y2 生产里把摊平出口真注入了（不是只有测试能注入）");
+		eq(countOf(idxWire, "function dataDirSurface() {"), 1, "§Y2 数据面摘要只有一个出口：日志与面板读同一份，不会漂成两套");
+		has(idxWire, "const surface = dataDirSurface();", "§Y2 激活日志也走同一份出口");
+		const routeSrc = readFileSync(join(ROOT, "lib", "routes", "settings.js"), "utf8");
+		has(routeSrc, "res.end(JSON.stringify(dataPlane ? { ...envelope, dataDir: dataPlane } : envelope));", "§Y2 路由只搬运：判据在 lib/data-dir.js，不在此处重拼");
+	}
+
 	{
 		const idx = readFileSync(join(ROOT, "index.js"), "utf8");
 		const pick = readFileSync(join(ROOT, "lib", "pick.js"), "utf8");
@@ -661,8 +821,12 @@ try {
 		eq(countOf(routesSettings, 'join(dirname(settings.filePath), "store")'), 0, "§I 路由侧不再手拼 <settings 所在目录>/store");
 		has(routesSettings, "storeDirFor(dataDirOfSettings(settings)", "§I 路由侧改用 data-dir 的拼法（少一处第二真源）");
 
-		// 资产根【故意】不搬：verify-preview-pipeline:63 钉着 PREVIEW_ROOT = BUNDLE_DIR/preview。
-		has(readFileSync(join(ROOT, "lib", "assets.js"), "utf8"), 'PREVIEW_ROOT = join(BUNDLE_DIR, "preview")', "§I 资产根仍在包目录（本卡范围只有三枚 store；#15 那条另议）");
+		/* 0.9.5 那年资产根【故意】不搬（本卡范围只有三枚 store，#15 另议）。1.0.0 长期目标 M1 收了 #15 / 0.9.6 #2：
+		   资产三根搬到数据目录下的 assets/v1，由 lib/asset-roots.js 一处决定（同名导出不变，所以那 7 个路由文件没搬）。
+		   这里改钉"资产根的口径只有一份"：assets.js 不再自己 join(BUNDLE_DIR,…) 定根。 */
+		const assetsRootSrc = readFileSync(join(ROOT, "lib", "assets.js"), "utf8");
+		eq(countOf(assetsRootSrc, 'PREVIEW_ROOT = join(BUNDLE_DIR, "preview")'), 0, "§I(1.0.0 改钉) 资产根不再由 assets.js 自己拼在包目录里");
+		has(assetsRootSrc, "ASSET_ROOTS = resolveAssetRoots(", "§I(1.0.0 改钉) 资产根的唯一口径是 lib/asset-roots.js 的 resolveAssetRoots");
 	}
 
 	console.log(`\nverify-0.9.5-datadir: ${checks} checks, ${failed} failed`);

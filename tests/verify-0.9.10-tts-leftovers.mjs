@@ -124,7 +124,8 @@ try {
 		return ROSTER_ROWS.filter((row) => (L === null || row.lang === L.token) && (G === null || row.gender === G.token)).length;
 	}
 
-	/* 载荷层：照 index.js:2567 与 lib/routes/tts.js 的 GET 支一模一样地先问条目、再建载荷，
+	/* 载荷层：照 index.js 里 comfy_tts_form 的 execute（先 resolveTtsEntryForLanguage 再 ttsFormPayloadOf）
+	   与 lib/routes/tts.js 的 GET /comfyui/tts/voices 支一模一样地先问条目、再建载荷，
 	   两条出口共用 ttsFormPayloadOf 这个事实本身就是被 verify-tts-form.mjs 钉过的，这里只复用形状。 */
 	async function form(store, { language, gender, text = "hello there", voice } = {}) {
 		clearVoiceCache();
@@ -146,6 +147,8 @@ try {
 				supportedLanguages: resolved.all,
 				languageUnsupported: resolved.supported === false,
 				languageUnrecognized: resolved.languageUnrecognized === true,
+				/* 1.0.0 t6 F-T6-6：与两条出口同一形状 —— 这个 helper 漏掉这一键，§I 的行为级就测不到真原因。 */
+				noEntryReason: resolved.error,
 			}),
 		};
 	}
@@ -202,7 +205,7 @@ try {
 		clearLanguageCache();
 		const none = await resolveTtsEntryForLanguage(empty, baseUrl, "法语", { fetchImpl, ttlMs: 0 });
 		eq(none.supported, false, "一张 TTS 条目都没有 ⇒ supported:false");
-		has(none.error, "没有 kind=tts 的工作流条目", "resolve 在空表时给出真原因（这条 error 目前没人消费，见 §I）");
+		has(none.error, "没有 kind=tts 的工作流条目", "resolve 在空表时给出真原因（1.0.0 t6 起两侧都消费它，见 §I 第 1 项）");
 	}
 
 	/* ══════════════ §B 载荷层 matched 真值矩阵（F-R3-4 的核心闸）══════════════ */
@@ -257,7 +260,7 @@ try {
 				has(payload.error, "filter.matched 只是音色表里匹配到几行", `${label} 补句①：matched 说的是音色表，不是可用工作流`);
 				has(payload.error, "不代表 ComfyUI 里有能读这个语种的工作流", `${label} 补句②：这个数不代表有能读该语种的工作流`);
 				has(payload.error, "别据此对用户说「有 N 个该语种声音」", `${label} 补句③：把误读的那句话写出来，模型才不会照着报`);
-				has(payload.error, "voices 已被清空、supported=false", `${label} 补句④：同一支的 voices / supported 状态写在句内，不靠读者推断`);
+				has(payload.error, "voices 已被清空（表单载荷在这一支【不带】supported 键", `${label} 补句④：同一支的 voices / supported 状态写在句内，不靠读者推断（1.0.0 t6：修前这句写「supported=false」，而这一支的载荷里根本没有这个键 ⇒ 现势以 §F 那枚「载荷不带 supported」为准）`);
 				eq(payload.filter.matched, want, `${label} 口径钉：补句不是清数，matched 仍是上面独立复算的那个音色表数`);
 				ok(payload.voices.length === 0, `${label} 同一份载荷里 voices 已是空的 ⇒ 两个数在读者眼前并存，句子必须说清它们各指什么`);
 				if (c.tag.startsWith("泰")) {
@@ -385,7 +388,8 @@ try {
 		eq(F.body.voices.length, 0, "F voices 清空");
 		eq(F.body.filter.matched, 0, "F matched 0（0 是真话，但不是「表里没有」那个原因）");
 		eq(F.body.filter.fallback, undefined, "F 路由层同样不许挂着 fallback（本轮那一刀在两条出口都生效）");
-		has(F.body.error, "（支持：未声明）", "F 空条目表时句子只能写「未声明」——真原因见 §I 的 finding");
+		has(F.body.error, "（支持：没有 kind=tts 的工作流条目）", "F 空条目表时句子端出真原因（1.0.0 t6 F-T6-6：修前这里写「未声明」，把「没上传过条目」与「条目没接 language」混成一团）");
+		has(F.body.noEntryReason, "kind=tts", "F 路由层同样带 additive 键 noEntryReason（卡片读它，模型侧走回执文本，两侧同一来源）");
 		eq(F.body.workflowError, undefined, "F 拒绝支压掉了 workflowError（同一个错误不叠两条）");
 
 		const G = await get(empty, q({ text: "x" }));
@@ -447,15 +451,26 @@ try {
 		eqCount(IDX_SRC, "zero hits falls back to the FULL roster", 1, "描述写明「零命中回退全量」这件事本身");
 	}
 
-	/* ══════════════ §I 已知残留（如实钉住现状，本轮不修，交给收尾卡定夺）══════════════ */
+	/* ══════════════ §I 已知残留 → 1.0.0 t6 逐项处置（死键与陈旧戳已修，其余仍是残留）══════════════ */
 	{
-		// 1) 空条目表时，真原因死在 resolve 层：resolveTtsEntryForLanguage 的 error 没有任何消费点。
-		eqCount(TTS_SRC, "resolved.error", 0, "lib/routes/tts.js 不读 resolved.error（finding：空条目表 + 语种时用户只看到「支持：未声明」）");
-		eqCount(IDX_SRC, "resolved.error", 0, "index.js 也不读 resolved.error（同一处缺口）");
-		eqCount(TTS_SRC, "没有 kind=tts 的工作流条目", 2, "那句话在 resolve 的 error 与 workflowError 句里各一次（前者无人消费）");
-		// 2) 诊断戳陈旧且无人消费。
-		eqCount(TTS_SRC, '"0.5.0-r49"', 1, "TTS_ROUTES_BUILD 仍写着 0.5.0-r49（本轮实测：现树是 0.9.10 开发线）");
-		eq(countOf(IDX_SRC, "0.5.0-r49") + countOf(CLIENT_SRC, "0.5.0-r49"), 0, "全仓只有 lib/routes/tts.js 自己认识这个戳（无消费点，属 P4 卫生项）");
+		// 1) 1.0.0 t6 F-T6-6：空条目表时那句真原因，修前是死键（两侧都不读），现在两条出口都消费。
+		eqCount(TTS_SRC, "noEntryReason: resolved.error", 1, "卡片侧把 resolve 层的 error 递进载荷（修前 TTS_SRC 里 resolved.error 零消费）");
+		eqCount(IDX_SRC, "noEntryReason: resolved.error", 1, "工具侧也递进去（两条出口共用一个 builder，缺口不能只补一半）");
+		has(IDX_SRC, 'value?.noEntryReason ?? "（没有工作流声明语种）"', "工具回执在语种清单为空时端出真原因，不再只说「没有工作流声明语种」");
+		// 计数按【引号形态】来，不按行首过滤：注释里引用这句话用的是「」角引号，代码里产出它必须是 ASCII 双引号。
+		// （行首过滤挡不住块注释的【续行】—— 那些行行首是正文不是 *，第一版就是这样误报成 4。）
+		eqCount(TTS_SRC, '"没有 kind=tts 的工作流条目"', 1, "resolve 层那句仍是全文件唯一一处【代码】产出（消费侧只传变量，不复制字面量）");
+		eqCount(TTS_SRC, '"还没有 kind=tts 的工作流条目', 1, "另一处代码产出是 workflowError 那一句（它带自己的前缀，与 resolve 层不同句）");
+		eq(countOf(TTS_SRC, "没有 kind=tts 的工作流条目") - countOf(TTS_SRC, "「没有 kind=tts 的工作流条目」"), 2, "整句话族在源码里总共两处代码 + 若干处「」角引号的注释引用 ⇒ 注释怎么写都不涨这个数");
+		const emptyRefused = (await form(empty, { language: "法语" })).payload;
+		has(emptyRefused.error, "（支持：没有 kind=tts 的工作流条目）", "行为级：空条目表 + 问语种 ⇒ 载荷那句真的把原因端出来（用户/模型看得见的就是这一句）");
+		eq(emptyRefused.noEntryReason, "没有 kind=tts 的工作流条目", "行为级：additive 键与 resolve 层【同一句】，不另造措辞（裂成两份就会漂）");
+		const filledRefused = (await form(filled, { language: "泰" })).payload;
+		eq(filledRefused.noEntryReason, undefined, "有条目时不带 noEntryReason ⇒ additive 键只在真缺条目时出现（既有载荷形状一字未动）");
+		// 2) 诊断戳陈旧：抬到当前线，并写清它是路由契约代次、不是发版号。
+		eq(TTS_ROUTES_BUILD, "0.9.10-r1", "TTS_ROUTES_BUILD 已抬到当前线（修前是 0.5.0-r49，在发版说明与真机诊断里都会被读成「这插件还停在 0.5.0 那一代」）");
+		eqCount(TTS_SRC, '"0.5.0-r49"', 0, "旧戳不再出现在源码里");
+		eq(countOf(IDX_SRC, "0.9.10-r1") + countOf(CLIENT_SRC, "0.9.10-r1"), 0, "全仓仍只有 lib/routes/tts.js 自己认识这个戳（无消费点，纯诊断）");
 		// 3) tts.js 的注释里钉着客户端行号，已经漂了（backlog P2「注释里硬编码行号」的同族）。
 		has(TTS_SRC, "现势 :11969 判定", "注释仍写 client 的旧行号 :11969");
 		eq(CLIENT_SRC.indexOf('payload.errorKind === "language-unsupported"') > 0, true, "实际判定在别处（按符号名 languageRefused 才找得到）——注释的行号已漂，改符号名不改行号");

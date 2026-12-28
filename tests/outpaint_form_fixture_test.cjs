@@ -428,6 +428,12 @@ ok(source.includes('sourceImg') && source.includes('h("img", { key: "source-img"
 ok(/:\s*h\("span",\s*\{\s*style:\s*\{\s*fontSize:\s*"11px",\s*opacity:\s*0\.8\s*\}\s*\},\s*"原图"\)/.test(source), "t41-2) 没有 url 时仍留「原图」占位标注（不会白屏/破图）");
 /* t47：0.7.3 那轮「关掉可拖属性」换来的就是「图片变文件名芯片」，三套全文件钉（verify-thumb-display.mjs:158 /
    verify-asset-drag-resize.mjs:772+868 / verify-inline-gallery.mjs:620）按「冒号后带空格」那种写法钉 0 命中。
+   ⚠ 1.0.0 t24 需求2 把这枚「全文件 0 命中」的口径【反转了一半】，而且是用户明确要求的：合同验收原话是
+   「托盘卡片与灯箱媒体 draggable 关闭」。现势是「谁要能拖谁就不写、托盘那一族写死关掉」——
+   卡片预览 / 时长探针 / 灯箱三枚媒体 / 卡片外层共 7 枚 `draggable: false`（见 client/index.js:8704 起、
+   :8833-8836、:9312 那三处注释，每处都留了历史口径一句）。剩下那三套不再钉全文件，而是钉它们真正要守的
+   那一族（内联画廊/回合尾画廊仍可拖 ⇒ 那边出现 `draggable: false` 才算红）。本套守的是【扩图卡】那一族：
+   下面 :440 钉的就是「扩图原图 props 里连 draggable 这个键都不出现」，它一行没改。
    本仓 :1889 / :6808 / :8343 三处教训注释里写的是【不带空格】的同名说法 —— 那是文字不是属性，那三套也没钉它，
    所以这里只跟三套同口径钉带空格那一枚；把不带空格也钉成 0 会把三条注释一起判红，那是错的口径。 */
 const ihAnchor = "const outpaintSourceImgPropsOf = (sourceUrl, box, handlers) => {";
@@ -436,7 +442,7 @@ const ihStart = source.indexOf(ihAnchor);
 const ihEnd = source.indexOf(ihNextAnchor);
 const sourceImgHelperSpan = ihStart > 0 && ihEnd > ihStart ? source.slice(ihStart, ihEnd) : "";
 ok(ihStart > 0 && ihEnd > ihStart, "t47 切片锚点齐（outpaintSourceImgPropsOf → outpaintBlockedReasonOf）");
-eq((source.match(/draggable: false/g) || []).length, 0, "t47 反向钉：全文件不出现带空格的可拖关断字面量（与三套全文件钉同口径）");
+ok((source.match(/draggable: false/g) || []).length >= 7, "t24 需求2 现势钉：全文件至少 7 枚带空格的可拖关断字面量（托盘那一族按用户要求关掉原生可拖；断口方向从「不许出现」改成「必须出现够这些」，因为 0.7.3 的动机——用户当时要原生拖拽——已被本轮要求反转）");
 ok(!/draggable\s*:/.test(sourceImgHelperSpan), "t47 反向钉：原图 props 里连 draggable 这个键都不出现（属性根本不交，行为靠拦）");
 ok(/onDragStart:\s*\(event\)\s*=>\s*\{\s*if \(event && typeof event\.preventDefault === "function"\) event\.preventDefault\(\);\s*return false;\s*\},/.test(sourceImgHelperSpan), "t47 正钉：props 里交 onDragStart，里面真的 preventDefault + return false");
 ok(/pointerEvents:\s*"none"/.test(sourceImgHelperSpan), "t47 第一层保险仍在：pointerEvents none ⇒ 拖动无从在 <img> 上发起，手势归外层框");

@@ -42,7 +42,10 @@ import {
 	imageHasAlpha,
 	outpaintBandAreaPx,
 	outpaintBandPads,
+	outpaintBoardMaskMechanismClause,
+	outpaintBoardMaskUpstreamShown,
 	outpaintBoardPayload,
+	outpaintMaskAlphaDecisionOf,
 	outpaintDeliveryImageSlots,
 	outpaintMaskAlphaProbeTarget,
 	outpaintCoverCanvasFactors,
@@ -459,6 +462,87 @@ const coreGeo = resolveOutpaintGeometry({ margins: { left: -76, right: 40, top: 
 const corePlan = plan(coreGraph(), coreGeo, { cropNodeReady: true });
 eq(corePlan.cropFactor, null, "没有 GH 裁剪节点就没有 cropFactor 这一档（整个键是 null）：0.9.9 的内扩路径一字未动");
 
+/* ================= 3e. 1.0.0 t6 · F-A1 / F-A2 / F-A3：机制句出处、取证分因、上游出参点名 ================= */
+section("3e. 1.0.0 t6 F-A1/F-A2/F-A3：机制句按画板档位分叉；取证分「取不到」与「没跑」；LoadImage 0 号出参点名 slot");
+
+/* F-A1：修前四处 note（提交两支 + 预览两支）都写死 外补画板（可视化）.py:167-168，core-pad / extend-canvas
+   照抄就是引错节点（docs/0.9.10-review-r8-alpha.md §4）。判据：孤海那句只出现在孤海档位。 */
+has(outpaintBoardMaskMechanismClause("visual"), "外补画板（可视化）.py:167-168", "visual 档仍旧引那条脚本（0.9.10 的钉 :406 靠这一句保活）");
+for (const ghVariant of ["direction", "target-wh", "ratio-dir"]) {
+	eq(outpaintBoardMaskMechanismClause(ghVariant), outpaintBoardMaskMechanismClause("visual"), `${ghVariant} 也是孤海那几块画板，机制句与 visual 同一句（分叉只分档位族，不制造第三种措辞）`);
+}
+has(outpaintBoardMaskMechanismClause("core-pad"), "ImagePadKJ", "core-pad 档点名它自己的画板族");
+ok(!outpaintBoardMaskMechanismClause("core-pad").includes("外补画板"), "core-pad 不再引孤海那行（F-A1 的病灶就是这一句串档）");
+has(outpaintBoardMaskMechanismClause("core-pad"), "同一圈 pads", "core-pad 说的是「图像与遮罩一起扩边」这条真机制，不是只换个文件名");
+has(outpaintBoardMaskMechanismClause("extend-canvas"), "ExtendCanvasV2", "extend-canvas 同理点名自己那族");
+ok(!outpaintBoardMaskMechanismClause("extend-canvas").includes("外补画板"), "extend-canvas 也不引孤海那行");
+has(outpaintBoardMaskMechanismClause("unknown"), "认不出来", "陌生画板类：不猜机制，也不引出处");
+for (const v of ["core-pad", "extend-canvas", "unknown"]) {
+	ok(!/\b\.py:\d/.test(outpaintBoardMaskMechanismClause(v)), `${v} 那句不带 文件:行号（三方包的行号比本仓漂得快，1.0.0 t6 的纪律）`);
+}
+
+/* F-A3：LoadImage 有两个出参，接错 0 号（RGB）时用户得看得出来，插件也不把它当取证路。 */
+eq(outpaintBoardMaskUpstreamShown({ class: "LoadImage", slot: 1 }), "LoadImage 的 MASK 出参", "1 号出参 = MASK（= 1−alpha）这一支的点名不变");
+has(outpaintBoardMaskUpstreamShown({ class: "LoadImage", slot: 0 }), "0 号出参", "0 号出参要点名（F-A3：以前只报类别，看不出接错了哪颗出参）");
+has(outpaintBoardMaskUpstreamShown({ class: "LoadImage", slot: 0 }), "不是 1 号 MASK 出参", "同时说清它不是取证认的那颗出参");
+eq(outpaintBoardMaskUpstreamShown({ class: "LoadImageMask", slot: 0 }), "LoadImageMask", "别的遮罩生产者仍旧只报类别（0.9.10 的钉 :402 那句靠它）");
+eq(outpaintBoardMaskUpstreamShown({ class: "", slot: 0 }), "类别未知", "类别读不出时不编");
+eq(outpaintBoardMaskUpstreamShown(null), "类别未知", "没有那根线也不炸");
+
+/* F-A2：取证跑过但取不到（有 source/reason）与压根没跑（evidence=null）两种真因要能分辨，出路也不同。
+   边距用的是 §3 那一组四边全负 ⇒ 外补带为空，这一支才轮得到取证判断（混号那组有带，根本不进这里）。 */
+const fa2Geo = geom(REAL, { left: -100, right: -100, top: -100, bottom: -100 });
+const fa2Remote = throwsKit(() => plan(clone(REAL), fa2Geo, { maskAlphaEvidence: { pixels: null, filename: "gone.png", source: "ComfyUI /view", reason: "404 Not Found" } }));
+has(fa2Remote?.message, "走的是【ComfyUI /view】这一路", "F-A2：点名这次取证走的是哪条路（本地读 / /view 两种出路不同）");
+has(fa2Remote?.message, "404 Not Found", "把 runtime 填的 reason 原样递给用户（不是糊成一句「取不到」）");
+has(fa2Remote?.message, "不是「图里没有透明像素」", "关键区分：取不到字节 ≠ 数过之后没有白区");
+has(fa2Remote?.message, "把原图重新提交一次", "这一支的可执行出路（换文件路径 / 重传），不是只会劝人换图");
+const fa2Decoded = throwsKit(() => plan(clone(REAL), fa2Geo, { maskAlphaEvidence: { pixels: null, filename: "odd.png", source: "本地原图", reason: null } }));
+has(fa2Decoded?.message, "解码不出可用的 alpha", "reason 缺席时给得出具体那一步（字节读到了但解不出 alpha）");
+const fa2NoRun = throwsKit(() => plan(clone(REAL), fa2Geo));
+has(fa2NoRun?.message, "运行侧没有把证据递进来", "0.9.10 那句钉【不撤】：这一支的措辞仍在（改的是分因，不是删旧口径）");
+has(fa2NoRun?.message, "取证没跑起来", "F-A2：这一支明确是「没跑取证」，与上面那两支可分辨");
+for (const way of ["① ", "② ", "③ "]) ok(fa2NoRun?.message?.includes(way), "三条出路照旧分条列出（F-A2 没有把它们挤掉，缺 " + way + "）");
+
+/* F-A1 的行为级：core-pad 画板 + GH 遮罩裁剪这条混链上，那句机制note 不能再引孤海。 */
+const COREGH = (() => {
+	const g = clone(REAL);
+	g["49"] = {
+		class_type: "ImagePadKJ",
+		inputs: { image: g["49"].inputs["图像"], mask: ["901", 0], left: 0, right: 0, top: 0, bottom: 0, extra_padding: 0, pad_mode: "color", color: "#808080" },
+		_meta: { title: "core-pad 画板" },
+	};
+	g["901"] = { class_type: "LoadImageMask", inputs: { image: "author-mask.png", channel: "red" }, _meta: { title: "作者接的遮罩" } };
+	return g;
+})();
+const coreghKit = detectOutpaintKit(COREGH);
+eq(coreghKit.boards.find((b) => b.id === coreghKit.boardId)?.variant ?? null, "core-pad", "夹具确实被判成 core-pad 档（不然这段测不到 F-A1）");
+ok(coreghKit.cropId !== null, "夹具留着 GH 遮罩裁剪（混链：core-pad 画板喂 GH 裁剪）");
+const coreghBoard = boardOf(coreghKit, COREGH);
+const coreghGeo = resolveOutpaintGeometry({ margins: { left: -100, right: -100, top: -100, bottom: -100 }, sourceWidth: 2048, sourceHeight: 2048, board: coreghBoard, encoderClass: coreghKit.encoderClass, snap: 0, cropKeepMin: 1 }).geometry;
+const coreghNotes = safePlan("core-pad 混链放行", () => plan(clone(COREGH), coreghGeo, { cropNodeReady: true })).notes.filter((n) => n.includes("不按空带拒绝"));
+eq(coreghNotes.length, 1, "core-pad 混链仍旧放行 + 一条如实 note（放行决定没被 F-A1 改动，改的只是出处）");
+const coreghNote = coreghNotes[0] ?? "";
+ok(!coreghNote.includes("外补画板（可视化）"), "这一支不再引孤海那行（F-A1 的病根：用户照那句去翻源码会翻到不相干的节点）");
+has(coreghNote, "ImagePadKJ", "note 点名这颗画板自己的族名");
+has(coreghNote, "同一圈 pads", "core-pad 那一支说的是「图像与遮罩一起扩边」，不是孤海那条合成遮罩");
+/* F-A3 行为级：把画板遮槽接到 LoadImage 的 0 号出参。 */
+const SLOT0 = (() => { const g = clone(REAL); g["49"].inputs["遮罩"] = ["57", 0]; return g; })();
+const slot0Notes = safePlan("0 号出参那一支放行", () => plan(clone(SLOT0), geom(SLOT0, { left: -100, right: -100, top: -100, bottom: -100 }))).notes.filter((n) => n.includes("不按空带拒绝"));
+eq(slot0Notes.length, 1, "接 0 号出参仍旧放行（这一支没有可解码的取证路，插件不硬拒）");
+const slot0Note = slot0Notes[0] ?? "";
+has(slot0Note, "0 号出参", "F-A3：note 点名接的是哪颗出参（以前只写「LoadImage」，看不出接错）");
+has(slot0Note, "不是 1 号 MASK 出参", "顺带说清插件为什么不拿它取证");
+
+/* 源码自证：机制句只有一份取句，四处 note 都从它取（裂成两份就会漂）。 */
+eq(LIB_SRC.split("outpaintBoardMaskMechanismClause(").length - 1, 4, "一份定义 + 三处调用（提交一支 + 预览两支）——同一条机制不许写两份");
+eq(LIB_SRC.split("outpaintBoardMaskUpstreamShown(").length - 1, 3, "一份定义 + 两处调用（提交一支 + 预览一支的上游点名）");
+const ghCiteLines = LIB_SRC.split("\n").filter((l) => l.includes("外补画板（可视化）.py:167-168"));
+eq(ghCiteLines.length, 3, "孤海那行号只剩三处：机制句取句（visual 档）+ 两条解释性注释；四处 note 里写死的旧写法已清");
+ok(!ghCiteLines.some((l) => /notes\.push|lenientNotes\.push/.test(l)), "F-A1：那行号不再出现在任何一条 note 的 push 语句上（core-pad / extend-canvas 照抄就是引错节点）");
+ok(ghCiteLines.some((l) => l.includes('return "画板那一步是')), "机制句取句里留着孤海出处（visual 档：0.9.10 的钉 :406 靠它，没被顺手清掉）");
+ok(LIB_SRC.indexOf("export function outpaintBoardMaskMechanismClause") < LIB_SRC.indexOf("if (maskFromUpstream) {"), "机制句取句定义在护栏之前（调用点在后，读代码的顺序与执行顺序一致）");
+
 /* ================= 4. 带存在（混号）⇒ 系数按真实那条带算，不退回兜底档 ================= */
 section("4. 带存在（向内+向外混号）：bbox/系数落在向外的带上，原图区守恒");
 
@@ -833,6 +917,39 @@ eq(await outpaintMaskAlphaEvidence({ graph: REAL, kit: realKit, geometry: negGeo
 eq(seenQueries.length, beforeCount, "上面三种形状一次 /view 都没发（取证不许变成每次提交的额外往返）");
 viewUp.server.close();
 viewDown.server.close();
+
+/* ================= 7e. 1.0.0 t6 F-A4：alpha 取证的结论句与结构化出口 ================= */
+section("7e. 1.0.0 t6 F-A4：alpha 取证有【结论句】与【结构化出口】（只搬运，不新写第二套判据）");
+/* 审计 §3 F-A4 的口径：取证（outpaintMaskAlphaEvidence）与载荷里的 band.refused / band.alphaProbe 在 0.9.10
+   就齐了，缺的是【出口那一半】—— index.js 与 client/index.js 对这些键零读取，结论只活在一段中文 note 里。
+   t6 补的是搬运：lib/runtime.js 挂 result.outpaintMaskAlpha，index.js 的 outpaintFactNote 把结论句进回执。
+   钉三件事：① 结论句真值表（分支齐全、缺字段不崩）；② 措辞只有一处来源（lib/outpaint.js），运行侧与回执侧都不抄文案；
+   ③ 字段与那一条回执行只在取证存在时出现（其它 kind 的回执字节一字不变）。 */
+const INDEX_SRC_F4 = readFileSync(new URL("../index.js", import.meta.url), "utf8");
+const needleHits = (src, needle) => src.split(needle).length - 1;
+const decOf = (pixels, extra = {}) => outpaintMaskAlphaDecisionOf({ pixels, filename: "input/a.png", source: "ComfyUI /view", reason: null, ...extra });
+eq(outpaintMaskAlphaDecisionOf(null, null), "", "① 没有取证、这条链也不需要 ⇒ 空串（调用方就不写字段）");
+eq(outpaintMaskAlphaDecisionOf(null, { alphaProbe: "loadimage-mask" }), "这一发还没取那颗 LoadImage 原图的 alpha（预览这一趟不花那次取图往返）⇒ 会不会被空带护栏挡下要提交前才知道", "① 没取证但这条链要取证（预览不花那次往返）⇒ 说「提交前才知道」，不假称放行");
+ok(decOf(12).includes("有 12 个全透明像素（≥ 10）") && decOf(12).includes("确有白区"), "① 够门槛 ⇒ 结论是放行，并把数出来的个数端出来");
+ok(decOf(GH_MASK_WHITE_FLOOR).includes("确有白区"), `① 恰好等于下限（${GH_MASK_WHITE_FLOOR}）也算够（判据是 ≥，不是 >）`);
+ok(decOf(3).includes("只有 3 个全透明像素（< 10）") && decOf(3).includes("提交会被空带护栏拒"), "① 不到下限 ⇒ 结论是会被拒（GH 把 <10 的遮罩整张换成全白）");
+ok(decOf(0).includes("全透明像素 0 个") && decOf(0).includes("MASK 整幅全黑"), "① 0 个（JPEG / 没有 alpha 通道 / 通道全是 255）⇒ 会被拒");
+ok(outpaintMaskAlphaDecisionOf({ pixels: null, filename: "sub/a.png", source: "本地原图", reason: "本地那张原图读不出来：ENOENT" }, null).includes("解码不出可用的 alpha：本地那张原图读不出来：ENOENT"), "① 取不到证据 ⇒ 既不据此放行也不据此拦下，并把 reason 端出来");
+ok(outpaintMaskAlphaDecisionOf({ pixels: null, source: "本地原图" }, null).includes("取证走的是本地原图"), "① 点名走的是哪一路取证（本地 /view 未取 三种来源都看得见）");
+ok(outpaintMaskAlphaDecisionOf({ pixels: null, source: "未取字节", reason: "没有 ComfyUI 地址" }, null).includes("取不到证据不等于图里没有透明像素"), "① 取不到 ≠ 图里没有透明像素（0.9.10 t25 的取证纪律，结论句里要明写这一层，不许翻成后者）");
+ok(outpaintMaskAlphaDecisionOf({ pixels: 12 }, null).includes("文件名未记"), "① 证据缺字段也不崩，并如实写「文件名未记」");
+eq(outpaintMaskAlphaDecisionOf(null, undefined), "", "① band 传非对象也不崩");
+for (const phrase of ["确有白区，空带那一支按放行", "等同整幅全黑，提交会被空带护栏拒", "既不据此放行、也不据此替你拦下", "会不会被空带护栏挡下要提交前才知道"]) {
+	eq(needleHits(LIB_SRC, phrase), 1, `② 措辞只有一处来源：「${phrase.slice(0, 12)}…」在 lib/outpaint.js 里恰好一次`);
+	eq(needleHits(RUNTIME_SRC, phrase), 0, `② 运行侧不抄文案：「${phrase.slice(0, 12)}…」在 lib/runtime.js 里 0 次`);
+	eq(needleHits(INDEX_SRC_F4, phrase), 0, `② 回执侧不抄文案：「${phrase.slice(0, 12)}…」在 index.js 里 0 次`);
+}
+eq(needleHits(RUNTIME_SRC, "result.outpaintMaskAlpha = {"), 1, "③ 运行侧只挂一次 result.outpaintMaskAlpha");
+ok(RUNTIME_SRC.includes("const maskAlphaDecision = outpaintMaskAlphaDecisionOf(maskAlphaEvidence, maskAlphaBand);") && RUNTIME_SRC.includes("decision: maskAlphaDecision,"), "③ 挂的是搬运：结论句由那一枚函数生成，运行侧不自己拼文案");
+ok(RUNTIME_SRC.includes("if (maskAlphaEvidence !== null || maskAlphaBand?.alphaProbe != null) {"), "③ 写字段的门 = 取过证 或 这条链要取证（两者都没有就不写字段）");
+eq(needleHits(INDEX_SRC_F4, "value.outpaintMaskAlpha"), 1, "③ 回执侧只读那一枚字段一次");
+eq(needleHits(INDEX_SRC_F4, "原图 alpha 取证"), 1, "③ 回执里那一行的标签只有一处");
+ok(INDEX_SRC_F4.includes("facts.push(flat(`原图 alpha 取证 ${maskAlpha.decision}`));"), "③ 那一条走 flat()：decision 里带原图文件名，不折路径会被 parseSavedPaths 读成伪产物");
 
 /* ================= 8. 源码级自证：接线位置与单份判断 ================= */
 section("8. 源码自证：拒绝在写图之前；判断只有一份；兜底喂的确实是带");

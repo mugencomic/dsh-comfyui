@@ -673,6 +673,20 @@ notHas("旧写法已删除（「只要不是 tts_form 就算可重抽」正是�
 		(clientSrc.match(/const CARD_FORM_NODE_KIND = "([^"]*)";/) || [])[1], CARD_NODE_KIND);
 	eq("0.9.4 #21：extractComfyTurn 里那条局部工具名字面量与 OUTPAINT_FORM_TOOL_NAME 同源（同上）",
 		(clientSrc.match(/const CARD_FORM_TOOL_NAME = "([^"]*)";/) || [])[1], CARD_TOOL_NAME);
+	/* 0.9.11 复测（局部重绘一）：判据扩到局部重绘卡 ⇒ 那两枚【新增】局部字面量同样写死，同样要有同源钉。
+	   新常量名与旧的两枚不同名 ⇒ 上面两条正则不会误取它们，这两条才是它们的牙。 */
+	const INPAINT_NODE_KIND = (clientSrc.match(/const INPAINT_FORM_NODE_KIND = "([^"]*)";/) || [])[1] || "";
+	const INPAINT_TOOL_NAME = (clientSrc.match(/const INPAINT_FORM_TOOL_NAME = "([^"]*)";/) || [])[1] || "";
+	ok(INPAINT_NODE_KIND !== "" && INPAINT_TOOL_NAME !== "", "能从源码读出局部重绘卡的节点 kind 与工具名");
+	eq("0.9.11 局部重绘一：extractComfyTurn 里的局部 kind 字面量与 INPAINT_FORM_NODE_KIND 同源（改常量不改这里 ⇒ 这条红）",
+		(clientSrc.match(/const CARD_INPAINT_NODE_KIND = "([^"]*)";/) || [])[1], INPAINT_NODE_KIND);
+	eq("0.9.11 局部重绘一：extractComfyTurn 里的局部工具名字面量与 INPAINT_FORM_TOOL_NAME 同源（同上）",
+		(clientSrc.match(/const CARD_INPAINT_TOOL_NAME = "([^"]*)";/) || [])[1], INPAINT_TOOL_NAME);
+	// 两半的判据式各恰一处 OR：不许把卡判据退回只认扩图（只改判据不加常量 ⇒ 这两条红）
+	eq("0.9.11 局部重绘一：判据①= 两枚卡工具名任一命中，全仓恰 1 处（退回只认 comfy_outpaint ⇒ 这条红）",
+		[...clientSrc.matchAll(/name === CARD_FORM_TOOL_NAME \|\| name === CARD_INPAINT_TOOL_NAME/g)].length, 1);
+	eq("0.9.11 局部重绘一：判据②= 两枚卡 kind 任一命中，全仓恰 1 处（退回只认扩图卡 kind ⇒ 这条红）",
+		[...clientSrc.matchAll(/node\.kind === CARD_FORM_NODE_KIND \|\| node\.kind === CARD_INPAINT_NODE_KIND/g)].length, 1);
 }
 {
 	/* 把 extractComfyTurn 真跑一遍：钉住源码那一行只能证明「写法改了」，证不出「巡检回合真的不出按钮」。
@@ -734,6 +748,21 @@ notHas("旧写法已删除（「只要不是 tts_form 就算可重抽」正是�
 		triple([toolEntry(["read"])]), [false, false, false]);
 	eq("0.9.4 #21 卡落位但【本回合没有】comfy_outpaint 调用（只有别的卡 kind 节点混进来）⇒ cardTurn=false（判据两半都要成立）",
 		triple([toolEntry(["comfy_generate"]), cardEntry({ turn: 7 })].map(([entryKey, node]) => [entryKey, node.kind === CARD_KIND ? { ...node, kind: "some-other-kind" } : node])), [true, true, false]);
+	/* 0.9.11 复测（局部重绘一）：局部重绘卡走同一枚事实，行为级真跑而不是读源码。
+	   局部重绘卡的 kind 与工具名从源码读（不在这里硬钉字面量），条目形状与扩图那半一致：
+	   buildViewNode 在 store 没值时交 data:null 占位 ⇒ 不算落位。 */
+	const INPAINT_KIND = (clientSrc.match(/const INPAINT_FORM_NODE_KIND = "([^"]*)";/) || [])[1] || "";
+	const inpaintEntry = (data) => ["inpaint-card", { kind: INPAINT_KIND, data }];
+	eq("0.9.11 局部重绘一：comfy_inpaint 调用 + 局部重绘卡落位 ⇒ comfy/retryable 照旧 true、cardTurn=true ⇒ 底部两枚重抽关掉",
+		triple([toolEntry(["comfy_inpaint"]), inpaintEntry({ turn: 7, anchorSeq: 1, calls: [{ callId: "call-1", argsRaw: "{}" }] })]), [true, true, true]);
+	eq("0.9.11 局部重绘一：只有 comfy_inpaint 调用、卡没落位（data:null 的隐藏占位）⇒ cardTurn=false ⇒ 底部重抽组照旧在",
+		triple([toolEntry(["comfy_inpaint"]), inpaintEntry(null)]), [true, true, false]);
+	eq("0.9.11 局部重绘一：局部重绘卡 + comfy_generate 同一回合 ⇒ cardTurn=true（回合级判据，扩图那半的已知代价同样适用）",
+		triple([toolEntry(["comfy_generate", "comfy_inpaint"]), inpaintEntry({ turn: 7 })]), [true, true, true]);
+	eq("0.9.11 局部重绘一：局部重绘卡落位但本回合【没有任何卡工具调用】（只有 comfy_inspect）⇒ cardTurn=false：卡那一半成立、调用那一半不成立",
+		triple([toolEntry(["comfy_inspect"]), inpaintEntry({ turn: 7 })]), [true, false, false]);
+	eq("0.9.11 局部重绘一：扩图卡与局部重绘卡【各自】都算这一半（同一回合两张卡 ⇒ cardTurn=true，不会因先匹配到扩图就漏判）",
+		triple([toolEntry(["comfy_edit", "comfy_inpaint"]), cardEntry({ turn: 7 }), inpaintEntry({ turn: 7 })]), [true, true, true]);
 }
 
 /* ---- 6. 两个画廊的视频首帧 + 二采接线（源码级钉 + 真组件已由 gallery_fixture §26 求值）---- */

@@ -7,7 +7,8 @@
  * 冻结在 tests/ 下，套件从此只读夹具：不读工作区 store/、不读根 settings.json、不读 github-export/，
  * 不依赖 git、网络、也不碰宿主 ~/.dsh 与 bundle 数据面。
  *
- * 夹具内容 = 提交 1692ce2 里的 store/（15 枚）+ 仓库根 settings.json + github-export/presets/skills（7 枚），
+ * 夹具内容 = 提交 1692ce2 里的 store/（15 枚）+ 仓库根 settings.json + github-export/presets/skills（8 枚：
+ * 1692ce2 的 7 枚 + 后补的 inpaint/minimax-h3.md 预设），
  * 逐字复制，未加工。下面 FIXTURE_MANIFEST 是它的字节清单（bytes + sha256 前 12 位）：夹具本体被钉住，
  * 谁改了夹具，所有用它的套件都会点名哪一枚变了。真要跟着出厂条目走时，请【刷新夹具 + 更新这份清单】，
  * 而不是把断言削平。
@@ -35,6 +36,7 @@ export const FIXTURE_MANIFEST = {
 	"presets/skills/image/krea2.md": { bytes: 2979, sha12: "DDCDED1DF70A" },
 	"presets/skills/image/minimax-h3.md": { bytes: 2975, sha12: "F4560687BE4B" },
 	"presets/skills/image/qwen.md": { bytes: 11285, sha12: "C3D7B1DDA9E1" },
+	"presets/skills/inpaint/minimax-h3.md": { bytes: 2570, sha12: "0DE089C8AC0A" },
 	"presets/skills/tts/index-tts.md": { bytes: 3665, sha12: "C763815D2032" },
 	"presets/skills/video/minimax-h3.md": { bytes: 3068, sha12: "7164EAAEEA9B" },
 	"settings.json": { bytes: 340, sha12: "33855FA916A1" },

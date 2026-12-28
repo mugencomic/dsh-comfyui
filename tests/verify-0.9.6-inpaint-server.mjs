@@ -22,7 +22,7 @@
  */
 
 import { createServer } from "node:http";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
@@ -38,6 +38,7 @@ import {
 	INPAINT_RUN_ROUTE_PATH,
 	inpaintQueryCwd,
 	inpaintQueryError,
+	inpaintDenoiseParamOf,
 	inpaintRunParams,
 	rankInpaintEntries,
 	registerInpaintRoutes,
@@ -58,13 +59,20 @@ import {
 	inpaintLandingMark,
 	inpaintLandingReport,
 	inpaintMaskNodeShape,
+	inpaintDenoiseBindingOf,
+	inpaintDenoiseReportOf,
+	inpaintDenoiseUnboundRejection,
+	INPAINT_DENOISE_RANGE,
+	INPAINT_DENOISE_STEP,
 	inpaintPreviewPayload,
 	inpaintRunPayload,
 	inpaintStrictSizeRejection,
 	materializeInpaintMaskSource,
 	undoInpaintMaskSource,
 	validateInpaintRunBody,
+	withInpaintDenoiseBinding,
 } from "../lib/inpaint.js";
+import { pickWorkflow } from "../lib/pick.js";
 import { RUN_PREPARE_STEPS, resolveDrawCount } from "../lib/runtime.js";
 /* 0.9.7 真机反馈 ⑤：缺省张数这一档在 lib/runtime.js 只有一处定义，测试直接断这个导出（不抄数字）。 */
 import { INPAINT_DRAW_COUNT } from "../lib/runtime.js";
@@ -697,7 +705,12 @@ ok(postMaskSess.body.path !== getMask.body.mask.path, `R4：带会话那份另�
 has(String(postMaskSess.body.path), "-s", "R4：会话段就写在文件名里（-s<sha1(会话) 前 8>），人在资源管理器里认得出是谁的");
 const getMaskSess = await inpaintCall(`${INPAINT_MASK_ROUTE_PATH}?workflow=h3-inpaint&sessionId=sess-aaa&image=${encodeURIComponent(srcPng)}`);
 eq(getMaskSess.body.mask.path, postMaskSess.body.path, "R4：本会话自己画过的那份照常读得到（同会话不丢，这是 0.9.6 需求② 的「持久化」现在真正指的东西）");
-const getMaskThird = await inpaintCall(`${INPAINT_MASK_ROUTE_PATH}?workflow=h3-inpaint&sessionId=sess-ccc&image=${encodeURIComponent(srcPng)}`);
+	/* 1.0.0 t15（t20 交账报的偶发红）：这两格是【连续】写的 —— 文件系统把 mtime 取整到同一个 tick 时，
+	   「按 mtime 新在前」以前会退化成读目录的名字序（跨平台不同）。给两格钉死明确时间戳（带会话那格晚于
+	   旧命名那格），下面那句点名就与平台无关；服务端相等那一档也补了 tie-break（钉在 verify-0.9.11-rework）。 */
+	utimesSync(getMask.body.mask.path, new Date("2026-01-01T00:00:00Z"), new Date("2026-01-01T00:00:00Z"));
+	utimesSync(postMaskSess.body.path, new Date("2026-01-01T00:10:00Z"), new Date("2026-01-01T00:10:00Z"));
+	const getMaskThird = await inpaintCall(`${INPAINT_MASK_ROUTE_PATH}?workflow=h3-inpaint&sessionId=sess-ccc&image=${encodeURIComponent(srcPng)}`);
 eq(getMaskThird.body.mask, null, "R4：第三个会话也读不到前两个会话的（不是「只隔离旧命名」那种半成品）");
 eq((getMaskThird.body.foreignMasks ?? []).length, 2, "R4：两份旧蒙版都点名（按 mtime 新在前），但不自动用其中任何一份");
 const getMaskNone = await inpaintCall(`${INPAINT_MASK_ROUTE_PATH}?workflow=h3-inpaint&image=${encodeURIComponent(join(storeDir2, "brand-new.png"))}`);
@@ -836,9 +849,30 @@ eq(firstReq.status, 200, "第一次照常 200（409 只拦并发那一次）");
 
 console.log("--- 11. 提交体白名单（INPAINT_RUN_FIELDS）单元 ---");
 eqJson([...INPAINT_RUN_FIELDS].slice(3, 11), ["image", "image2", "image3", "image4", "image5", "image6", "image7", "image8"], "白名单里 image2..image8 是客户端会发的键（elite-client 对接口径 #1）");
-for (const key of ["mode", "padsPx", "ratios", "scale", "snap", "keepKit", "mask_name", "denoise"]) {
-	ok(!INPAINT_RUN_FIELDS.includes(key), `白名单不含 ${key}（局部重绘没有外补几何、也没有 steps/cfg/denoise 旋钮）`);
+/* 0.9.11 复测⑦（docs/0.9.x-backlog.md:51-52）—— 旧→新逐条披露：
+   旧钉把 "denoise" 与 mode/padsPx/ratios/scale/snap/keepKit/mask_name 一起列进【不含】名单，
+   那句括注写的是「局部重绘没有外补几何、也没有 steps/cfg/denoise 旋钮」。用户真机复测要的正是卡片上的
+   降噪滑杆（0~1、步进 0.01、默认取该工作流导入值），队长 m00652 裁定 1 选「端到端做」⇒ denoise 从这份
+   名单里【移出】，另钉一条正向断言（下面那组）；其余外补几何键一条不动（局部重绘仍不算几何，
+   recon §3.8「两套内核不互相打洞」那条边界没改）。steps/cfg 照旧不在名单里：卡片没有这两枚旋钮，
+   工具 comfy_inpaint 的参数表里也没有（描述里那句 "no steps/cfg/denoise/debug knobs" 本轮【不改】——
+   它说的是【工具】没有 denoise 参数，这一点仍然成立；denoise 只走卡片这一条路）。 */
+for (const key of ["mode", "padsPx", "ratios", "scale", "snap", "keepKit", "mask_name", "steps", "cfg"]) {
+	ok(!INPAINT_RUN_FIELDS.includes(key), `白名单不含 ${key}（局部重绘没有外补几何，卡片也没有 steps/cfg 旋钮）`);
 }
+ok(INPAINT_RUN_FIELDS.includes("denoise"), "0.9.11 复测⑦：denoise 进了提交体白名单（卡片滑杆那一枚；形状校验见下面那组）");
+eq(INPAINT_DENOISE_RANGE.join(","), "0,1", "0.9.11 复测⑦：滑杆范围 0~1 是导出常量（卡片与服务端校验共用一份，不各写一遍）");
+eq(INPAINT_DENOISE_STEP, 0.01, "0.9.11 复测⑦：滑杆步进 0.01 是导出常量（用户口径逐字）");
+eq(validateInpaintRunBody({ image: "a.png", mask: "m.png", prompt: "p", denoise: 1.4 }).error.includes("denoise"), true, "0.9.11 复测⑦：降噪越界 ⇒ 400 点名 denoise");
+ok(validateInpaintRunBody({ image: "a.png", mask: "m.png", prompt: "p", denoise: 1.4 }).error.includes("0~1"), "0.9.11 复测⑦：那句 400 说清范围 0~1（不静默夹取）");
+eq(validateInpaintRunBody({ image: "a.png", mask: "m.png", prompt: "p", denoise: "abc" }).error.includes("denoise"), true, "0.9.11 复测⑦：不是数字 ⇒ 同样点名（不收 NaN）");
+eq(validateInpaintRunBody({ image: "a.png", mask: "m.png", prompt: "p", denoise: -0.5 }).error.includes("denoise"), true, "0.9.11 复测⑦：负数也拒（滑杆画不出负值）");
+eq(validateInpaintRunBody({ image: "a.png", mask: "m.png", prompt: "p", denoise: 0 }).error, null, "0.9.11 复测⑦：边界 0 放行（完全不降噪是合法值）");
+eq(validateInpaintRunBody({ image: "a.png", mask: "m.png", prompt: "p", denoise: 1 }).error, null, "0.9.11 复测⑦：边界 1 放行");
+eq(validateInpaintRunBody({ image: "a.png", mask: "m.png", prompt: "p", denoise: 0.35 }).error, null, "0.9.11 复测⑦：范围内的小数放行");
+eq(validateInpaintRunBody({ image: "a.png", mask: "m.png", prompt: "p", denoise: "" }).error, null, "0.9.11 复测⑦：空串算「没带这一键」⇒ 放行，运行层按这条工作流自己那份跑");
+ok(inpaintDenoiseUnboundRejection({ entryName: "h3-inpaint", where: "卡片预检" }).includes("没有把降噪"), "0.9.11 复测⑦：「条目没绑却发了 denoise」那一关有唯一文案口径（点名条目名与拦在哪层）");
+ok(inpaintDenoiseUnboundRejection({ entryName: "h3-inpaint" }).includes("重新绑定"), "0.9.11 复测⑦：那句拒话说给出路（面板重绑/重存，或去掉这一键）");
 eq(validateInpaintRunBody([]).error, "请求体必须是 JSON 对象", "体不是对象 ⇒ 中文 400");
 eq(validateInpaintRunBody({ image: "", mask: "m.png" }).error.includes("空串"), true, "image 空串被拒（绝对路径或已上传 image_name，不是空串）");
 eq(validateInpaintRunBody({ image: "a.png", mask: " " }).error.includes("缺少 mask"), true, "mask 只有空格也算缺");
@@ -906,6 +940,13 @@ eq(previewStrictBlind.mask.sizeMatch, null, "蒙版尺寸量不出来 ⇒ sizeMa
 eq(previewStrictBlind.mask.strictSizeGate, "not-measurable", "量不出来 ⇒ 载荷标 not-measurable：这一关没核对成，也不会拦");
 has(previewStrictBlind.notes.join("|"), "没有核对成", "量不出来时把 strict 那一关的实情写进 notes（不能默默放过）");
 eq(inpaintPreviewPayload({ graph: H3, entryName: "x", bindings: [], source: { width: 8, height: 4 }, mask: { path: "m.png", width: 9, height: 4 } }).mask.strictRequested, false, "没带 strict ⇒ strictRequested false（负控：不能把别人的开关报成自己的）");
+/* 0.9.11 复测⑦：载荷里那把 additive 的 `denoise` 是卡片滑杆的唯一数据来源（客户端不再自己翻 bindings）。
+   旧键一条不删（notes / mask / limits / promptDiscipline 照旧），这一组钉的是「新键挂上了、形状对、来源对」。 */
+const denoiseBoard = inpaintBoardPayload({ graph: H3, entryName: "x", bindings: autoBind(H3, "inpaint"), source: { width: 8, height: 4 }, mask: { path: "m.png", width: 8, height: 4 }, entryDefaults: { denoise: 0.4 } });
+eq(Object.hasOwn(denoiseBoard, "denoise"), true, "0.9.11 复测⑦：卡片载荷里有 denoise 这一把（additive，不删旧键）");
+eq(denoiseBoard.denoise.bound, true, "0.9.11 复测⑦：载荷那把的 bound 与 autoBind 结果一致（同一枚判据，不各算一遍）");
+eq(denoiseBoard.denoise.value, 0.4, "0.9.11 复测⑦：载荷按条目 defaults 预填（面板上那条默认值优先）");
+ok(Array.isArray(denoiseBoard.notes) && Array.isArray(denoiseBoard.promptDiscipline) && denoiseBoard.limits !== undefined, "负控：旧键一条没动（notes / promptDiscipline / limits 都还在）");
 has(previewNoLanding.notes.join("|"), "没有蒙版落点", "预览也说清提交会被拒，而不是静默跑（这一句只在真的没有落点时出现）");
 ok(previewPayload.notes.some((note) => note.includes("没有蒙版落点")) === false, "负控：图上有落点时不会冒出「没有蒙版落点」那句（H3 样例有作者那条边）");
 const runPayload = inpaintRunPayload({ files: [{ path: "a.png" }], attempts: 1, prompt: "p" }, { runId: "r1", sessionId: "s", workflowName: "h3-inpaint", cardRun: "c1", mask: { path: "m.png", uploadedName: "u.png", width: 8, height: 4 }, landing, count: 1 });
@@ -1030,6 +1071,102 @@ const editAuto = autoBind(madeGraph, "edit");
 eq(editAuto.some((row) => row.ph === INPAINT_MASK_PH), false, "负控：edit 分类不会被 R19 塞进 mask_name（别的 kind 的行为逐字节不变）");
 const h3Auto = autoBind(H3, "inpaint");
 eq(h3Auto.some((row) => row.ph === "prompt" && row.node === "10"), true, "R20 在 inpaint 分类下也生效：样例 #10 自带的字面 prompt 可绑（T3 落地的规则继承给 T5）");
+/* 0.9.11 复测⑦（backlog:51-52；autoBind R7 的门从 `kind === "edit"` 放开成 `edit || inpaint`，
+   lib/workflows.js 那一行旁边写了完整注释）。真导出的 H3 图里 #14 是 KSampler、denoise=1 ⇒
+   这一组钉的是「重存/重绑之后 inpaint 条目会自动接上 denoise」——卡片滑杆的牙就在这。 */
+eq(h3Auto.filter((row) => row.ph === "denoise").length, 1, "0.9.11 复测⑦：autoBind(H3,\"inpaint\") 恰绑一枚 denoise（R7 放开 inpaint；只绑 firstOf 那一枚，不给每个 KSampler 都绑一遍）");
+eq(h3Auto.find((row) => row.ph === "denoise")?.node, "14", "0.9.11 复测⑦：denoise 落在 #14（H3 图里那枚 KSampler）");
+eq(h3Auto.find((row) => row.ph === "denoise")?.input, "denoise", "0.9.11 复测⑦：绑的是那枚节点的 denoise 输入（不是同名节点）");
+eq(autoBind(H3, "edit").some((row) => row.ph === "denoise"), true, "对照：edit 照旧绑 denoise（0.9.11 只是把 inpaint 并进那一行，edit 侧一字未改）");
+for (const otherKind of ["image", "outpaint", "video", "tts"]) {
+	eq(autoBind(H3, otherKind).some((row) => row.ph === "denoise"), false, `负控：autoBind(H3,"${otherKind}") 仍【不】绑 denoise（那几 kind 没有交这一值的参数入口，放开就是给 leftover-check 埋雷）`);
+}
+/* 卡片载荷那把 additive 的 `denoise`：三态一次算清（已绑预填 / 绑了但读不出可预填的数值 / 未绑不发键）。
+   默认值口径逐字取自用户原话「默认取该工作流导入值」⇒ 回落次序与运行层一致：条目 defaults > 图内字面值。 */
+const denoiseReportBound = inpaintDenoiseReportOf({ graph: H3, bindings: h3Auto, entryDefaults: {} });
+eq(denoiseReportBound.bound, true, "0.9.11 复测⑦：已绑 ⇒ 载荷 bound:true（客户端据此出滑杆）");
+eq(denoiseReportBound.value, 1, "0.9.11 复测⑦：预填取「该工作流导入值」= 图里 #14.denoise 那一份");
+eq(denoiseReportBound.valueSource, "graph-literal", "0.9.11 复测⑦：这份预填的来源点名是图内字面值（条目 defaults 是空的）");
+eq(denoiseReportBound.node, "14", "0.9.11 复测⑦：载荷点名落到哪个节点");
+eq(denoiseReportBound.input, "denoise", "0.9.11 复测⑦：载荷点名落到哪个输入");
+eq(denoiseReportBound.range.join(","), "0,1", "0.9.11 复测⑦：载荷交范围（客户端滑杆据此画，不自己写死）");
+eq(denoiseReportBound.step, 0.01, "0.9.11 复测⑦：载荷交步进");
+const denoiseReportEntryDefault = inpaintDenoiseReportOf({ graph: H3, bindings: h3Auto, entryDefaults: { denoise: 0.5 } });
+eq(denoiseReportEntryDefault.value, 0.5, "0.9.11 复测⑦：条目 defaults 优先于图内字面值（与运行层回落次序同一口径）");
+eq(denoiseReportEntryDefault.valueSource, "entry-defaults", "0.9.11 复测⑦：来源点名切到 entry-defaults（卡片要能说清预填的是哪一份）");
+const denoiseReportUnbound = inpaintDenoiseReportOf({ graph: H3, bindings: [], entryDefaults: {} });
+eq(denoiseReportUnbound.bound, false, "0.9.11 复测⑦：没绑 ⇒ bound:false（卡片那一态：只给说明，不发这一键）");
+eq(denoiseReportUnbound.value, null, "0.9.11 复测⑦：没绑 ⇒ 不预填任何值");
+ok(denoiseReportUnbound.note.includes("不提供滑杆") && denoiseReportUnbound.note.includes("不会发这一键"), "0.9.11 复测⑦：未绑那一态的说明句写清「不发这一键」（发了图里没有落点）");
+const denoiseLinkedGraph = structuredClone(H3);
+denoiseLinkedGraph["14"].inputs.denoise = ["9", 0];
+const denoiseReportLinked = inpaintDenoiseReportOf({ graph: denoiseLinkedGraph, bindings: h3Auto, entryDefaults: {} });
+eq(denoiseReportLinked.bound, true, "0.9.11 复测⑦：绑了、但那一处被连线占着 ⇒ 仍算 bound");
+eq(denoiseReportLinked.value, null, "0.9.11 复测⑦：连线不是标量 ⇒ 不预填（绝不替用户猜一个数）");
+ok(denoiseReportLinked.note.includes("读不出一个 0~1 的数值"), "0.9.11 复测⑦：那种情形的说明句点名「读不出数值 ⇒ 你拖了才发这一键」");
+const denoiseOutRangeGraph = structuredClone(H3);
+denoiseOutRangeGraph["14"].inputs.denoise = 1.5;
+eq(inpaintDenoiseReportOf({ graph: denoiseOutRangeGraph, bindings: h3Auto, entryDefaults: {} }).value, null, "0.9.11 复测⑦：图里字面值越界（1.5）⇒ 不预填，滑杆画不出越界值");
+eq(inpaintDenoiseBindingOf(h3Auto)?.ph, "denoise", "0.9.11 复测⑦：inpaintDenoiseBindingOf 取的就是那一行（路由那一关与卡片共用同一枚判据）");
+/* 1.0.0 t7（收 0.9.11 那一轮审查 t9 的两条低危硬伤）：上面那些 denoise 断言全在【纯函数】层，
+   这里补两条【执行级】HTTP 用例，把「拒句真会发出去」与「数值字符串真被归一」钉死。
+   (a) 条目没绑 denoise 却带这一键 ⇒ POST /comfyui/inpaint/run 当场 400（不是运行期静默丢弃），
+       且 runInpaint 一次都没被调、会话槽没被占（路由里那一关排在 inFlight 之前）。
+   (b) 绑了的条目带数值字符串 "0.5" ⇒ 放行，但交到运行层的是 number ——
+       applyBindings / normalizeBindValue 不做类型归一，字符串写进 ComfyUI 的 FLOAT 控件会被服务端
+       静默丢掉 ⇒ 用户明明调了降噪、那一发却按工作流导入值跑，而且看不见原因。 */
+/* 0.9.11 R7 兼容：没有 denoise 行但图里有 denoise 标量的旧 inpaint 条目，现在会读出一行
+   effective denoise 绑定（withInpaintDenoiseBinding，见下面的 denoise-legacy 用例）；要考「真未绑」
+   那一态，图本身必须没有可绑定的 denoise 标量。 */
+const unboundGraph = clone(madeGraph);
+delete unboundGraph["14"].inputs.denoise;
+wfStore.save({ name: "denoise-unbound", kind: "inpaint", graph: unboundGraph, bindings: (autoBind(unboundGraph, "inpaint") ?? []).filter((row) => row.ph !== "denoise"), defaults: {}, inpaintMask: made.stamp });
+const runDenoiseUnbound = await inpaintPost(INPAINT_RUN_ROUTE_PATH, { workflow: "denoise-unbound", image: srcPng, mask: postMask.body.path, prompt: "去掉红块", denoise: 0.4, sessionId: "sess-denoise-400" });
+eq(runDenoiseUnbound.status, 400, "执行级 (a)：条目没绑 denoise 却发这一键 ⇒ HTTP 400（不是运行期静默丢弃）");
+ok(String(runDenoiseUnbound.body?.error ?? "").includes("没有把降噪"), "执行级 (a)：那句 400 走 lib/inpaint.js 的唯一文案口径（点名「没有把降噪」）");
+ok(String(runDenoiseUnbound.body?.error ?? "").includes("denoise-unbound"), "执行级 (a)：400 点名是哪条条目");
+ok(String(runDenoiseUnbound.body?.error ?? "").includes("提交前预检"), "执行级 (a)：400 说清拦在提交前预检（用户据此知道 ComfyUI 一次都没收到这一发）");
+eq(runDenoiseUnbound.body?.denoiseLanded, undefined, "执行级 (a)：被拒的这一发没有回执载荷，denoiseLanded 根本不该出现");
+/* 0.9.11 R7 之前的旧条目（bindings 无 denoise、图里 KSampler 有 denoise 标量）不能逼用户去面板重存：
+   effective binding 由图表派生，board 载荷、run 关、运行时 pickWorkflow 投影三处读到同一行。 */
+const legacyBindings = (autoBind(H3, "inpaint") ?? []).filter((row) => row.ph !== "denoise");
+const effectiveLegacy = withInpaintDenoiseBinding(madeGraph, legacyBindings);
+eq(effectiveLegacy.filter((row) => row.ph === "denoise").length, 1, "旧条目兼容：withInpaintDenoiseBinding 从图里补出恰一枚 denoise 绑定");
+eq(effectiveLegacy.find((row) => row.ph === "denoise")?.node, "14", "旧条目兼容：补出的 denoise 落在 #14（与 autoBind R7 同源）");
+eq(withInpaintDenoiseBinding(madeGraph, h3Auto), h3Auto, "已有 denoise 绑定 ⇒ 原样返回同一个数组（不重算、不重复追加）");
+const noDenoiseGraph = clone(madeGraph);
+delete noDenoiseGraph["14"].inputs.denoise;
+eq(withInpaintDenoiseBinding(noDenoiseGraph, legacyBindings), legacyBindings, "图里没有 denoise 标量 ⇒ 不凭空补绑定（真未绑那一态保持）");
+wfStore.save({ name: "denoise-legacy", kind: "inpaint", graph: clone(madeGraph), bindings: legacyBindings, defaults: {}, inpaintMask: made.stamp });
+const legacyBoard = await inpaintCall(`${INPAINT_BOARD_ROUTE_PATH}?workflow=denoise-legacy&image=nope.png`);
+eq(legacyBoard.status, 200, "旧条目兼容：GET /comfyui/inpaint/board 200");
+eq(legacyBoard.body?.denoise?.bound, true, "旧条目兼容：board 载荷 denoise.bound=true（卡片出滑杆，不再提示没接降噪）");
+eq(legacyBoard.body?.denoise?.node, "14", "旧条目兼容：board 载荷 denoise.node=14");
+eq(legacyBoard.body?.denoise?.value, 1, "旧条目兼容：滑杆默认取图内字面值 1");
+const pickedLegacy = pickWorkflow({}, "inpaint", "denoise-legacy", "", wfStore);
+eq(inpaintDenoiseBindingOf(pickedLegacy?.bindings)?.node, "14", "旧条目兼容：pickWorkflow 投影带出 effective denoise 绑定（运行层 applyBindings 有落点）");
+const runDenoiseLegacy = await inpaintPost(INPAINT_RUN_ROUTE_PATH, { workflow: "denoise-legacy", image: srcPng, mask: postMask.body.path, prompt: "去掉红块", denoise: 0.4, sessionId: "sess-denoise-legacy", cwd: "" });
+eq(runDenoiseLegacy.status, 200, "旧条目兼容：带 denoise 的 run 不被 400 拦（effective 绑定已读出来）");
+eq(runCalls[runCalls.length - 1]?.params?.denoise, 0.4, "旧条目兼容：denoise=0.4 真交到运行层 params");
+eq(runDenoiseLegacy.body?.denoiseLanded?.node, "14", "旧条目兼容：回执 denoiseLanded 点名 #14");
+const runDenoiseStr = await inpaintPost(INPAINT_RUN_ROUTE_PATH, { workflow: "h3-inpaint", image: srcPng, mask: postMask.body.path, prompt: "去掉红块", denoise: "0.5", sessionId: "sess-denoise-num", cwd: "" });
+eq(runDenoiseStr.status, 200, "执行级 (b)：h3-inpaint（autoBind 已绑 denoise）带数值字符串 ⇒ 放行（字符串合法，归一在 params 侧做）");
+const denoiseSentCall = runCalls[runCalls.length - 1];
+eq(denoiseSentCall?.params?.denoise, 0.5, "执行级 (b)：交到运行层的 denoise 是 0.5（值对）");
+eq(typeof denoiseSentCall?.params?.denoise, "number", "执行级 (b)：而且是 number 不是字符串（字符串会被 ComfyUI 的 FLOAT 控件静默丢弃 ⇒ t9 硬伤 (b)）");
+eq(runDenoiseStr.body?.denoiseLanded?.sent, 0.5, "执行级 (b)：回执里 denoiseLanded.sent 是同一个 number（卡片据此能说清落到哪）");
+eq(runDenoiseStr.body?.denoiseLanded?.node, "14", "执行级 (b)：回执点名落到 #14（与 autoBind R7 那一行同源）");
+eq(inpaintDenoiseParamOf("0.5"), 0.5, "归一器：数值字符串 ⇒ number");
+eq(inpaintDenoiseParamOf(0.35), 0.35, "归一器：已经是 number ⇒ 原值不动");
+eq(inpaintDenoiseParamOf(""), undefined, "归一器：空串 = 没带这一键（不进 params ⇒ 按条目 defaults / 图内字面值回落）");
+eq(inpaintDenoiseParamOf(undefined), undefined, "归一器：缺省 ⇒ undefined");
+eq(inpaintDenoiseParamOf(null), undefined, "归一器：null 同样算没带");
+eq(inpaintDenoiseParamOf("abc"), undefined, "负控：非数字绝不写值（那一串本该先被 400 拦下，走到这里只当没带）");
+eq(inpaintDenoiseParamOf(Number.NaN), undefined, "负控：NaN 绝不写进 FLOAT");
+eq(inpaintDenoiseParamOf("Infinity"), undefined, "负控：Infinity 也不写（Number.isFinite 挡住）");
+has(readSrc("lib/routes/inpaint.js"), "denoise: inpaintDenoiseParamOf(body.denoise),", "同源钉：params 那一格真的走归一器，不是只在测试里归一");
+eq(countOf(readSrc("lib/routes/inpaint.js"), "denoise: body.denoise,"), 0, "同源钉：旧的「原样透传」写法不再存在");
+eq(inpaintDenoiseBindingOf([]), null, "0.9.11 复测⑦：没有绑定行 ⇒ null（未绑那一态的唯一判据，不靠字符串比对）");
 const outpaintAuto = autoBind(H3, "outpaint");
 eq(outpaintAuto.some((row) => row.ph === INPAINT_MASK_PH), false, "负控：outpaint 也不吃 R19");
 const config = { ttsCount: 1, editCount: 3, imageCount: 2, outpaintCount: 4 };

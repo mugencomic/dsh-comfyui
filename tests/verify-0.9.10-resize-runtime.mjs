@@ -24,11 +24,11 @@ import { createServer } from "node:http";
 /* applyBindings 也在 import 之列（§7⑥）：门的落点判据必须与它那一格 `(input in target.inputs)` 同形，
    最硬的钉法是「同一条绑定行交给两边，两边给出同一个结论」，而不是各读一遍源码字符串。 */
 import { applyBindings, autoBind, classifyResizeNodes, createWorkflowStore, RESIZE_MODE_NAMES, RESIZE_PH } from "../lib/workflows.js";
-import { PLACEHOLDER_HINTS, RUN_ATTEMPT_STEPS, RUN_PREPARE_STEPS, runSteps, submitPrompt } from "../lib/runtime.js";
+import { dropEmptyReferenceMedia, PLACEHOLDER_HINTS, refreshResizeStaleness, RUN_ATTEMPT_STEPS, RUN_PREPARE_STEPS, runSteps, submitPrompt } from "../lib/runtime.js";
 /* 0.9.10 需求①（R1.e，T17）：§6 钉的是「state.resize 这三段字段最终要落到模型眼前」那一跳——
    投影归 lib/runtime.js（本套 §1），渲染归 index.js 的 resizeFactNote（§6 这里）。两边都在本套，
    因为这条链断在哪一头，模型都等于看不见缩放支持面。 */
-import { drawSummary, resizeFactNote } from "../index.js";
+import { appendToolResizeNotes, comfyResizeParamsOf, COMFY_RESIZE_PARAM_KEYS, drawSummary, resizeFactNote } from "../index.js";
 import { FIXTURE_STORE_DIR } from "./fixtures/0.9.5-bundled-data/bundled-fixture.mjs";
 
 const VERBOSE = process.env.DSH_TEST_VERBOSE === "1";
@@ -290,7 +290,10 @@ const idxOf = (id) => RUN_PREPARE_STEPS.findIndex((step) => step.id === id);
 ok(stepIdx > idxOf("upscale-target"), "它在 upscale-target 之后（target_* 已由那一步算成数值，门只校验、不重算窗口）");
 ok(stepIdx < idxOf("outpaint-params"), "它在 outpaint-params 之前（外补的几何链在它之后才写画布，缩放档不被搅动）");
 ok(stepIdx < idxOf("draw-count-and-landing"), "它在 draw-count-and-landing 之前（落盘名/计数与缩放无关，顺序不影响 R7）");
-eq("步总数仍是 29（没多塞一步、也没塞进提交半边）", RUN_PREPARE_STEPS.length, 29);
+/* 1.0.0 t6 F-T21-1 加了 prepare 末尾那一格（id 见 §8 的钉）⇒ 步数从 29 变 30；
+   1.0.0 t8 M4 又加了第二格 `resolve-image-references`（引用换算，必须在读默认宽高与上传之前）⇒ 现势 31。
+   这条钉的原意是「缩放门没有被复制成第二道、也没被塞进提交半边」，那个意思仍由 :294 / :295 两枚守着，这里只把现势数写对。 */
+eq("prepare 步总数现势 31（29 + F-T21-1 的回灌那一步 + 1.0.0 M4 的引用换算那一步；提交半边仍是原样，见下面两枚）", RUN_PREPARE_STEPS.length, 31);
 has("它只在 prepare 半边", PREPARE_SRC, 'id: "resize-bindings"');
 lacks("提交半边没有第二个缩放门", RT_SRC.slice(RT_SRC.indexOf("export const RUN_ATTEMPT_STEPS = [")), "resize-bindings");
 ok(
@@ -703,7 +706,15 @@ console.log("§6 回执渲染：result.resize* 投影成一行「缩放事实」
 
 const IDX_SRC = readFileSync(new URL("../index.js", import.meta.url), "utf8");
 has("渲染函数只有一处定义", IDX_SRC, "export function resizeFactNote(value) {");
-eq("index.js 里 resizeFactNote 只出现三处（定义 + 那段注释 + extras 那一格 ⇒ 出口唯一）", countOf(IDX_SRC, "resizeFactNote"), 3);
+/* 原口径是「全文只出现三处」= 定义 + 一段注释 + extras 那一格。1.0.0 t6 F-T13-1 在注释里多提了两次这枚投影
+   （说清工具侧的 resizeNotes 走的就是这同一个出口），整体计数因此不再是 3；原钉要守的语义是【到模型的散文出口唯一】，
+   那就直接钉调用点，别再数注释。定义那一枚由 :705 守着，段序那一枚由 :707 守着。 */
+/* 原口径是「全文只出现三处」= 定义 + 一段注释 + extras 那一格。1.0.0 t6 F-T13-1 在注释里多提了两次这枚投影
+   （说清工具侧的 resizeNotes 走的就是这同一个出口），整体计数因此不再是 3；原钉要守的语义是【到模型的散文出口唯一】，
+   那就直接钉这个调用写法：定义那一枚 + extras 那一格调用 = 两处，别再去数散文注释。
+   （comfy_generate 与 comfy_edit 共用 drawSummary 那一条 extras ⇒ 调用点本来就只有一格。） */
+eq("index.js 里 resizeFactNote(value) 这个写法只出现两处（定义 + extras 那一格调用；散文注释不计）", countOf(IDX_SRC, "resizeFactNote(value)"), 2);
+eq("工具侧没有第二条散文通道（appendToolResizeNotes 只往 resizeNotes 里并条，不另开一段）", countOf(IDX_SRC, "function appendToolResizeNotes("), 1);
 has("extras 那一格的位置与五份段序钉同一份字面（upscaleFactNote 之后、note 之前）", IDX_SRC, "upscaleFactNote(value), resizeFactNote(value), note, delivery,");
 
 for (const dirty of [undefined, null, "x", 7, [], {}, { resizeNodes: [], resizeBindings: [], resizeNotes: [] }, { resizeNodes: "x", resizeBindings: [null, 3], resizeNotes: [1, ""], resizeNote: {} }]) {
@@ -860,6 +871,179 @@ console.log("§7 F-M1：绑到不存在节点 / 拼错输入名的绑定行，�
 	eq("落点判据在 runtime 里只有一处定义", countOf(RT_SRC, "function resizeStaleWhy("), 1);
 	eq("resize-bindings 那一步里只调用它一次（判据不复制成第二份）", countOf(GATE_SRC, "resizeStaleWhy(binding, graph)"), 1);
 }
+
+/* ================================================== §8 1.0.0 t6 F-T21-1：stale 的回灌半（prepare 末尾按最终图重算） */
+
+console.log("§8 F-T21-1：prepare 后半改图之后，bound/stale 按最终那份图重算（docs/0.9.10-review-fm1.md §4 的备选 2）");
+
+/* 夹具照仓库真条目里那颗参考槽 loader（YZ--MiniMax-H3 的 #25 VHS_LoadVideo，widget 名 custom_width/custom_height，
+   面板输入下拉里那个名字是真出现的 ⇒ 可达）：这一发没填 video1 ⇒ drop-empty-ref-media 把整颗删掉，
+   而条目把一枚 resize_width 绑在那颗 loader 的 widget 上 —— 当年回执念的就是「这次写进图 #25.custom_width」。 */
+const REF_DROP_GRAPH = () => ({
+	...VIDEO_GRAPH,
+	"25": { class_type: "VHS_LoadVideo", _meta: { title: "参考视频" }, inputs: { video: "", custom_width: 512, custom_height: 512, force_size: "false" } },
+});
+const REF_DROP_BINDINGS = [b(10, "image", "image_name"), b(25, "video", "video_name"), b(25, "custom_width", "resize_width"), b(11, "height", "resize_height")];
+const REF_DROP_BASE = { prompt: "a cat walking", image_name: "in.png", resize_width: 1337, resize_height: 512 };
+const hasNodeFact = (nodes, id) => (Array.isArray(nodes) ? nodes : []).some((n) => String(n.node) === String(id));
+/* §7 那枚 rows 是块内 const（块级作用域），§8 用不上 ⇒ 这里在模块作用域自备一枚同口径的（块内那枚遮蔽它，互不影响） */
+const rows = (list) => (Array.isArray(list) ? list : []).map((row) => `${row.node}.${row.input}->${row.ph}${row.willWrite === true ? "(写)" : "(不写)"}`);
+/* 回灌那一步与那个函数本体（§8 各处都要用，所以先切出来） */
+const REFRESH_STEP_SRC = stepSource("resize-stale-refresh");
+const REFRESH_FN_SRC = RT_SRC.slice(RT_SRC.indexOf("export function refreshResizeStaleness("));
+const REFRESH_BODY = REFRESH_FN_SRC.slice(0, REFRESH_FN_SRC.indexOf("\n}\n") + 3);
+
+// ① 门当场：#25 还在图上 ⇒ 那条行被判「落得下」。判据本身没错，错的是它看不到 prepare 后半还会改图。
+const dropGate = gate({ kind: "video", graph: REF_DROP_GRAPH(), bindings: REF_DROP_BINDINGS, baseParams: { ...REF_DROP_BASE } });
+eq("① 门当场：两条 resize 行都进 bound（#25 此刻还活着，这正是那句假话的来源）", rows(dropGate.resize.bound), ["25.custom_width->resize_width(写)", "11.height->resize_height(写)"]);
+eq("① 门当场：stale 是空的", rows(dropGate.resize.stale), []);
+ok(!hasNodeFact(dropGate.resize.nodes, 25), "① 支持面里【从来没有】#25（它是参考槽 loader，只是 widget 名叫 custom_width）—— 门认的是「那个输入在不在」，不是「这颗节点支持不支持缩放」");
+ok(hasNodeFact(dropGate.resize.nodes, 11), "① 门当场：支持面认的是 #11 那颗真缩放节点");
+
+// ② prepare 后半删掉没填的参考槽 ⇒ 回灌那一步按【最终这份图】重算
+dropGate.droppedRefMedia = dropEmptyReferenceMedia(dropGate.graph, dropGate.entry, dropGate.params);
+eq("② drop-empty-ref-media 真删了 #25（这一发没填 video1）", dropGate.droppedRefMedia, ["25"]);
+const nodesAtGate = dropGate.resize.nodes;
+const dropMoved = refreshResizeStaleness(dropGate);
+eq("② 回灌后 bound 只剩落得下的那条", rows(dropGate.resize.bound), ["11.height->resize_height(写)"]);
+eq("② 那条行挪进 stale（不再声称写值）", rows(dropGate.resize.stale), ["25.custom_width->resize_width(不写)"]);
+eq("② 判据短码 = node-missing（节点真的不在这张图上了）", dropGate.resize.stale[0].why, "node-missing");
+eq("② 回灌的返回值就是被挪走的那一行（离线套件可直接断言）", dropMoved.map((row) => `${row.node}.${row.input}`), ["25.custom_width"]);
+const dropReceipt = resizeFactNote({ resizeNodes: dropGate.resize.nodes, resizeBindings: dropGate.resize.bound, resizeStaleBindings: dropGate.resize.stale, resizeNotes: dropGate.resize.notes });
+lacks("② 回执不再念「这次写进图 #25」（review §4 探针实测念的就是这句假话）", dropReceipt, "写进图 #25");
+has("② 回执仍照常念落得下的那条（真写值的口径没被这次修复削掉）", dropReceipt, "这次写进图 #11.height ← {{resize_height}}=512");
+ok(dropGate.resize.notes.some((line) => line.includes("过期绑定行") && line.includes("#25.custom_width")), "② 补了一条点名那颗节点的 note（review §4 说当时缺的正好这条）");
+ok(dropGate.resize.notes.some((line) => line.includes("prepare 后半段改过这张图")), "② 还说清为什么先前落得下、现在落不下（不是条目被改坏）");
+ok(dropGate.resize.nodes !== nodesAtGate, "② 支持面是按【最终那张图】重算的（换成新的一份，不是沿用门那次的旧快照）");
+ok(hasNodeFact(dropGate.resize.nodes, 11), "② 回灌把支持面重算了一遍，#11 那颗真缩放节点仍在里面（没顺手把支持面搞空）");
+
+// ③ 负控：这一发填了 video1 ⇒ #25 留着，同一份绑定照旧真写值，回灌一行都不挪、也不凭空补说明
+const keepState = gate({ kind: "video", graph: REF_DROP_GRAPH(), bindings: REF_DROP_BINDINGS, baseParams: { ...REF_DROP_BASE }, params: { video1: "D:\\media\\ref.mp4" } });
+keepState.droppedRefMedia = dropEmptyReferenceMedia(keepState.graph, keepState.entry, keepState.params);
+eq("③ 负控：填了参考槽 ⇒ 一颗节点都没删", keepState.droppedRefMedia, []);
+eq("③ 负控：回灌一行都不挪", refreshResizeStaleness(keepState), []);
+eq("③ 负控：两条仍在 bound", rows(keepState.resize.bound), ["25.custom_width->resize_width(写)", "11.height->resize_height(写)"]);
+lacks("③ 负控：也不凭空补一条「后半段改过图」的说明", (keepState.resize.notes ?? []).join("|"), "prepare 后半段改过这张图");
+
+// ④ 端到端：门 → drop → 回灌 → 提交半边 → POST /prompt（review §4 要的就是这条链完整跑一遍）
+const e2e = await fakeComfy();
+try {
+	const st = gateState({ kind: "video", graph: REF_DROP_GRAPH(), bindings: REF_DROP_BINDINGS, baseParams: { ...REF_DROP_BASE } });
+	resizeStep.run(st);
+	st.droppedRefMedia = dropEmptyReferenceMedia(st.graph, st.entry, st.params);
+	refreshResizeStaleness(st);
+	const attemptState = { kind: "video", entry: st.entry, graph: st.graph, fullParams: { ...REF_DROP_BASE }, explicitSize: false };
+	await runSteps([RUN_ATTEMPT_STEPS[0], RUN_ATTEMPT_STEPS[1], RUN_ATTEMPT_STEPS[2], RUN_ATTEMPT_STEPS[5]], attemptState);
+	const pid = await submitPrompt(e2e.base, attemptState.injected, "t6-client", undefined);
+	eq("④ 端到端：/prompt 照交（死行不拦跑图，F-M1 的口径一字未改）", pid, "t7-1");
+	const submitted = e2e.lastGraph();
+	ok(submitted["25"] === undefined, "④ 交上去的图里根本没有 #25（它是被删掉的，不是被写了值）");
+	eq("④ 落得下的那条真写值", submitted["11"].inputs.height, 512);
+	ok(!JSON.stringify(submitted).includes("1337"), "④ 整张交上去的图里找不到 1337（那个 resize_width 一个字都没落地，回执也不再声称写进去了）");
+	eq("④ 跑图成功不等于死行消失：它仍留在 stale 里", st.resize.stale.map((row) => `${row.node}.${row.input}`), ["25.custom_width"]);
+} finally {
+	await e2e.close();
+}
+
+// ⑤ 二采那条改图路径（two-pass-latent-inject）没有行为级用例：那一步要走网络（`injectStage2Latent` 会去取一采产物），
+//    离线套件里跑不动。这里只钉回灌是【通用】的 —— 它不认 drop 这个特例，任何改图步骤的结果都按最终图重算；
+//    再加 ⑥ 的排序钉（它排在 two-pass-latent-inject 之后）来覆盖那条路。交账时这条要如实写成「结构覆盖」。
+ok(REFRESH_BODY.length > 200, `⑤ 回灌函数本体切得出来（${REFRESH_BODY.length} 字符）`);
+eq("⑤ 回灌不看是谁改的图（不读 droppedRefMedia，也没有按步骤名的条件）", countOf(REFRESH_BODY, "droppedRefMedia"), 0);
+
+// ⑥ 纪律钉：判据与措辞仍然只有一份；回灌那一步排在两处改图之后；它不写图、不为死行抛错
+ok(REFRESH_STEP_SRC.length > 0, "⑥ prepare 那一步的源能按 id 切出来（不是塞在别的步骤里）");
+has("⑥ 那一步只调这一枚具名函数（回灌逻辑不在步骤里现拼）", REFRESH_STEP_SRC, "refreshResizeStaleness(state)");
+eq("全插件只有这一步叫这个 id", countOf(RT_SRC, 'id: "resize-stale-refresh"'), 1);
+ok(idxOf("resize-stale-refresh") > idxOf("drop-empty-ref-media"), "⑥ 它排在 drop-empty-ref-media 之后（那一步删参考槽 loader）");
+ok(idxOf("resize-stale-refresh") > idxOf("two-pass-latent-inject"), "⑥ 它排在 two-pass-latent-inject 之后（那一步重接二采图）");
+eq("⑥ 落点判据仍然只有一份定义（回灌没有复制判据）", countOf(RT_SRC, "function resizeStaleWhy("), 1);
+eq("⑥ 点名措辞仍然只有一份定义", countOf(RT_SRC, "function resizeStaleNote("), 1);
+eq("⑥ 回灌里调用判据恰好一次", countOf(REFRESH_BODY, "resizeStaleWhy(row, graph)"), 1);
+eq("⑥ 回灌里调用措辞恰好一次", countOf(REFRESH_BODY, "resizeStaleNote(row,"), 1);
+lacks("⑥ 回灌不为死行抛错（只点名，与 F-M1 同口径）", REFRESH_BODY, "throw");
+lacks("⑥ 回灌不碰任何一张真图（没有 applyBindings）", REFRESH_BODY, "applyBindings");
+eq("⑥ 回灌函数在 runtime 里只有定义 + 那一步调用两处", countOf(RT_SRC, "refreshResizeStaleness(state)"), 2);
+
+/* ================================================== §9 1.0.0 t6 F-T13-1：工具侧那枚 resize 参数（模型到图的唯一入口） */
+
+console.log("§9 F-T13-1：comfy_generate / comfy_edit 的 resize 参数——形状核对在工具侧，枚举与数值窗仍由这条图自己的节点判");
+
+const RESIZE_TOOL_SRC = IDX_SRC.slice(IDX_SRC.indexOf("export const COMFY_RESIZE_PARAM_KEYS = RESIZE_PH;"), IDX_SRC.indexOf("export function drawSummary("));
+ok(RESIZE_TOOL_SRC.length > 800, `① 工具侧那一段（那枚参数 + 形状核对 + note 合并）切得出来（${RESIZE_TOOL_SRC.length} 字符）`);
+
+// ① 词汇同源：工具侧那七枚键名就是 lib 那七枚，不另造一套（comfy_inspect 的 slots 名字 = 这里的键名）
+eq("① COMFY_RESIZE_PARAM_KEYS 与 lib/workflows.js 的 RESIZE_PH 是同一枚数组（抄一份就会脱节）", COMFY_RESIZE_PARAM_KEYS === RESIZE_PH, true);
+eq("① 七枚，一枚不多一枚不少", COMFY_RESIZE_PARAM_KEYS.length, 7);
+
+// ② 不传 ⇒ 与 0.9.10 那天逐字节一致（空 params、空 notes）
+eq("② 不传：params 空", comfyResizeParamsOf(undefined).params, {});
+eq("② 不传：notes 空（回执因此一个字都不多）", comfyResizeParamsOf(undefined).notes, []);
+eq("② 传 null 同理", [comfyResizeParamsOf(null).params, comfyResizeParamsOf(null).notes], [{}, []]);
+eq("② 传空对象同理", [comfyResizeParamsOf({}).params, comfyResizeParamsOf({}).notes], [{}, []]);
+
+// ③ 合法值：原样进 params（数值不夹取、字符串 trim）；窗口与枚举留给这条图自己的节点
+eq("③ 数值原样透传（插件不替你夹到 64..4096，那一刀由那颗节点判）", comfyResizeParamsOf({ resize_width: 1536, resize_height: 480, resize_scale_value: 1.5, resize_multiple_of: 8 }).params, { resize_width: 1536, resize_height: 480, resize_scale_value: 1.5, resize_multiple_of: 8 });
+eq("③ 数值给成字符串也接（JSON 里常见），归一成 number", comfyResizeParamsOf({ resize_width: "1536" }).params, { resize_width: 1536 });
+eq("③ 越界【不在这里】挡：0 照样透传，运行侧预检会点名拦下", comfyResizeParamsOf({ resize_width: 0 }).params, { resize_width: 0 });
+eq("③ 枚举 trim 后原样（合法取值表在那颗节点上，插件不列全局表）", comfyResizeParamsOf({ resize_algorithm: "  lanczos  ", resize_mode: "stretch", resize_scale_side: "width" }).params, { resize_algorithm: "lanczos", resize_mode: "stretch", resize_scale_side: "width" });
+eq("③ 七枚一次给齐 ⇒ params 恰七键、零 note", Object.keys(comfyResizeParamsOf({ resize_algorithm: "lanczos", resize_mode: "stretch", resize_width: 768, resize_height: 432, resize_scale_value: 2, resize_scale_side: "longest", resize_multiple_of: 8 }).params).length, 7);
+
+// ④ 非法形状：那一枚不传，但【点名】它，不静默吞
+const badKey = comfyResizeParamsOf({ resize_color: "red" });
+eq("④ 不认的键不传进图", badKey.params, {});
+eq("④ 但回一条 note（不静默丢）", badKey.notes.length, 1);
+has("④ note 点出那枚键名", badKey.notes[0], "resize_color");
+has("④ note 把认得的七枚列出来", badKey.notes[0], "resize_algorithm / resize_mode / resize_width / resize_height / resize_scale_value / resize_scale_side / resize_multiple_of");
+has("④ note 指向 comfy_inspect（取值在那条条目自己的节点上）", badKey.notes[0], "comfy_inspect");
+has("④ note 说清那一枚没进图", badKey.notes[0], "没有传进图");
+const badTwo = comfyResizeParamsOf({ resize_width: "abc", resize_algorithm: 5 });
+eq("④ 数值枚收到非数 ⇒ 那一枚不传", badTwo.params, {});
+eq("④ 两枚各回一条（不合并成一句糊弄）", badTwo.notes.length, 2);
+ok(badTwo.notes[0].includes("resize_width") && !badTwo.notes[0].includes("resize_algorithm"), "④ 第一条只谈 resize_width");
+ok(badTwo.notes[1].includes("resize_algorithm") && badTwo.notes[1].includes("字符串"), "④ 第二条只谈 resize_algorithm，并说清它要字符串");
+eq("④ 枚举枚收到空串 ⇒ 也不传", comfyResizeParamsOf({ resize_mode: "   " }).params, {});
+eq("④ 一枚合法一枚非法 ⇒ 合法的照走、非法的点名", comfyResizeParamsOf({ resize_algorithm: "lanczos", resize_width: "abc" }).params, { resize_algorithm: "lanczos" });
+eq("④ 整枚 resize 不是对象 ⇒ 一条 note、什么都不传", [comfyResizeParamsOf("lanczos").params, comfyResizeParamsOf("lanczos").notes.length], [{}, 1]);
+has("④ 数组也算不是一枚对象（点名「一份数组」）", comfyResizeParamsOf([{ resize_width: 8 }]).notes[0], "一份数组");
+eq("④ 值是 null/undefined ⇒ 当没填（既不传也不念）", [comfyResizeParamsOf({ resize_width: null, resize_mode: undefined }).params, comfyResizeParamsOf({ resize_width: null }).notes], [{}, []]);
+
+// ⑤ 挂在哪、挂几处：只有走 ph 注入的那两条生成类工具有这枚参数
+eq("⑤ resize 参数只挂在 comfy_generate 与 comfy_edit 两条上（inspect/outpaint/inpaint/upscale/video/tts 都没有）", countOf(IDX_SRC, "resize: RESIZE_PARAM,"), 2);
+eq("⑤ 两条 execute 都过一遍形状核对", countOf(IDX_SRC, "comfyResizeParamsOf(args.resize)"), 2);
+eq("⑤ 两条 execute 都把合法值并进那一发的 params", countOf(IDX_SRC, "...resize.params"), 2);
+eq("⑤ 两条 execute 都把挡下的 note 并进回执（定义 + 两处调用 = 三处）", countOf(IDX_SRC, "appendToolResizeNotes("), 3);
+
+// ⑥ 参数形状本身：properties 七枚 + additionalProperties:false（拼错的键在宿主那一层就进不来）
+const RESIZE_PARAM_SRC = IDX_SRC.slice(IDX_SRC.indexOf("const RESIZE_PARAM = {"), IDX_SRC.indexOf("const ASPECT_RATIO_PARAM = {"));
+ok(RESIZE_PARAM_SRC.length > 600, `⑥ RESIZE_PARAM 本体切得出来（${RESIZE_PARAM_SRC.length} 字符）`);
+has("⑥ additionalProperties:false", RESIZE_PARAM_SRC, "additionalProperties: false");
+for (const ph of RESIZE_PH) has(`⑥ properties 里有 ${ph}`, RESIZE_PARAM_SRC, `${ph}: {`);
+eq("⑥ 四枚数值 + 三枚枚举（与 lib 那张数值/枚举分法同一份）", [countOf(RESIZE_PARAM_SRC, 'type: "number"'), countOf(RESIZE_PARAM_SRC, 'type: "string"')], [4, 3]);
+has("⑥ 参数说明写清「条目没绑某一枚 ⇒ 那一枚不会写进图，回执会点名」", RESIZE_PARAM_SRC, "没被绑走");
+has("⑥ 参数说明写清它不管扩散宽高（那是 size）", RESIZE_PARAM_SRC, "不管】文生图的扩散宽高");
+has("⑥ 参数说明写清它不管 comfy_upscale 的目标面积（那是 targetMp）", RESIZE_PARAM_SRC, "comfy_upscale 的目标面积");
+eq("⑥ 两条工具的 description 各带一句（模型只有读到这句才会去传）", countOf(IDX_SRC, "缩放（1.0.0 t6 F-T13-1）：只有用户明确说了这一发【怎么重采样】"), 2);
+eq("⑥ 那两句都说清边界（不管扩散宽高 / 不管 targetMp / 未绑会点名）", countOf(IDX_SRC, "它管的是图里那颗缩放节点"), 2);
+
+// ⑦ 出口仍然唯一：工具侧挡下的 note 并进 resizeNotes，走现成那枚投影，不另开一条散文
+has("⑦ 工具侧的 note 并进 resizeNotes（与 resize-bindings 那一步同一个数组）", RESIZE_TOOL_SRC, "result.resizeNotes = [");
+lacks("⑦ appendToolResizeNotes 自己不拼句子（不新增到模型的通道）", RESIZE_TOOL_SRC.slice(RESIZE_TOOL_SRC.indexOf("function appendToolResizeNotes(")), "缩放事实");
+const merged = appendToolResizeNotes({ resizeNotes: ["来自图"] }, ["来自工具"]);
+eq("⑦ 合并顺序：图侧在前、工具侧在后（同一发里两边都点名时读得清）", merged.resizeNotes, ["来自图", "来自工具"]);
+eq("⑦ 没有 note 时原样返回（连对象都不换）", appendToolResizeNotes(merged, []).resizeNotes.length, 2);
+eq("⑦ 结果里没有 resizeNotes 也能并（新建一格）", appendToolResizeNotes({}, ["x"]).resizeNotes, ["x"]);
+eq("⑦ 脏结果不硬改（非对象原样回）", appendToolResizeNotes(null, ["x"]), null);
+
+// ⑧ 端到端：工具侧那枚值真能写到那颗节点上（词汇同源 ⇒ 不会「传得进来但落不进图」）
+const toolIn = comfyResizeParamsOf({ resize_algorithm: "lanczos", resize_width: 1536 });
+eq("⑧ 形状核对这一枚没 note", toolIn.notes, []);
+const toolGraph = KJ();
+const toolState = gate({ kind: "image", graph: toolGraph, bindings: [b(11, "width", "resize_width"), b(11, "upscale_method", "resize_algorithm")], baseParams: { prompt: "a cat", ...toolIn.params } });
+eq("⑧ 两行都算落得下", rows(toolState.resize.bound), ["11.width->resize_width(写)", "11.upscale_method->resize_algorithm(写)"]);
+const toolWritten = applyBindings(structuredClone(toolGraph), toolState.entry.bindings, { ...toolIn.params });
+eq("⑧ 值真写进那颗节点（用户说一句「改用 lanczos、宽 1536」⇒ 图里就这两格）", [toolWritten["11"].inputs.width, toolWritten["11"].inputs.upscale_method], [1536, "lanczos"]);
+eq("⑧ 那一发的图其余部分不动", Object.keys(toolWritten).length, Object.keys(toolGraph).length);
 
 /* ================================================================ 汇总 */
 

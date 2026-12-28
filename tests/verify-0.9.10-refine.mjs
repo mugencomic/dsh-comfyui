@@ -943,7 +943,21 @@ section("§15 卡片那条流程（源码钉：不提交、失败保原句、成
 	const maskPost = flow.indexOf("jsonPostStatus(INPAINT_FORM_MASK_ROUTE");
 	const clearBlock = flow.indexOf("if (copied === true) {");
 	ok(maskPost > 0 && clearBlock > maskPost, "成功之后先按提交口径落一次蒙版，再清本地笔迹（顺序错了就是「复制到新编辑区」没真复制）");
-	has(flow.slice(clearBlock, clearBlock + 260), "strokesRef.current = [];", "…清笔迹/层/撤销栈只发生在 copied===true 那一格里（蒙版落盘失败就【不动】用户的笔迹）");
+	/* 窗口口径从「clearBlock + 260 字符」改成「到这一格的收尾那行为止」：0.9.11 复测轮在这里补了一段说明注释
+	   （F2 为什么改），把 260 那扇窗撑破了 ⇒ 老口径会把合法的改动判红。收紧到块边界，语义不变：
+	   清笔迹/层只能发生在 copied===true 那一格里，跑到格外面去就是错的。 */
+	has(flow.slice(clearBlock, flow.indexOf("setHistoryTick((n) => n + 1);", clearBlock)), "strokesRef.current = [];", "…清笔迹/层只发生在 copied===true 那一格里（蒙版落盘失败就【不动】用户的笔迹）");
+	/* 0.9.10 轮登记的真机观感 F2（CHANGELOG.md 0.9.10 段：这一发之后「撤销」按钮变灰）在 1.0.0 的收口形状：
+	   不再有「整栈清空」那行，入栈仍然排在换层之前。1.0.0 t7（收 t9 复核的 (c)）又把入栈再往前挪一格：
+	   它落在【蒙版落盘成功那一格里、换 maskPathRef 之前】—— pushHistory 存的正是「改动之前」那四件套
+	   （笔迹 / 层 / 清空标记 / 蒙版路径），入栈晚于那一次赋值，快照里的蒙版路径就已是刚落盘的新那份，
+	   撤销只能回笔迹与图层、回不去蒙版指针（当时那句注释因此与代码不符）。行为级证据在 §15b ③。 */
+	const pushAt = flow.indexOf('pushHistory("refine");');
+	const maskAssignAt = flow.indexOf("maskPathRef.current = maskSaved.data.path;");
+	ok(pushAt > maskPost && pushAt < maskAssignAt, "t7 收 t9-(c)：入栈排在落盘 POST 之后、换 maskPathRef 之前 ⇒ 快照里那份蒙版路径是【改写前】的（撤销回得去）");
+	ok(pushAt < flow.indexOf("strokesRef.current = [];"), "F2 收口：入栈仍然排在换层【之前】（先存改动前那份，再换上刚落盘那一份）");
+	ok(!flow.slice(clearBlock, flow.indexOf("} finally {")).includes('pushHistory("refine");'), "…入栈不在 copied===true 那一格里（在那里入栈，快照里的蒙版路径已经是新那份）");
+	ok(!flow.slice(clearBlock, flow.indexOf("} finally {")).includes("historyRef.current = [];"), "F2 收口：这一格不再有「整栈清空」那行（清空正是撤销按钮变灰的成因）");
 	has(flow, "蒙版没复制成功：编辑区里还是你原本那份笔迹", "…落盘不成功把这件事说出来（不拿「复制失败」当借口把画弄没）");
 	has(flow, "没有提交，要跑仍然按「提交修改」", "…成功那行也写死「没有提交」（用户一眼知道这发没跑图）");
 	has(flow, "if (seq === refineSeqRef.current) setRefining(false);", "…收尾按序号解 refining（过期那一发不会把正在跑的那发的转圈关掉）");
@@ -1001,6 +1015,14 @@ section("§15b 卡片这一发【真跑一遍】（0.9.11 R7 · t3 F1：转圈�
 			setMaskTile: (v) => push("setMaskTile", v),
 			setGalleryBroken: (v) => push("setGalleryBroken", v),
 			setHistoryTick: () => push("setHistoryTick"), setBoardTick: () => push("setBoardTick"),
+			/* 0.9.10 F2（1.0.0 T5 收口）+ t7 收 t9-(c)：入栈现在发生在【蒙版落盘成功、换 maskPathRef 之前】，
+			   所以这一段流会调 pushHistory。桩件因此得给它一个名字，否则 with(env) 里 ReferenceError；
+			   顺手记下【入栈那一刻】具里的 maskPath —— 这是 t9-(c) 的行为级证据：那一句必须还是【改写前】
+			   那份（"" 起步），不能是刚落盘的新路径。记进 calls 之后，下面 ③ 按值断。 */
+			pushHistory: (label) => {
+				push("pushHistory", label);
+				push("maskPathAtPush", env.maskPathRef.current);
+			},
 			setMasterBuild: () => push("setMasterBuild"), setDisplayTick: () => push("setDisplayTick"),
 			size: { width: 8, height: 4 },
 			masterRef: { current: { canvas: "master" } },
@@ -1065,6 +1087,18 @@ section("§15b 卡片这一发【真跑一遍】（0.9.11 R7 · t3 F1：转圈�
 		eq(card.last("setRefinedPrompt"), "砖墙背景，夜里侧光打上去", "成功：改写好的那句写回当前编辑区");
 		eq(card.last("setRefineFeedback")?.kind, "ok", "…成功有一行强调回执（旧→新对照在那一行里）");
 		eq(card.postsTo("/comfyui/inpaint/mask"), 1, "…成功后按提交口径复制一次蒙版");
+		/* 0.9.10 轮 F2（真机：「复制到新编辑区」之后「撤销」按钮变灰）在 1.0.0 的收口口径：
+		   蒙版复制成功 ⇒ 换层【之前】必须先 pushHistory 一次，撤销栈不为空 ⇒ 那枚按钮不会变灰，
+		   用户刚画的几笔撤得回来。以前这里是 historyRef.current = []（整栈清掉）。
+		   失败与降级那两支一笔都不动画布 ⇒ 一次都不能入栈（免得栈里出现「什么都没改」的假步）。 */
+		eq(card.count("pushHistory"), 1, "F2 收口：成功那一支在换层之前入栈一次（撤销栈不为空 ⇒ 按钮不变灰）");
+		eq(card.last("pushHistory"), "refine", "…入的那一步标的是这次改写的名字（撤销读数与 0.9.7 ⑦ 那套 label 口径同族）");
+		eq(card.env.historyRef.current.length, 0, "…桩件里的 historyRef 本身不再被这段代码清空（清空那行已删；入栈走的是 pushHistory 那枚桩）");
+		/* t9 复核的 (c)：入栈时机。快照里的蒙版路径必须是【改写前】那一份 —— 桩件在 pushHistory 被调到的
+		   那一刻读 env.maskPathRef.current，读到 "" 才算对（这里夹具起步是 ""，落盘返回的是 x-sdeadbeef.png）。
+		   旧时机（在 copied===true 那一格里入栈）会读到新路径 ⇒ 撤销只回笔迹与图层，蒙版指针回不去。 */
+		eq(card.last("maskPathAtPush"), "", "t7 收 t9-(c)：入栈那一刻快照里的蒙版路径还是【改写前】那份（撤销一步连蒙版指针一起回）");
+		eq(card.env.maskPathRef.current, "D:/store/masks/x-sdeadbeef.png", "…落盘之后才换成新那一份（新路径本身要留下，提交用的就是它）");
 		eq(card.st.refining, false, "…成功也要收尾（成功那一支以前不卡，这里防的是改动把它带歪）");
 		eq(card.count("writePrefs"), 2, "…成功那一发写两次快照（句子一次、蒙版复制成功再补 maskPath 一次）");
 		const card2 = makeCard(() => okPayload("把背景改成砖墙", "local-vision"));

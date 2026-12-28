@@ -85,7 +85,7 @@ ComfyUI 的任务进度（队列 / 采样步数 / 解码）以进度条形式显
 
 | 依赖 | 版本 / 说明 |
 |---|---|
-| DeepSeek Harness | `>=0.2.0-rc.1 <0.3.0-0`（桌面版即可） |
+| DeepSeek Harness | `>=0.2.0-rc.1 <0.4.0-0`（桌面版即可；本机实测宿主 `0.3.0-rc.2`） |
 | Node.js | `>=20`（宿主自带运行时也可以） |
 | ComfyUI | 本机或局域网可访问，默认 `http://127.0.0.1:8188` |
 
@@ -93,13 +93,15 @@ ComfyUI 的任务进度（队列 / 采样步数 / 解码）以进度条形式显
 
 ### 步骤
 
-1. 到本仓库的 [Releases](https://github.com/mugencomic/dsh-comfyui/releases/tag/v0.9.10) 下载 **`mugencomic-dsh-comfyui-0.9.10.tgz`**（已含运行时文件与卡面图，无需 `npm install`）。**`v0.9.10` 已于 2026-12-25 发版**：GitHub Release 与 tag `v0.9.10` 都已上线，npm 上也有同一版（`@mugencomic/dsh-comfyui@0.9.10`），装哪一边拿到的都是同一个包（本版包含 0.9.8–0.9.10 的更新：图像编辑尺寸控制、高清放大、缩放节点适配、局部重绘与扩图修复等，见 `CHANGELOG.md` 的 0.9.10 段）。要装上一版，用 [v0.9.9](https://github.com/mugencomic/dsh-comfyui/releases/tag/v0.9.9) 的 `mugencomic-dsh-comfyui-0.9.9.tgz`。
+1. 到本仓库的 [Releases](https://github.com/mugencomic/dsh-comfyui/releases/tag/v1.0.0) 下载 **`mugencomic-dsh-comfyui-1.0.0.tgz`**（已含运行时文件与卡面图，无需 `npm install`）。**`v1.0.0` 已于 2026-12-28 发版**：GitHub Release 与 tag `v1.0.0` 都已上线，npm 上也有同一版（`@mugencomic/dsh-comfyui@1.0.0`），装哪一边拿到的都是同一个包（本版包含 1.0.0 清理轮与长期目标第一轮：局部重绘降噪、资产托盘路径引用、旧资产只读共存与上传筛选等，见 `CHANGELOG.md` 的 1.0.0 段）。要装上一版，用 [v0.9.10](https://github.com/mugencomic/dsh-comfyui/releases/tag/v0.9.10) 的 `mugencomic-dsh-comfyui-0.9.10.tgz`。
 2. DSH GUI → **Settings → Plugins → Install from package**，选择该 tgz。
 3. 在插件管理里把 **ComfyUI 工作流**（bundle `@mugencomic/dsh-comfyui`）**启用**（默认装完是关闭的），然后**刷新 GUI 页面**。
 
 > 插件详情页会先渲染本说明文档，**配置面板在文档下方**，往下滚即可；也可以用搜索直接跳到「ComfyUI 工作流」。
 
 源码方式（开发用）：把仓库放到任意目录，在 DSH profile 的 `node_modules/@mugencomic/dsh-comfyui` 上做 `link:` 挂载并执行一次 `pnpm install`（依赖均为已 vendor 的 `@deepseek-ai/*`）。改宿主侧需要重启 / 重载插件，改 `client/index.js` 只需刷新页面。
+
+> **v1.0.0 已发布**：GitHub Releases 与 npm 上都有 1.0.0，上面第 1 步给的就是这一版；本地打包同样产出 **`mugencomic-dsh-comfyui-1.0.0.tgz`**。1.0.0 这一轮的更新内容见 `CHANGELOG.md` 的 1.0.0 段，使用手册见 `docs/GUIDE.md`。
 
 ### 首次配置
 

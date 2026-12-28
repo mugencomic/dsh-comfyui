@@ -142,7 +142,9 @@ writeFileSync(managedSessionsFile, "PNG-BYTES");
 {
 	const stub = spawnStub();
 	const routes = register({ platform: "win32", spawnReveal: stub });
-	eq(routes.size, 7, "assets 七条路由（列表 / save / delete / raw / reveal + 0.8.0 的 thumb-src(prefix) / thumb-build）—— 除 0.8.0 那两条外没顺手增删");
+	// 1.0.0 长期目标 M3 添了三条（ingest / resolve / strays）⇒ 7 变 10；这条钉的原意仍是
+	// 「别顺手增删」，添的那三条由 tests/verify-1.0.0-longterm.mjs §D 逐条钉住（同 0.8.0 那两条的先例）。
+	eq(routes.size, 10, "assets 路由现势十条（列表 / save / delete / raw / reveal + 0.8.0 的 thumb-src(prefix) / thumb-build + 1.0.0 的 ingest / resolve / strays）—— 除点名的那几批外没顺手增删");
 	ok(routes.has(`exact ${ASSET_REVEAL_ROUTE_PATH}`), "reveal 以 kind:exact 注册");
 	eq(ASSET_REVEAL_ROUTE_PATH, `${ROUTE_BASE}/assets/reveal`, "路由路径就是契约里那个 /comfyui/assets/reveal");
 

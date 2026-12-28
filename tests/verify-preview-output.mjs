@@ -558,6 +558,17 @@ ok(runtimeSrc.includes("successSeen && entry?.outputs !== undefined)) return ent
 	eq(/[\\/]/.test(outpaintFactNote(withFacts)), false, "C1 散文段里没有 / 或 \\（否则 parseSavedPaths 会读成伪产物）");
 	includes(outpaintFactNote(withFacts), "C: refs a.png", "…notes 里的绝对路径被折成空格后仍可读");
 
+	/* F-A4（1.0.0 t6）：alpha 取证的【结论句】进模型可见回执。字段由 lib/runtime.js 挂成
+	   result.outpaintMaskAlpha、文案由 lib/outpaint.js 的 outpaintMaskAlphaDecisionOf 生成 ⇒ 这一层只钉
+	   「搬到了没有、折平没有、不在场时会不会多印一行」。文案真值表在 tests/verify-0.9.10-outpaint-inner.mjs §7e。 */
+	const alphaDecision = "那颗原图（input/带 通道.png，取证走的是ComfyUI /view）有 12 个全透明像素（≥ 10）⇒ LoadImage 的 MASK 确有白区，空带那一支按放行（重绘区由那张遮罩决定）";
+	const withAlpha = { ...withFacts, outpaintMaskAlpha: { pixels: 12, filename: "input/带 通道.png", source: "ComfyUI /view", reason: null, alphaProbe: "loadimage-mask", refused: false, whiteFloor: 10, decision: alphaDecision } };
+	includes(outpaintFactNote(withAlpha), "原图 alpha 取证", "…F-A4：那一行进「外补链事实」段（以前模型只能在长 note 里自己找结论）");
+	includes(outpaintFactNote(withAlpha), "有 12 个全透明像素（≥ 10）", "…结论原文逐字进回执，不是转述");
+	eq(/[\\/]/.test(outpaintFactNote(withAlpha)), false, "…decision 里的文件名也被折平（parseSavedPaths 不会把它读成伪产物）");
+	eq(outpaintFactNote(withFacts).includes("原图 alpha 取证"), false, "字段不在场 ⇒ 那一行不出现（0.9.10 的回执逐字不变，其它 kind 字节不变）");
+	eq(outpaintFactNote({ kind: "outpaint", outpaintMaskAlpha: { pixels: null, decision: "" } }).includes("原图 alpha 取证"), false, "decision 是空串 ⇒ 也不出现（不印空行）");
+
 	/* 灰句三态的另一两支：已存在未重复 / 未追加（认不出画板）。 */
 	includes(
 		outpaintFactNote({ kind: "outpaint", outpaintGrayClause: { added: false, alreadyPresent: true, skippedReason: null } }),

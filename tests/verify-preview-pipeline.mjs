@@ -60,7 +60,10 @@ for (const [name, value] of Object.entries({
 /* ------------------------------------------------------------------ */
 /* §1 家：PREVIEW_ROOT 不在托盘的两根之下（需求⑤「别污染托盘」的判据）      */
 /* ------------------------------------------------------------------ */
-ok(assets.PREVIEW_ROOT === join(assets.BUNDLE_DIR, "preview"), "PREVIEW_ROOT = join(BUNDLE_DIR,'preview')，与 tmp/sessions 同级");
+/* 1.0.0 长期目标 M1：三根从插件包里搬到【数据目录】下的 assets/v1（0.9.6 #2 那条的落点）。
+   这条钉的原意没变——预览根必须与 tmp/sessions 同级、不在它们之下（需求⑤「别污染托盘」）——
+   只是"同级"的父目录换了家。真正判红的是下面两条 insideRoot 与 isManaged。 */
+ok(assets.PREVIEW_ROOT === join(assets.assetRoots().root, "preview"), "PREVIEW_ROOT = 资产根下的 preview（1.0.0 起父目录是数据目录里的 assets/v1，不再是插件包）");
 ok(!assets.insideRoot(assets.TMP_ROOT, assets.PREVIEW_ROOT), "PREVIEW_ROOT 不在 TMP_ROOT 之下（否则预览件会变成托盘行）");
 ok(!assets.insideRoot(assets.SESSIONS_ROOT, assets.PREVIEW_ROOT), "PREVIEW_ROOT 不在 SESSIONS_ROOT 之下（否则预览件会进会话资产）");
 ok(!assets.isManaged(assets.PREVIEW_ROOT), "isManaged 不认预览根：present 走的是另一支闸门，托盘与资产判据都不认它");
@@ -111,8 +114,11 @@ includes(indexSrc, "could not clear ${PREVIEW_ROOT}", "清失败只 warn 一行�
 includes(indexSrc, "const tmpSweep = sweepScratchDir(TMP_ROOT);", "tmp 的清扫入口没被改动（旧 pin 仍成立）");
 
 /* 预览件不进托盘：托盘只有一条数据来源 = GET /comfyui/assets，它只扫两根。 */
-includes(routesSrc, "{ dir: join(tmpRoot, sessionId), saved: false, owner: sessionId }", "列根 1：tmp（t5 的桩名不变）");
-includes(routesSrc, "{ dir: join(sessionsRoot, sessionId), saved: true, owner: sessionId }", "列根 2：sessions");
+/* 1.0.0 起这两行多带一个 root：dir 是【扫哪儿】、root 是落点闸判形状的【原点】。
+   三段闸（<sessionId>/<kind>/<file>）若按遍历起点判，session 作用域下只剩两段 ⇒ 整片列表会空掉。
+   原意不变：托盘只有这一条数据来源，扫的还是 tmp / sessions 两根。 */
+includes(routesSrc, "{ dir: join(tmpRoot, sessionId), root: tmpRoot, saved: false, owner: sessionId }", "列根 1：tmp（t5 的桩名不变；1.0.0 起带 root）");
+includes(routesSrc, "{ dir: join(sessionsRoot, sessionId), root: sessionsRoot, saved: true, owner: sessionId }", "列根 2：sessions（1.0.0 起带 root）");
 /* 0.9.7 反馈轮 ⑥ F1：这唯一一条数据来源上多了一道落点闸 —— 别人塞进 tmp/ 的文件不再成行
    （本机实测：tmp/feedback-2026-12-18/media/sha256_ae8da824…de39a.jpg 曾是一行 kind=image 的资产卡）。
    旧 pin 钉的是「routes 里只有一处 walkAssetFiles(」；那一处现在换成 walkPluginAssets(，扫盘本体仍只有

@@ -559,6 +559,8 @@ const RETURN_KEYS = `return {
 	inpaintRunBodyOf, inpaintRunOptionalDraftOf, inpaintBinaryPixelsOf, inpaintCoveragePixelsOf, inpaintPixelsHaveInkOf,
 	inpaintExportMaskOf, inpaintCanvasOf, inpaintControlStateOf, inpaintFitZoomOf, inpaintZoomOf, inpaintViewGeomOf,
 	inpaintSourcePointOf, inpaintStrokePointsOf, inpaintStrokeOf, inpaintSnapshotOf, inpaintPaintStroke,
+	/* 0.9.11 复测⑦：降噪三态的三枚纯函数（可见状态全部算得出来，不靠 CSS 脸色）。 */
+	inpaintDenoiseViewOf, inpaintDenoiseSendOf, inpaintDenoiseReadoutOf,
 };`;
 
 const instantiate = (opts = {}, regionSrc = REGION_SRC) => {
@@ -901,11 +903,11 @@ const pointerEvent = (x, y, extra = {}) => ({ clientX: x, clientY: y, pointerId:
 	const card = await mountEditor();
 	const tree = card.tree;
 	styleOk(tree, "编辑器整棵树");
-	ok(withAttr(tree, "data-inpaint-row").length >= 4, `三行控件 + 提交行都在（实得 ${withAttr(tree, "data-inpaint-row").map((n) => attrOf(n, "data-inpaint-row")).join("/")}）`);
+	ok(withAttr(tree, "data-inpaint-row").length >= 5, `三行控件 + 降噪行 + 提交行都在（实得 ${withAttr(tree, "data-inpaint-row").map((n) => attrOf(n, "data-inpaint-row")).join("/")}）`);
 	deepEq(
 		withAttr(tree, "data-inpaint-row").map((node) => attrOf(node, "data-inpaint-row")),
-		["tools", "brush", "color", "submit"],
-		"行序 = 图案切换行 → 画笔参数行 → 颜色行 → 提交行（用户原文的三行 + 底部提交；画布在它们下面）",
+		["tools", "brush", "color", "denoise", "submit"],
+		"行序 = 图案切换行 → 画笔参数行 → 颜色行 → 降噪行 → 提交行（0.9.11 复测⑦ 用户规格：滑杆「位置在「提交修改」上方」；画布在它们下面）",
 	);
 	ok(withAttr(tree, "data-inpaint-viewport").length === 1 && withAttr(tree, "data-inpaint-canvas").length === 1, "下方一枚网格画布视口（拖拽/缩放发生在里面）");
 	/* 0.9.10 需求⑥（R6）：画布【上方】那一行提示 —— 文案按用户原文，全卡片只印一次，DOM 序排在视口之前。 */
@@ -971,7 +973,15 @@ const pointerEvent = (x, y, extra = {}) => ({ clientX: x, clientY: y, pointerId:
 	     「精确描述」改动了什么的其中一环；换了名字，名单跟着换，不是新增引导文字。
 	   · 「已改写」是一枚【状态标】（和「已撤销X/Y步」同类），只在改写成功后出现，不是解释句。
 	   划掉的那句原句是【用户自己那句 prompt】的回显，跟 data-inpaint-prompt-text 一样排除在判定之外。 */
-	const allowed = new Set(["清空蒙版", "提交修改", "精确描述", "画笔半径", "羽化", "蒙版不透明度", "预览蒙版不透明度", "本轮提交用的提示词", "已改写", "（没有：提交会被挡下，插件不替你填）", "取不到这张", "按住鼠标右键拖拽画布"]);
+	/* 0.9.11 复测⑦（backlog:51-52）：新那一行进的同样是【控件名 + 状态读数】，不是一句引导：
+	   · 「降噪」= 那一行的控件名（和「画笔半径」「羽化」同类，0.9.7 ⑩ 那一条口径）；
+	   · 「未绑定」/「未预填」= 状态读数（和「已撤销X/Y步」「已改写」同类）；
+	   · 「这条条目没接降噪」/「服务端没交降噪信息」= 未绑那一态的【短状态标】，说得出为什么滑杆是灰的，
+	     完整解释（怎么办：面板重绑/重存那条条目）只在 title 里 —— 与 0.9.11 提示词那行
+	     「（没有：提交会被挡下，插件不替你填）」是同一类写法，不是新开的引导长句；
+	   · 「不调」= 复位那枚【按钮名】（和「清空蒙版」「精确描述」同类）。
+	   引导/解释句仍然一律落进 stray：这条名单不是给长句开的后门。 */
+	const allowed = new Set(["清空蒙版", "提交修改", "精确描述", "画笔半径", "羽化", "蒙版不透明度", "预览蒙版不透明度", "本轮提交用的提示词", "已改写", "（没有：提交会被挡下，插件不替你填）", "取不到这张", "按住鼠标右键拖拽画布", "降噪", "未绑定", "未预填", "这条条目没接降噪", "服务端没交降噪信息", "不调"]);
 	const promptEchoTexts = ["data-inpaint-prompt-text", "data-inpaint-prompt-before"]
 		.map((attr) =>
 			withAttr(tree, attr)
@@ -986,7 +996,9 @@ const pointerEvent = (x, y, extra = {}) => ({ clientX: x, clientY: y, pointerId:
 	/* 0.9.7 反馈轮 ④：撤销进度也是一枚【读数】而不是句子，格式钉死成「已撤销X/Y步」。
 	   锚定的正则 = 只有这一种写法算合规：任何「已撤销一步（还能再撤 N 步；重做走 Ctrl+Y）」式的长句
 	   仍然会落进 stray，这条白名单不是给长句开的后门。 */
-	const readoutish = (t) => /^[\d\s.%+/-]+$/.test(t) || /^蒙版( \d+×\d+)?$/.test(t) || /^已撤销\d+\/\d+步$/.test(t);
+	/* 「按 0.3」是 0.9.11 ⑦ 的默认读数（告诉你这一发不发键时插件按哪一份跑），同样是一枚读数而不是句子：
+	   只认这一种写法，任何「默认降噪为 0.3，你可以调整」式长句照样落进 stray。 */
+	const readoutish = (t) => /^[\d\s.%+/-]+$/.test(t) || /^蒙版( \d+×\d+)?$/.test(t) || /^已撤销\d+\/\d+步$/.test(t) || /^按 [\d.]+$/.test(t);
 	const stray = texts.filter((t) => !allowed.has(t) && !readoutish(t) && !promptEchoTexts.includes(t));
 	ok(stray.length === 0, `编辑器里没有一句引导文字（可见文字只有按钮名、控件名、蒙版/提示词读数与用户自己那句 prompt）${stray.length ? ` ⇒ 多出：${JSON.stringify(stray)}` : ""}`);
 	/* 0.9.7 ⑩：四个控件名挂在 data-inpaint-label 上（不是裸文本），顺序 = 行2 三个 + 行3 一个；
@@ -1306,6 +1318,161 @@ const submitOn = async (card) => {
 	ok(CLIENT_SRC.includes("const inpaintDefinition = comfyInpaintFormDefinition();") && CLIENT_SRC.includes("const disposeInpaintDefinition = uiConversation.events.register("), "A2 定义与渲染器在 activate 里注册");
 	ok(CLIENT_SRC.indexOf("if (typeof disposeInpaintRenderer === \"function\") disposeInpaintRenderer();") < CLIENT_SRC.indexOf("if (typeof disposeOutpaintRenderer === \"function\") disposeOutpaintRenderer();"), "卸载按注册的逆序收尾（先卸 inpaint 再卸 outpaint）");
 }
+/* ---------- §6c 0.9.11 复测⑦：局部重绘降噪（backlog:51-52） ---------- */
+section("6c. 0.9.11 复测⑦ 降噪：载荷三态 / 滑杆规格取载荷 / 只在调过时带那一键 / 非法值不发不夹");
+{
+	const { mod } = instantiate();
+	const view = mod.inpaintDenoiseViewOf;
+	const send = mod.inpaintDenoiseSendOf;
+	const read = mod.inpaintDenoiseReadoutOf;
+	const boundPayload = {
+		denoise: {
+			bound: true,
+			node: "5",
+			input: "denoise",
+			value: 0.3,
+			range: [0, 1],
+			step: 0.01,
+			source: "graph",
+			note: "这条工作流自己写着 0.3",
+			where: "「提交修改」上方",
+		},
+	};
+	const b = view(boundPayload);
+	eq(b.present, true, "⑦ 载荷里有 denoise ⇒ present 成立");
+	eq(b.bound, true, "⑦ 服务端说绑上了 ⇒ bound 成立");
+	eq(b.value, 0.3, "⑦ 默认值取「这条工作流自己那份」（服务端从图里读出来的字面值，不是插件猜的 0.7）");
+	deepEq(b.range, [0, 1], "⑦ 范围按用户规格 0–1");
+	eq(b.step, 0.01, "⑦ 步进按用户规格 0.01");
+	/* 三态之一：没碰滑杆 ⇒ 不发这一键（服务端因此不写那个输入，按工作流那份跑） */
+	deepEq(send(b, false, null), { send: null, error: null }, "⑦ 没调过滑杆 ⇒ 不发 denoise，也不报错");
+	eq(read(b, false, null), "按 0.3", "⑦ 未调时读数说「按 <工作流那份>」，用户看得见默认到底是什么");
+	/* 调过 ⇒ 带一个数（0 是合法值，不等于「没填」） */
+	eq(send(b, true, "0.42").send, 0.42, "⑦ 调过滑杆 ⇒ 把那个数交出去（字符串也收成数）");
+	eq(send(b, true, 0).send, 0, "⑦ 0 是合法降噪值 ⇒ 照发（不能拿「falsy 当没填」糊过去）");
+	eq(read(b, true, "0.42"), "0.42", "⑦ 调过之后读数就是那个数");
+	/* 非法值 ⇒ 不发、点名，绝不夹到边界 */
+	const over = send(b, true, 1.4);
+	eq(over.send, null, "⑦ 超出范围的数 ⇒ 不发（插件不替你夹到 1.0）");
+	ok(over.error !== null && over.error.includes("1.4") && over.error.includes("超出"), `⑦ 越界那发把数与范围都点名：「${over.error}」`);
+	const nan = send(b, true, "abc");
+	eq(nan.send, null, "⑦ 不是一格的值 ⇒ 不发");
+	ok(nan.error !== null && nan.error.includes("不是一个数"), `⑦ 「不是一个数」也说清不猜：「${nan.error}」`);
+	/* 未绑那一态 ⇒ 不发、不报错、读数写「未绑定」 */
+	const ub = view({});
+	eq(ub.present, false, "⑦ 载荷里没有 denoise ⇒ present 不成立（旧服务端 / 没有这一输入）");
+	eq(ub.bound, false, "⑦ 没 denoise ⇒ bound 不成立");
+	deepEq(send(ub, true, 0.5), { send: null, error: null }, "⑦ 未绑定就算有人塞了值 ⇒ 也不发（不发出去挨 400）");
+	eq(read(ub, false, null), "未绑定", "⑦ 未绑定的读数");
+	/* 绑上了但读不出工作流那份数值 ⇒ 滑杆可用、读数「未预填」，不预填一个猜的数 */
+	const nd = view({ denoise: { bound: true, node: "5", input: "denoise", value: null, range: [0, 1], step: 0.01 } });
+	eq(nd.bound, true, "⑦ 绑了但没数值 ⇒ bound 仍成立（滑杆可用）");
+	eq(nd.value, null, "⑦ 读不出数值 ⇒ value 为 null，不假装有默认");
+	eq(read(nd, false, null), "未预填", "⑦ 「未预填」那一态看得见（不滑过去就当 0.7）");
+	/* 载荷少给 range/step ⇒ 兜底成用户规格的那一套 */
+	const sparse = view({ denoise: { bound: true, value: 0.5 } });
+	deepEq(sparse.range, [0, 1], "⑦ 载荷没给范围 ⇒ 兜底 0–1（不是拿 undefined 去拼 min/max）");
+	eq(sparse.step, 0.01, "⑦ 载荷没给步进 ⇒ 兜底 0.01");
+	/* 载荷给了脏 range ⇒ 形状不对就退回规格值，不拼出 NaN 滑杆 */
+	const junk = view({ denoise: { bound: true, value: 0.5, range: [0.2], step: 0 } });
+	deepEq(junk.range, [0, 1], "⑦ 载荷的 range 形状不对 ⇒ 退回 0–1（滑杆不会变成 min=0 max=undefined）");
+	eq(junk.step, 0.01, "⑦ 载荷步进 0 会让滑杆一步都拖不动 ⇒ 退回 0.01");
+	/* run 体：带与不带（不带 = 让服务端按工作流那份跑） */
+	const bodyArgs = { sessionId: "s1", cwd: "C:/w", workflow: "flux-edit", image: "C:/in/a.png" };
+	const drafted = mod.inpaintRunBodyOf(bodyArgs, { maskPath: "C:/dsh/masks/m.png", prompt: "把天空改成黄昏", denoise: 0.42 }, {}, "run12345678");
+	eq(drafted.denoise, 0.42, "⑦ 调过滑杆 ⇒ run 体带 denoise（数字原样，不做单位换算）");
+	const plain = mod.inpaintRunBodyOf(bodyArgs, { maskPath: "C:/dsh/masks/m.png", prompt: "把天空改成黄昏" }, {}, "run12345678");
+	ok(!("denoise" in plain), "⑦ 没调滑杆 ⇒ run 体【不带】这一键 ⇒ 服务端不写那个输入，按这条工作流自己那份跑");
+	for (const junkValue of ["", null, "abc"]) {
+		const janky = mod.inpaintRunBodyOf(bodyArgs, { maskPath: "C:/dsh/masks/m.png", prompt: "p", denoise: junkValue }, {}, "run1");
+		ok(!("denoise" in janky), `⑦ 空值/非数（${JSON.stringify(junkValue)}）⇒ 不带这一键，不发出去挨 400`);
+	}
+}
+{
+	const { mod } = instantiate();
+	/* 渲染层：三态 + 滑杆规格来自载荷 + 提交只带一次。读 props 而不是 attr（桩上 attr 会把布尔 stringify）。 */
+	const denoiseBound = { bound: true, node: "5", input: "denoise", value: 0.3, range: [0, 1], step: 0.01, source: "graph", note: "这条工作流自己写着 0.3", where: "「提交修改」上方" };
+	/* 那一行的锚点 = data-inpaint-row === "denoise"（跟 tools/brush/color/submit 同一个口径，
+	   不给同一行造第二枚属性；findNode 拿不到时返回 undefined，所以下面用 row() !== undefined 判存在）。 */
+	const rowOf = (tree) => withAttr(tree, "data-inpaint-row").find((node) => attrOf(node, "data-inpaint-row") === "denoise");
+	const stateOf = (tree) => attrOf(rowOf(tree), "data-inpaint-denoise-state");
+	const readoutOf = (tree) => textOf(findNode(tree, "data-inpaint-denoise-value")).join("");
+	const sliderOf = (tree) => findNode(tree, "data-inpaint-denoise-slider");
+	// 态一：绑上了并预填工作流那份
+	let card = await mountEditor({ board: boardPayload({ denoise: denoiseBound }) });
+	let tree = card.pass();
+	ok(rowOf(tree) !== undefined, "⑦ 卡上有一行【降噪】控件（不是藏在别处的一张表）");
+	eq(stateOf(tree), "workflow-default", "⑦ 已绑且未调 ⇒ 状态是「按工作流那份」");
+	eq(readoutOf(tree), "按 0.3", "⑦ 读数把默认那一份写给用户看");
+	eq(sliderOf(tree).props.disabled, false, "⑦ 已绑 ⇒ 滑杆可用（不是死壳）");
+	deepEq([sliderOf(tree).props.min, sliderOf(tree).props.max, sliderOf(tree).props.step], ["0", "1", "0.01"], "⑦ 滑杆的 min/max/step 全部取自载荷 ⇒ 用户规格 0–1、步进 0.01");
+	eq(sliderOf(tree).props.value, "0.3", "⑦ 滑杆停在「这条工作流自己那份」上，不是插件给的 0.7");
+	// 态二：绑了但读不出数值
+	const cardNoDefault = await mountEditor({
+		board: boardPayload({ denoise: { bound: true, node: "5", input: "denoise", value: null, range: [0, 1], step: 0.01 } }),
+	});
+	eq(stateOf(cardNoDefault.pass()), "no-default", "⑦ 绑了但读不出工作流那份 ⇒ 状态「未预填」");
+	eq(readoutOf(cardNoDefault.pass()), "未预填", "⑦ 「未预填」写在读数上（绝不预填一个猜的数让用户以为那是工作流的值）");
+	// 态三：未绑
+	const cardUnbound = await mountEditor({ board: boardPayload({}) });
+	eq(stateOf(cardUnbound.pass()), "unbound", "⑦ 载荷没有 denoise ⇒ 状态「未绑定」");
+	eq(sliderOf(cardUnbound.pass()).props.disabled, true, "⑦ 未绑定 ⇒ 滑杆禁用（这条条目没有那个输入，滑了也没有承接者）");
+	eq(readoutOf(cardUnbound.pass()), "未绑定", "⑦ 未绑定的读数");
+	ok(withAttr(cardUnbound.pass(), "data-inpaint-denoise-hint").length === 1, "⑦ 未绑定那一态要说得出【为什么】（一行内短句，整句解释在 title）");
+	// 提交链路：调过 ⇒ 带那一键；没调 ⇒ 不带；按「不调」复位 ⇒ 又不带
+	const frame = { width: 400, height: 320 };
+	const geom = mod.inpaintViewGeomOf({ zoom: 0, panX: 0, panY: 0 }, frame, { width: SOURCE_W, height: SOURCE_H });
+	const center = { x: geom.x + geom.width / 2, y: geom.y + geom.height / 2 };
+	const paintOne = (c) => {
+		const vp = findNode(c.pass(), "data-inpaint-viewport");
+		fire(vp, "onPointerDown", pointerEvent(center.x, center.y));
+		fire(vp, "onPointerMove", pointerEvent(center.x + 12, center.y + 6));
+		fire(vp, "onPointerUp", pointerEvent(center.x + 12, center.y + 6, { buttons: 0 }));
+		return c.pass();
+	};
+	const clickSubmit = async (c) => {
+		fire(findNode(c.pass(), "data-inpaint-submit"), "onClick", {});
+		await tick(14);
+		return c.pass();
+	};
+	paintOne(card);
+	fire(sliderOf(card.pass()), "onChange", { target: { value: "0.42" } });
+	await tick(4);
+	let touched = card.pass();
+	eq(stateOf(touched), "adjusted", "⑦ 拖过滑杆 ⇒ 状态立刻变「已调」");
+	eq(readoutOf(touched), "0.42", "⑦ 拖过之后读数就是那个数（当场可见，不用等提交）");
+	ok(findNode(touched, "data-inpaint-denoise-reset") !== null, "⑦ 调过之后给出「不调」的退路（不是回不去的单向门）");
+	await clickSubmit(card);
+	const runPost = card.inst.postCalls.find((call) => call.route === mod.INPAINT_FORM_RUN_ROUTE);
+	ok(runPost !== undefined, "⑦ 提交确实发了 run 那一发");
+	eq(runPost.body.denoise, 0.42, "⑦ 调过滑杆 ⇒ 这一发真的把 denoise 带进 run 体（提交后进运行图，不是只写在卡面上）");
+	const card2 = await mountEditor({ board: boardPayload({ denoise: denoiseBound }) });
+	paintOne(card2);
+	await clickSubmit(card2);
+	const runPost2 = card2.inst.postCalls.find((call) => call.route === mod.INPAINT_FORM_RUN_ROUTE);
+	ok(runPost2 !== undefined && !("denoise" in runPost2.body), "⑦ 没调滑杆 ⇒ run 体不带这一键 ⇒ 插件不替你决定降噪，按工作流那份跑");
+	const card3 = await mountEditor({ board: boardPayload({ denoise: denoiseBound }) });
+	paintOne(card3);
+	fire(sliderOf(card3.pass()), "onChange", { target: { value: "0.85" } });
+	await tick(4);
+	fire(findNode(card3.pass(), "data-inpaint-denoise-reset"), "onClick", {});
+	await tick(4);
+	const resetTree = card3.pass();
+	eq(stateOf(resetTree), "workflow-default", "⑦ 按「不调」⇒ 回到「按工作流那份」，不是回到 0");
+	eq(readoutOf(resetTree), "按 0.3", "⑦ 复位后的读数又写回那一份");
+	await clickSubmit(card3);
+	const runPost3 = card3.inst.postCalls.find((call) => call.route === mod.INPAINT_FORM_RUN_ROUTE);
+	ok(runPost3 !== undefined && !("denoise" in runPost3.body), "⑦ 按「不调」之后 ⇒ 这一发不带 denoise（复位是真复位，不是把 0.85 夹在手里）");
+	/* 这一行排在「提交修改」【上方】——用户规格逐字（前序下标：降噪行 < 提交行）。 */
+	const flatOrder = flatten(card.pass());
+	const denoiseIdx = flatOrder.findIndex((node) => node.props && node.props["data-inpaint-row"] === "denoise");
+	const submitIdx = flatOrder.findIndex((node) => node.props && node.props["data-inpaint-submit"]);
+	ok(denoiseIdx >= 0 && submitIdx >= 0 && denoiseIdx < submitIdx, `⑦ 降噪行就在「提交修改」上方（前序下标 ${denoiseIdx} → ${submitIdx}）`);
+	/* 0.9.6 ⑥ 那条纪律没破：新增的这一行不含引导段落（只有标签 + 读数 + 一个短占位） */
+	const denoiseText = textOf(findNode(card.pass(), "data-inpaint-row") && findNode(card.pass(), "data-inpaint-row"));
+	ok(!/请|建议您|您可以|前往|面板里/.test(denoiseText), `⑦ 这一行不写操作指引：「${denoiseText}」`);
+}
+
 /* ---------- 汇总 ---------- */
 console.log(`\nassertions: ${assertions}, failed: ${failed}`);
 process.exit(failed > 0 ? 1 : 0);

@@ -566,7 +566,7 @@ const IMPORT = `${ROUTE_BASE}/workflows/skill/import-preset`;
 
 /* ---------- 10. 预设文件本体：github-export/presets 是公开仓库镜像，家族级而非条目级 ---------- */
 {
-	const wanted = ["image/krea2.md", "image/qwen.md", "image/minimax-h3.md", "edit/qwen.md", "edit/minimax-h3.md", "video/minimax-h3.md", "tts/index-tts.md"];
+	const wanted = ["image/krea2.md", "image/qwen.md", "image/minimax-h3.md", "edit/qwen.md", "edit/minimax-h3.md", "video/minimax-h3.md", "tts/index-tts.md", "inpaint/minimax-h3.md"];
 	for (const rel of wanted) {
 		const abs = join(PRESET_ROOT, "presets", "skills", ...rel.split("/"));
 		let text = null;
@@ -596,6 +596,7 @@ const IMPORT = `${ROUTE_BASE}/workflows/skill/import-preset`;
 	const presetTts = readFileSync(join(PRESET_ROOT, "presets", "skills", "tts", "index-tts.md"), "utf8");
 	const presetT2i = readFileSync(join(PRESET_ROOT, "presets", "skills", "image", "minimax-h3.md"), "utf8");
 	const presetVideo = readFileSync(join(PRESET_ROOT, "presets", "skills", "video", "minimax-h3.md"), "utf8");
+	const presetInpaint = readFileSync(join(PRESET_ROOT, "presets", "skills", "inpaint", "minimax-h3.md"), "utf8");
 	if (!HAS_ENTRY_SKILL_STORE) {
 		console.log("SKIP: 需要 dev 侧 store/skills 条目级文件做「预设不是片段复制」对照（§10 半边），公开镜像不带用户数据");
 	} else {
@@ -615,6 +616,8 @@ const IMPORT = `${ROUTE_BASE}/workflows/skill/import-preset`;
 	ok(presetVideo.includes("integrated_multimodal_description") && presetVideo.includes("overall_soundscape"), "video 预设保留了段落顺序这个要点");
 	ok(presetVideo.includes("负面"), "video 预设保留了负面清单要点");
 	ok(presetT2i.includes("负面"), "image/minimax-h3 预设保留了负面清单要点");
+	ok(presetInpaint.includes("负面清单"), "inpaint/minimax-h3 预设保留了负面清单要点");
+	ok(presetInpaint.includes("流程词"), "inpaint/minimax-h3 预设保留了「不写流程词」这条纪律要点");
 }
 
 /* ---------- 11. F1 出网闸门：基址必须能被信任，解析不到也不放行 ---------- */

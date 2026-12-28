@@ -1798,8 +1798,17 @@ section("13. t17 第三批：A 原图大小滑条（目标读数不动）/ B 吸
 		"和固定像素是同一套几何的两个显示",
 	]) missing(txt, gone, "C/D 可见解释小字已删（信息挪进 title，不是消失）");
 	includes(txt, "预览 · 确认参数后按「生成扩图」出图", "C 唯一保留的最小提示（队长原话：不写就没人知道这张表不出图，⑪ 的止步语义靠它）");
-	includes(txt, "px · 负数向内裁", "C 像素行留单位与负数语义");
-	includes(txt, "px · 长边 ≤4096", "C 分辨率行留校验上限");
+	/* 0.9.11 复测③（docs/0.9.x-backlog.md:46「预览表信息过密 —— …四类外扩控件的有效范围提示」）：
+	   这两句范围提示现在【dev 视图才显示】（默认视图不再常显）。改口径时【断言数保持两枚】——
+	   这套件的 assertions=574 被 docs/0.9.3-t3-client-wiring.md 与 docs/0.9.3-verify.md 当计数钉钉着
+	   （tests/verify-0.9.5-count-grid.mjs 的 CLIENT_SUITE 也指着这一枚），增删断言要连改那两份文档，
+	   不属本轮范围。这两枚的语义换成复测③ 的正反两面：默认视图里没有了 + 措辞一字未改、只是挪进 dev。
+	   （与上面那族「删掉的解释小字」不同口径：那族是真删、信息进 title；这一族整句挪进 dev 视图。） */
+	missing(txt, "px · 负数向内裁", "C 像素行那枚范围提示已按复测③ 撤出默认视图（dev 里仍在 ⇒ 见下一枚）");
+	ok(
+		CLIENT_SRC.includes('"px · 负数向内裁"') && CLIENT_SRC.includes('`px · 长边 ≤${OUTPAINT_FORM_RES_MAX}`'),
+		"C 两枚范围提示的措辞【一字未改】，只是从常显改成 dev 才显（信息没有消失，只是不再占默认视图那一行）",
+	);
 	const hintNodes = allWithAttr(c.tree, "data-outpaint-hint");
 	ok(hintNodes.length >= 1, "C 拖法提示还在（删了就没人知道原图能拖）");
 	ok(/调四边|同时改四边/.test(textOf(hintNodes)), "C 提示里仍写「按住原图拖 = 改四边」（② 的可发现性）");

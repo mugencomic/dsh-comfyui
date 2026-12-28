@@ -494,8 +494,15 @@ const panelSlice = sliceBetween("function AssetsPanel({ sessionId, sendUser })",
 	const [rootStart, rootEnd] = callRangeOf(panelSlice, "return h(", Math.max(0, rootAnchor - 600));
 	ok(rootStart > 0 && rootEnd > rootAnchor, "A1：注释所属的元素调用切出来了（根 = 这个 return h( 的返回值）");
 	const rootLit = propsLiteralOf(panelSlice, rootStart, rootEnd, '"div",');
-	const rootProps = evalProps(rootLit.literal);
-	eq(Object.keys(rootProps), ["style"], "A1：根节点的 props 第一层只有 style —— 样式必须装在 style 里，掉出来就只是 DOM prop、不进 CSS");
+	/* 1.0.0 t24 需求2：根的 props 第一层多了一枚 data-asset-drop-surface（整块托盘的收图命中测试标记），
+	   样式也从写死那一份改成 trayRootStyleOf(hot) 这枚纯函数（高亮只是多一圈 outline）。
+	   下面那六条样式断言一格没松：它们读的是从产品源码里切出来、真求值的 trayRootStyleOf，
+	   不是夹具里另写的假样式。 */
+	const helperSlice = sliceBetween("const ASSET_TRAY_BASE_STYLE = {", "const assetDropTargetInTrayOf = (eventLike, rootEl) => {");
+	const realTrayRootStyleOf = new Function(`${helperSlice}\nreturn trayRootStyleOf;`)();
+	ok(typeof realTrayRootStyleOf === "function", "A1：根的样式是一枚可独立求值的纯函数 trayRootStyleOf（不是长在 JSX 里的三元 ⇒ 高亮态能被单独钉住）");
+	const rootProps = evalProps(rootLit.literal, [{ name: "trayRootStyleOf", value: realTrayRootStyleOf }, { name: "trayDropHot", value: false }]);
+	eq(Object.keys(rootProps), ["data-asset-drop-surface", "style"], "A1：根节点的 props 第一层只有那枚收图面标记 + style —— 样式必须装在 style 里，掉出来就只是 DOM prop、不进 CSS（1.0.0 t24 起多这一枚 data-* 标记）");
 	/* 掉了 style: 的形态下 style 是 undefined：先立一条 ok，再用兜底对象读样式，
 	   这样回归表现为 FAIL 行（有名字、可定位），不是半路 TypeError 把整个套件打断。 */
 	ok(rootProps.style !== undefined, "A1：根节点确实有 style 这个 prop（缺它下面六条断言都无从谈起）");
