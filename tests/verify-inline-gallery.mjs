@@ -467,9 +467,14 @@ ok(/strip 模式（0\.5\.0 t16 起是【非】默认，用户显式选才走这�
 /* 0.5.0 t16（OBS-K）：契约要的两条 —— 缺省值＝dialog、显式 strip 仍生效。行为那层在
    tests/gallery_fixture_test.cjs §25 里真切 store 求值证过；这里钉源码级，别让它悄悄退回。 */
 ok(/const GALLERY_POSITION_DEFAULT = "dialog";/.test(clientSrc) && /let galleryPosition = GALLERY_POSITION_DEFAULT;/.test(clientSrc), "缺省＝dialog：缺省常量与 store 初值同源（需求② 的内联画廊默认可见，不用手动切设置）");
-ok(/const \[galleryPosition, setGalleryPositionValue\] = useState\("dialog"\);/.test(clientSrc), "设置页那枚 state 的初始值也是 dialog（没点过 radio 的会话，面板显示的当前项就是默认那枚）");
-ok(/value === "strip" \|\| value === "dialog" \? value : fallback/.test(clientSrc) && /const next = value === "dialog" \? "dialog" : "strip";/.test(clientSrc), "显式选过 strip 的用户不会被强制改回：strip 仍是认值、面板那条 radio 仍切得动（store 认值 + changeGalleryPosition）");
-ok(/setGalleryPosition\(galleryPositionChoice\(payload\.stored \? payload\.stored\.galleryPosition : undefined\)\);/.test(clientSrc), "首帧按 settings 信封的 stored 灌 store：存过 strip 就还是 strip，没存过才落 dialog（迁移语义）");
+/* 1.0.1 需求⑤：这一组翻面 —— 「画廊位置」不再是可设置项，位置固定 dialog（放进会话流）。
+   旧钉的两条（面板那枚 state 的初值、changeGalleryPosition 里那条 dialog|strip 收敛）现在钉的是
+   反面：面板那枚 state 与那条 handler 都撤了，位置只剩模块 store 一处真值；认值函数本身留着
+   （tests/gallery_fixture_test.cjs §25 直接求值它），但 store 的 setter 是空操作 —— 行为层
+   （喂 strip 仍是 dialog）也在那一节真切 store 证过。 */
+ok(!/const \[galleryPosition, setGalleryPositionValue\]/.test(clientSrc), "1.0.1 需求⑤：设置页不再有那枚位置 state（面板不再自己存一份，双默认就此消失）");
+ok(/value === "strip" \|\| value === "dialog" \? value : fallback/.test(clientSrc) && /const setGalleryPosition = \(\) => \{\};/.test(clientSrc) && !/const changeGalleryPosition = /.test(clientSrc), "1.0.1 需求⑤：认值函数还在，但 setter 退成空操作、changeGalleryPosition 整条撤走 ⇒ 旧 settings 里存过的 strip 切不动布局");
+ok(/setGalleryPosition\(galleryPositionChoice\(payload\.stored \? payload\.stored\.galleryPosition : undefined\)\);/.test(clientSrc), "首帧仍按 settings 信封的 stored 调 store（1.0.1 起那一步落进空操作 setter ⇒ 值进不来，位置恒为 dialog：见 gallery_fixture §25 的真求值）");
 ok(/if \(galleryPos !== "dialog" \|\| claimedTurn === null/.test(galleryCode), "strip 模式不认领回合 ⇒ 回合尾那条实时行照旧出现（两套布局各管各的）");ok(/重抽第 \$\{\(retryRound \+= 1\)\} 轮/.test(clientSrc), "重抽轮标签由纯函数生成（渲染器只贴文案，编号不会跟真机状态脱节）");
 ok(/rawSlots\.length === 0 && \(round\.pending === true \|\| round\.running === true\)/.test(galleryCode), "拿不到 attempt.total 的在飞轮也保证有一格（不会画成只有标题的空行）");
 /* 0.5.0 t14：渲染器交出清单（与回合尾去重同一份），回合尾按清单剔图块 */
@@ -687,6 +692,5 @@ if (failures.length > 0) {
 	process.exit(1);
 }
 console.log("ALL PASS");
-
 
 

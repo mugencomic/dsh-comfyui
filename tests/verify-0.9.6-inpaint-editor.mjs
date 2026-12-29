@@ -979,9 +979,18 @@ const pointerEvent = (x, y, extra = {}) => ({ clientX: x, clientY: y, pointerId:
 	   · 「这条条目没接降噪」/「服务端没交降噪信息」= 未绑那一态的【短状态标】，说得出为什么滑杆是灰的，
 	     完整解释（怎么办：面板重绑/重存那条条目）只在 title 里 —— 与 0.9.11 提示词那行
 	     「（没有：提交会被挡下，插件不替你填）」是同一类写法，不是新开的引导长句；
-	   · 「不调」= 复位那枚【按钮名】（和「清空蒙版」「精确描述」同类）。
+	   · 「复位」= 那枚按钮的【按钮名】（和「清空蒙版」「精确描述」同类）。1.0.1 需求③（R3）把它的
+	     可见文案从「不调」改成「复位」（行为一字未改：按下去这一发仍然不带 denoise 键，锚点
+	     data-inpaint-denoise-reset 也没动）——名单跟着改名，不是新增引导文字。旧的「不调」因此
+	     从名单里删掉：这一套的反证不用裸 `不调` grep（client/index.js 里「不调用」「不调整」同形串会
+	     误伤），要证复位语义请看本文件下面那三枚按锚点 data-inpaint-denoise-reset 的钉。
 	   引导/解释句仍然一律落进 stray：这条名单不是给长句开的后门。 */
-	const allowed = new Set(["清空蒙版", "提交修改", "精确描述", "画笔半径", "羽化", "蒙版不透明度", "预览蒙版不透明度", "本轮提交用的提示词", "已改写", "（没有：提交会被挡下，插件不替你填）", "取不到这张", "按住鼠标右键拖拽画布", "降噪", "未绑定", "未预填", "这条条目没接降噪", "服务端没交降噪信息", "不调"]);
+	/* 1.0.1 需求①（R1，蒙版捡回 debug 降噪）：名单里再补一枚「细节」——它同样是一枚【按钮名】，
+	   只在服务端真交了明细注记时才出现（点一下才展开那几行排查细节，默认不渲染），常驻的阻断句一行没挪。
+	   本套现有的载荷没有一份会交明细 ⇒ 这一枚此刻是【空转的预 admit】：没有断言靠它变绿，也不是给哪句
+	   长句开口子。「细节」的锚点与语义由 tests/verify-1.0.1-client.mjs 钉死（:192 钉可见文案恰好是
+	   「细节」两个字，锚点 data-inpaint-note-detail-row / -toggle / -detail）。 */
+	const allowed = new Set(["清空蒙版", "提交修改", "精确描述", "画笔半径", "羽化", "蒙版不透明度", "预览蒙版不透明度", "本轮提交用的提示词", "已改写", "（没有：提交会被挡下，插件不替你填）", "取不到这张", "按住鼠标右键拖拽画布", "降噪", "未绑定", "未预填", "这条条目没接降噪", "服务端没交降噪信息", "复位", "细节"]);
 	const promptEchoTexts = ["data-inpaint-prompt-text", "data-inpaint-prompt-before"]
 		.map((attr) =>
 			withAttr(tree, attr)
@@ -1419,7 +1428,7 @@ section("6c. 0.9.11 复测⑦ 降噪：载荷三态 / 滑杆规格取载荷 / �
 	eq(sliderOf(cardUnbound.pass()).props.disabled, true, "⑦ 未绑定 ⇒ 滑杆禁用（这条条目没有那个输入，滑了也没有承接者）");
 	eq(readoutOf(cardUnbound.pass()), "未绑定", "⑦ 未绑定的读数");
 	ok(withAttr(cardUnbound.pass(), "data-inpaint-denoise-hint").length === 1, "⑦ 未绑定那一态要说得出【为什么】（一行内短句，整句解释在 title）");
-	// 提交链路：调过 ⇒ 带那一键；没调 ⇒ 不带；按「不调」复位 ⇒ 又不带
+	// 提交链路：调过 ⇒ 带那一键；没调 ⇒ 不带；按「复位」回到工作流那份 ⇒ 又不带（1.0.1 R3 改名后口径）
 	const frame = { width: 400, height: 320 };
 	const geom = mod.inpaintViewGeomOf({ zoom: 0, panX: 0, panY: 0 }, frame, { width: SOURCE_W, height: SOURCE_H });
 	const center = { x: geom.x + geom.width / 2, y: geom.y + geom.height / 2 };
@@ -1441,7 +1450,7 @@ section("6c. 0.9.11 复测⑦ 降噪：载荷三态 / 滑杆规格取载荷 / �
 	let touched = card.pass();
 	eq(stateOf(touched), "adjusted", "⑦ 拖过滑杆 ⇒ 状态立刻变「已调」");
 	eq(readoutOf(touched), "0.42", "⑦ 拖过之后读数就是那个数（当场可见，不用等提交）");
-	ok(findNode(touched, "data-inpaint-denoise-reset") !== null, "⑦ 调过之后给出「不调」的退路（不是回不去的单向门）");
+	ok(findNode(touched, "data-inpaint-denoise-reset") !== null, "⑦ 调过之后给出「复位」那枚退路（不是回不去的单向门）");
 	await clickSubmit(card);
 	const runPost = card.inst.postCalls.find((call) => call.route === mod.INPAINT_FORM_RUN_ROUTE);
 	ok(runPost !== undefined, "⑦ 提交确实发了 run 那一发");
@@ -1458,11 +1467,11 @@ section("6c. 0.9.11 复测⑦ 降噪：载荷三态 / 滑杆规格取载荷 / �
 	fire(findNode(card3.pass(), "data-inpaint-denoise-reset"), "onClick", {});
 	await tick(4);
 	const resetTree = card3.pass();
-	eq(stateOf(resetTree), "workflow-default", "⑦ 按「不调」⇒ 回到「按工作流那份」，不是回到 0");
+	eq(stateOf(resetTree), "workflow-default", "⑦ 按「复位」⇒ 回到「按工作流那份」，不是回到 0");
 	eq(readoutOf(resetTree), "按 0.3", "⑦ 复位后的读数又写回那一份");
 	await clickSubmit(card3);
 	const runPost3 = card3.inst.postCalls.find((call) => call.route === mod.INPAINT_FORM_RUN_ROUTE);
-	ok(runPost3 !== undefined && !("denoise" in runPost3.body), "⑦ 按「不调」之后 ⇒ 这一发不带 denoise（复位是真复位，不是把 0.85 夹在手里）");
+	ok(runPost3 !== undefined && !("denoise" in runPost3.body), "⑦ 按「复位」之后 ⇒ 这一发不带 denoise（复位是真复位，不是把 0.85 夹在手里）");
 	/* 这一行排在「提交修改」【上方】——用户规格逐字（前序下标：降噪行 < 提交行）。 */
 	const flatOrder = flatten(card.pass());
 	const denoiseIdx = flatOrder.findIndex((node) => node.props && node.props["data-inpaint-row"] === "denoise");

@@ -446,23 +446,17 @@ ok("画廊不再自带遮罩层（灯箱只留共用那一处）", !galleryCode.
 eq("assetLightbox 全插件只定义一次", [...clientSrc.matchAll(/const assetLightbox = /g)].length, 1);
 ok("strip 窗格点开的也是同一份灯箱", clientSrc.includes("assetLightbox(preview"));
 
-/* ---- 13. t4 需求 11：画廊位置设置（radio + 走 settings 路由持久化）---- */
-ok("通用设置里有「画廊位置」radio 组", clientSrc.includes('name: "comfyui-gallery-position"'));
-// 0.5.0 t4（需求②）：dialog 的文案改了 —— 那一格不再挂在「回合末尾」，而是插件自带的会话
-// Definition 画在回合开头的会话流里（ComfyInlineGallery），dock 在 dialog 下只留进度行。
-// 这条钉的仍是「两枚 radio、两条中文文案、值域没变」，不是旧文案本身。
-/* 0.5.0 t16（OBS-K）：缺省值翻成 dialog ⇒ dialog 排第一、带「（默认）」，文案按契约措辞改成
-   「放进会话流（回合开头画廊）」；strip 微调成「放进输入框上方（进度条窗格）」，不再自称默认。
-   这条钉的是「两枚 radio、两条中文文案、值域没变、dialog 在前」。 */
-ok("两个选项：dialog 放进会话流（回合开头画廊）（默认）排前 / strip 放进输入框上方（进度条窗格）在后",
-	clientSrc.includes('["dialog", "放进会话流（回合开头画廊）（默认）"]') && clientSrc.includes('["strip", "放进输入框上方（进度条窗格）"]'));
-eq("0.5.0 t16：radio 顺序 —— dialog 在 strip 之前（缺省那枚排第一）",
-	clientSrc.indexOf('["dialog", "放进会话流') < clientSrc.indexOf('["strip", "放进输入框上方'),
-	true);
-ok("0.5.0 t16：「（默认）」只挂在 dialog 上，strip 那条不再自称默认",
-	!clientSrc.includes("紧贴进度条（默认）") && !/\["strip", "[^"]*默认/.test(clientSrc));
+/* ---- 13. t4 需求 11 → 1.0.1 需求⑤：画廊位置【不再是可设置项】，固定 dialog（放进会话流）---- */
+/* 0.3.0 t4 引入的两枚 radio（值域 dialog|strip，走 settings 路由持久化）在 1.0.1 整个删掉：
+   dialog 那档就是「回合开头会话流里的内联画廊」，strip 那档（输入框上方的进度条窗格）自此不可选。
+   旧口径（两枚 radio、两条中文文案、dialog 排第一带「（默认）」、POST body 带 galleryPosition）
+   到这里翻面：下面这组钉的是「那组 radio 与它的文案、那次 POST、那枚 local state 都不在源里了」，
+   以及「位置恒为 dialog」的真求值（在 §25 用切出来的 store 验）。 */
+ok("1.0.1 需求⑤：通用设置里不再有「画廊位置」radio 组", !clientSrc.includes('name: "comfyui-gallery-position"'));
+ok("1.0.1 需求⑤：两档位置的中文文案都从源里撤干净（不留半截选项）",
+	!clientSrc.includes("放进会话流（回合开头画廊）") && !clientSrc.includes("放进输入框上方（进度条窗格）") && !/\["strip", /.test(clientSrc));
 ok("0.5.0：dialog 文案不再自称「回合末尾」（画廊长在回合开头）", !clientSrc.includes("放进对话框（回合末尾画廊）"));
-ok("改动经 settings 路由存盘（POST body 带 galleryPosition）", /save\(\{\s*galleryPosition:/.test(clientSrc));
+ok("1.0.1 需求⑤：客户端不再往 settings 路由写这个键（POST body 不带 galleryPosition）", !/save\(\{\s*galleryPosition:/.test(clientSrc));
 ok("模块级位置 store 可订阅（面板改值 → 两个组件立即换位）", clientSrc.includes("const subscribeGalleryPosition = (listener) => {") && clientSrc.includes("const getGalleryPosition = () =>"));
 /* 0.5.0 t16：首帧改从 /comfyui/settings 的信封读（那条带 stored，分得出「存过」与「没存过」）；
    client-config 退成路由不可用时的兜底，那条本身仍按已解析值照单全收。 */
@@ -471,10 +465,13 @@ ok("0.5.0 t16 首帧：settings 优先、按 stored 存值灌进模块 store",
 		/setGalleryPosition\(galleryPositionChoice\(payload\.stored \? payload\.stored\.galleryPosition : undefined\)\);/.test(clientSrc));
 ok("首帧仍有 client-config 兜底（老宿主 404 时照它，刷新后保持）", /if \(clientConfig && clientConfig\.galleryPosition\) setGalleryPosition\(clientConfig\.galleryPosition\);/.test(clientSrc));
 /* 0.5.0 t16：面板读回值走 stored（GET 与 POST 回显各一处），不再读服务端 effective 的缺省
-   （lib/settings.js 那条仍回 "strip"，在本刀范围外）。 */
-eq("0.5.0 t16：GET 与 POST 回显两处都按 stored 存值优先、没存过按缺省 dialog",
+   （lib/settings.js 那条仍回 "strip"，在本刀范围外）。
+   1.0.1 需求⑤：面板侧这一读法整个撤掉（设置页没有这一栏，也就不需要把存值回显成 radio 的当前项），
+   所以那两处按 stored 的读法【一处都不该再出现】；水合那两行（§上面首帧那组钉）字节未动，但 setter
+   已是空操作 —— 见 §25 的真求值。 */
+eq("1.0.1 需求⑤：GET 与 POST 回显里都不再按 stored 读 galleryPosition（旧残值不回界面）",
 	(clientSrc.match(/payload\.stored && \(payload\.stored\.galleryPosition === "dialog" \|\| payload\.stored\.galleryPosition === "strip"\) \? payload\.stored\.galleryPosition : "dialog"/g) || []).length,
-	2);
+	0);
 ok("0.5.0 t16：客户端不再读服务端 effective 的 galleryPosition 缺省", !/payload\.effective\.galleryPosition/.test(clientSrc));
 /* 0.8.5 t6：GeneralPanel 新增「ComfyUI 保存副本」。这条钉当前真实形状的两件事：
    ① radio（checkbox）画出来 —— 组件体里 checked: saveCopies === true 的 input 在；
@@ -483,8 +480,13 @@ ok("0.5.0 t16：客户端不再读服务端 effective 的 galleryPosition 缺省
 ok("radio 与 handler 一起接进 GeneralPanel（不是只画 UI）",
 	clientSrc.includes("function GeneralPanel({ state, save, changePosition, changeGalleryPosition, changeSaveCopies }) {") &&
 		clientSrc.includes('h("input", { type: "checkbox", checked: saveCopies === true, onChange: (event) => changeSaveCopies(event.target.checked) })') &&
-		clientSrc.includes("position, galleryPosition, saveCopies, status, source }, save, changePosition, changeGalleryPosition, changeSaveCopies"));
-ok("dialog 判定只认字面量 dialog（脏值收敛成 strip，与服务端 resolver 同语义）", clientSrc.includes('const next = value === "dialog" ? "dialog" : "strip";'));
+		clientSrc.includes("position, saveCopies, status, source }, save, changePosition, changeSaveCopies"));
+/* 1.0.1 需求⑤：GeneralPanel 的【形参表】仍带 changeGalleryPosition —— 那行签名是 panel_zh_order /
+   verify-client-settings-io / verify-0.9.5-client-settings 的切片锚，刻意一字未改；但实参侧已经不再
+   传它，也不再传 state.galleryPosition（上面那条实参钉就是这条口径）。
+   旧的「脏值收敛成 strip」那条判定随 changeGalleryPosition 一起撤掉：认值函数 galleryPositionChoice
+   还在（§25 直接求值），但 store 自己不再采纳任何交来的值。 */
+ok("1.0.1 需求⑤：changeGalleryPosition 这条「先广播 store 再 POST」的通道已撤", !/const changeGalleryPosition = /.test(clientSrc));
 
 /* ---- 14. t18：实时条目按回合过滤（串轮）+ 在飞文件也进组（生成中就该看见）---- */
 /* 两条现场症状：①「生成过程中看不到，回合结束才出现在对话里」—— 服务端只在 job 收尾时把 files 挂上
@@ -1232,7 +1234,7 @@ ok("m03712：重抽实时行只画「还在跑/回执未到」的组，跑完的
 		/galleryPos === "dialog" && retryGroupsLive\.length > 0/.test(galleryCode) &&
 		/\.\.\.retryAllPaths, \.\.\.inlineShown\]\)/.test(galleryCode));
 
-/* ---- 25. 0.5.0 t16：画廊位置缺省翻成 dialog（设置页与模块 store 两处都是 dialog）---- */
+/* ---- 25. 0.5.0 t16 → 1.0.1 需求⑤：画廊位置固定 dialog（设置页那一栏已删，store 的 setter 退成空操作）---- */
 /* 不只钉字符串：把 client/index.js 里「画廊位置 store」那一节真切出来求值，读它的缺省、认值规则和
    订阅首帧。切法是从那节注释的 "/*" 起、到下一节「实时状态 store」的 "/*" 止（两节注释都在源里）。 */
 const posStoreStart = clientSrc.lastIndexOf("/*", clientSrc.indexOf("0.3.0 t4 (需求 11) 画廊位置 store"));
@@ -1246,15 +1248,18 @@ eq("0.5.0 t16：模块 store 的缺省就是 dialog（缺省常量与初值是�
 eq("0.5.0 t16：认值规则 —— strip/dialog 原样收，其余（undefined / 脏值）回落缺省 dialog；显式 fallback 仍可指",
 	[posStore.galleryPositionChoice("strip"), posStore.galleryPositionChoice("dialog"), posStore.galleryPositionChoice(undefined), posStore.galleryPositionChoice("sideways"), posStore.galleryPositionChoice(undefined, "strip")],
 	["strip", "dialog", "dialog", "dialog", "strip"]);
+/* 1.0.1 需求⑤：认值函数照旧认这两个值（上面那条钉未动），但【store 自己不再采纳】——
+   setGalleryPosition 退成空操作。下面这两条是这次需求的核心回归钉：谁交来 strip（老 settings.json
+   里的残值、老 client-config 的兜底、老 web bundle 的直接调用、导入包里的旧键）都改不动位置。 */
 posStore.setGalleryPosition("strip");
-eq("0.5.0 t16：用户显式选 strip 仍切得回旧布局（翻缺省 ≠ 锁死这个选项）", posStore.getGalleryPosition(), "strip");
+eq("1.0.1 需求⑤：setter 是空操作 —— 交来 strip 也切不动，位置恒为 dialog（放进会话流）", posStore.getGalleryPosition(), "dialog");
 posStore.setGalleryPosition("sideways");
-eq("0.5.0 t16：脏值不再收敛成 strip，而是回到客户端缺省 dialog（跟服务端 resolver 的收敛脱钩，这是刻意的）", posStore.getGalleryPosition(), "dialog");
+eq("1.0.1 需求⑤：脏值同样落不了地（连「先认值再丢」都不必走，值根本没进 store）", posStore.getGalleryPosition(), "dialog");
 const posSeen = [];
 posStore.subscribeGalleryPosition((value) => posSeen.push(value));
 eq("0.5.0 t16：订阅首帧立刻拿到当前值（新挂载的组件不会先按旧缺省画一帧）", posSeen, ["dialog"]);
-ok("0.5.0 t16：设置页那枚 local state 的缺省也是 dialog（与模块 store 一致；panel 段落 D 切片只能用字面量，所以不引常量）",
-	/const \[galleryPosition, setGalleryPositionValue\] = useState\("dialog"\);/.test(clientSrc));
+ok("1.0.1 需求⑤：设置页那枚 local state 已撤 —— 位置只剩 store 一处真值（双默认那个老毛病一并消掉）",
+	!/const \[galleryPosition, setGalleryPositionValue\]/.test(clientSrc));
 
 /* ---- 26. 0.7.0 需求⑤：回合尾画廊的视频格 = <video> 首帧 + 按 stage 的「二采」（真组件真按钮）---- */
 /* 这一节没有桩：assetStageMapOf / videoThumbSrcOf 是标记块里那份真实现，AssetStage2Button 是客户端真源码

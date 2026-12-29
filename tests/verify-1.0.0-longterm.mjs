@@ -766,7 +766,23 @@ section("§F2 接线与边界：桥接无条件挂、判定不落在组件里、
 {
 	has(CLIENT_SRC, 'id: "comfyui.input-bridge"', "输入桥接占了自己带 id 的席位（与进度条 comfyui.progress 是不同条目，能共存）");
 	has(CLIENT_SRC, '"comfyui: session input bridge (1.0.0 M2)"', "桥接的注册有一格自己的 effect（不吊在进度条那一格的开关里：面板布局换到 sidebar 时就没有会话席位了）");
-	eq(countOf('slots.inject("conversation.input.dock"', CLIENT_SRC), 1, "conversation.input.dock 只注入一次（桥接），不重复注册（同格同优先级会抛）");
+	/* 1.0.1 R6（需求⑥）之后这颗槽上有【两枚】占用者：1.0.0 的输入桥（order 5，不出图，只接 inputActions）
+	   与 1.0.1 的附件托盘（order 10，队列条之下、输入框之上）。list 槽按 id 认格子，两个 id 互不遮蔽；
+	   order 也必须各走各的（同格同优先级宿主会抛）⇒ 计数从 1 涨到 2 是预期内的，id/order 才是要点。
+	   同文件里 conversation.chat.turnTail 早就是三处 slots.inject 的先例，多占一格不是问题。 */
+	eq(countOf('slots.inject("conversation.input.dock"', CLIENT_SRC), 2, "conversation.input.dock 上有两枚占用者（1.0.0 输入桥 + 1.0.1 R6 附件托盘），不是重复注册：两枚各自带自己的 id 与 order");
+	/* 读 order 用正则，不写死制表符缩进（这一版全文件是制表符，改一次缩进就会把钉误伤）。
+	   id 那一行【紧跟着】就是 order 那一行才算数：组件里 assetDropGuardMountOf 也写着同一枚 id，
+	   它后面跟的是 surface ⇒ 拿不到 order，不会把注册那一格挤掉。 */
+	const seatOrderOf = (idPattern) => {
+		const m = CLIENT_SRC.match(new RegExp(`id:\\s*"${idPattern}"\\s*,\\s*\\n\\s*order:\\s*(\\d+)`));
+		return m === null ? null : Number(m[1]);
+	};
+	eq(seatOrderOf("comfyui\\.input-bridge"), 5, "输入桥那一格的 order 仍是 5（R6 没顺手挪 1.0.0 那枚的落点）");
+	eq(seatOrderOf("comfyui\\.attach-tray"), 10, "附件托盘那一格 order 10：落在输入桥（5）与宿主队列条（20）之间 ⇒ 就是用户说的「对话框上方」；与输入桥不同 order ⇒ 不会同格同优先级抛");
+	has(CLIENT_SRC, 'id: "comfyui.attach-tray"', "附件托盘占了自己带 id 的席位（与 comfyui.input-bridge / comfyui.progress 都是不同条目，能共存）");
+	has(CLIENT_SRC, '"comfyui: composer-top attachment tray (1.0.1 R6)"', "附件托盘的注册也是自己那一格 effect（不吊在输入桥那格里：多一格就多一次对称卸载）");
+	has(CLIENT_SRC, "ComfyAttachTray", "托盘组件在：空着时渲染 null（连一格布局都不占），但组件本身常驻挂载 —— document 捕获相那份收面靠它在场才「拖着文件经过时空态也浮现」");
 	has(CLIENT_SRC, "ComfyInputBridge", "桥接组件在（它只接线，判定全在纯函数段里）");
 	has(CLIENT_SRC, "props.inputActions", "桥接读的是宿主作为标准 prop 交下来的 inputActions（不索取、不构造、不伪造）");
 	noHas(CLIENT_SRC, 'document.addEventListener("paste"', "不做 document 级粘贴接管（宿主 composer 粘贴、别的输入框、浏览器自己的粘贴都不许影响）");

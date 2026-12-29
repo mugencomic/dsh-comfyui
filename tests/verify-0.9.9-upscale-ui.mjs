@@ -58,9 +58,10 @@ const clientBaseVocab = (() => {
 	return CLIENT.slice(start, end);
 })();
 ok("基表里没有 target_*（其余 kind 的绑定面逐字不变）", !clientBaseVocab.includes("target_mp") && !clientBaseVocab.includes("target_mult") && !clientBaseVocab.includes("target_short"));
-eq("基表仍是 41 枚（0.9.6 的 mask_name + 0.9.10 的七枚 resize_* 收尾；upscale 三枚只在 UPSCALE 那一支）", (clientBaseVocab.match(/"[a-z0-9_]+"/g) ?? []).length, 41);
-eq("基表里 mask_name 的位次没被 0.9.10 挪走（七枚 resize_* 追加在它后面）", (clientBaseVocab.match(/"[a-z0-9_]+"/g) ?? []).at(-8), '"mask_name"');
-eq("基表末位是 resize_multiple_of（0.9.10 的表尾追加；upscale 的三枚仍不改基表尾）", (clientBaseVocab.match(/"[a-z0-9_]+"/g) ?? []).at(-1), '"resize_multiple_of"');
+// 1.0.1 需求②：基表尾再多一枚 mask_color ⇒ 41 变 42；位次按「倒数第几枚」写，不写死绝对下标。
+eq("基表仍是 42 枚（0.9.6 的 mask_name + 0.9.10 的七枚 resize_* + 1.0.1 的 mask_color 收尾；upscale 三枚只在 UPSCALE 那一支）", (clientBaseVocab.match(/"[a-z0-9_]+"/g) ?? []).length, 42);
+eq("基表里 mask_name 的位次没被后来的追加挪走（七枚 resize_* 与 mask_color 都排在它后面）", (clientBaseVocab.match(/"[a-z0-9_]+"/g) ?? []).at(-9), '"mask_name"');
+eq("基表末位是 mask_color（1.0.1 的表尾追加；upscale 的三枚仍不改基表尾，resize_* 那七枚现在排在它前面）", (clientBaseVocab.match(/"[a-z0-9_]+"/g) ?? []).at(-1), '"mask_color"');
 /* 三枚 ph 各自对应一个节点输入，单位不同 ⇒ 绑定是 ph→输入直写，插件不做单位换算。 */
 for (const ph of ["target_mp", "target_mult", "target_short"]) {
 	ok(`服务端 PH_VOCAB 含 ${ph}（否则面板保存时这条绑定会被拒）`, readFileSync(path.join(root, "lib", "workflows.js"), "utf8").includes(`"${ph}"`));

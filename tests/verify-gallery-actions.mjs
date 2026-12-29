@@ -348,11 +348,17 @@ const AssetRevealButton = new Function(
    下面再把这组 props 喂给 §2 那份【真组件】看它到底出不出按钮 —— 0.8.1 起「出不出」这件事整个搬进了组件里
    （调用点无条件挂载），所以两段合起来才是原来那条「灯箱对 stage 2 不出按钮」的等价证明。 */
 const Stage2Probe = (props) => props;
+/* 1.0.1 需求④：图片那一叉现在包在一层 AssetLightboxView 里（放大/缩小/平移/复位）。
+   这里同样给一枚【探针】：fakeH 不替 React 调用组件，所以树里留下的还是「灯箱把什么交给了它」+
+   作为 children 的那枚 img —— 上面 :384/:385 那两枚 img 钉（thumb-src、可拖）因此一字未改地成立。
+   视图控制本身（按钮锚、几何、与原生拖出的互斥）在 tests/verify-1.0.1-client.mjs 里切同一段 markup
+   加真组件求值证，不在这份固定名单里加第二枚真依赖。 */
+const LightboxViewProbe = (props) => props;
 const lightbox = new Function(
-	"h", "formatBytes", "buttonStyle", "AssetRevealButton", "AssetStage2Button", "assetMediaFallback", "ASSET_MEDIA_BROKEN_NOTE", "assetRawSrcOf", "assetDisplaySrcOf", "thumbDisplayNoteOf", "thumbBadgeTitleOf",
+	"h", "formatBytes", "buttonStyle", "AssetRevealButton", "AssetStage2Button", "AssetLightboxView", "assetMediaFallback", "ASSET_MEDIA_BROKEN_NOTE", "assetRawSrcOf", "assetDisplaySrcOf", "thumbDisplayNoteOf", "thumbBadgeTitleOf",
 	`${LB.code}
-	return assetLightbox;`,
-)(fakeH, fakeFormatBytes, fakeButtonStyle, AssetRevealButton, Stage2Probe, B.assetMediaFallback, B.ASSET_MEDIA_BROKEN_NOTE, L.assetRawSrcOf, L.assetDisplaySrcOf, L.thumbDisplayNoteOf, L.thumbBadgeTitleOf);
+ 	return assetLightbox;`,
+)(fakeH, fakeFormatBytes, fakeButtonStyle, AssetRevealButton, Stage2Probe, LightboxViewProbe, B.assetMediaFallback, B.ASSET_MEDIA_BROKEN_NOTE, L.assetRawSrcOf, L.assetDisplaySrcOf, L.thumbDisplayNoteOf, L.thumbBadgeTitleOf);
 const walk = (node, out = []) => {
 	if (!node || typeof node !== "object") return out;
 	out.push(node);

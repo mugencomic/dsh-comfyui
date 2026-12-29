@@ -116,13 +116,15 @@ ok(typeof phVocabFor === "function" && typeof phOptionsFor === "function", "两�
 
 /* ---------------- §1 表尾追加：旧项一位没挪 ---------------- */
 
-console.log("§1 PH_VOCAB 末尾追加七枚 resize_*，旧 34 项原位不动");
+console.log("§1 PH_VOCAB 末尾追加七枚 resize_*，1.0.1 需求② 再接一枚 mask_color，旧 34 项原位不动");
 
-eq("词表长度 = 0.9.10 之前的 34 + 七枚 resize_* = 41", PH_VOCAB.length, 41);
-eq("mask_name 仍在倒数第八位（0.9.6 那枚的位置一位没挪）", PH_VOCAB[PH_VOCAB.length - 8], "mask_name");
-eq("表尾七枚逐字 = 服务端 RESIZE_PH（名字与顺序同源，client 不另起名字）", PH_VOCAB.slice(PH_VOCAB.length - 7), [...RESIZE_PH]);
-eq("去掉七枚 resize_* 之后仍是 34 项的旧表（旧项一位没增没减）", PH_VOCAB.filter((ph) => !RESIZE_PH.includes(ph)).length, 34);
-eq("旧表末位仍是 mask_name（新名字没有插进旧段中间）", PH_VOCAB.filter((ph) => !RESIZE_PH.includes(ph)).at(-1), "mask_name");
+// 1.0.1 需求②：表尾再多一枚 mask_color ⇒ 41 变 42。位次全按「倒数第几枚」写，不写死绝对下标。
+eq("词表长度 = 0.9.10 之前的 34 + 七枚 resize_* + 1.0.1 的 mask_color = 42", PH_VOCAB.length, 42);
+eq("mask_name 仍在倒数第九位（0.9.6 那枚的位置一位没挪）", PH_VOCAB[PH_VOCAB.length - 9], "mask_name");
+eq("表尾倒数第二组七枚逐字 = 服务端 RESIZE_PH（名字与顺序同源，client 不另起名字）", PH_VOCAB.slice(PH_VOCAB.length - 8, PH_VOCAB.length - 1), [...RESIZE_PH]);
+eq("表尾末位是 1.0.1 的 mask_color（DrawMaskOnImage 的 color 输入要有名可绑）", PH_VOCAB.at(-1), "mask_color");
+eq("去掉七枚 resize_* 与 mask_color 之后仍是 34 项的旧表（旧项一位没增没减）", PH_VOCAB.filter((ph) => !RESIZE_PH.includes(ph) && ph !== "mask_color").length, 34);
+eq("旧表末位仍是 mask_name（新名字追加在它后面，没有插进旧段中间）", PH_VOCAB.filter((ph) => !RESIZE_PH.includes(ph) && ph !== "mask_color").at(-1), "mask_name");
 eq("词表里没有重复项", PH_VOCAB.length, new Set(PH_VOCAB).size);
 ok(PH_VOCAB.every((ph) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(ph)), "全部项都是合法占位符名（{{name}} 去括号后能直接匹配）");
 
@@ -130,7 +132,9 @@ ok(PH_VOCAB.every((ph) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(ph)), "全部项都是
 
 console.log("§2 与服务端 lib/workflows.js 同源：名字、顺序、可识别性");
 
-eq("client 表尾七枚 === 服务端 RESIZE_PH（逐字）", PH_VOCAB.slice(PH_VOCAB.length - 7), [...RESIZE_PH]);
+eq("client 表尾倒数第二组七枚 === 服务端 RESIZE_PH（逐字）", PH_VOCAB.slice(PH_VOCAB.length - 8, PH_VOCAB.length - 1), [...RESIZE_PH]);
+ok(SERVER_PH_VOCAB.includes("mask_color"), "服务端 PH_VOCAB 也含 mask_color（面板给的这一档服务端认得，不是 client 单方面造名）");
+eq("mask_color 在 client 表里只出现一次", PH_VOCAB.filter((ph) => ph === "mask_color").length, 1);
 ok(RESIZE_PH.length === 7, "服务端 RESIZE_PH 是七枚（本套的钉不跟着别的规模漂）");
 ok(RESIZE_PH.every((ph) => SERVER_PH_VOCAB.includes(ph)), "七枚都在服务端 PH_VOCAB 里（T3 已并入，面板选项不是空穴）");
 eq(
@@ -139,9 +143,9 @@ eq(
 	[...RESIZE_PH],
 );
 eq(
-	"client 相对旧 34 项只多出这七枚（没有顺手加别的名字）",
-	PH_VOCAB.filter((ph) => !PH_VOCAB.filter((x) => !RESIZE_PH.includes(x)).includes(ph)),
-	[...RESIZE_PH],
+	"client 相对旧 34 项只多出这七枚 resize_* 加 1.0.1 的 mask_color（没有顺手加别的名字）",
+	PH_VOCAB.filter((ph) => !PH_VOCAB.filter((x) => !RESIZE_PH.includes(x) && x !== "mask_color").includes(ph)),
+	[...RESIZE_PH, "mask_color"],
 );
 /* 服务端那张扁表里有的缩放语义名，client 现在都有了；反过来 client 不得自己造 resize 开头的名字 */
 ok(PH_VOCAB.filter((ph) => ph.startsWith("resize_")).every((ph) => RESIZE_PH.includes(ph)), "client 里 resize_ 开头的名字只有服务端那七枚（不发明名字）");
@@ -153,11 +157,11 @@ console.log("§3 phVocabFor：六个 kind 吃到七枚；tts 那张表一个 res
 has("phVocabFor 仍是 tts / upscale / 其余 三分支（形状未变）", VOCAB_FN, 'kind === "tts" ? PH_VOCAB_TTS : kind === "upscale" ? PH_VOCAB_UPSCALE : PH_VOCAB');
 for (const kind of ["image", "edit", "outpaint", "inpaint", "video"]) {
 	const v = phVocabFor(kind);
-	eq(`phVocabFor(${JSON.stringify(kind)}).length === 41`, v.length, 41);
+	eq(`phVocabFor(${JSON.stringify(kind)}).length === 42`, v.length, 42);
 	ok(RESIZE_PH.every((ph) => v.includes(ph)), `phVocabFor(${JSON.stringify(kind)}) 含全部七枚 resize_*（面板上手动绑不至于落进「自定义」）`);
 }
 const upscaleVocab = phVocabFor("upscale");
-eq("upscale 这一支 = 基表 41 + 三枚 target_* = 44（spread 自动跟着长）", upscaleVocab.length, 44);
+eq("upscale 这一支 = 基表 42 + 三枚 target_* = 45（spread 自动跟着长）", upscaleVocab.length, 45);
 ok(RESIZE_PH.every((ph) => upscaleVocab.includes(ph)), "upscale 词表里七枚 resize_* 与三枚 target_* 同屏（R23 在 upscale 上会绑出这两族）");
 eq("upscale 表尾三枚仍是 target_mp / target_mult / target_short（0.9.9 的钉不被 resize_* 挤位）", upscaleVocab.slice(-3), ["target_mp", "target_mult", "target_short"]);
 const ttsVocab = phVocabFor("tts");

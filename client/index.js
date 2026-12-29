@@ -222,7 +222,7 @@ window.__ModuleLoader__.load({
 		const GALLERY_TOOL_NAMES = new Set(["comfy_generate", "comfy_edit", "comfy_outpaint", "comfy_inpaint", "comfy_video", "comfy_upscale"]);
 		/* 0.7.8：客户端自报的版本号，只用于真机诊断（启动时打一行、合成拖动时带上）。
 		   它必须与 package.json 的 version 同步——tests/verify-client-report.mjs 钉着这条。 */
-const CLIENT_DIAG_VERSION = "1.0.0";
+const CLIENT_DIAG_VERSION = "1.0.1";
 		/* 0.7.7 真机诊断：把「客户端自己看到的事实」（本包版本、拖动时那份 File 的 name/type/size）
 		   记到服务端环形表里（GET /comfyui/client-report 读回）。宿主按 File.type 分桶，而 synthetic
 		   File 的 type 在浏览器侧与宿主侧未必一致，只有把实际塞进 DataTransfer 的那份记下来，才能
@@ -1508,22 +1508,28 @@ const CLIENT_DIAG_VERSION = "1.0.0";
 		作用域，跨 fiber 靠刷新对齐。） */
 		const gallerySubscribers = new Set();
 		const GALLERY_POSITION_DEFAULT = "dialog";
-		// 认值：只有这两个字符串算数，其余（含 undefined / 服务端脏值）一律回落缺省。
+		/* 1.0.1 需求⑤（R5）：画廊位置【不再是可设置项】—— 固定为 dialog（放进会话流，回合开头那一格内联画廊）。
+		   为什么这一刀砍掉：0.5.0 t16 已经把缺省翻成 dialog，此后 strip 这一档实际只剩「老配置里没删干净的残值」——
+		   它是设置页里唯一一个用户大概率从没主动选过、却会因为一次导入、或一台老机器上的 settings.json
+		   （服务端 resolveGalleryPosition 的缺省一直是 "strip"）把整个布局改掉的位置开关。双默认正是
+		   「设置里看着一致、表现不一致」的源头（HANDOFF 里也记过这条已知限制）。
+		   怎么砍（刻意保守，回归面最小）：
+		   · 缺省常量与 store 初值【两行一字未动】（仍是 GALLERY_POSITION_DEFAULT / let galleryPosition = 同一枚常量）；
+		   · setter 退成【空操作】：交来什么都改不动它（旧 settings.json 里存过的 "strip"、旧导入包里的值、
+		     旧 client-config 兜底、乃至老 web bundle 直接调它），所以旧调用点全部撤掉，见下面几处注释；
+		   · galleryPositionChoice 保留：认值语义本身没被证伪，tests/gallery_fixture_test.cjs §25 还直接求值它，
+		     只是 store 自己不再采纳它的结果；
+		   · getGalleryPosition / subscribeGalleryPosition 的形状与「订阅首帧立刻拿到当前值」的语义【一字未动】：
+		     ComfyProgress（:2010 一带）与两处画廊（:10620 / :10952）照旧订阅，恒得 "dialog"；
+		   · strip 那条渲染分支【保留能力、永不触发】（删它要连带动 0.4.x 起的窗格装配与 inlineGalleryReady 兜底，
+		     风险大于收益）。 */
 		const galleryPositionChoice = (value, fallback = GALLERY_POSITION_DEFAULT) => (value === "strip" || value === "dialog" ? value : fallback);
 		let galleryPosition = GALLERY_POSITION_DEFAULT;
 		const getGalleryPosition = () => galleryPosition;
-		const setGalleryPosition = (value) => {
-			const next = galleryPositionChoice(value);
-			if (next === galleryPosition) return;
-			galleryPosition = next;
-			for (const listener of gallerySubscribers) {
-				try {
-					listener(next);
-				} catch {
-					// 一个订阅者炸了不拖累其它订阅者
-				}
-			}
-		};
+		/* 1.0.1 需求⑤：这一枚自 1.0.1 起是【空操作】（形状留着，只为让「位置可以广播」这句话仍然说得出口：
+		   订阅集合与 subscribeGalleryPosition 照旧，只是再没有值可广播）。任何调用都不会改 galleryPosition，
+		   也不会惊动订阅者 —— 恒等于 GALLERY_POSITION_DEFAULT。 */
+		const setGalleryPosition = () => {};
 		const subscribeGalleryPosition = (listener) => {
 			gallerySubscribers.add(listener);
 			try {
@@ -1932,6 +1938,265 @@ const CLIENT_DIAG_VERSION = "1.0.0";
 			);
 		/* ---- /0.7.0 gallery-action builders ---- */
 
+		/* ---- 1.0.1 需求④：资产灯箱的视图控制（放大 / 缩小 / 拖拽平移 / 复位）----
+		   四条口径（队长裁定，落点见 docs/1.0.1-recon.md §R4）：
+		   ① 只有 image 参与视图控制。video / audio（含 kind 未知的）原样交出传进来的那个媒体节点：
+		      不套 stage、不出按钮 —— 播放器自己带 controls，给它套一层缩放只会把控件挤没。
+		   ② view === null 就是【适配态】（fit）：媒体保持灯箱那份尺寸（maxWidth:100% + maxHeight:64vh），
+		      并且保持【浏览器原生可拖出】（0.8.0 J1「灯箱里也能拖原图、拖出去的是被服务的那份字节」，
+		      那条行为钉在 tests/verify-gallery-actions.mjs:385 的 draggable !== false）。
+		   ③ 用户一旦放大或平移（view 不再是 null），原生拖出就被 stage 上的 onDragStart 拦下
+		      （dragstart 会冒泡，preventDefault 就能取消），这一改走【指针捕获平移】。两套拖拽互斥靠
+		      这一条，不靠给媒体写 draggable 属性 —— 文件里那种显式 draggable 字面（正向声明与禁拖声明）
+		      的计数被 tests/verify-asset-drag-resize.mjs:779-782 钉着（禁拖那枚 ≥7 / 正向那枚 ===0），
+		      这里两处一个都不新增，所以连注释里都不抄那两个写法。
+		   ④ 复位 = 回到适配态（view 交回 null），不是「100% 原始像素」：灯箱里的 100% 等于按原图尺寸
+		      铺开，大图直接溢出遮罩层；用户说的「复位」是把画面放回【看得全的那一态】。
+		   几何全是纯函数（不读 DOM）：frame = stage 那个盒子，适配时 extent 就是 frame 本身，
+		   zoom 以 1 为适配基准（CSS transform: scale，不改布局盒，所以 frame 量出来是稳定的），
+		   平移以中心为原点。limit() 与 0.9.7 ④ 那份 inpaintPanClampOf 里的口径同形：内容超出视口 ⇒
+		   ±(内容−视口)/2；内容比视口小 ⇒ 还能拖，底线是本轴至少留 PAN_KEEP 像素在画面里，不许整块推走。
+		   放这里（不在 gallery-action builders 切片内、也不在灯箱那段 markup 切片内）：灯箱那一段只多
+		   一个名字 h(AssetLightboxView, { item }, 媒体) —— 那一段有 4000 字符的长度自证钉，所以注释写在这边。 */
+		const ASSET_LIGHTBOX_VIEW_ZOOM_STEP = 1.25;
+		const ASSET_LIGHTBOX_VIEW_ZOOM_MIN = 0.2;
+		const ASSET_LIGHTBOX_VIEW_ZOOM_MAX = 8;
+		const ASSET_LIGHTBOX_VIEW_PAN_KEEP_PX = 40;
+		/* 判点写成函数、不是一张 kind 表：kind 缺失/未知也要按「不动它」处理，跟灯箱那三叉 media
+		   分支（image / video / 其余一律 audio）同一条判断。 */
+		const assetLightboxViewAppliesOf = (item) => !!item && item.kind === "image";
+		/* stage 盒子 → frame。量不到（元素没挂上、被隐藏、宿主不给 rect）一律交 0×0，
+		   下游把 0 当「这一轴不平移」处理，绝不把 NaN 写进 transform。 */
+		const assetLightboxFrameOf = (element) => {
+			const rect = element && typeof element.getBoundingClientRect === "function" ? element.getBoundingClientRect() : null;
+			const width = Number(rect && rect.width);
+			const height = Number(rect && rect.height);
+			return { width: Number.isFinite(width) && width > 0 ? width : 0, height: Number.isFinite(height) && height > 0 ? height : 0 };
+		};
+		/* view 的形状：null = 适配态；{ zoom, panX, panY } = 用户自己那一版。脏值（NaN / 负 / 越界）
+		   在这一个入口收敛，不指望调用方交干净数字。 */
+		const assetLightboxViewZoomOf = (view) => {
+			const zoom = Number(view && view.zoom);
+			if (!Number.isFinite(zoom) || zoom <= 0) return 1;
+			return Math.min(ASSET_LIGHTBOX_VIEW_ZOOM_MAX, Math.max(ASSET_LIGHTBOX_VIEW_ZOOM_MIN, zoom));
+		};
+		/* 一档 = ×/÷ STEP（与 inpaint/出图那几条滑杆不同族，这里刻意用乘法：适配态下 1.25 档一档
+		   大约就是「再看得清一层」的增量）。到底就停：不越界、也不回弹。 */
+		const assetLightboxViewZoomStepOf = (view, direction) => {
+			const current = view === null ? 1 : assetLightboxViewZoomOf(view);
+			const next = Number(direction) > 0 ? current * ASSET_LIGHTBOX_VIEW_ZOOM_STEP : current / ASSET_LIGHTBOX_VIEW_ZOOM_STEP;
+			return Math.min(ASSET_LIGHTBOX_VIEW_ZOOM_MAX, Math.max(ASSET_LIGHTBOX_VIEW_ZOOM_MIN, next));
+		};
+		const assetLightboxPanClampOf = (pan, frame, zoom) => {
+			const z = Number(zoom) > 0 ? Number(zoom) : 1;
+			const fw = Number(frame && frame.width) || 0;
+			const fh = Number(frame && frame.height) || 0;
+			const limit = (extent, viewport) => {
+				const e = Number(extent) > 0 ? Number(extent) : 0;
+				const vp = Number(viewport) > 0 ? Number(viewport) : 0;
+				const over = (e - vp) / 2;
+				if (over > 0) return over;
+				return (vp - e) / 2 + Math.max(0, e - ASSET_LIGHTBOX_VIEW_PAN_KEEP_PX);
+			};
+			const clamp = (value, lim) => {
+				const n = Number(value);
+				if (!Number.isFinite(n)) return 0;
+				if (lim === 0) return 0;
+				return Math.min(lim, Math.max(-lim, n));
+			};
+			return { x: clamp(pan && pan.x, limit(fw * z, fw)), y: clamp(pan && pan.y, limit(fh * z, fh)) };
+		};
+		/* 一次「放大/缩小」：新 zoom + 把旧平移按新档重夹（放大后能拖的范围变大、缩小后收回来，
+		   不会出现「放大到边、再缩小结果画面歪在一角」）。 */
+		const assetLightboxViewStepOf = (view, frame, direction) => {
+			const zoom = assetLightboxViewZoomStepOf(view, direction);
+			const pan = assetLightboxPanClampOf({ x: view && view.panX, y: view && view.panY }, frame, zoom);
+			return { zoom, panX: pan.x, panY: pan.y };
+		};
+		/* 平移：delta 从【按下那一刻】算起（不是逐帧累加），所以中途被 clamp 也不会攒漂移。 */
+		const assetLightboxViewPanOf = (view, frame, delta) => {
+			const zoom = view === null ? 1 : assetLightboxViewZoomOf(view);
+			const pan = assetLightboxPanClampOf(
+				{ x: (Number(view && view.panX) || 0) + (Number(delta && delta.x) || 0), y: (Number(view && view.panY) || 0) + (Number(delta && delta.y) || 0) },
+				frame,
+				zoom,
+			);
+			return { zoom, panX: pan.x, panY: pan.y };
+		};
+		const assetLightboxViewResetOf = () => null;
+		/* transform 的写法：先平移后缩放（transform 从右往左作用，写在左边的那段落在屏幕像素上，
+		   跟用户拖动的距离一比一）。适配态返回 null = 这一层不加任何视觉改动。 */
+		const assetLightboxViewTransformOf = (view) => {
+			if (view === null) return null;
+			const zoom = assetLightboxViewZoomOf(view);
+			const panX = Number(view && view.panX) || 0;
+			const panY = Number(view && view.panY) || 0;
+			if (zoom === 1 && panX === 0 && panY === 0) return null;
+			return `translate(${panX}px, ${panY}px) scale(${zoom})`;
+		};
+		/* 原生拖出与平移的互斥判点（裁定③）：适配态不拦，拖出去的仍是被服务的那份字节；
+		   只要用户动过视图就拦下 dragstart，改由指针捕获平移。复位后判点自己回到「不拦」。 */
+		const assetLightboxViewBlocksNativeDragOf = (view) => view !== null;
+		const assetLightboxViewReadoutOf = (view) => (view === null ? "适配" : `${Math.round(assetLightboxViewZoomOf(view) * 100)}%`);
+		/* 按钮那一行的可用性：读到端点就把对应那枚关掉，别让用户点一下没反应；
+		   复位只在真的偏离适配态时可点（适配态按它没有任何意义，却会让人以为画面动过）。 */
+		const assetLightboxViewButtonsOf = (view) => {
+			const zoom = view === null ? 1 : assetLightboxViewZoomOf(view);
+			return { out: zoom > ASSET_LIGHTBOX_VIEW_ZOOM_MIN, in: zoom < ASSET_LIGHTBOX_VIEW_ZOOM_MAX, reset: view !== null };
+		};
+		/* 组件：把灯箱那三叉里的【图片】那一叉包起来。非图片原样把媒体节点交回去（一个节点就还一个
+		   节点，别让它莫名多出一层 div）。 */
+		/* 1.0.1 t11 补齐（需求④）：这一份组件同时服务两处灯箱 —— 共享的 assetLightbox（实时产物带 /
+		   回合尾画廊 / dock / 预览浮层共用）与资产托盘 AssetsPanel 自己那份复制的预览灯箱。
+		   两处不能共用同一组 data-* 锚点：那会让「托盘的四控件」和「共享灯箱的四控件」在选择器上互相
+		   撞车，测试也分不清是哪一处。所以锚点前缀参数化：不传 viewPrefix 就用原来那一组（共享灯箱
+		   对外一个字节都没变，tests/verify-1.0.1-client.mjs 与 verify-gallery-actions.mjs 钉的就是它），
+		   托盘传 data-asset-tray-lightbox。fitDragOut 同一个道理：共享灯箱在适配态下图片仍可原生拖出
+		   （0.8.0 J1），托盘那份从 1.0.0 t24 起整面停拖，于是复位按钮的说明文字在托盘里不该提「拖得出」。
+		   视图状态是组件自己持有的：换一张图 / 关掉灯箱都换 key 重挂 ⇒ 自动回到适配态，不需要额外接线。 */
+		function AssetLightboxView({ item, children, viewPrefix, fitDragOut }) {
+			const { useEffect, useRef, useState } = React;
+			const attrOf = (suffix) => `${typeof viewPrefix === "string" && viewPrefix !== "" ? viewPrefix : "data-asset-lightbox"}-${suffix}`;
+			const resetTitle = fitDragOut === false ? "复位视图：回到「适配」那一态" : "复位视图：回到「适配」那一态（复位后图片仍可直接拖出）";
+			const [view, setView] = useState(null);
+			const [frame, setFrame] = useState({ width: 0, height: 0 });
+			const stageRef = useRef(null);
+			const panDragRef = useRef(null);
+			useEffect(() => {
+				const measure = () => setFrame(assetLightboxFrameOf(stageRef.current));
+				measure();
+				let observer = null;
+				if (typeof ResizeObserver === "function" && stageRef.current) {
+					try {
+						observer = new ResizeObserver(measure);
+						observer.observe(stageRef.current);
+					} catch {
+						observer = null;
+					}
+				}
+				window.addEventListener("resize", measure);
+				return () => {
+					if (observer) observer.disconnect();
+					window.removeEventListener("resize", measure);
+				};
+			}, []);
+			if (!assetLightboxViewAppliesOf(item)) {
+				const only = Array.isArray(children) && children.length === 1 ? children[0] : children;
+				return only === undefined ? null : only;
+			}
+			/* 渲染前按【当前 frame】重夹一遍 view：窗口 resize、灯箱换图、以及「先在小盒子里放大、
+			   再把窗口拉大」这几种场合，画面都落在当前能拖的范围里，而不是攒着一次 setState。 */
+			const zoomed = view !== null;
+			const shownZoom = zoomed ? assetLightboxViewZoomOf(view) : 1;
+			const shownPan = zoomed ? assetLightboxPanClampOf({ x: view.panX, y: view.panY }, frame, shownZoom) : { x: 0, y: 0 };
+			/* 重夹一遍之后再落回 view 自己的形状：clamp 交的是 {x,y}，这里只换算一次，
+			   别让「先在小盒子里放大、再把窗口拉大」这种场合攒出越界的平移。 */
+			/* 放大一档再按回来（zoom 回 1、平移也归零）时，这一发【就是】适配态：把 view 交回 null，
+			   而不是停在一份「zoom:1、零平移」的等价 view 上。不停的原因有三个，都看得见：读数会写
+			   「100%」而不是「适配」、「复位」会一直可点（按它其实什么都没发生），以及共享灯箱这一面的
+			   原生拖出会被 dragstart 一直拦着不放（0.8.0 J1 那条「灯箱里拖原图」就被吞掉了）。
+			   有平移（哪怕 zoom 已经回 1）就不算归位 —— 画面确实偏在一边，还得靠平移/复位。 */
+			const shownView = zoomed ? (shownZoom === 1 && shownPan.x === 0 && shownPan.y === 0 ? null : { zoom: shownZoom, panX: shownPan.x, panY: shownPan.y }) : null;
+			const transform = assetLightboxViewTransformOf(shownView);
+			const buttons = assetLightboxViewButtonsOf(shownView);
+			const viewButton = (which, label, title, enabled, onClick) =>
+				h(
+					"button",
+					{
+						type: "button",
+						[attrOf("view")]: which,
+						title,
+						"aria-label": title,
+						disabled: enabled ? undefined : true,
+						// 指针在按钮上按下不触发平移（与 0.9.11 视角按钮同一条写法）
+						onPointerDown: (event) => event.stopPropagation(),
+						onClick,
+						style: { ...buttonStyle, padding: "2px 10px", minWidth: "34px", opacity: enabled ? 1 : 0.45 },
+					},
+					label,
+				);
+			return h(
+				React.Fragment,
+				null,
+				h(
+					"div",
+					{
+						[attrOf("stage")]: "1",
+						ref: stageRef,
+						/* 托盘那一面媒体本来就不自拖（1.0.0 t24），这一句对它是空转；共享灯箱靠它把
+						   「已放大」时的原生拖出拦下来，改走指针平移（口径③）。 */
+						onDragStart: (event) => {
+							if (assetLightboxViewBlocksNativeDragOf(shownView)) event.preventDefault();
+						},
+						onPointerDown: (event) => {
+							// 闸门看的是【呈现出来的那一版】：放大再按回适配（上面归位那条）之后不该再接管平移，
+							// 否则原生拖出刚放回来，同一根指针又被平移抢走。
+							if (shownView === null) return;
+							if (event.button !== undefined && event.button !== 0) return;
+							panDragRef.current = { id: event.pointerId, startX: event.clientX, startY: event.clientY, panX: Number(shownView.panX) || 0, panY: Number(shownView.panY) || 0 };
+							const node = stageRef.current;
+							if (node && typeof node.setPointerCapture === "function") {
+								try {
+									node.setPointerCapture(event.pointerId);
+								} catch {
+									// 宿主不给捕获（老浏览器）：不捕获也照样能拖，只是手指滑出盒子就停
+								}
+							}
+						},
+						onPointerMove: (event) => {
+							const drag = panDragRef.current;
+							if (!drag || drag.id !== event.pointerId) return;
+							setView(assetLightboxViewPanOf({ zoom: assetLightboxViewZoomOf(shownView), panX: drag.panX, panY: drag.panY }, frame, { x: event.clientX - drag.startX, y: event.clientY - drag.startY }));
+						},
+						onPointerUp: (event) => {
+							const drag = panDragRef.current;
+							if (!drag || drag.id !== event.pointerId) return;
+							panDragRef.current = null;
+							const node = stageRef.current;
+							if (node && typeof node.releasePointerCapture === "function") {
+								try {
+									node.releasePointerCapture(event.pointerId);
+								} catch {
+									// 同上：没捕获成功也就没什么要释放的
+								}
+							}
+						},
+						onPointerCancel: () => {
+							panDragRef.current = null;
+						},
+						/* 这一档【不做】滚轮缩放：0.9.10 需求⑤ 把滚轮从 React 合成属性改成「只挂画布元素、
+						   window/document 零处」的非 passive 原生监听，并留下一条全文件硬负控
+						   （tests/verify-0.9.10-inpaint-canvas.mjs:173 —— 合成 onWheel 属性零命中）。
+						   合成 wheel 在文档根上是 passive 注册的，在这里 preventDefault() 根本不生效，
+						   硬加一条只会同时满足不了「滚灯箱不滚会话」和那条负控。四控件按需求是
+						   放大 / 缩小 / 平移 / 复位：按钮 + 指针平移已经齐全。 */
+						style: {
+							position: "relative",
+							overflow: "hidden",
+							display: "flex",
+							alignItems: "center",
+							justifyContent: "center",
+							maxWidth: "100%",
+							maxHeight: "64vh",
+							margin: "0 auto",
+							alignSelf: "center",
+							cursor: transform ? "grab" : "default",
+							touchAction: transform ? "none" : "auto",
+						},
+					},
+					h("div", { [attrOf("view-layer")]: "1", style: transform ? { transform, transformOrigin: "center center", willChange: "transform" } : { transform: "none" } }, children),
+				),
+				h(
+					"div",
+					{ [attrOf("view-row")]: "1", style: { display: "flex", gap: "6px", alignItems: "center", justifyContent: "center", flexWrap: "wrap" } },
+					viewButton("out", "−", "缩小一档", buttons.out, () => setView(assetLightboxViewStepOf(shownView, frame, -1))),
+					viewButton("in", "+", "放大一档", buttons.in, () => setView(assetLightboxViewStepOf(shownView, frame, 1))),
+					viewButton("reset", "复位", resetTitle, buttons.reset, () => setView(assetLightboxViewResetOf())),
+					h("span", { [attrOf("view-readout")]: "1", style: { fontSize: "12px", color: "var(--dsw-alias-label-secondary)", minWidth: "42px", textAlign: "center" }, title: "当前视图缩放（适配 = 按灯箱尺寸铺满可见）" }, assetLightboxViewReadoutOf(shownView)),
+				),
+			);
+		}
+
 		/* 灯箱：实时产物带与回合尾画廊共用同一份 markup（需求 11 要求两处点击行为一致）。
 		item = { path, name, kind, size?, width?, height? }；size 缺位时 formatBytes 自己返回 ""。
 		0.8.1 actions = { sessionId?, stage?, broken?, onMediaError? }：sessionId 决定这一处能不能出「二采」
@@ -1968,7 +2233,7 @@ const CLIENT_DIAG_VERSION = "1.0.0";
 									   保持可拖 —— 这里没写 draggable，浏览器默认就是可拖，拖出去的就是被服务
 									   的那份字节（有副本 ⇒ 副本 PNG，无副本 ⇒ 原图）。不写 draggable:false 才是
 									   验收要的「四处都能拖、带的都是副本」。 */
-									? h("img", { src: assetDisplaySrcOf(item), alt: item.name, onError: actions ? actions.onMediaError : undefined, ...(actions && actions.dragProps ? actions.dragProps : {}), "data-asset-bytes": String(Number(item && item.scaled === true ? item.displayBytes : item && item.size) || 0), style: { display: "block", maxWidth: "100%", maxHeight: "64vh", margin: "0 auto" } })
+									? h(AssetLightboxView, { item }, h("img", { src: assetDisplaySrcOf(item), alt: item.name, onError: actions ? actions.onMediaError : undefined, ...(actions && actions.dragProps ? actions.dragProps : {}), "data-asset-bytes": String(Number(item && item.scaled === true ? item.displayBytes : item && item.size) || 0), style: { display: "block", maxWidth: "100%", maxHeight: "64vh", margin: "0 auto" } }))
 									: item.kind === "video"
 										? h("video", { src: assetRawSrcOf(item.path), controls: true, autoPlay: true, onError: actions ? actions.onMediaError : undefined, style: { display: "block", maxWidth: "100%", maxHeight: "64vh", margin: "0 auto" } })
 										: h("audio", { src: assetRawSrcOf(item.path), controls: true, autoPlay: true, onError: actions ? actions.onMediaError : undefined, style: { width: "100%", padding: "16px" } }),
@@ -2368,11 +2633,18 @@ const CLIENT_DIAG_VERSION = "1.0.0";
 			"resize_scale_value",
 			"resize_scale_side",
 			"resize_multiple_of",
+			/* 1.0.1 需求②（R2，客户端这一小块）：DrawMaskOnImage（KJ 蒙版上色节点）的 color 输入需要一个
+			   占位符名，作者才能把「这一发用什么颜色的笔」接到面板上。名字与服务端 lib/workflows.js 的
+			   PH_VOCAB 同源（那边 1.0.1 起也含 mask_color），仍旧【追加在表尾】：前面各项的相对顺序是
+			   tests/verify-per-entry-ui.mjs 与 tests/verify-tts-binding-vocab.mjs 钉着的，谁都不搬家。
+			   只有名字没有取值范围：color 收的是 "R, G, B" 或 #RRGGBB 字符串，取值归作者与那颗节点，
+			   插件不做换算，也不在界面上造假默认。 */
+			"mask_color",
 		];
 		/* 0.9.9 需求②：高清放大那一档【另开一张表】，而不是把三枚新占位符塞进上面那张共用表。原因：
 		   上面那张表同时是 image/edit/outpaint/video 与 kind 缺失时的兜底词表，那五档的绑定下拉因此多不出
 		   跟自己无关的选项；tests/verify-tts-binding-vocab.mjs 与 tests/verify-per-entry-ui.mjs 还逐字钉着
-		   它的项数与末位（0.9.10 需求① 之后：41 项、末位 resize_multiple_of，mask_name 仍在它们之前）。
+		   它的项数与末位（1.0.1 需求② 之后：42 项、末位 mask_color；mask_name 与 0.9.10 那七枚 resize_* 仍在它之前）。
 		   三者的【单位各不相同】（拆成三个的理由 —— 绑定是 ph→输入的直写，
 		   不做单位换算）：target_mp＝目标面积（插件口径 1 MP = 1e6 px，落 ResizeImageMaskNode 的
 		   resize_type.megapixels）；target_mult＝每边线性倍率（落 resize_type.multiplier，节点窗 0.01–8）；
@@ -2435,7 +2707,7 @@ const CLIENT_DIAG_VERSION = "1.0.0";
 		素材版本号：换图（或改了 cards/*.webp 的内容）就把这里 bump 一次，浏览器自然当新资源取。
 		tests/verify-card-art.mjs 断言它等于 package.json 的 version，等于把「发版时别忘」变成断言。
 		路由只读 family 这个 query key，多带一个 v 对它完全透明（那边没动，也不在本轮改动范围内）。 */
-const CARD_ART_ASSET_REV = "1.0.0";
+const CARD_ART_ASSET_REV = "1.0.1";
 		const FAMILY_RULES = [
 			{ family: "index-tts", tokens: [], joinedPrefixes: ["indextts"] },
 			{ family: "minimax-h3", tokens: ["minimax", "hailuo"], joinedPrefixes: ["minimax", "hailuo"] },
@@ -5445,7 +5717,9 @@ const CARD_ART_ASSET_REV = "1.0.0";
 		};
 
 		function GeneralPanel({ state, save, changePosition, changeGalleryPosition, changeSaveCopies }) {
-			const { baseUrl, effectiveBaseUrl, position, galleryPosition, saveCopies, status, source } = state;
+			/* 1.0.1 需求⑤（R5）：不再从 state 里取 galleryPosition —— 这一栏整个删掉了（下面那段注释记着为什么）。
+			   签名【一字未改】：它是三处测试的切片锚（verify-client-settings-io.mjs:323-326 明确钉着这条签名）。 */
+			const { baseUrl, effectiveBaseUrl, position, saveCopies, status, source } = state;
 			const statusText =
 				status === "loading"
 					? "读取设置…"
@@ -5494,29 +5768,13 @@ const CARD_ART_ASSET_REV = "1.0.0";
 						),
 					),
 				),
-				/* 0.3.0 t4 (需求 11)：画廊位置 = 实时产物窗格放哪。值走
-				POST /comfyui/settings {galleryPosition}，落在 settings.json，刷新后保持。
-				0.5.0 t4（需求②）文案跟着改：dialog 不再是「回合末尾」——那一格由插件自带的会话
-				Definition 画在【回合开头】的会话流里（ComfyInlineGallery），composer dock 在 dialog
-				下只留进度行。0.5.0 t16：缺省值从 strip 翻成 dialog，dialog 排第一并带「（默认）」，
-				strip 留作旧布局的开关（文案去掉「默认」）。设置项本身没动，还是这两枚 radio +
-				同一个 POST；用户显式存过的值永远压过缺省（读法见上面 GET 那段）。 */
-				h(
-					"fieldset",
-					{ style: { border: "1px solid var(--dsw-alias-border-l1)", borderRadius: "8px", padding: "8px 12px", display: "flex", flexDirection: "column", gap: "6px" } },
-					h("legend", { style: { ...labelStyle, paddingInline: "4px" } }, "画廊位置"),
-					...[
-						["dialog", "放进会话流（回合开头画廊）（默认）"],
-						["strip", "放进输入框上方（进度条窗格）"],
-					].map(([value, text]) =>
-						h(
-							"label",
-							{ key: `gallery-${value}`, style: { display: "flex", alignItems: "center", gap: "6px", color: "var(--dsw-alias-label-primary)", fontSize: "13px" } },
-							h("input", { type: "radio", name: "comfyui-gallery-position", value, checked: galleryPosition === value, onChange: () => changeGalleryPosition(value) }),
-							text,
-						),
-					),
-				),
+				/* 1.0.1 需求⑤（R5）：这里原来挂着「画廊位置」那一栏（一组 legend + 两枚 radio，
+				两档是「会话流里」与「输入框上方」）。整个删掉：
+				位置固定为「放进会话流」（dialog），设置页不再给第二档，也不再 POST {galleryPosition}。
+				旧史（0.3.0 t4 需求 11 引入、0.5.0 t4 改文案、0.5.0 t16 把缺省从 strip 翻成 dialog）留在
+				上面那份 store 注释与 CHANGELOG 里；strip 的渲染能力仍在代码里但永不触发。
+				这里【不补一行解释文字】：设置页的栏位靠 legend 自己说话，多印一句「已固定」属于引导句
+				（0.9.6 ⑥ 那条口径）。 */
 				/* 0.8.5 BUG2 「ComfyUI 保存副本」：默认不勾选 = temp 模式 —— ComfyUI 自己不再往
 				output/dsh-comfyui/ 留中间副本（图像走核心 PreviewImage、音频走核心 PreviewAudio
 				——后者代价是音频一律变成 FLAC 128k、视频 VHS_VideoCombine 置 save_output=false），
@@ -7260,7 +7518,10 @@ const CARD_ART_ASSET_REV = "1.0.0";
 		   在这儿 stopPropagation 之后那些 handler 根本不会跑，挂了就是自欺（1.0.0 t24 之前的写法就是这么挂的，所以只在行内有效）。
 		   只认【操作系统拖进来的文件】：宿主自己的 in-app 拖动带 application/x-dsh* 令牌、把宿主资产格拖进输入框用 text/plain，
 		   两种都不满足 assetIngestDropWantsOf ⇒ 宿主既有的拖动链路一律不受影响。
-		   生命周期：随【托盘挂载】装、随卸载卸 ⇒ 托盘不在场时什么都不拦，宿主行为原样。 */
+		   生命周期：随【挂载】装、随卸载卸 ⇒ 一条都不在场时什么都不拦，宿主行为原样。
+		   1.0.1 R6 起这份闸是【共享】的：收面可以有多块（资产托盘整块 = "tray"、对话框上方那条附件托盘 = "composer"），
+		   但 document 上的监听仍然只有一份 —— 谁被命中就把那一块的 data-asset-drop-surface 值作为第二参数交下去
+		   （下面那枚引用计数盒子 assetDropGuardMountOf 保证「多个人要、只装一份」；单块在场时行为与 1.0.0 逐字相同）。 */
 		const ASSET_TRAY_DROP_SURFACE_ATTR = "data-asset-drop-surface";
 		/* 收图高亮时的两处样式（1.0.0 t24 需求2）。写成纯函数是为了能被单独钉住：
 		   样式必须整个装在 style: 里（0.7.0 需求⑦ A1：裸键 flex/minHeight 不进 CSS），
@@ -7312,7 +7573,26 @@ const CARD_ART_ASSET_REV = "1.0.0";
 				return () => {};
 			}
 			const attr = deps && typeof deps.surfaceAttr === "string" && deps.surfaceAttr !== "" ? deps.surfaceAttr : ASSET_TRAY_DROP_SURFACE_ATTR;
-			const trayRootOf = () => (typeof doc.querySelector === "function" ? doc.querySelector(`[${attr}]`) : null);
+			/* 1.0.1 R6：收面从一块放宽成【当下在场的每一块】。判点本体没改——还是 assetDropTargetInTrayOf 那一发命中测试，
+			   只是逐块各问一次，命中谁就把谁那枚 attr 的值交给 onFiles / onSurfaceChange 的【第二参数】。
+			   只有一块在场时（1.0.0 的资产托盘、以及它那套只带 querySelector 的夹具）：第二参数没人读、surfaces 仍是一条 ⇒ 行为逐字不变。
+			   没有 querySelectorAll 的假 DOM 退回 querySelector 单块（老夹具照跑，不为此造 DOM）。 */
+			const rootsOf = () => {
+				if (typeof doc.querySelectorAll === "function") {
+					const found = doc.querySelectorAll(`[${attr}]`);
+					return found ? Array.from(found) : [];
+				}
+				const only = typeof doc.querySelector === "function" ? doc.querySelector(`[${attr}]`) : null;
+				return only ? [only] : [];
+			};
+			const surfaceValueOf = (rootEl) => {
+				if (!rootEl) return "";
+				if (typeof rootEl.getAttribute === "function") {
+					const value = rootEl.getAttribute(attr);
+					return typeof value === "string" ? value : "";
+				}
+				return "";
+			};
 			const transferOf = (eventLike) => (eventLike && typeof eventLike === "object" ? eventLike.dataTransfer ?? null : null);
 			const block = (eventLike) => {
 				if (typeof eventLike.preventDefault === "function") eventLike.preventDefault();
@@ -7328,26 +7608,51 @@ const CARD_ART_ASSET_REV = "1.0.0";
 			};
 			const hover = (eventLike, kind) => {
 				if (typeof deps.onSurfaceChange !== "function") return;
-				deps.onSurfaceChange(assetDropHoverActiveOf(eventLike, kind, trayRootOf()) === true);
+				for (const rootEl of rootsOf()) {
+					deps.onSurfaceChange(assetDropHoverActiveOf(eventLike, kind, rootEl) === true, surfaceValueOf(rootEl));
+				}
+			};
+			/* 「这一刻有操作系统的文件正在被拖」——与【哪一块】被命中无关的那一枚信号（1.0.1 R6 需求②：
+			   空托盘不显示，可文件一被拖起来它就得浮现，好让人有个能松手的地方）。
+			   不新增监听种类（1.0.0 的夹具把捕获相那四类钉成死名单）：dragenter／dragover 置真，
+			   dragleave 只有在 relatedTarget 为空（整个文档都离开了、或这一发被取消）时置假，drop 置假；
+			   剩下的漏网（按 Esc 取消、既不 leave 也不 drop）由消费侧的漂移计时收尾。 */
+			let filesDragActive = false;
+			const filesDrag = (on) => {
+				if (typeof deps.onFilesDrag !== "function") return;
+				const next = on === true;
+				if (next === filesDragActive) return;
+				filesDragActive = next;
+				deps.onFilesDrag(next);
 			};
 			const onEnterOrOver = (kind) => (eventLike) => {
 				if (assetIngestDropWantsOf(transferOf(eventLike)) !== true) return;
 				block(eventLike);
+				filesDrag(true);
 				hover(eventLike, kind);
 			};
 			const onLeave = (eventLike) => {
 				if (assetIngestDropWantsOf(transferOf(eventLike)) !== true) return;
 				block(eventLike);
+				const related = eventLike && typeof eventLike === "object" ? eventLike.relatedTarget ?? null : null;
+				if (related === null) filesDrag(false);
 				hover(eventLike, "dragleave");
 			};
 			const onDrop = (eventLike) => {
 				const transfer = transferOf(eventLike);
 				if (assetIngestDropWantsOf(transfer) !== true) return;
-				const inTray = assetDropTargetInTrayOf(eventLike, trayRootOf());
+				let hitRoot = null;
+				for (const rootEl of rootsOf()) {
+					if (assetDropTargetInTrayOf(eventLike, rootEl) === true) {
+						hitRoot = rootEl;
+						break;
+					}
+				}
 				block(eventLike);
+				filesDrag(false);
 				hover(eventLike, "dragleave");
-				if (inTray === true && typeof deps.onFiles === "function") {
-					deps.onFiles(transfer.files ?? []);
+				if (hitRoot !== null && typeof deps.onFiles === "function") {
+					deps.onFiles(transfer.files ?? [], surfaceValueOf(hitRoot));
 				}
 			};
 			const handlers = [
@@ -7483,6 +7788,941 @@ const CARD_ART_ASSET_REV = "1.0.0";
 			return null;
 		}
 
+		/* ---- 1.0.1 R6 对话框上方附件托盘（T4；用户 m00001 需求⑥，两条口径按队长 m00137 的裁定落在 docs/1.0.1-recon.md 的 R6 专节） ----
+		   需求那六件事：① 挂在对话框【上方】、与对话框同宽（高度按内容走，帽在与输入框文本区同一枚 token 上）；
+		   ② 1.0.0 起宿主不再收操作系统的文件拖入，这条托盘就是那块【能松手的地方】：空态不显示不占位，
+		      文件被拖起来时浮现，收到文件后常驻；③ 图／音／视频三类与别的类型都要有卡片；
+		   ④ 卡片缩略复用资产托盘那一套；⑤ 卡片右上角那枚 X 只把这一项从托盘里移除（不删文件），
+		      并把对话框里对应的「@文件」一起删掉；⑥ 发送之后清空，切会话按 sessionId 记忆，最后一项没了就消隐。
+		   两条口径（不是我自己挑的，是队长裁的）：
+		     · 只有【图片】走既有那条 POST /comfyui/assets/ingest 入库；音／视频这一轮【不入库】——服务端
+		       INGEST_ALLOWED_KINDS = ["image"] 那条闸没动，音视频入库另开版本，这里只写引用；
+		     · 「发送到会话」= 把 @文件 引用写进当前对话框，【不自动 submit】；用户自己发出去之后托盘才清空。
+		   判点全在这段模块级纯函数里（tests/verify-1.0.1-attach.mjs 切的是这一段），组件只接线。 */
+		const ATTACH_TRAY_SURFACE = "composer";
+		const ATTACH_TRAY_ASSET_SURFACE = "tray";
+		const ATTACH_TRAY_KINDS = ["image", "audio", "video"];
+		const ATTACH_TRAY_REF_STATES = ["inserted", "kept", "none"];
+		const ATTACH_TRAY_ITEM_CAP = 40;
+		const ATTACH_TRAY_NAME_CAP = 120;
+		const ATTACH_TRAY_NOTE_CAP = 320;
+		const ATTACH_TRAY_PATH_CAP = 1024;
+		const ATTACH_TRAY_REF_CAP = 1200;
+		const ATTACH_TRAY_SEQ_CAP = 1000000000000;
+		/* 跨会话的存量帽：附件托盘是按 sessionId 一人一格，宿主不回收会话，切过 8 个会话再切回来，
+		   前八格就没人管了（观察 OBS-01）。这一档照本机已有的两处写法收口：
+		   readTtsResult 只留最近 8 条（:11705 起）、扩图卡 OUTPAINT_CARD_PREFS_KEEP = 8（:14885）。 */
+		const ATTACH_TRAY_KEEP_SESSIONS = 8;
+		/* 拖拽漂移的收尾帽：dragover 在真拖拽里每隔几百毫秒会再发一次，所以「最后一次信号 + 这一段时间」
+		   还没人接手就把浮现态收掉 —— 按 Esc 取消拖拽时既没有 dragleave（relatedTarget 为空那一发也不一定来）
+		   也没有 drop，不加这一条托盘会一直杵在那儿（1.0.0 的夹具把捕获相那四类钉成死名单，不能靠加 dragend 补救）。 */
+		const ATTACH_TRAY_DRAG_DRIFT_MS = 1200;
+		const ATTACH_TRAY_LS_PREFIX = "dsh-comfyui.attach-tray.v1.";
+		const ATTACH_TRAY_EMPTY_HINT = "把文件拖到这一条里：图片会收进插件资产库，音视频与别的类型只把 @ 引用放进对话框（都不自动发）。";
+		/* 三类判定只看这一份 File 自己报的 MIME 前缀；MIME 为空（Windows 上很常见）才按扩展名兜一次。
+		   扩展名这张表只列【服务端 ingest 按字节认的那几种图片格式】（lib/assets.js：png/jpg/gif/webp/bmp），
+		   svg／tif 这类落进「别的类型」：不去调上传，也就少一次注定 400 的往返。
+		   MIME 写着 image/* 的一律先当图片 —— 与 1.0.0 t24 需求3 那条口径一致：放宽到 image/* 之后由服务端去认，
+		   认不出来逐条回 400，卡片留着并写明「这一项没有上传」。 */
+		const ATTACH_TRAY_EXT_KINDS = {
+			png: "image", jpg: "image", jpeg: "image", gif: "image", webp: "image", bmp: "image",
+			mp3: "audio", wav: "audio", ogg: "audio", oga: "audio", m4a: "audio", aac: "audio", flac: "audio",
+			mp4: "video", mov: "video", webm: "video", mkv: "video", avi: "video", m4v: "video",
+		};
+		const attachTrayKindOf = (fileLike) => {
+			const mime = String(fileLike && typeof fileLike.type === "string" ? fileLike.type : "").toLowerCase();
+			for (const kind of ATTACH_TRAY_KINDS) {
+				if (mime.startsWith(`${kind}/`)) return kind;
+			}
+			const name = String(fileLike && typeof fileLike.name === "string" ? fileLike.name : "").toLowerCase();
+			const dot = name.lastIndexOf(".");
+			const ext = dot > 0 ? name.slice(dot + 1) : "";
+			return ATTACH_TRAY_EXT_KINDS[ext] || "file";
+		};
+		let attachTrayIdCounter = 0;
+		const attachTrayIdOf = (fileLike, index) => {
+			attachTrayIdCounter += 1;
+			const name = String(fileLike && typeof fileLike.name === "string" ? fileLike.name : "").replace(/[^A-Za-z0-9._-]/g, "").slice(0, 24);
+			return `att${Date.now().toString(36)}-${attachTrayIdCounter.toString(36)}-${index}-${name || "file"}`;
+		};
+		const attachNoteJoin = (a, b) => {
+			const left = typeof a === "string" ? a : "";
+			const right = typeof b === "string" ? b : "";
+			if (left === "") return right;
+			if (right === "") return left;
+			return `${left}；${right}`;
+		};
+		/* 托盘里的一项。refState 只有三档：inserted（引用已写进对话框）／kept（卡片留着、引用没写进去）／none（连引用都造不出来）。
+		   thumbObjectUrl 只在这一刻这一页有效，绝不落盘（见 attachTrayStoredShapeOf）。 */
+		const attachTrayItemOf = (fields) => {
+			const f = fields && typeof fields === "object" ? fields : {};
+			const seq = Number(f.addedSeq);
+			return {
+				id: typeof f.id === "string" ? f.id.slice(0, 64) : "",
+				name: typeof f.name === "string" ? f.name.slice(0, ATTACH_TRAY_NAME_CAP) : "",
+				kind: ATTACH_TRAY_KINDS.includes(f.kind) ? f.kind : "file",
+				storePath: typeof f.storePath === "string" ? f.storePath.slice(0, ATTACH_TRAY_PATH_CAP) : "",
+				originPath: typeof f.originPath === "string" ? f.originPath.slice(0, ATTACH_TRAY_PATH_CAP) : "",
+				ref: typeof f.ref === "string" ? f.ref.slice(0, ATTACH_TRAY_REF_CAP) : "",
+				refState: ATTACH_TRAY_REF_STATES.includes(f.refState) ? f.refState : "none",
+				note: typeof f.note === "string" ? f.note.slice(0, ATTACH_TRAY_NOTE_CAP) : "",
+				size: Number(f.size) > 0 ? Number(f.size) : 0,
+				addedSeq: Number.isFinite(seq) && seq > 0 ? Math.min(Math.trunc(seq), ATTACH_TRAY_SEQ_CAP) : 0,
+				thumbObjectUrl: typeof f.thumbObjectUrl === "string" ? f.thumbObjectUrl.slice(0, 512) : "",
+			};
+		};
+		/* 落盘/读回的那一份形状：objectURL 一概不落（它只是这一刻这一页的把手，刷新后读回来必然坏）。
+		   读回来的图片若已经入过库，缩略走资产库那条 raw 路由；没入库的就只剩一张文件卡片 —— 这是诚实的降级，
+		   浏览器本来也不允许我们把别人的字节存进 localStorage。 */
+		const attachTrayStoredShapeOf = (item) => {
+			const it = attachTrayItemOf(item);
+			it.thumbObjectUrl = "";
+			return it;
+		};
+		const attachTrayStorageKeyOf = (sessionId) => {
+			const id = typeof sessionId === "string" ? sessionId.trim() : "";
+			return id === "" ? "" : `${ATTACH_TRAY_LS_PREFIX}${id}`;
+		};
+		const attachTraySeqClampOf = (value) => {
+			const n = Number(value);
+			return Number.isFinite(n) && n > 0 ? Math.min(Math.trunc(n), ATTACH_TRAY_SEQ_CAP) : 0;
+		};
+		/* 落盘记录上的时间戳：跨会话裁剪就按它排（同 :17989 的 { at: Date.now() } 写法）。
+		   旧版本（1.0.1 头一版）没写这个字段 ⇒ 读回来算 0 ⇒ 排序时排最旧，先被剪，
+		   但内容照旧能读能显示：裁剪只影响【还留着几格】，不影响【留下那一格里有什么】。 */
+		const attachTrayAtClampOf = (value) => {
+			const n = Number(value);
+			return Number.isFinite(n) && n > 0 ? Math.min(Math.trunc(n), Number.MAX_SAFE_INTEGER) : 0;
+		};
+		const attachTraySerializeOf = (record, freshAt) => {
+			const r = record && typeof record === "object" ? record : {};
+			const items = Array.isArray(r.items) ? r.items.slice(0, ATTACH_TRAY_ITEM_CAP).map(attachTrayStoredShapeOf) : [];
+			const at = attachTrayAtClampOf(r.at) || attachTrayAtClampOf(freshAt) || attachTrayAtClampOf(Date.now());
+			return JSON.stringify({ v: 1, baselineSeq: attachTraySeqClampOf(r.baselineSeq), at, items });
+		};
+		/* 只看【我们自己的前缀】：length + key(i) 这一套跟扩图卡 :14907 / 蒙版卡 :18940 一模一样，
+		   扫到别的插件的键一律跳过 —— 绝不用 keys() 去清别人的东西。 */
+		const attachTrayKeysOf = (storage) => {
+			const keys = [];
+			if (!storage || typeof storage.key !== "function" || !Number.isFinite(storage.length)) return keys;
+			try {
+				for (let i = 0; i < storage.length; i += 1) {
+					const key = storage.key(i);
+					if (typeof key === "string" && key.startsWith(ATTACH_TRAY_LS_PREFIX)) keys.push(key);
+				}
+			} catch {
+				return keys;
+			}
+			return keys;
+		};
+		/* 这一格上次被动过是什么时候（读不出就算 0 ⇒ 最旧）。只解析我们要的那一个数，不整份重建。 */
+		const attachTrayAtOf = (storage, key) => {
+			if (!storage || typeof storage.getItem !== "function" || typeof key !== "string" || key === "") return 0;
+			try {
+				const raw = storage.getItem(key);
+				if (typeof raw !== "string" || raw === "") return 0;
+				const parsed = JSON.parse(raw);
+				return parsed && typeof parsed === "object" ? attachTrayAtClampOf(parsed.at) : 0;
+			} catch {
+				return 0;
+			}
+		};
+		/* 跨会话 LRU（观察 OBS-01）：超过 keep 格就按 at 从最旧开始删，删到剩 keep 格为止。
+		   keepKey（＝此刻这个会话那一格）永不删，哪怕它是全场最旧的 —— 正在用的那一格被挤掉才是 bug。
+		   删不掉（配额、被别的标签页锁）也不能把写入路径打断，这一点同 :14947。 */
+		const attachTrayPruneOf = (storage, keep = ATTACH_TRAY_KEEP_SESSIONS, keepKey = "") => {
+			const keys = attachTrayKeysOf(storage);
+			if (keys.length <= keep) return 0;
+			const stamped = keys.map((key) => ({ key, at: attachTrayAtOf(storage, key) }));
+			stamped.sort((a, b) => a.at - b.at);
+			let removed = 0;
+			for (const row of stamped) {
+				if (keys.length - removed <= keep) break;
+				if (typeof keepKey === "string" && row.key === keepKey) continue;
+				try {
+					storage.removeItem(row.key);
+					removed += 1;
+				} catch {
+					/* 删不掉就算了，下一发写入再试 */
+				}
+			}
+			return removed;
+		};
+		/* 按 sessionId 记忆（需求⑥：切会话不掉）。读回来必须是【校验过】的形状：脏 key、被人手改过的 JSON、
+		   超长的数组一律当「没有」，不半收半丢。 */
+		const attachTrayLoadOf = (storage, sessionId) => {
+			const key = attachTrayStorageKeyOf(sessionId);
+			if (key === "" || !storage || typeof storage.getItem !== "function") return null;
+			let raw = null;
+			try {
+				raw = storage.getItem(key);
+			} catch {
+				return null;
+			}
+			if (typeof raw !== "string" || raw === "") return null;
+			let parsed = null;
+			try {
+				parsed = JSON.parse(raw);
+			} catch {
+				return null;
+			}
+			if (!parsed || typeof parsed !== "object" || parsed.v !== 1 || !Array.isArray(parsed.items)) return null;
+			return {
+				items: parsed.items.slice(0, ATTACH_TRAY_ITEM_CAP).map(attachTrayStoredShapeOf),
+				baselineSeq: attachTraySeqClampOf(parsed.baselineSeq),
+				at: attachTrayAtClampOf(parsed.at),
+			};
+		};
+		const attachTraySaveOf = (storage, sessionId, record, freshAt) => {
+			const key = attachTrayStorageKeyOf(sessionId);
+			if (key === "" || !storage || typeof storage.setItem !== "function") return false;
+			try {
+				storage.setItem(key, attachTraySerializeOf(record, freshAt));
+			} catch {
+				return false;
+			}
+			/* 写完再裁（同扩图卡 :14955 那一发）：这一格刚写、at 最新 ⇒ 不会把自己挤掉。
+			   裁剪失败不影响这一发的写入，所以返回值照旧是 true。 */
+			attachTrayPruneOf(storage, ATTACH_TRAY_KEEP_SESSIONS, key);
+			return true;
+		};
+		/* 发送之后要留的是【水位】，不是卡片（观察 OBS-02）。原先这里直接删键：卡片是干净了，
+		   可这一发发到第几号也一起丢了 —— 刷新之后内存盒子是空的，读回来的基准比那几条 chat seq 旧，
+		   已发的卡片就复活成「还没发」的样子（用户看到旧的 @ 卡片，再点一次就多发一遍）。
+		   所以：清空＝交空 items，但把 baselineSeq 留在同一格里；水位只进不退。
+		   【只在已经有这一格的时候才留水位】：没有这一格就没有卡片，谈不上复活；凭空给一个从没装过附件的
+		   会话造一格，等于把 OBS-01 那顶帽（只留最近 8 格）喂给一堆空壳，反倒把用户真正还没发的卡片挤掉。 */
+		const attachTrayMarkOf = (storage, sessionId, seenSeq, freshAt) => {
+			const key = attachTrayStorageKeyOf(sessionId);
+			if (key === "" || !storage) return false;
+			const existing = attachTrayLoadOf(storage, sessionId);
+			if (!existing) return attachTrayClearOf(storage, sessionId);
+			const baseline = Math.max(existing.baselineSeq, attachTraySeqClampOf(seenSeq));
+			if (typeof storage.setItem !== "function") return false;
+			try {
+				storage.setItem(key, attachTraySerializeOf({ items: [], baselineSeq: baseline }, freshAt));
+			} catch {
+				return false;
+			}
+			attachTrayPruneOf(storage, ATTACH_TRAY_KEEP_SESSIONS, key);
+			return true;
+		};
+		const attachTrayClearOf = (storage, sessionId) => {
+			const key = attachTrayStorageKeyOf(sessionId);
+			if (key === "" || !storage || typeof storage.removeItem !== "function") return false;
+			try {
+				storage.removeItem(key);
+				return true;
+			} catch {
+				return false;
+			}
+		};
+		/* 托盘该不该在场：有东西 ⇒ 常驻；空但有文件正在被拖 ⇒ 浮现（让人有个能松手的地方）；
+		   两者都没有 ⇒ 整个不渲染（不占布局，这就是「空托盘不显示」）。 */
+		const attachTrayVisibleOf = (items, dragHot) =>
+			(Array.isArray(items) ? items.length > 0 : false) || dragHot === true;
+		/* 拖进来的这一份 File 在这台机器上的绝对路径：只有桌面端有（宿主自己的加附件也走这一枚，
+		   conversation/src/client/apply.ts:4679 hostPathBridge() → window.__DSH_HOST_PATHS__.pathFor）。
+		   Web 构建里它不存在 ⇒ 交空串，由调用侧决定降级话术；绝不猜、绝不用 blob: 冒充路径。 */
+		const attachHostPathOf = (fileLike, pathBridge) => {
+			if (!fileLike || !pathBridge || typeof pathBridge.pathFor !== "function") return "";
+			try {
+				const value = pathBridge.pathFor(fileLike);
+				return typeof value === "string" ? value.trim() : "";
+			} catch {
+				return "";
+			}
+		};
+		/* 引用取哪一条：只有两档，且顺序写死。
+		   ① 宿主的本地绝对路径 —— 1.0.0 t8 那条纪律：模型该在【原图】上干活，不是插件库里那份副本；
+		   ② 图片入库后服务端返回的那份 store path（web 构建下唯一拿得到的、也确实能被服务端换算的落点）。
+		   音／视频这一轮不入库 ⇒ 只有①；①没有就是「造不出引用」，卡片留着并把话说清（需求②那条「不静默丢文件」）。 */
+		const attachTrayRefPickOf = (storePath, hostPath, referenceOf) => {
+			const make = typeof referenceOf === "function" ? referenceOf : assetPathReferenceOf;
+			const ordered = [];
+			if (typeof hostPath === "string" && hostPath !== "") ordered.push(hostPath);
+			if (typeof storePath === "string" && storePath !== "" && storePath !== hostPath) ordered.push(storePath);
+			for (const path of ordered) {
+				const ref = make(path);
+				if (typeof ref === "string" && ref !== "") return { ref, source: path === hostPath ? "host-path" : "store-path" };
+			}
+			return { ref: "", source: "" };
+		};
+		/* 一次收下拖进来的这一批：逐条走，不并行（字节同 assetIngestFilesOf 那条理由）。
+		   每条四步：判类型 → 只有图片调既有 ingest → 定引用（两档，见上）→ 写引用（不 submit）。
+		   任何一步失败都只改这一项的 note：卡片一定留着，文件绝不静默消失。 */
+		const attachTrayIntakeOf = async (fileList, deps) => {
+			const d = deps && typeof deps === "object" ? deps : {};
+			const list = Array.from(fileList || []);
+			const kindOf = typeof d.kindOf === "function" ? d.kindOf : attachTrayKindOf;
+			const ingest = typeof d.ingest === "function" ? d.ingest : assetIngestFilesOf;
+			const insertOf = typeof d.insertOf === "function" ? d.insertOf : assetPathRefInsertOf;
+			const sessionId = typeof d.sessionId === "string" ? d.sessionId.trim() : "";
+			const actions = d.actions && typeof d.actions === "object" ? d.actions : null;
+			const baselineSeq = attachTraySeqClampOf(d.baselineSeq);
+			const items = [];
+			let ingested = 0;
+			let inserted = 0;
+			for (let i = 0; i < list.length; i += 1) {
+				const file = list[i];
+				const name = file && typeof file.name === "string" ? file.name : "";
+				const kind = kindOf(file);
+				const hostPath = attachHostPathOf(file, d.pathBridge);
+				let storePath = "";
+				let note = "";
+				if (kind === "image") {
+					if (sessionId === "") {
+						note = "这张图片【没有入资产库】：现在没有会话 id，原图该记到哪个会话下都不确定（对话框里的引用照写）。";
+					} else {
+						let report = null;
+						try {
+							report = await ingest([file], { sessionId, fetchImpl: d.fetchImpl, readBytes: d.readBytes });
+						} catch (error) {
+							report = { ok: false, outcomes: [], note: `请求发不出去：${(error && error.message) || error}` };
+						}
+						const outcome = report && Array.isArray(report.outcomes) ? report.outcomes[0] : null;
+						if (outcome && outcome.ok === true && typeof outcome.path === "string" && outcome.path !== "") {
+							storePath = outcome.path;
+							ingested += 1;
+						} else {
+							const why = (outcome && (outcome.note || outcome.reason)) || (report && report.note) || "没读到回执";
+							note = `这张图片【没有入资产库】（${why}）；卡片留着，对话框里的引用照写。`;
+						}
+					}
+				} else if (kind === "audio" || kind === "video") {
+					note = "音／视频这一轮【不入资产库】（服务端「收下」那条路只认图片；入库另开版本）：这里只把引用放进对话框。";
+				} else {
+					/* 图／音／视频之外的类型：一句都不往资产库里送（服务端那条路也不认它），
+					   但卡片留着、引用照写，并把「它为什么没进资产库」写在卡片上 —— 不静默吞文件。 */
+					note = "这一项不是图／音／视频，【不入资产库】：这里只把引用放进对话框。";
+				}
+				const pick = attachTrayRefPickOf(storePath, hostPath, d.referenceOf);
+				let refState = "none";
+				if (pick.ref === "") {
+					note = attachNoteJoin(note, "这一项【造不出能用的路径引用】：这一版宿主没给本地绝对路径，它也没进插件资产库。卡片留着，请把文件本身作为宿主的附件加上。");
+				} else {
+					let written = null;
+					try {
+						written = insertOf(pick.ref, actions);
+					} catch (error) {
+						written = { ok: false, reason: `threw：${(error && error.message) || error}` };
+					}
+					if (written && written.ok === true) {
+						refState = "inserted";
+						inserted += 1;
+					} else {
+						/* 引用本身还在卡片上（title 里逐字看得见），用户能自己粘 —— 这一档记成 kept：
+						   与「连引用都造不出来」那一档（none）分清，读回来那张卡片的话术才知道该指哪一条。 */
+						refState = "kept";
+						note = attachNoteJoin(note, `对话框里那条 @ 引用【没能自动写入】（${(written && written.reason) || "没有写入通道"}）：卡片留着，鼠标停在卡片上看那条引用，自己粘就行。`);
+					}
+				}
+				items.push(attachTrayItemOf({
+					id: attachTrayIdOf(file, i),
+					name,
+					kind,
+					storePath,
+					originPath: hostPath,
+					ref: pick.ref,
+					refState,
+					note,
+					size: Number(file && file.size) > 0 ? Number(file.size) : 0,
+					addedSeq: baselineSeq,
+					thumbObjectUrl: ATTACH_TRAY_KINDS.includes(kind) ? attachObjectUrlOf(file, d.urlFactory) : "",
+				}));
+			}
+			const summary = list.length === 0
+				? "这一拖没带文件过来。"
+				: `托盘收下 ${items.length} 项：图片入库 ${ingested} 项，写进对话框 ${inserted} 条引用（都不自动发）。`;
+			return { items, summary };
+		};
+		/* 卡片缩略的图源，两档：
+		   ① 这一刻的本地文件 → URL.createObjectURL（服务端的 /comfyui/assets/raw 只服务资产根里的受管文件，
+		      lib/routes/assets.js:963-967 那枚 isManaged 闸在那儿，拿本地路径去问它必然 404）；
+		   ② 已入库的图片（storePath）→ 与资产托盘同一那条 raw 路由。
+		   音视频的预览交给组件直接吃 thumbObjectUrl（attachTrayMediaSrcOf），别的类型不出图。 */
+		const attachTrayMediaSrcOf = (item) => {
+			const it = item && typeof item === "object" ? item : {};
+			if (typeof it.thumbObjectUrl === "string" && it.thumbObjectUrl !== "") return it.thumbObjectUrl;
+			return "";
+		};
+		const attachThumbSrcOf = (item) => {
+			const it = item && typeof item === "object" ? item : {};
+			if (it.kind !== "image") return "";
+			const local = attachTrayMediaSrcOf(it);
+			if (local !== "") return local;
+			if (typeof it.storePath === "string" && it.storePath !== "") return assetRawSrcOf(it.storePath);
+			return "";
+		};
+		const attachObjectUrlOf = (fileLike, urlFactory) => {
+			const factory = typeof urlFactory === "function"
+				? urlFactory
+				: (typeof URL === "function" && typeof URL.createObjectURL === "function" ? (file) => URL.createObjectURL(file) : null);
+			if (factory === null || !fileLike) return "";
+			try {
+				const value = factory(fileLike);
+				return typeof value === "string" ? value : "";
+			} catch {
+				return "";
+			}
+		};
+		const attachRevokeUrlsOf = (items, revoke) => {
+			const fn = typeof revoke === "function"
+				? revoke
+				: (typeof URL === "function" && typeof URL.revokeObjectURL === "function" ? (url) => URL.revokeObjectURL(url) : null);
+			if (fn === null) return 0;
+			let revoked = 0;
+			for (const it of Array.isArray(items) ? items : []) {
+				const url = it && typeof it.thumbObjectUrl === "string" ? it.thumbObjectUrl : "";
+				if (!url.startsWith("blob:")) continue;
+				try {
+					fn(url);
+					revoked += 1;
+				} catch {
+					/* 释放失败没什么可做的（浏览器自己会收），但绝不把非 blob: 的东西喂给它。 */
+				}
+			}
+			return revoked;
+		};
+		/* X 那一步要删的对话框语句：把【当时插进去的那一条】排在最前（那是逐字已知的），
+		   再补上宿主 formatFileMention 那两种形态（无空白写 @path、含空白写 @"path"），
+		   因为用户可能在对话框里手打过一次没引号的那一种。长的排前面 ⇒ 短路径永远不许吃掉长路径的引用。 */
+		const assetMentionCandidatesOf = (ref, path) => {
+			const out = [];
+			const push = (value) => {
+				const v = typeof value === "string" ? value.trim() : "";
+				if (v !== "" && !out.includes(v)) out.push(v);
+			};
+			push(ref);
+			const p = typeof path === "string" ? path.trim() : "";
+			if (p !== "") {
+				if (!/[\r\n"]/.test(p)) push(`@"${p}"`);
+				if (!/[\s"]/.test(p)) push(`@${p}`);
+			}
+			return out.sort((a, b) => b.length - a.length);
+		};
+		/* 从草稿里摘掉那一条 @ 引用。只摘【第一条命中】，别的字一格不动：
+		   · 裸形态（@path）要求紧跟的是空白或到 end —— 不然 D:\a.png 会把 D:\a.png.extra 那条咬掉半截；
+		   · 顺手吃掉我们插入时带的那一枚尾随空格（ASSET_INSERT_TRAILING），不然删完留个孤空格；
+		   · 摘不掉就 changed=false，调用侧只删卡片并把话说明，不硬猜。
+		   写回走 actions.setDraft(整段) —— 宿主那条 resolveDraftInput 会把纯文本当整段草稿，
+		   因此这一次删除【不能】被 Ctrl+Z 单独撤销（队长在契约里明说接受这一条）。 */
+		const assetDraftRemoveMentionOf = (draft, ref, path) => {
+			const text = typeof draft === "string" ? draft : "";
+			let next = text;
+			let removed = "";
+			for (const candidate of assetMentionCandidatesOf(ref, path)) {
+				const at = next.indexOf(candidate);
+				if (at < 0) continue;
+				const after = at + candidate.length;
+				const rest = next.slice(after);
+				if (!candidate.startsWith("@\"") && rest !== "" && !/^\s/.test(rest)) continue;
+				const consumed = /^[ \t]/.test(rest) ? 1 : 0;
+				next = next.slice(0, at) + next.slice(after + consumed);
+				removed = candidate;
+				break;
+			}
+			return { changed: next !== text, draft: next, removed };
+		};
+		/* 「用户把这一发发出去了」这一枚信号不猜、也不看输入框的变化（按 Esc 也会清空草稿，那不等于发送）。
+		   唯一可靠的证据是 chat store 里那条 user 节点：CHAT 的 messageDefinition 把 chat:turn-user 落成一枚
+		   kind="user" 的节点（steering／context／turn-trigger 是别的入口），seq 单调递增、就是事件的 seq。
+		   回合尾的 occupant 每回合都会被宿主重渲染（0.9.3 需求⑦ 那条老知识），由它把「这个会话见过的最大 seq」
+		   记进下面这枚盒子；托盘订阅它，看到【严格大于】自己那一项 addedSeq 的新 seq 就清一次，清过就不再清。 */
+		const comfySendWatchBox = { bySession: new Map(), subs: new Set() };
+		const comfyUserNodeOf = (node) => {
+			if (!node || typeof node !== "object") return false;
+			return node.kind === "user" || node.kind === "steering";
+		};
+		const comfyUserSeqOf = (node) => {
+			if (!node || typeof node !== "object") return 0;
+			const fromData = node.data && typeof node.data === "object" ? Number(node.data.seq) : Number.NaN;
+			if (Number.isFinite(fromData) && fromData > 0) return Math.min(Math.trunc(fromData), ATTACH_TRAY_SEQ_CAP);
+			const fromAnchor = Number(node.anchorSeq);
+			if (Number.isFinite(fromAnchor) && fromAnchor > 0) return Math.min(Math.trunc(fromAnchor), ATTACH_TRAY_SEQ_CAP);
+			return 0;
+		};
+		/* 只认【这一回合】的节点：turnTail 的 occupant 拿到的是自己的 TurnLocation（contract TurnTailOwnerProps：
+		   turn/seq/openFile），宿主 chat store 的 locations.getTurn(数字回合号) 答的就是这一回合的节点键
+		   —— 与 extractComfyTurn 同一套口径（nodes 是 MutableChatNodeStore，不是 Map：duck-type 它的 .get）。
+		   读不到回合锚点就交 0：宁可不标记（托盘不清空、卡片留着），也不去猜「这一发算哪一回合」。 */
+		const comfyUserSeqInTurnOf = (snapshot, turnId) => {
+			if (!snapshot || typeof snapshot !== "object") return 0;
+			const store = snapshot.nodes;
+			if (!store || typeof store.get !== "function") return 0;
+			const locations = snapshot.locations;
+			if (!locations || typeof locations.getTurn !== "function") return 0;
+			const turn = typeof turnId === "number" ? turnId : typeof turnId === "string" && turnId !== "" ? Number(turnId) : Number.NaN;
+			if (!Number.isFinite(turn)) return 0;
+			const found = locations.getTurn(turn);
+			if (!found) return 0;
+			let maxSeq = 0;
+			for (const key of Array.from(found)) {
+				const node = store.get(key);
+				if (!comfyUserNodeOf(node)) continue;
+				const seq = comfyUserSeqOf(node);
+				if (seq > maxSeq) maxSeq = seq;
+			}
+			return maxSeq;
+		};
+		const comfySendMarkOf = (box, sessionId, seq) => {
+			const id = typeof sessionId === "string" ? sessionId.trim() : "";
+			const value = attachTraySeqClampOf(seq);
+			if (id === "" || value === 0) return false;
+			const current = Number(box.bySession.get(id)) || 0;
+			if (value <= current) return false;
+			box.bySession.set(id, value);
+			for (const fn of box.subs) {
+				try {
+					fn(id, value);
+				} catch {
+					/* 订阅方炸了不能把投递这一发带着炸掉：下一回合还会再来。 */
+				}
+			}
+			return true;
+		};
+		const comfySendGetOf = (box, sessionId) => {
+			const id = typeof sessionId === "string" ? sessionId.trim() : "";
+			if (id === "") return 0;
+			return Number(box.bySession.get(id)) || 0;
+		};
+		const comfySendSubscribeOf = (box, fn) => {
+			if (typeof fn !== "function") return () => {};
+			box.subs.add(fn);
+			return () => box.subs.delete(fn);
+		};
+		/* document 捕获相那份总闸（installAssetTrayFileDropGuard）在 1.0.1 起有【两个主人】：
+		   资产托盘那一整块（surface = "tray"）与对话框上方这条附件托盘（surface = ATTACH_TRAY_SURFACE）。
+		   document 上的监听仍然只能有一份（0.9.8 t13 那条排他性、被 tests/verify-1.0.0-assets-followup.mjs 钉着的理由照旧：
+		   两份监听就是两次 preventDefault，宿主那条全屏接受态会先亮半下再被掐掉）。
+		   所以这枚盒子做引用计数：第一个主人装、最后一个主人卸；每位主人按自己那枚 surface 值过滤事件，
+		   别人家那块被命中时【一行都不动】——两块的收图路径因此互不串门。 */
+		const assetDropGuardBox = { owners: new Map(), dispose: null };
+		const assetDropGuardRegisterOf = (box, id, handlers) => {
+			if (id === "" || !handlers || typeof handlers !== "object") return false;
+			box.owners.set(id, handlers);
+			return true;
+		};
+		const assetDropGuardUnregisterOf = (box, id) => {
+			const existed = box.owners.delete(id);
+			if (box.owners.size === 0 && typeof box.dispose === "function") {
+				box.dispose();
+				box.dispose = null;
+			}
+			return existed;
+		};
+		const assetDropGuardSurfaceOf = (surfaceValue) => (typeof surfaceValue === "string" ? surfaceValue : "");
+		const assetDropGuardMountOf = (box, deps) => {
+			const id = deps && typeof deps.id === "string" ? deps.id.trim() : "";
+			const surface = assetDropGuardSurfaceOf(deps && deps.surface);
+			if (id === "" || surface === "" || typeof box?.owners?.set !== "function") return () => {};
+			/* 没有可用的 document（SSR、或席位挂得太早）：【不当这个主人】，也绝不把那份空 disposer 存进盒子——
+			   存了盒子就以为闸已经装上，下一次真挂载会被这行挡在门外，托盘从此是哑的。 */
+			const doc = deps.documentLike ?? null;
+			if (!doc || typeof doc.addEventListener !== "function" || typeof doc.removeEventListener !== "function") return () => {};
+			assetDropGuardRegisterOf(box, id, {
+				surface,
+				onFiles: (files, surfaceValue) => {
+					if (assetDropGuardSurfaceOf(surfaceValue) !== surface) return;
+					if (typeof deps.onFiles === "function") deps.onFiles(files);
+				},
+				onSurfaceChange: (active, surfaceValue) => {
+					if (assetDropGuardSurfaceOf(surfaceValue) !== surface) return;
+					if (typeof deps.onSurfaceChange === "function") deps.onSurfaceChange(active === true);
+				},
+				onFilesDrag: (active) => {
+					/* 「有文件正在被拖」与块无关：两家的回调都递一份，各自决定要不要亮自己那一块。 */
+					if (typeof deps.onFilesDrag === "function") deps.onFilesDrag(active === true);
+				},
+			});
+			const dispatch = (name) => (...args) => {
+				for (const handlers of box.owners.values()) {
+					const fn = handlers && handlers[name];
+					if (typeof fn === "function") fn(...args);
+				}
+			};
+			if (typeof box.dispose !== "function") {
+				box.dispose = installAssetTrayFileDropGuard({
+					documentLike: doc,
+					surfaceAttr: deps.surfaceAttr,
+					onFiles: dispatch("onFiles"),
+					onSurfaceChange: dispatch("onSurfaceChange"),
+					onFilesDrag: dispatch("onFilesDrag"),
+				});
+			}
+			let released = false;
+			return () => {
+				if (released) return;
+				released = true;
+				assetDropGuardUnregisterOf(box, id);
+			};
+		};
+		/* 托盘那两态的样式（空态浮现 vs 有内容常驻）与卡片样式，都写成模块级纯函数：
+		   样式必须整个装在 style: 里（0.7.0 需求⑦ A1；tests/verify-no-bare-style-props.mjs 全文扫这一条），
+		   描边一律走内侧 box-shadow、不写 outline（tests/verify-card-hover-ring.mjs 把 client 全文的 outline 钉成 0 命中）。
+		   宽度与对话框【同源同宽】：宿主那张 composer 卡片是 width:100% + max-width:var(--dsh-composer-card-max-width)，
+		   它坐在 .GRgSLq_root{padding:0 var(--dsh-composer-side-clearance) 4px} 里 ⇒ 可见宽 = 槽宽 − 两侧 side-clearance，
+		   帽在 card-max-width。这一条用同一条算式（不是宿主排队区那条 .F07MqG_dock —— 它还多缩两枚 dock-inset，
+		   视觉上比卡片窄，拿它当「与对话框同宽」会错）。
+		   高度：内容自适应，帽在与输入框文本区同一枚 token（--dsh-composer-text-max-height，座在那枚 composerSeat 上）——
+		   契约里明写「同高」按「上限对齐」解释，不是逐像素等高。 */
+		const ATTACH_TRAY_ROOT_BASE_STYLE = {
+			boxSizing: "border-box",
+			width: "calc(100% - var(--dsh-composer-side-clearance, 0px) * 2)",
+			maxWidth: "var(--dsh-composer-card-max-width, 100%)",
+			margin: "0 auto",
+			flex: "none",
+			minHeight: 0,
+			maxHeight: "var(--dsh-composer-text-max-height, 336px)",
+			overflowY: "auto",
+			display: "flex",
+			flexDirection: "column",
+			gap: "8px",
+			padding: "8px 10px",
+			border: "1px solid var(--dsw-alias-border-l1)",
+			borderBottom: "none",
+			borderRadius: "10px 10px 0px 0px",
+			background: "var(--dsw-alias-bg-layer-1)",
+		};
+		const attachTrayRootStyleOf = (hot) => (hot === true
+			? { ...ATTACH_TRAY_ROOT_BASE_STYLE, boxShadow: "inset 0 0 0 2px var(--dsw-alias-brand-primary)" }
+			: { ...ATTACH_TRAY_ROOT_BASE_STYLE });
+		const attachTrayRowStyleOf = () => ({ display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "stretch" });
+		const attachTrayCardStyleOf = (broken) => ({
+			position: "relative",
+			width: "104px",
+			minWidth: "104px",
+			display: "flex",
+			flexDirection: "column",
+			gap: "4px",
+			padding: "6px 6px 6px 6px",
+			border: "1px solid var(--dsw-alias-border-l1)",
+			borderRadius: "8px",
+			background: "var(--dsw-alias-bg-layer-2)",
+			opacity: broken === true ? 0.6 : 1,
+		});
+		const attachTrayCloseStyleOf = () => ({
+			position: "absolute",
+			top: "2px",
+			right: "2px",
+			lineHeight: 1,
+			padding: "2px 5px",
+			border: "1px solid var(--dsw-alias-border-l1)",
+			borderRadius: "6px",
+			background: "var(--dsw-alias-bg-layer-1)",
+			color: "var(--dsw-alias-text-primary)",
+			cursor: "pointer",
+			fontSize: "12px",
+		});
+		const attachTrayNameStyleOf = () => ({
+			fontSize: "11px",
+			lineHeight: "14px",
+			overflow: "hidden",
+			textOverflow: "ellipsis",
+			whiteSpace: "nowrap",
+			color: "var(--dsw-alias-text-primary)",
+		});
+		const attachTrayNoteStyleOf = () => ({ fontSize: "11px", lineHeight: "15px", color: "var(--dsw-alias-text-secondary)" });
+		/* 「坏图兜底」沿用资产托盘那一套（assetMediaFallback），只是这里没有资产库那行 item，
+		   所以造一枚只带 path 的替身 —— 判点 assetMediaBrokenOf(broken, path) 认的就是那个 path。 */
+		const attachTrayFallbackItemOf = (item) => ({
+			path: (item && (item.storePath || item.originPath)) || "",
+			name: (item && item.name) || "",
+			kind: "file",
+		});
+
+		/* 组件那一半：只接线。挂在 conversation.input.dock —— 宿主在 composerStack 里、输入框【上方】给
+		   会话作用域槽位留的那一层（那块队列区 .F07MqG_dock 就是这条槽位的另一枚 occupant），
+		   所以宽度、缩进天生与对话框同源（卡片那一档，不是队列区那一档 —— 见上面那枚样式常量的注释）。
+		   空且没在拖时渲染 null：那一格布局都不占（需求②「无内容时为空不显示」）；
+		   但组件本身【常驻挂载】—— document 捕获相那份总闸要靠它才在场，空态的「拖起来就浮现」也是它在工作。
+		   没会话时宿主根本不给这一发渲染 dock（composer.tsx 的 sessionInputStateOf 交 null ⇒ 不 renderSlot），
+		   组件里那道 sessionId === "" 的闸门只是兜底。 */
+		function ComfyAttachTray(props) {
+			const { useCallback, useEffect, useRef, useState } = React;
+			const sessionId = props && typeof props.sessionId === "string" ? props.sessionId : "";
+			const propsActions = props && props.inputActions && typeof props.inputActions === "object" ? props.inputActions : null;
+			/* 草稿从哪儿读：这一发宿主把 zone = { session, input } 端给 dock 的 occupant（composer.tsx:737-743），
+			   拿不到就退一枚 useInput（会话作用域槽位的 hooks 里有 input：apply.ts:318-334 那一侧）。
+			   两档都读不到 ⇒ 删引用那一步只删卡片并把话说明，绝不猜草稿内容。 */
+			const ownerInput = props && props.input && typeof props.input === "object"
+				? props.input
+				: (props && props.ownerProps && props.ownerProps.input && typeof props.ownerProps.input === "object" ? props.ownerProps.input : null);
+			const useInput = props && typeof props.useInput === "function" ? props.useInput : null;
+			// 钩子只在【没有】ownerInput 时才调；props 的形状每次渲染都一样 ⇒ 不会一会儿调一会儿不调（Rules of Hooks）。
+			const hookDraft = ownerInput === null && useInput !== null ? useInput((state) => (state && typeof state.draft === "string" ? state.draft : "")) : "";
+			const draftValue = ownerInput && typeof ownerInput.draft === "string" ? ownerInput.draft : hookDraft;
+			const [items, setItems] = useState([]);
+			const [dragHot, setDragHot] = useState(false);
+			const [dragInFlight, setDragInFlight] = useState(false);
+			const [trayNote, setTrayNote] = useState("");
+			const [brokenThumbs, setBrokenThumbs] = useState({});
+			const itemsRef = useRef([]);
+			itemsRef.current = items;
+			/* 这一份 items 是属于哪一格的：换会话的那一屏里 sessionId 已经换了、items 还是上一个会话那一份
+			   （读回来的 setItems 要下一屏才落地）。写入只认「这份数组是我替哪一格造出来的」——
+			   不这么判就会把 A 会话的卡片写进 B 会话的键里（下一屏虽会被盖回去，但那一瞬确实在别人家留了字）。 */
+			const itemsOwnerRef = useRef({ sid: "", items: null });
+			const commitItems = (next, sid) => {
+				itemsOwnerRef.current = { sid, items: next };
+				setItems(next);
+			};
+			const draftRef = useRef("");
+			draftRef.current = typeof draftValue === "string" ? draftValue : "";
+			const baselineSeqRef = useRef(0);
+			const restoredSessionRef = useRef("");
+			const driftTimerRef = useRef(null);
+			const trayStorage = () => (typeof window !== "undefined" && window.localStorage ? window.localStorage : null);
+			/* 写入通道两档：props.inputActions（会话作用域槽位的标准 props）优先，
+			   拿不到就用输入桥替这一发存着的那一份（comfyui.input-bridge 同一会话里早就在场）。 */
+			const actionsOf = () => (propsActions !== null ? propsActions : comfyInputBridgeGetOf(comfyInputBridgeBox, sessionId));
+			/* 切会话回来：读回那一份记忆（需求⑥）。顺带看一眼「这一别期间是不是已经发出去了」——
+			   盒子记的最大 seq 比这份记忆的基准还新 ⇒ 那批卡片属于已经发掉的那一发，不该复活成「还没发」的假象。
+			   正常路径下这一步读到的是【空卡片 + 已抬的水位】（发送那一发由 attachTrayMarkOf 落的地），
+			   所以刷新／切会话回来本来就是零张卡片；这一条只兜「发送那一刻插件不在场」那种漏网：
+			   水位读不回来时靠哨兵补报，补报之后卡片照样清掉，同 :8461 那条清空走的是同一段。 */
+			useEffect(() => {
+				if (sessionId === "") {
+					restoredSessionRef.current = "";
+					setItems([]);
+					setTrayNote("");
+					return;
+				}
+				if (restoredSessionRef.current === sessionId) return;
+				restoredSessionRef.current = sessionId;
+				const record = attachTrayLoadOf(trayStorage(), sessionId);
+				const seenSeq = comfySendGetOf(comfySendWatchBox, sessionId);
+				const storedBaseline = record && typeof record.baselineSeq === "number" ? record.baselineSeq : 0;
+				baselineSeqRef.current = Math.max(storedBaseline, seenSeq);
+				const kept = record && Array.isArray(record.items) ? record.items : [];
+				const staleBySend = kept.length > 0 && seenSeq > storedBaseline;
+				commitItems(staleBySend ? [] : kept, sessionId);
+				if (staleBySend) attachTrayMarkOf(trayStorage(), sessionId, seenSeq);
+				setTrayNote("");
+			}, [sessionId]);
+			/* 记忆落地：有内容就整份存（按 sessionId）；空了＝留一处【水位】而不是删键（OBS-02）——
+			   卡片清掉了，但「这个会话已经发到第几号」必须活过刷新，否则旧的 @ 卡片会在刷新后复活成没发过的样子。
+			   两头都空（没卡片、也没学到水位）时 attachTrayMarkOf 自己会删键，不给陌生会话留渣。
+			   基准跟着这一份走（读回来时才知道那几项是在哪一发之后加的）；写入顺手做一次跨会话 LRU（OBS-01）。 */
+			useEffect(() => {
+				if (sessionId === "") return;
+				/* 只写【这一会话自己的那一份 items】：换会话那一屏里 items 还是上一会话的，跳过这一发（见 itemsOwnerRef）。 */
+				if (itemsOwnerRef.current.sid !== sessionId || itemsOwnerRef.current.items !== items) return;
+				const storage = trayStorage();
+				if (items.length === 0) {
+					attachTrayMarkOf(storage, sessionId, baselineSeqRef.current);
+					return;
+				}
+				attachTraySaveOf(storage, sessionId, { items, baselineSeq: baselineSeqRef.current });
+			}, [sessionId, items]);
+			/* document 捕获相那份总闸（与资产托盘共用一份监听，见 assetDropGuardMountOf）。
+			   这一发的主人名叫 comfyui.attach-tray，收面是【对话框上方这条托盘】：只有事件落在这块里
+			   才轮到我们收文件；落在托盘外（对话框、消息区）照样拦下宿主，但什么都【不收】——
+			   「取消宿主全屏接收」+「只有这条托盘能接」是同一发的两面（需求②）。 */
+			useEffect(() => {
+				const release = assetDropGuardMountOf(assetDropGuardBox, {
+					id: "comfyui.attach-tray",
+					surface: ATTACH_TRAY_SURFACE,
+					documentLike: typeof document === "undefined" ? null : document,
+					onFiles: (files) => void runIntakeRef.current(files),
+					onSurfaceChange: (active) => setDragHot(active),
+					onFilesDrag: (active) => {
+						if (driftTimerRef.current !== null) clearTimeout(driftTimerRef.current);
+						driftTimerRef.current = null;
+						setDragInFlight(active);
+						/* 漂移收尾：真拖拽里 dragover 每几百毫秒会再来一发，所以每次信号都把帽往后推；
+						   按 Esc 取消那种既不 leave 也不 drop 的漏网，帽到期就自己收掉，托盘不会一直杵着。 */
+						if (active === true) {
+							driftTimerRef.current = setTimeout(() => {
+								driftTimerRef.current = null;
+								setDragInFlight(false);
+							}, ATTACH_TRAY_DRAG_DRIFT_MS);
+						}
+					},
+				});
+				return () => {
+					if (driftTimerRef.current !== null) clearTimeout(driftTimerRef.current);
+					driftTimerRef.current = null;
+					release();
+				};
+			}, []);
+			/* 发送之后清空：证据只有 chat store 里那一条 user 节点（回合尾的哨兵报进来的），不看输入框的变化。
+			   抬基准 ⇒ 只清一次：同一发的重复投递（宿主重渲染、多个 turnTail 同时在场）不会再清第二遍。
+			   水位【先落地再看有没有卡片】（OBS-02）：这一发哪怕此刻托盘是空的（用户先把卡片删干净了才发），
+			   也要把「发到第几号」写进那一格 —— 否则刷新后读回旧记录，已发的卡片会复活成还没发。 */
+			useEffect(() => {
+				if (sessionId === "") return undefined;
+				return comfySendSubscribeOf(comfySendWatchBox, (sid, seq) => {
+					if (sid !== sessionId) return;
+					if (seq <= baselineSeqRef.current) return;
+					baselineSeqRef.current = seq;
+					attachTrayMarkOf(trayStorage(), sessionId, seq);
+					if (itemsRef.current.length === 0) return;
+					attachRevokeUrlsOf(itemsRef.current);
+					commitItems([], sessionId);
+					setTrayNote("已发送：附件托盘清空。资产库与磁盘上的文件一个字没动；那几条 @ 引用已经在发出去的那一发里了。");
+				});
+			}, [sessionId]);
+			const runIntake = useCallback(async (fileList) => {
+				const list = Array.from(fileList || []);
+				if (list.length === 0) return;
+				const report = await attachTrayIntakeOf(list, {
+					sessionId,
+					actions: actionsOf(),
+					/* 这一项的「出生基准」= 此刻这个会话已经发出去过哪一发。之后哨兵报来更大的 seq ⇒ 这批该清空。 */
+					baselineSeq: Math.max(baselineSeqRef.current, comfySendGetOf(comfySendWatchBox, sessionId)),
+					pathBridge: typeof globalThis !== "undefined" ? globalThis.__DSH_HOST_PATHS__ : undefined,
+				});
+				setTrayNote(report.summary);
+				if (report.items.length === 0) return;
+				const merged = itemsRef.current.concat(report.items);
+				commitItems(merged.length > ATTACH_TRAY_ITEM_CAP ? merged.slice(merged.length - ATTACH_TRAY_ITEM_CAP) : merged, sessionId);
+			}, [sessionId, propsActions]);
+			const runIntakeRef = useRef(runIntake);
+			runIntakeRef.current = runIntake;
+			/* 那枚 X：只把这一项从托盘里移除 —— 不删磁盘、不删资产库，一条网络请求都不发；
+			   再把对话框里对应的那一条 @ 引用摘掉（只摘第一条命中，别的字一格不动）。
+			   写回走 setDraft(整段)：因此这一次删除不能被 Ctrl+Z 单独撤销（契约里明说接受）。
+			   读不到草稿、或对话框里根本没找到那条引用 ⇒ 只删卡片并把话说清（不误删、不硬猜）。 */
+			const removeItem = useCallback((id) => {
+				const item = itemsRef.current.find((it) => it && it.id === id) || null;
+				if (item === null) return;
+				attachRevokeUrlsOf([item]);
+				commitItems(itemsRef.current.filter((it) => it && it.id !== id), sessionId);
+				const draft = draftRef.current;
+				const actions = actionsOf();
+				if (draft === "") {
+					setTrayNote("这一发读不到对话框的草稿：只把卡片从托盘里移除了，对话框里那条 @ 引用请自己删掉（文件本身一个字没动）。");
+					return;
+				}
+				const verdict = assetDraftRemoveMentionOf(draft, item.ref, item.originPath || item.storePath);
+				if (verdict.changed !== true) {
+					setTrayNote("对话框里没找到那一条 @ 引用（大概已经被改过，或者当时就没写进去）：只移除了卡片，对话框里的字一格没动。");
+					return;
+				}
+				if (actions === null || typeof actions.setDraft !== "function") {
+					setTrayNote("这一发没有可用的草稿写入通道（setDraft）：只移除了卡片，那条 @ 引用请自己删掉。");
+					return;
+				}
+				try {
+					actions.setDraft(verdict.draft);
+					setTrayNote("已从托盘与对话框里移除这一项。文件本身一个字没动（不删磁盘、不删资产库）。");
+				} catch (error) {
+					setTrayNote(`setDraft 这一发没成（${(error && error.message) || error}）：只移除了卡片，那条 @ 引用请自己删掉。`);
+				}
+			}, [sessionId, propsActions]);
+			const fileGlyphOf = (item) => {
+				const name = item && typeof item.name === "string" ? item.name : "";
+				const dot = name.lastIndexOf(".");
+				const ext = dot > 0 ? name.slice(dot + 1, dot + 5).toUpperCase() : "文件";
+				return h(
+					"div",
+					{ style: { display: "flex", alignItems: "center", justifyContent: "center", width: "92px", height: "56px", borderRadius: "6px", background: "var(--dsw-alias-bg-layer-1)", fontSize: "12px", color: "var(--dsw-alias-text-secondary)" } },
+					ext,
+				);
+			};
+			/* 卡片：图／音／视频出预览（图源见 attachThumbSrcOf / attachTrayMediaSrcOf，坏图兜底沿用资产托盘
+			   那一枚 assetMediaFallback，判点也是同一枚 assetMediaBrokenOf —— 坏了只记这一格的 path，
+			   不把整条托盘都标坏）；别的类型就是一枚带扩展名的文件卡片（需求③④）。
+			   那枚 × 在右上角，title 里写明「不删文件」（需求⑤）。 */
+			const cardNodeOf = (item) => {
+				const fallbackPath = item.storePath || item.originPath || item.id;
+				const broken = assetMediaBrokenOf(brokenThumbs, fallbackPath);
+				const markBroken = () => setBrokenThumbs((prev) => (prev[fallbackPath] === true ? prev : { ...prev, [fallbackPath]: true }));
+				const previewStyle = { width: "92px", height: "56px", objectFit: "cover", borderRadius: "6px", background: "var(--dsw-alias-bg-layer-1)" };
+				let preview;
+				if (broken === true) {
+					preview = assetMediaFallback(attachTrayFallbackItemOf(item), ASSET_MEDIA_BROKEN_NOTE);
+				} else if (item.kind === "image") {
+					const src = attachThumbSrcOf(item);
+					preview = src === "" ? fileGlyphOf(item) : h("img", { src, alt: item.name || "附件", draggable: false, loading: "lazy", style: previewStyle, onError: markBroken });
+				} else if (item.kind === "video") {
+					const src = attachTrayMediaSrcOf(item);
+					preview = src === "" ? fileGlyphOf(item) : h("video", { src, draggable: false, preload: "metadata", style: previewStyle, onError: markBroken });
+				} else if (item.kind === "audio") {
+					const src = attachTrayMediaSrcOf(item);
+					preview = src === ""
+						? fileGlyphOf(item)
+						: h(
+								"div",
+								{ style: { display: "flex", flexDirection: "column", gap: "2px", width: "92px", fontSize: "11px", color: "var(--dsw-alias-text-secondary)" } },
+								"♪ 音频",
+								h("audio", { src, preload: "metadata", controls: true, style: { width: "92px", height: "24px" } }),
+							);
+				} else {
+					preview = fileGlyphOf(item);
+				}
+				return h(
+					"div",
+					{
+						key: item.id,
+						"data-attach-card": item.id,
+						title: [item.name, item.ref, item.note].filter((line) => typeof line === "string" && line !== "").join("\n"),
+						style: attachTrayCardStyleOf(broken),
+					},
+					h(
+						"button",
+						{
+							type: "button",
+							"data-attach-remove": item.id,
+							title: "从附件托盘里移除这一项（并删掉对话框里那一条 @ 引用）：文件本身不删",
+							"aria-label": `从附件托盘移除 ${item.name || "这一项"}`,
+							onClick: () => removeItem(item.id),
+							style: attachTrayCloseStyleOf(),
+						},
+						"×",
+					),
+					preview,
+					h("div", { style: attachTrayNameStyleOf() }, item.name || "（无名）"),
+					item.note ? h("div", { style: attachTrayNoteStyleOf() }, item.note) : null,
+				);
+			};
+			if (sessionId === "") return null;
+			if (attachTrayVisibleOf(items, dragInFlight) !== true) return null;
+			return h(
+				"div",
+				{
+					/* 这层就是【这一条托盘】的收面标记：真正的钩子在 document 捕获相，跟资产托盘那一块同一个走法
+					   （那侧为什么不在根上挂 React onDrop 的理由这儿一字不改：合成事件比捕获相晚，挂了就是假接线）。
+					   值必须是 ATTACH_TRAY_SURFACE：共享的那份闸靠它把事件分给对的主人。 */
+					"data-asset-drop-surface": ATTACH_TRAY_SURFACE,
+					"data-attach-tray": "1",
+					"data-attach-hot": dragHot === true ? "true" : "false",
+					"data-attach-empty": items.length === 0 ? "true" : "false",
+					"aria-label": "对话框上方的附件托盘",
+					style: attachTrayRootStyleOf(dragHot),
+				},
+				h(
+					"div",
+					{ style: attachTrayNoteStyleOf() },
+					trayNote !== ""
+						? trayNote
+						: items.length === 0
+							? ATTACH_TRAY_EMPTY_HINT
+							: `附件托盘：${items.length} 项（卡片右上角的 × 移除；发出去之后自动清空）`,
+				),
+				h("div", { style: attachTrayRowStyleOf() }, items.map(cardNodeOf)),
+			);
+		}
+		/* 回合尾那枚【不出图】的哨兵：只把「这一回合里 user 节点最大的 seq」记进盒子，托盘据此清空。
+		   它渲染 null。宿主每回合都会重渲染 turnTail（0.9.3 需求⑦ 那条老知识），所以不自己轮询；
+		   订阅 useChat 只为让【同一回合里】晚落的那一发也能重算一遍。读不到回合锚点或 store 就交 0：
+		   宁可不标记（托盘留着、用户看得见），也不猜「这一发算哪一回合」。 */
+		function ComfySendWatchTurn(props) {
+			const { useEffect } = React;
+			const watchSessionId = props && typeof props.sessionId === "string" ? props.sessionId : "";
+			const watchTurnId = readTurnId(props ? props.turn : undefined);
+			const watchUseChat = props && typeof props.useChat === "function" ? props.useChat : null;
+			const watchSnapshot = watchUseChat !== null ? watchUseChat((state) => state) : null;
+			const watchSeq = comfyUserSeqInTurnOf(watchSnapshot, watchTurnId);
+			useEffect(() => {
+				if (watchSessionId === "" || watchSeq <= 0) return;
+				comfySendMarkOf(comfySendWatchBox, watchSessionId, watchSeq);
+			}, [watchSessionId, watchSeq]);
+			return null;
+		}
+		/* ---- /1.0.1 R6 附件托盘 ---- */
+
 		/* ---- 0.8.6 t6 设置导出/导入 + GitHub 预设技能（需求③④ 的客户端一侧） ----
 		   两处 UI（通用设置卡里那一行、技能抽屉里那一颗按钮）都放得下纯函数：
 		   文件名、包校验、报告怎么读、预设不可用怎么分 404/超时/网络，全部在下面这几个函数里判，
@@ -7610,10 +8850,12 @@ const CARD_ART_ASSET_REV = "1.0.0";
 				}
 			}
 		};
-		/* 导入之后重读那一屏要用的字段映射，口径照抄 ComfySettings 首屏那条读取：galleryPosition 认
-		   stored 里存过的那个值（effective 那条的缺省还是旧口径），其余按 effective，payload 缺字段
-		   就一个都不写。首屏那段落在 panel_zh_order_fixture_test.cjs 的切片里、逐字不能动，
-		   所以这份映射单独放模块级，只服务「导入后重读」这一条路径。 */
+		/* 导入之后重读那一屏要用的字段映射，口径照抄 ComfySettings 首屏那条读取（baseUrl 认存值、其余按 effective）。
+		   1.0.1 需求⑤（R5）：这一份映射里【不再出现 galleryPosition】——旧 settings.zip / 旧 settings.json
+		   带着这个键（哪怕是 "strip"）导入进来，客户端也不采纳它：位置恒为 dialog，导入后重读那一屏
+		   没有任何一处会把它读回界面（设置页那一栏也已经删掉 ⇒ 「导入不会把这个设置项复活」）。
+		   其余按 effective，payload 缺字段就一个都不写。首屏那段落在 panel_zh_order_fixture_test.cjs 的
+		   切片里、逐字不能动，所以这份映射单独放模块级，只服务「导入后重读」这一条路径。 */
 		const hostSettingsFieldsOf = (payload) => {
 			const fields = {};
 			if (!payload || typeof payload !== "object") return fields;
@@ -7623,7 +8865,6 @@ const CARD_ART_ASSET_REV = "1.0.0";
 			fields.baseUrl = (stored && stored.baseUrl) || "";
 			fields.effectiveBaseUrl = effective.baseUrl || "";
 			fields.position = effective.progressPosition || "below";
-			if (stored && (stored.galleryPosition === "dialog" || stored.galleryPosition === "strip")) fields.galleryPosition = stored.galleryPosition;
 			for (const key of ["saveCopies", "imageMp", "imageMultiple", "editMp", "editMultiple", "videoMp", "videoMultiple", "videoDuration", "upscaleMp"]) {
 				if (effective[key] !== undefined) fields[key] = effective[key];
 			}
@@ -8240,13 +9481,19 @@ const CARD_ART_ASSET_REV = "1.0.0";
 			   只有托盘挂载期间在场（卸载就卸）。它要的是【当前这一版 runIngest】——那个 callback 随
 			   sessionId/load 变，所以拿 ref 递进去，effect 本身只在挂载时装一次（依赖数组是空的）。
 			   原来挂在 ingest 行上的那对 React 钩子（t8 的写法）已删：合成事件挂在宿主容器上，
-			   位置比 document 捕获相更靠后，总闸拦下之后它们根本不会跑——留着就是假接线。 */
+			   位置比 document 捕获相更靠后，总闸拦下之后它们根本不会跑——留着就是假接线。
+			   1.0.1 R6：这份监听不再由资产托盘独占——对话框上方那条附件托盘也要它。两人各自到
+			   assetDropGuardMountOf 那枚引用计数盒子里登记（这一发的主人名叫 comfyui.assets-tray，收面是
+			   资产托盘那一块），全场仍然【只装一份】document 监听（installAssetTrayFileDropGuard 的调用点
+			   全文只有那一处）；事件落在哪一块里，就只交给那一块的主人，另一家的 onFiles 不会被误触发。 */
 			const runIngestRef = React.useRef(runIngest);
 			runIngestRef.current = runIngest;
 			const [trayDropHot, setTrayDropHot] = useState(false);
 			useEffect(
 				() =>
-					installAssetTrayFileDropGuard({
+					assetDropGuardMountOf(assetDropGuardBox, {
+						id: "comfyui.assets-tray",
+						surface: ATTACH_TRAY_ASSET_SURFACE,
 						documentLike: typeof document === "undefined" ? null : document,
 						onFiles: (files) => void runIngestRef.current(files),
 						onSurfaceChange: (active) => setTrayDropHot(active === true),
@@ -8833,8 +10080,14 @@ const CARD_ART_ASSET_REV = "1.0.0";
 										   guardProps（拖动闸门）在这里一并摘掉，闸门本身留着 —— 会话画廊那张 <img> 还在用它，
 										   那一侧照旧可拖（tests/verify-gallery-actions.mjs 钉的是画廊）。
 										   按钮组、📂、关闭、翻页一个字没动；tests/verify-asset-drag-resize.mjs 里
-										   原先那几枚「灯箱媒体可拖」的正向钉按这个口径同批改（交账里披露）。 */
-										? h("img", { src: assetDisplaySrcOf(open), alt: open.name, draggable: false, onError: markMediaBroken(open.path), "data-asset-bytes": String(Number(open.scaled === true ? open.displayBytes : open.size) || 0), style: { display: "block", maxWidth: "100%", maxHeight: "64vh", margin: "0 auto" } })
+										   原先那几枚「灯箱媒体可拖」的正向钉按这个口径同批改（交账里披露）。
+										   1.0.1 需求④ 补齐（队长复核 t6 时指出：托盘自己这份灯箱才是用户说的那个「资产托盘预览灯箱」）：
+										   图片这一叉套上同一份 AssetLightboxView（放大 / 缩小 / 指针平移 / 复位），锚点前缀
+										   交 data-asset-tray-lightbox，与共享灯箱那组互不撞；fitDragOut 交 false，因为这一面
+										   从 1.0.0 t24 起不自拖（上面那条口径没动，禁拖声明一个都没少写）。key 按这条资产路径：
+										   换一张图或关掉再开都重挂 ⇒ 视图自动回适配态，不给「上一张的放大攒到下一张」留机会。
+										   video / audio 两叉照旧不套（播放器自带控件）；坏媒体占位块在更前面，也不会被套。 */
+										? h(AssetLightboxView, { key: open.path, item: open, viewPrefix: "data-asset-tray-lightbox", fitDragOut: false }, h("img", { src: assetDisplaySrcOf(open), alt: open.name, draggable: false, onError: markMediaBroken(open.path), "data-asset-bytes": String(Number(open.scaled === true ? open.displayBytes : open.size) || 0), style: { display: "block", maxWidth: "100%", maxHeight: "64vh", margin: "0 auto" } }))
 										: open.kind === "video"
 											? h("video", { src: assetRawSrcOf(open.path), draggable: false, controls: true, autoPlay: true, onError: markMediaBroken(open.path), onLoadedMetadata: (event) => noteVideoDims(open.path, event.target), style: { display: "block", maxWidth: "100%", maxHeight: "64vh", margin: "0 auto" } })
 											: h("audio", { src: assetRawSrcOf(open.path), draggable: false, controls: true, autoPlay: true, onError: markMediaBroken(open.path), style: { width: "100%", padding: "16px" } }),
@@ -17175,12 +18428,13 @@ const CARD_ART_ASSET_REV = "1.0.0";
 			const [baseUrl, setBaseUrl] = useState("");
 			const [effectiveBaseUrl, setEffectiveBaseUrl] = useState("");
 			const [position, setPosition] = useState("below");
-			// 0.3.0 t4 (需求 11)：画廊位置（strip|dialog）。这里只存 local state（不调模块 store，
-			// 免得 tests/panel_zh_order_fixture_test.cjs 段落 D 切这段求值时踩到外部符号）；
-			// 真正广播给两个面板的是 changeGalleryPosition（在段落 D 切片之外）。
-			// 0.5.0 t16：缺省值翻成 dialog（会话流内联画廊），跟模块 store 的
-			// GALLERY_POSITION_DEFAULT 一致；这里仍写死字面量，不引外部符号（段落 D 切片约束）。
-			const [galleryPosition, setGalleryPositionValue] = useState("dialog");
+			/* 1.0.1 需求⑤（R5）：这里原来有一枚 local state —— galleryPosition 加它的 setter，初值是字面量
+			"dialog"（0.3.0 t4 需求 11 引入，只为把 radio 的当前项渲染出来；刻意不调模块 store，免得
+			tests/panel_zh_order_fixture_test.cjs 段落 D 切这段求值时踩到外部符号）。
+			「画廊位置」这一栏整个删掉 ⇒ 这一枚 state、它的首屏水合、client-config 兜底、POST 回显回填、
+			导入后回填、以及那条「先广播 store 再 POST」的通道【一并撤掉】：
+			位置恒为 dialog，模块 store 那侧的 setter 也退成空操作（见文件里「画廊位置 store」那一节）。
+			这一段仍不引入任何新的模块级符号（段落 D 切片约束照旧有效）。 */
 			const [saveCopies, setSaveCopies] = useState(false); // 0.8.5 BUG2 「ComfyUI 保存副本」
 			const [imageMp, setImageMp] = useState(1);
 			const [imageMultiple, setImageMultiple] = useState(32);
@@ -17222,11 +18476,9 @@ const CARD_ART_ASSET_REV = "1.0.0";
 							setBaseUrl((payload.stored && payload.stored.baseUrl) || "");
 							setEffectiveBaseUrl(payload.effective.baseUrl || "");
 							setPosition(payload.effective.progressPosition || "below");
-							/* 0.5.0 t16：存值优先 —— payload.stored 是原始存值表（脏值已被服务端剔掉，
-							见 tests/verify-gallery-position.mjs 的 stored 断言），真存过的那个值说了算；
-							没存过就按客户端缺省 dialog。不看 effective：服务端那条的缺省仍是 "strip"
-							（lib/settings.js 在本刀范围外），它把「没存值」压成 strip，照它读就翻不了默认。 */
-							setGalleryPositionValue(payload.stored && (payload.stored.galleryPosition === "dialog" || payload.stored.galleryPosition === "strip") ? payload.stored.galleryPosition : "dialog");
+							/* 1.0.1 需求⑤：这里原本按 payload.stored.galleryPosition 灌那一枚 local state
+							（存过 strip 就回显 strip）。设置项已删 ⇒ 不再读它：老机器上 settings.json 里存过的
+							"strip" 既不会回到界面，也不会改布局。 */
 							if (payload.effective.saveCopies !== undefined) setSaveCopies(payload.effective.saveCopies === true);
 							if (payload.effective.imageMp !== undefined) setImageMp(payload.effective.imageMp);
 							if (payload.effective.imageMultiple !== undefined) setImageMultiple(payload.effective.imageMultiple);
@@ -17254,7 +18506,8 @@ const CARD_ART_ASSET_REV = "1.0.0";
 							.then((response) => (response.ok ? response.json() : null))
 							.then((clientConfig) => {
 								if (clientConfig && clientConfig.progressPosition) setPosition(clientConfig.progressPosition);
-								if (clientConfig && clientConfig.galleryPosition) setGalleryPositionValue(clientConfig.galleryPosition === "dialog" ? "dialog" : "strip");
+								/* 1.0.1 需求⑤：client-config 这条兜底里原来也会把 galleryPosition 灌回面板；
+								现在不采纳（位置恒为 dialog）。progressPosition 照旧——那是「进度条位置」，没删。 */
 								setStatus(clientConfig ? "missing" : "error");
 							})
 							.catch(() => setStatus("error"));
@@ -17293,9 +18546,7 @@ const CARD_ART_ASSET_REV = "1.0.0";
 							if (Object.keys(nextCounts).length > 0) setCounts((current) => ({ ...current, ...nextCounts }));
 								applyZhEnvelope(payload.effective);
 								// POST 回显也带 stored（＝刚写进去的那个值），保存后本地立刻对齐服务端真值。
-								// 0.5.0 t16：与 GET 同一条读法（存值优先，没存过按客户端缺省 dialog），
-								// 不读 effective —— 那条的缺省是服务端的 "strip"。
-								setGalleryPositionValue(payload.stored && (payload.stored.galleryPosition === "dialog" || payload.stored.galleryPosition === "strip") ? payload.stored.galleryPosition : "dialog");
+								// 1.0.1 需求⑤：galleryPosition 不再从这里回读——客户端不写这个键，也不读它。
 								setSource(payload.source || "");
 							}
 							setStatus("saved");
@@ -17332,15 +18583,10 @@ const CARD_ART_ASSET_REV = "1.0.0";
 				save({ progressPosition: value });
 			};
 
-			/* 0.3.0 t4 (需求 11)：画廊位置即选即生效 —— 先广播给模块 store（进度装饰条与回合尾
-			画廊都订阅它，不用刷新），再 POST {galleryPosition} 落到 settings.json。失败不回滚：
-			跟上面的 changePosition 一致（服务端路由会 400 拒非法值，两个值都在白名单里）。 */
-			const changeGalleryPosition = (value) => {
-				const next = value === "dialog" ? "dialog" : "strip";
-				setGalleryPositionValue(next);
-				setGalleryPosition(next);
-				save({ galleryPosition: next });
-			};
+			/* 1.0.1 需求⑤（R5）：这里原来是 changeGalleryPosition —— 「先广播模块 store，再 POST
+			{galleryPosition} 落到 settings.json」。整条撤掉：设置页没有这一栏了，客户端也不再往
+			settings.json 写这个键。（服务端仍【接受】这个键并保形状，老 web bundle 直接 POST 它
+			不会整条 400 —— 那半边由 lib 侧负责，见 docs/1.0.1-recon.md §R5 第 3 条。） */
 
 			/* 0.8.5 BUG2 「ComfyUI 保存副本」：与画廊位置同一套「即点即存」模式，但它没有模块 store
 			订阅（不实时改布局），勾选状态本身就是全部 UI。显式 false 也会 POST —— 不勾选（默认走
@@ -17365,7 +18611,7 @@ const CARD_ART_ASSET_REV = "1.0.0";
 							if (fields.baseUrl !== undefined) setBaseUrl(fields.baseUrl);
 							if (fields.effectiveBaseUrl !== undefined) setEffectiveBaseUrl(fields.effectiveBaseUrl);
 							if (fields.position !== undefined) setPosition(fields.position);
-							if (fields.galleryPosition !== undefined) setGalleryPositionValue(fields.galleryPosition);
+							/* 1.0.1 需求⑤：导入后重读不再回填 galleryPosition（那份字段映射里也没这个键了）。 */
 							if (fields.saveCopies !== undefined) setSaveCopies(fields.saveCopies === true);
 							if (fields.imageMp !== undefined) setImageMp(fields.imageMp);
 							if (fields.imageMultiple !== undefined) setImageMultiple(fields.imageMultiple);
@@ -17417,7 +18663,7 @@ const CARD_ART_ASSET_REV = "1.0.0";
 					),
 				),
 				tab === "general"
-					? h(GeneralPanel, { state: { baseUrl, setBaseUrl, effectiveBaseUrl, position, galleryPosition, saveCopies, status, source }, save, changePosition, changeGalleryPosition, changeSaveCopies })
+					? h(GeneralPanel, { state: { baseUrl, setBaseUrl, effectiveBaseUrl, position, saveCopies, status, source }, save, changePosition, changeSaveCopies })
 					: h(
 							"div",
 							{ style: { display: "flex", flexDirection: "column", gap: "10px" } },
@@ -17953,10 +19199,10 @@ const CARD_ART_ASSET_REV = "1.0.0";
 			if (touched !== true) return { send: null, error: null };
 			const n = Number(value);
 			if (value === null || value === undefined || value === "" || !Number.isFinite(n)) {
-				return { send: null, error: `降噪那一格这次不是一个数（收到「${String(value)}」）⇒ 没有提交，插件不替你猜一个值：把滑杆拖一下再提交，或按「不调」回到「按这条工作流自己那份跑」。` };
+				return { send: null, error: `降噪那一格这次不是一个数（收到「${String(value)}」）⇒ 没有提交，插件不替你猜一个值：把滑杆拖一下再提交，或按「复位」回到「按这条工作流自己那份跑」。` };
 			}
 			if (n < view.range[0] || n > view.range[1]) {
-				return { send: null, error: `降噪这次是 ${n}，超出这条条目给的范围 ${view.range[0]}~${view.range[1]} ⇒ 没有提交（插件不替你夹到边界）：把滑杆拖回范围内，或按「不调」回到按工作流那份跑。` };
+				return { send: null, error: `降噪这次是 ${n}，超出这条条目给的范围 ${view.range[0]}~${view.range[1]} ⇒ 没有提交（插件不替你夹到边界）：把滑杆拖回范围内，或按「复位」回到按工作流那份跑。` };
 			}
 			return { send: n, error: null };
 		};
@@ -18005,6 +19251,24 @@ const CARD_ART_ASSET_REV = "1.0.0";
 		const INPAINT_FORM_NOTE_DROP = ["蒙版走插件注入的", "带 alpha 通道", "没有点名 workflow", "原边来自 LoadImage", "蒙版或原图的尺寸量不出来"];
 		const inpaintFormNoteKeepOf = (notes) =>
 			(Array.isArray(notes) ? notes : []).filter((t) => typeof t === "string" && t !== "" && !INPAINT_FORM_NOTE_DROP.some((drop) => t.includes(drop)));
+		/* 1.0.1 需求①（R1）：蒙版捡回链上的「审计/捡回细节」不再平铺在编辑表下面。
+		   上面那张 DROP 名单一条没动（0.9.7 那两轮的语义钉照旧成立：inpaintFormNoteKeepOf 滤掉的就是那五条），
+		   这里只是把【剩下那些不阻断、纯说明性的长段】从常驻行挪进可展开的「细节」里：
+		   0.9.11 起按会话隔离的旧蒙版枚举（board 与 mask GET 各一条，都以「库里另有 N 份…」那一大段呈现，
+		   里面还有每份的字节数、mtime、旧命名/别的会话标记和一份路径指引）。
+		   判据只有一条：这段话会不会改变你这一发能不能提交、提交的是哪一份 —— 会 ⇒ 留在常驻行（blocking），
+		   不会 ⇒ 进「细节」。所以下面 blocking 侧一句话都没被移走：无蒙版落点、尺寸不一致、strict 闸预告、
+		   原图/蒙版读不回来、铸不出取图票、盘上找不到那份路径，全部照旧常驻。
+		   服务端 notes 与回执【一个字都没删】（lib/routes/inpaint.js 那两条枚举原样在），改的只是呈现层。 */
+		const INPAINT_FORM_NOTE_DETAIL = ["库里另有", "在本会话里没有已保存的蒙版", "同条目同原图的旧蒙版"];
+		const inpaintFormNoteIsDetailOf = (text) => typeof text === "string" && text !== "" && INPAINT_FORM_NOTE_DETAIL.some((detail) => text.includes(detail));
+		/* 先过 0.9.7 那张 DROP 名单，再把剩下的切成常驻 + 细节两层（互斥，一条只进一层）。 */
+		const inpaintFormNoteSplitOf = (notes) => {
+			const blocked = [];
+			const detail = [];
+			for (const text of inpaintFormNoteKeepOf(notes)) (inpaintFormNoteIsDetailOf(text) ? detail : blocked).push(text);
+			return { blocked, detail };
+		};
 		/* 蒙版落点念给用户（recon §3.6 的 landing）：没有蒙版入口的条目【不该】被 comfy_inpaint 用，
 		   但真撞上了就把话说清，不假装能提交。 */
 		const inpaintBoardLandingNoteOf = (payload) => {
@@ -18878,6 +20142,12 @@ const CARD_ART_ASSET_REV = "1.0.0";
 			const [sourceSrc, setSourceSrc] = useState("");
 			const [sourceReady, setSourceReady] = useState(false);
 			const [note, setNote] = useState(applied.note);
+			/* 1.0.1 需求①（R1）：捡回 / 审计那一层不再平铺在编辑表下面 —— 常驻行（note）只留会阻断、
+			   会改变「这一发提交的是哪一份」的那几句；其余纯说明性的旧蒙版枚举进这一层，默认不渲染，
+			   点行尾的「细节」才展开（展开按钮在 :20124 那块 note 渲染里）。
+			   不进卡片快照：这一层每次开卡由 board GET 重新给，重开不残留。 */
+			const [noteDetail, setNoteDetail] = useState([]);
+			const [noteDetailOpen, setNoteDetailOpen] = useState(false);
 			const [files, setFiles] = useState(applied.files);
 			const [busy, setBusy] = useState(false);
 			/* 0.9.10 需求③④（R4）：refining = 「精确描述」正在跑 ⇒ 那一枚按钮据此禁用，连点不会重复花一次
@@ -19038,10 +20308,15 @@ const CARD_ART_ASSET_REV = "1.0.0";
 						setBoard({ loading: false, error: "", payload: body });
 						const landing = inpaintBoardLandingNoteOf(body);
 						/* 0.9.7 ⑪：board 那份 notes 里三句技术说明（落点戳记 / alpha / 没点名 workflow）不在编辑表
-						   下面念；会出事的那几句照旧念（落点缺失、尺寸不一致、strict、原图或蒙版读不回）。 */
-						const notes = inpaintFormNoteKeepOf(inpaintBoardNotesOf(body));
+						   下面念；会出事的那几句照旧念（落点缺失、尺寸不一致、strict、原图或蒙版读不回）。
+						   1.0.1 需求①（R1）：过完那张 DROP 名单剩下的再切两层 —— 阻断/影响正确性的那句进常驻行，
+						   旧蒙版枚举那一大段（库里另有几份、各自字节·mtime·旧命名/别的会话、怎么沿用）进「细节」，
+						   默认不渲染。detail 即使为空也照样写一次：这一发已经把板子读回来了，
+						   上一发留在快照里的旧细节不该继续挂在卡上。 */
+						const split = inpaintFormNoteSplitOf(inpaintBoardNotesOf(body));
 						if (landing !== "") setNote(landing);
-						else if (notes.length > 0) setNote(notes.join("；"));
+						else if (split.blocked.length > 0) setNote(split.blocked.join("；"));
+						setNoteDetail(split.detail);
 						setSize(inpaintBoardSizeOf(body));
 						setSourceSrc(inpaintBoardImageSrcOf(body));
 					})
@@ -19131,8 +20406,12 @@ const CARD_ART_ASSET_REV = "1.0.0";
 						   提交出去的是另一套。不一致时把服务端那句话端出来（没有就用同族那句），并留下路径
 						   让用户至少知道盘上那张是谁的。 */
 						if (inpaintLayerFitsOf(mask, size) === false) {
-							const auditNotes = inpaintFormNoteKeepOf(inpaintBoardNotesOf(body));
-							setNote(auditNotes.length > 0 ? auditNotes.join("；") : inpaintLayerSizeNoteOf(mask, size));
+							/* 1.0.1 需求①（R1）：同一把两层的刀 —— 尺寸不一致那句（服务端 maskSizeAudit 或本卡
+							   自己补的那句）是阻断性的，留在常驻行；同批里若有审计类的捡回细节（这一路目前只有
+							   sizeMatch 的说明句），进「细节」。常驻行不许因为这一改动而变空。 */
+							const auditSplit = inpaintFormNoteSplitOf(inpaintBoardNotesOf(body));
+							setNote(auditSplit.blocked.length > 0 ? auditSplit.blocked.join("；") : inpaintLayerSizeNoteOf(mask, size));
+							setNoteDetail(auditSplit.detail);
 							return;
 						}
 						maskPathRef.current = mask.path || "";
@@ -20122,6 +21401,46 @@ const CARD_ART_ASSET_REV = "1.0.0";
 						)
 					: null,
 				note === "" ? null : h("div", { "data-inpaint-note": "1", style: INPAINT_FORM_NOTE_STYLE }, note),
+				/* 1.0.1 需求①（R1）：捡回 / 审计那一层 —— 【默认不渲染】，点这一枚「细节」才展开。
+				   常驻行只留会阻断、或会改变「提交的是哪一份」的那几句；0.9.11 那一大段旧蒙版枚举
+				   （库里另有几份 · 各自字节与 mtime · 旧命名还是别的会话 · 怎么沿用其中一份）落在这里，
+				   蒙版编辑预览因此不再被一屏审计文字刷过去。服务端 notes / 日志 / 工具回执一个字都没删。
+				   这一枚是【控件名】（和「复位」「清空蒙版」同类），所以按钮上只有两个字、不写解释句：
+				   条数与「这是什么」放 title / aria-label。不用 flex-end（0.9.x 那批夹具靠它认页脚）；
+				   onPointerDown 自己 stopPropagation —— 这张卡上挂着画笔的 pointer 处理器，
+				   不挡住会在视口外误起一笔（同族视角按钮 / 重试图标的写法）。 */
+				noteDetail.length === 0
+					? null
+					: h(
+							"div",
+							{ "data-inpaint-note-detail-row": "1", style: { display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" } },
+							h(
+								"button",
+								{
+									"data-inpaint-note-detail-toggle": "1",
+									"data-inpaint-note-detail-open": noteDetailOpen === true ? "true" : "false",
+									"data-inpaint-note-detail-count": String(noteDetail.length),
+									type: "button",
+									title: `捡回细节（${noteDetail.length} 条）：库里另有哪几份旧蒙版、各自的字节与时间、怎么沿用其中一份 —— 这一段只决定你看不看得见，不改变这一发提交出去的是哪一份`,
+									"aria-label": noteDetailOpen === true ? "收起局部重绘的捡回细节" : "展开局部重绘的捡回细节",
+									onPointerDown: (event) => event.stopPropagation(),
+									onClick: () => setNoteDetailOpen((open) => open !== true),
+									style: INPAINT_FORM_BUTTON_STYLE,
+								},
+								"细节",
+							),
+							noteDetailOpen === true
+								? h(
+										"div",
+										{
+											"data-inpaint-note-detail": "1",
+											/* 细节那一层排得更小、更暗：它是排查用的，不该和常驻的阻断句抢视线。 */
+											style: { ...INPAINT_FORM_NOTE_STYLE, fontSize: "12px", opacity: 0.8 },
+										},
+										noteDetail.join("；"),
+									)
+								: null,
+						),
 				/* board 读失败时给一枚重试图标（无文字），点一下重拉一次原图信息。 */
 				board.error === ""
 					? null
@@ -20241,23 +21560,27 @@ const CARD_ART_ASSET_REV = "1.0.0";
 					denoiseView.bound !== true
 						? h("span", { "data-inpaint-denoise-hint": "1", style: INPAINT_FORM_NOTE_STYLE }, denoiseView.present ? "这条条目没接降噪" : "服务端没交降噪信息")
 						: null,
-					/* 「不调」只在用户真的动过滑杆之后出现：按下去回到「未调整」那一态 = 这一发不发这一键
-					   （不是把降噪设成 0 —— 那需要用户自己把滑杆拖到 0，两回事）。 */
+					/* 1.0.1 需求③（R3）：这一枚【按钮名】从「不调」改成「复位」——用户读不出「不调」是哪一下
+					   （读起来像「这次不调整」而不是「把这一键退回默认」）。语义一个字没动：
+					   它只在用户真的动过滑杆之后出现，按下去回到「未调整」那一态 = 这一发不发这一键
+					   （不是把降噪设成 0 —— 那需要用户自己把滑杆拖到 0，两回事；见 inpaintDenoiseSendOf 的 touched 分支）。
+					   锚点 data-inpaint-denoise-reset 也照旧，tests/verify-0.9.6-inpaint-editor.mjs 那三枚语义钉
+					   （workflow-default + 不带 denoise）原样跑得动。 */
 					denoiseTouched === true && denoiseView.bound === true
 						? h(
 								"button",
 								{
 									"data-inpaint-denoise-reset": "1",
 									type: "button",
-									title: "回到「不调整」：这一发不发降噪这一键，插件按这条工作流自己那份跑",
-									"aria-label": "不调整降噪",
+									title: "复位降噪：回到「不调整」那一态，这一发不发降噪这一键，插件按这条工作流自己那份跑",
+									"aria-label": "复位降噪（回到按这条工作流默认跑）",
 									onClick: () => {
 										setDenoiseTouched(false);
 										setDenoiseValue(null);
 									},
 									style: INPAINT_FORM_BUTTON_STYLE,
 								},
-								"不调",
+								"复位",
 						  )
 						: null,
 				),
@@ -20356,6 +21679,12 @@ const CARD_ART_ASSET_REV = "1.0.0";
 						apply() 阶段就跑，首帧的产物窗格已经在正确位置（不用等设置面板加载）。
 						/comfyui/settings 不可用（老宿主 404）才退回 client-config —— 那条只有已解析值，
 						分不出存值与缺省，只能整个照它。 */
+						/* 1.0.1 需求⑤（R5）：下面那两条 setGalleryPosition(...) 调用【字节未动】（它们仍是
+						tests/verify-inline-gallery.mjs:472 与 tests/gallery_fixture_test.cjs:471/:472 的锚），
+						但从 1.0.1 起模块 store 的 setter 是【空操作】—— 喂进来的值（老 settings.json 里存过的
+						"strip"、老 client-config 里的 galleryPosition、老 web bundle 的直接调用）一律落不了地，
+						位置恒为 GALLERY_POSITION_DEFAULT = "dialog"（放进会话流）。这一段留着只为「读到什么」
+						这条形状不变，它不再决定布局。 */
 						void window
 							.fetch("/comfyui/settings", { cache: "no-store" })
 							.then((response) => (response.status === 404 ? Promise.reject(new Error("404")) : response.ok ? response.json() : null))
@@ -20405,6 +21734,33 @@ const CARD_ART_ASSET_REV = "1.0.0";
 							return unregister;
 						}),
 					"comfyui: session input bridge (1.0.0 M2)",
+				);
+				/* 1.0.1 R6（需求⑥）：对话框上方的附件托盘。坐的是【输入桥同一颗槽】—— 宿主在 composerStack 里、
+				   输入框【上方】留给会话作用域槽位的那一层（dsh-client-ui-conversation 的 composer 里那句
+				   `zone !== void 0 && renderSlot("conversation.input.dock", zone)`；宿主自己那枚队列条也在同一颗槽上），
+				   所以宽度、缩进天生与对话框同源 —— 不需要去猜宿主的宽度 token（托盘那枚样式常量里把这条口径写死了）。
+				   order 取 10：输入桥（5，不出图，只把 inputActions 存进盒子）在它下面、宿主队列条（20）在它上面 ⇒
+				   落点正是「队列条之下、输入框之上」那一格，也就是用户说的「对话框上方」。
+				   inject 只要 sessionId：inputActions 是这颗座位的标准 props（apply.ts:318-334 把 shell.actions 塞进
+				   props.inputActions），草稿那一发由 renderSlot 的第二参（zone = { session, input }）当 props 端下来 ——
+				   组件里对 props.input / ownerProps.input / useInput 三档都留了退路，读不到就只做「删卡片」并把话说清。
+				   托盘空着时组件渲染 null（连一格布局都不占），但【组件本身常驻挂载】：document 捕获相那份收面要靠它才在场，
+				   「鼠标拖着文件经过时空态也会浮现」就是它在工作。没有会话 ⇒ 宿主根本不给这颗槽渲染（zone 为 undefined）。 */
+				ctx.effect(
+					() =>
+						slots.inject("conversation.input.dock", () => {
+							const unregister = slots.register(
+								{
+									name: "conversation.input.dock",
+									id: "comfyui.attach-tray",
+									order: 10,
+									inject: (sessionId) => (typeof sessionId === "string" && sessionId.trim() !== "" ? { sessionId } : {}),
+								},
+								ComfyAttachTray,
+							);
+							return unregister;
+						}),
+					"comfyui: composer-top attachment tray (1.0.1 R6)",
 				);
 				/* Plugin-card embedded settings panel (tabs/config area), same
 				key-slot shape as dsh-cost-meter's plugins.bundle.config row. */
@@ -20525,6 +21881,21 @@ const CARD_ART_ASSET_REV = "1.0.0";
 						return unregister;
 					}),
 					"comfyui: turn gallery",
+				);
+				/* 1.0.1 R6：发送信号的哨兵（附件托盘「发出去之后清空」的证据源）。它渲染 null，
+				   只把【这一回合里 user 节点最大的 seq】记进那枚按会话的盒子；不看输入框的变化，也不自己轮询 ——
+				   宿主每一回合都会挂一枚 turnTail occurrence（0.9.3 需求⑦ 取证过的那条老知识），所以每一发都有人替我们看一眼。
+				   order 90：排在 gallery(70)、retry(80) 之后，纯占位不出图，谁也不遮。 */
+				ctx.effect(
+					() =>
+						slots.inject("conversation.chat.turnTail", () => {
+							const unregister = slots.register(
+								{ name: "conversation.chat.turnTail", id: "comfyui.send-watch", order: 90, inject: (sessionId) => ({ sessionId }) },
+								ComfySendWatchTurn,
+							);
+							return unregister;
+						}),
+					"comfyui: send watcher for attachment tray (1.0.1 R6)",
 				);
 				/* 0.5.0 t3（需求①）→ 真机第 44 轮升 A2：comfy_tts_form 的勾选表原先注册在
 				tool.call.toolview。真机取证（lastTtsCard 有值、lastTtsError 为空、用户看不到表）证明

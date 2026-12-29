@@ -20,7 +20,7 @@ import { join } from "node:path";
 
 import { ROUTE_BASE } from "../lib/http.js";
 import { MAX_SKILL_FILE_BYTES, createWorkflowStore } from "../lib/workflows.js";
-import { createSettingsStore } from "../lib/settings.js";
+import { GALLERY_POSITION_FIXED, createSettingsStore } from "../lib/settings.js";
 import { MAX_IMPORT_BODY_BYTES, registerSettingsRoutes } from "../lib/routes/settings.js";
 
 let assertions = 0;
@@ -238,6 +238,11 @@ let before = null;
 	statusEq(changed, 200, "改动一批设置（准备回滚）");
 	eq(changed.json?.effective?.imageCount, 7, "改动确实生效（否则后面的回滚断言没有意义）");
 	eq(changed.json?.effective?.galleryPosition, "dialog", "galleryPosition 也改了");
+	/* v1.0.1 需求⑤：这一枚自 1.0.1 起【单独看会白过】—— effective 恒 dialog，POST 什么都不改也照样绿。
+	   所以补两枚硬的：旧字段仍被收下并原样落盘（用户数据不丢），而答案固定在 dialog（旧值不再参与）。
+	   完整语义钉在 tests/verify-gallery-position.mjs，这里只钉「导入/导出这条链没因为固定而坏掉」。 */
+	eq(changed.json?.stored?.galleryPosition, "dialog", "POST 的 galleryPosition 仍照原样进 stored（收值与存盘这条链没被砍，旧 bundle 不 400）");
+	eq(changed.json?.effective?.galleryPosition, GALLERY_POSITION_FIXED, "effective 走的是那枚固定值（导出的 effective 段因此也恒 dialog）");
 
 	/* 顺带把一条技能文件删掉：导入要把它按包里的原样写回来。 */
 	const doomed = wf.getSkill("index2.5-TTS");

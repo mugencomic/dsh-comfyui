@@ -161,12 +161,15 @@ const fields = F.hostSettingsFieldsOf({
 eq(fields.baseUrl, "http://127.0.0.1:8188", "baseUrl 取 stored（输入框里那份），不是 effective");
 eq(fields.effectiveBaseUrl, "http://eff:8188", "effectiveBaseUrl 取 effective");
 eq(fields.position, "dock", "进度位置取 effective.progressPosition");
-eq(fields.galleryPosition, "strip", "galleryPosition 认 stored 里存过的值（effective 那条分不出「没存值」与「存过」）");
+/* 1.0.1 需求⑤（R5）：这条旧钉翻面 —— 旧口径是「stored 存过 strip 就把它映进重读那一屏」，
+   现在这个键整条不在映射里：夹具的 stored 特意还带着 galleryPosition:"strip"（:157），
+   就是为了证「旧包/旧 settings.json 里的残值不会经导入回流到界面」。 */
+eq(fields.galleryPosition, undefined, "1.0.1 需求⑤：stored 里存过的 galleryPosition 不再被映射（导入不复活这个设置项，位置恒为 dialog）");
 eq(fields.imageMp, 4, "像素旋钮按 effective");
 eqJson(fields.counts, { image: 2, tts: 1 }, "每 kind 的重抽数从 effective 的 <kind>Count 组表");
 eq(fields.source, "file", "source 也带上（那一屏顶部那行「来源」要跟着变）");
 eqJson(Object.keys(F.hostSettingsFieldsOf(null)), [], "payload 不是对象 ⇒ 一个字段都不映射（不写空值把面板清掉）");
-eq(F.hostSettingsFieldsOf({ effective: {} }).galleryPosition, undefined, "stored 里没有合法 galleryPosition ⇒ 这个键根本不出现");
+eq(F.hostSettingsFieldsOf({ effective: {} }).galleryPosition, undefined, "1.0.1 需求⑤：stored 缺字段时同样不出现（这条与上一条合起来＝两份 payload 都不会带出这个键）");
 
 section("5. 导入成功的广播：面板重读挂在这一条上（ComfySettings 那段切片被钉死，不能加 effect）");
 let heard = 0;
@@ -525,7 +528,6 @@ if (failed > 0) {
 	console.error(`${failed} FAILURES`);
 	process.exit(1);
 }
-
 
 
 
