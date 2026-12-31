@@ -105,7 +105,7 @@ import { outpaintSourceUrl, rankOutpaintEntries, registerOutpaintRoutes, resolve
    卡片、comfy_inspect、提交四处不可能报出两个落点。蒙版库落在 <store>/masks ⇒ 跟着 store/ 整体迁移
    （lib/data-dir.js 的 MIGRATABLE_ITEMS 里 `store` 是整目录递归拷，不需要单开一项）。 */
 import { registerInpaintRoutes, resolveInpaintEntry } from "./lib/routes/inpaint.js";
-import { INPAINT_NO_LANDING_MARK, findForeignInpaintMasks, inpaintLandingMark, inpaintLandingReport, inpaintPreviewPayload, readInpaintMask, withInpaintDenoiseBinding, withMaskColorBinding } from "./lib/inpaint.js";
+import { INPAINT_NO_LANDING_MARK, findForeignInpaintMasks, findInpaintMaskByCardId, findSessionInpaintMasksForImage, inpaintCardIdOf, inpaintCardIdRejection, inpaintMaskCandidateLines, inpaintMaskCardLines, inpaintMaskSourceNote, inpaintLandingMark, inpaintLandingReport, inpaintPreviewPayload, listInpaintMaskCards, readInpaintMask, withInpaintDenoiseBinding, withMaskColorBinding } from "./lib/inpaint.js";
 /* 0.5.0 TTS 表单 (t2): the voice roster (lib/voices.js) is the single source for both the read-only
    comfy_tts_form tool and GET /comfyui/tts/voices, and ttsFormPayloadOf is the single payload builder
    for both — a tool result and a panel fetch that disagree about the roster is the failure mode this
@@ -3378,6 +3378,69 @@ export function apply(ctx, config) {
 	   inpaintPreviewPayload（卡片 GET /comfyui/inpaint/board 读的是同一份），所以工具预览与卡片表单
 	   不会各算一套。这一卡**没有**外补那套几何/画板概念：蒙版走「落盘 → 上传 → LoadImageMask(channel=red)」，
 	   插件不在运行期改图（保存期注入一次，见 lib/routes/workflows.js 的 inpaintOnSave）。 */
+	/* 1.0.2 t2 (a)(b)(c)：预览表（预览卡）身份 —— 蒙版与「这张预览表」1:1，不与条目名 1:1。
+	   用户 m00822 的原话是要点：「插件应通过之前的『预览表 id』直接复用 —— 蒙版与每个预览表一一对应，
+	   记忆态据此就不应出问题。」0.9.11 R4 把键做成「条目 × 原图 × 会话」，于是同一会话里【换个条目】就换了格子：
+	   条目 A 那张卡上画好的蒙版，换到条目 B 的卡上捡不回来（真机 m00511：H3-image---home 画完，
+	   改问 Qwen-Image-2.1-goohai_home_broken「复用刚才画好的蒙版」⇒「缺少 mask」⇒ 模型 glob 目录，
+	   文件名里连 mask 字样都没有 ⇒ 只能重新画）。下面这两档把成本从模型身上挪回插件身上：
+	   ① 显式点名预览表 id（mask_from_card）⇒ 那张卡 1:1 那份；
+	   ② 没点名 ⇒ 本会话这张图上【最近保存】的那份（跨条目、跨预览表）。
+	   0.9.11 那一格（readInpaintMask）与「只点名不命中」那一段（findForeignInpaintMasks）留在两个调用点各自做：
+	   旧宿主的回落与跨会话隔离必须一眼看得见，tests/verify-description-regression-pins.mjs:277,279
+	   也钉着这两处在 index.js 里各两处。措辞只有一份：lib/inpaint.js 的 inpaintMaskSourceNote，
+	   工具回执与卡片载荷（lib/routes/inpaint.js 的 lookupSessionMask）不会各说各话。 */
+	const pickInpaintCardMask = async ({ entryName = "", absImage = "", sessionKey = "", maskFromCard = "" } = {}) => {
+		const out = { stored: null, from: null, candidates: [], recentCards: [], notes: [] };
+		if (absImage === "") return out;
+		const requested = typeof maskFromCard === "string" ? maskFromCard.trim() : "";
+		const cardWanted = inpaintCardIdOf(maskFromCard);
+		if (cardWanted !== "") {
+			const own = await findInpaintMaskByCardId({ storeDir: wfStore.dir, cardId: cardWanted, imagePath: absImage, sessionId: sessionKey });
+			if (own !== null) {
+				out.stored = own;
+				out.from = { via: "card", cardId: cardWanted, entryName: own.entryNameOfName ?? "", path: own.path };
+				return out;
+			}
+			const otherImage = await findInpaintMaskByCardId({ storeDir: wfStore.dir, cardId: cardWanted, sessionId: sessionKey });
+			if (otherImage !== null) {
+				out.notes.push(`mask_from_card 指的预览表 ${cardWanted} 名下有一份蒙版，但它配的是【别的原图】（${otherImage.path}）：与本次这张原图对不上，插件不拿它顶上 —— 不同原图的蒙版绝不互相命中。改按本会话这张图上最近那份走。`);
+			} else {
+				out.recentCards = await listInpaintMaskCards({ storeDir: wfStore.dir, sessionId: sessionKey, limit: 5 });
+				out.notes.push(`mask_from_card「${requested.slice(0, 60)}」在这个会话的蒙版库里找不到（写错、过期、或那是别的会话那张卡 ⇒ 0.9.11 R4 不会跨会话命中）。${out.recentCards.length === 0 ? "这个会话目前没有任何带预览表 id 的蒙版。" : `这个会话存过蒙版的预览表，把左边那串交回 mask_from_card 即可：\n${inpaintMaskCardLines(out.recentCards).join("\n")}`}`);
+			}
+		} else if (requested !== "") {
+			const reject = inpaintCardIdRejection(maskFromCard, "comfy_inpaint 的 mask_from_card 参数");
+			if (reject !== null) out.notes.push(reject);
+		}
+		/* ② 同会话 + 同原图、跨条目跨预览表：按 mtime 新在前，取最近那份（「多份时最近保存优先」就落在这里）。 */
+		out.candidates = await findSessionInpaintMasksForImage({ storeDir: wfStore.dir, imagePath: absImage, sessionId: sessionKey, limit: 5 });
+		if (out.candidates.length > 0) {
+			out.stored = out.candidates[0];
+			out.from = { via: "session-scan", cardId: out.stored.cardId ?? "", entryName: out.stored.entryNameOfName ?? "", path: out.stored.path };
+			if (cardWanted !== "") out.notes.push(`这张预览表（${cardWanted}）在这张图上还没有自己的蒙版：改用本会话这张图上最近那份（来源见下面那条）。在这张卡上保存一次，它就归 ${cardWanted} 了。`);
+			if (out.candidates.length > 1) {
+				out.notes.push(`本会话这张图上还存着 ${out.candidates.length - 1} 份别的蒙版（已经用的是最近那份；要换就交回它的预览表 id 或绝对路径）：\n${inpaintMaskCandidateLines(out.candidates.slice(1)).join("\n")}`);
+			}
+		}
+		if (out.stored === null && out.recentCards.length === 0 && sessionKey !== "") {
+			out.recentCards = await listInpaintMaskCards({ storeDir: wfStore.dir, sessionId: sessionKey, limit: 5 });
+		}
+		return out;
+	};
+
+	/* 这张预览表自己的 id（1.0.2 t2 (a)）。身份与客户端那张卡对齐：宿主给工具调用的是 exec.callId
+	   （lib/runtime.js:5609 读的是同一把），卡片在浏览器里挂的 data-comfyui-inpaint-card 也是这枚 callId
+	   （client/index.js:21626），所以卡片保存蒙版时带回来的 cardId 与这里铸的是同一串，中间不需要翻译。
+	   拿不到 callId（测试桩 / 老宿主）才现造一枚：一次 preview = 一张新预览表 = 一个新 id，
+	   这件事按【每次调用】铸才对 —— 若按「会话 + 原图」派生，同一张图上开的两张预览表会并成一张，
+	   mask_from_card 就分不开两张卡了。 */
+	const inpaintPreviewCardIdOf = (exec) => {
+		const fromCall = inpaintCardIdOf(exec?.callId ?? exec?.rootCallId ?? "");
+		if (fromCall !== "") return fromCall;
+		return `pc-${Date.now().toString(36)}${Math.floor(Math.random() * 1679616).toString(36).padStart(4, "0")}`;
+	};
+
 	const inpaintPreviewCall = async (args, exec, previewFlag = outpaintFlag(args.preview, "preview"), stFlag = outpaintFlag(args.strict, "strict")) => {
 		const picked = resolveInpaintEntry(wfStore, typeof args.workflow === "string" ? args.workflow : "");
 		/* m00896 真机问题③：这一判定以前写 `picked.error !== null`，而 resolveInpaintEntry 的成功分支
@@ -3415,21 +3478,43 @@ export function apply(ctx, config) {
 		   只有同一会话里画过并保存的那份才会命中；旧会话 / 旧命名那份只点名、不自动用。
 		   下面铸票用的 ticketBase 复用同一个值（sessionIdOf 在 index.js 里的调用次数因此不增）。 */
 		const sessionKey = sessionIdOf(exec);
+		const previewCardId = inpaintPreviewCardIdOf(exec);
+		const maskFromCardArg = typeof args.mask_from_card === "string" ? args.mask_from_card : typeof args.preview_card_id === "string" ? args.preview_card_id : "";
+		let maskFrom = null;
+		let maskCandidates = [];
+		let recentMaskCards = [];
 		if (rawMask !== "") {
 			const maskAbs = isAbsolute(rawMask) ? rawMask : resolve(cwdOf, rawMask);
 			const maskDims = readImageSizeFromPath(maskAbs);
 			mask = { path: maskAbs, width: maskDims?.width ?? null, height: maskDims?.height ?? null };
 			if (maskDims === null) maskNotes.push("mask 这份路径量不出像素尺寸：蒙版得是能读文件头的 PNG（黑底白笔、与原图同尺寸）。");
+			maskFrom = { via: "explicit", path: maskAbs };
 		} else if (absImage !== "") {
-			const stored = await readInpaintMask({ storeDir: wfStore.dir, entryName, imagePath: absImage, sessionId: sessionKey });
-			mask = stored === null ? {} : { path: stored.path, width: stored.width, height: stored.height, bytes: stored.bytes, savedAt: stored.mtime ?? null, alpha: stored.alpha ?? null };
+			/* 1.0.2 t2 (b)：显式 mask（上面那一支）之后先走两档 —— ① 点名的预览表 id（mask_from_card）、
+			   ② 本会话这张图上最近保存的那份（跨条目、跨预览表）；两档都没有才落回 0.9.11 的
+			   「条目 + 原图 + 会话」那一格（readInpaintMask，旧宿主没有 sessionId 时走的就是它），
+			   再没有就只点名（findForeignInpaintMasks：别的会话 / 旧命名那份 —— 0.9.11 R4 的隔离一字未松）。
+			   卡片那一路（lib/routes/inpaint.js 的 lookupSessionMask）次序完全相同 ⇒ 工具预览与卡片画布
+			   不会给出两个答案（0.9.11 R4 那条「画布上有、GET 说没有」的自相矛盾不能回来）。 */
+			const cardPick = await pickInpaintCardMask({ entryName, absImage, sessionKey, maskFromCard: maskFromCardArg });
+			maskNotes.push(...cardPick.notes);
+			maskCandidates = cardPick.candidates;
+			recentMaskCards = cardPick.recentCards;
+			const stored = cardPick.stored === null
+				? await readInpaintMask({ storeDir: wfStore.dir, entryName, imagePath: absImage, sessionId: sessionKey })
+				: cardPick.stored;
+			if (stored !== null && cardPick.from === null) maskFrom = { via: "library", entryName, path: stored.path };
+			else maskFrom = cardPick.from;
+			mask = stored === null ? {} : { path: stored.path, width: stored.width, height: stored.height, bytes: stored.bytes ?? null, savedAt: stored.mtime ?? null, alpha: stored.alpha ?? null };
 			if (stored === null) {
 				const foreign = await findForeignInpaintMasks({ storeDir: wfStore.dir, entryName, imagePath: absImage, sessionId: sessionKey });
 				maskNotes.push(`这次没带 mask，本会话的蒙版库里也没有「这条条目 + 这张原图」存下的那份（0.9.11 起蒙版按会话隔离：别的会话画的蒙版不会替你自动捡回来，那等于用一张模型和你都看不见的旧蒙版）。`
-					+ `办法是这一条：preview:true 的载荷会把【蒙版编辑器】直接长在对话里（就在本条回执下面那张编辑卡），按原图像素尺寸画完点保存，然后再调一次不带 mask 的 preview 或直接提交，插件就取回你刚画的那份。`
-					+ (foreign.length === 0 ? "" : `库里另有 ${foreign.length} 份同条目同原图的旧蒙版（不会自动命中）：${foreign.map((item) => `${item.path}（${item.mtime}${item.legacyNaming ? " · 0.9.10 旧命名那份" : " · 别的会话画的"}）`).join("；")}。确实要沿用哪一份，就把它的绝对路径原样传给 mask。`));
+					+ `办法是这一条：preview:true 的载荷会把【蒙版编辑器】直接长在对话里（就在本条回执下面那张编辑卡），按原图像素尺寸画完点保存，然后再调一次不带 mask 的 preview 或直接提交，插件就取回你刚画的那份；这一发之后换条目、换链，捡回的还是同一份 —— 蒙版与预览表（本次这张的 id 就是 ${previewCardId}）1:1，不与条目 1:1。`
+					+ (foreign.length === 0 ? "" : `库里另有 ${foreign.length} 份同条目同原图的旧蒙版（不会自动命中）：${foreign.map((item) => `${item.path}（${item.mtime}${item.legacyNaming ? " · 0.9.10 旧命名那份" : " · 别的会话画的"}）`).join("；")}。确实要沿用哪一份，就把它的绝对路径原样传给 mask。`)
+					+ (recentMaskCards.length === 0 ? "" : `这个会话别处存过蒙版的预览表（把左边那串交回 mask_from_card 就命中，不必读盘、不必 glob）：\n${inpaintMaskCardLines(recentMaskCards).join("\n")}`));
 			} else {
-				maskNotes.push(`这次没带 mask：用的是【本会话】在蒙版编辑器里存下的那份（${stored.path}，${stored.width}×${stored.height}）。要换一张就在编辑器里重画并保存，或直接传 mask。`);
+				maskNotes.push(inpaintMaskSourceNote(maskFrom));
+				maskNotes.push(`这份蒙版的尺寸：${stored.width}×${stored.height}（本次预览的尺寸核对按它算）。要换一张就在蒙版编辑器里重画并保存，或交 mask / mask_from_card。`);
 			}
 		} else {
 			maskNotes.push("没带 image 也没带 mask：这次预览只能告诉你这条工作流的蒙版落点长什么样，尺寸核对做不了。");
@@ -3461,6 +3546,13 @@ export function apply(ctx, config) {
 			promptDefault: entry?.defaults?.prompt ?? null,
 			strict: stFlag.value,
 			effectiveCount,
+			/* 1.0.2 t2 (a)(d)：这张预览表的 id + 蒙版来历 + 还能捡哪些，全部端在载荷里。
+			   卡片（T3）保存蒙版时要把这枚 cardId 原样带回 POST /comfyui/inpaint/mask 的体里，
+			   于是「同一张卡换条目 / 换链」之后仍指向同一份蒙版（用户 m00822 要的那件事）。 */
+			cardId: previewCardId,
+			maskFrom,
+			maskCandidates,
+			recentMaskCards,
 		});
 		/* strict:true 时预览与提交同一条口径：没有蒙版落点就硬错，而不是让模型拿着一份
 		   landing.detected=false 的表以为这样能重绘出东西（对照扩图那条 kitMissingError 的硬错）。 */
@@ -3489,7 +3581,14 @@ export function apply(ctx, config) {
 			failures: [],
 			draws: 0,
 			attempts: 0,
-			summary: `comfy_inpaint preview（条目「${entryName}」${defaulted ? "，按 ★ 缺省挑的" : ""}）：本次没有提交工作流、没有生成文件、没有 runId、没有占用会话槽。`,
+			summary: `comfy_inpaint preview（条目「${entryName}」${defaulted ? "，按 ★ 缺省挑的" : ""}）：本次没有提交工作流、没有生成文件、没有 runId、没有占用会话槽。本次预览表 id：${previewCardId} —— 蒙版与它 1:1：这张卡上保存的蒙版归这一串，换条目、换链之后捡回的还是同一份；以后要指名复用就把这一串交回 mask_from_card。`,
+			/* 1.0.2 t2 (a)(d)：预览表 id 写在 summary 里，而不是只躺在 payload 某个键里 ——
+			   模型读回执就够了，不需要读盘、不需要 glob，也不需要问用户「蒙版在哪」：
+			   卡片保存的蒙版归这一串，之后 mask_from_card 交回的也是这一串。 */
+			cardId: previewCardId,
+			maskSource: maskFrom,
+			maskCandidates,
+			recentMaskCards,
 			notes,
 			preview: payload,
 		};
@@ -3499,10 +3598,16 @@ export function apply(ctx, config) {
 		defineTool({
 			name: "comfy_inpaint",
 			description:
-				"Local-region edit (inpaint) of a local image through a ComfyUI workflow (kind \"inpaint\"). 什么时候才该用这个工具（0.9.6 真机 m00896 问题②，先看这句再往下看机制）：只有用户明确说「局部重绘」「修脸」「修手」这一类要求，或明确要使用编辑区/蒙版来限定范围时，才调用 comfy_inpaint；用户只是说「重绘图片中的xxx」「去掉图中的xxx」，先调 comfy_edit 做全图编辑 —— **不要**为了能用上 inpaint 去追问用户「xxx 在哪」，也**不要**把 xxx 的位置猜出来、解析出来、替用户画一张遮罩。全图 edit 的效果不满意、或者它对画面其它部分干扰太多时，在【这一轮】给用户的建议里原样加入这句（作为一个选项端出来）：「如果你想更精准地重绘/编辑指定区域，我也可以给你一个编辑区，你（用户）来画出区域后我来执行局部重绘」；用户画好区域（或在蒙版编辑器里保存）之后【直接调这个工具，不带 mask、绝不自己拼蒙版文件名】—— 插件按「这条条目 + 这张原图」从插件蒙版库自动取回那份（库文件名带 sha8，模型无从得知），并在回执里点名它取的是哪个文件；这份取回按【会话】隔离（0.9.11 R4）——同一会话里画过并保存的那份才会命中，别的会话画的那份留在盘上但不会自动用上，回执会点名它、那时你要显式沿用就把它的绝对路径交回来；要让用户给你一张蒙版，唯一正道是带 preview:true 再调一次这个工具 ——【preview:true 会把蒙版编辑器直接长在对话里】（那条回执下面就是那块画布：画、保存、预览都在卡内），用户保存后插件就把它存进蒙版库；只有用户另外给了一张 PNG 的绝对路径或面板已上传的 image_name 时才传 mask。The mask is the whole point of this tool and it is MANDATORY: a black/white PNG whose pixel size equals the main image's (white 255 = the region to repaint), read by the plugin through LoadImageMask with channel \"red\" — never through LoadImage's alpha, which in ComfyUI means 1-alpha and silently degrades a no-alpha PNG into a 64×64 all-zero mask (the picture renders and nothing is repainted). Pass `mask` as the absolute path of that PNG, or the path the plugin's mask store handed back (POST /comfyui/inpaint/mask — the in-dialog mask editor saves there; since 0.9.11 R4 that automatic lookup is **session-scoped**: a mask painted in another session stays on disk but is NOT picked up automatically, the receipt names such files and you may pass one of their absolute paths explicitly), or an already-uploaded image_name; when you omit `mask` the plugin looks up the mask it stored for THIS entry + THIS image **in this session** and says so in the receipt, and if there is none the call is refused rather than run without one — and that is exactly when `preview: true` earns its keep: it renders the mask editor right in the conversation, so the user paints it and the plugin stores it. The plugin never scales a mask for you: a size mismatch comes back as a note, and on a strict run it is refused. Landing discipline: only call this tool on an entry whose catalogue row carries [蒙版入口: #<node>.<input>] — that mark means the graph has an input that actually receives a mask (either the plugin-injected #dsh_inpaint_mask or one the author wired). A row carrying [无蒙版入口] cannot repaint: do not call this tool there, tell the user to switch entry or wire a mask source in the editor. Prompt discipline (this is where this kind of workflow gets misunderstood): (1) write the prompt in the shape the entry's own default prompt uses — the board payload returns it as `promptDefault`, the entry's defaults block; keep its language and its structure, do not invent a new template. (2) do NOT write pipeline words such as 「重绘」「修复」「inpaint」「扩图」「局部」「修一修」 — the prompt describes the picture content you want inside the masked area (subject, object, material, lighting), not the plugin operation. 【0.9.10 需求3】 Reference slots work like the ordinary image-edit kind: `image` is the main picture the mask belongs to, `image2`…`image8` are extra reference pictures and only land where that entry reserves them (rows marked [多图输入]); a reference image is a picture you pass, not a workspace chore — pass the absolute path exactly as the user gave it (a tray file or chat attachment counts), never copy, move, rename or re-encode it first. Do NOT invent sizing: `mp` / `width` / `height` only take effect on an entry that binds a size node, and on any other entry the plugin drops them and names that in the receipt — so pass them only when the user explicitly stated that number. `count` 1–4 means how many takes this submission draws (seed increments per take), NOT how many times the masked region is repainted. `preview: true` computes and returns the board payload (source/mask dims, sizeMatch, landing, promptDefault, promptDiscipline) WITHOUT submitting — no files, no runId, no session slot; use it when the user has not yet drawn or confirmed a mask. `strict: true` turns the two soft things into hard errors (no landing, mask/main size mismatch). This tool has no steps/cfg/denoise/debug knobs: the plugin does not tune sampling for you. Same discipline for the knobs this tool does have: pass `seed` and `count` only when the user explicitly stated that exact number in this conversation — never guess, tune, re-roll, or add draws they did not ask for; when omitted the entry's defaults block and the panel settings apply.",
+				"Local-region edit (inpaint) of a local image through a ComfyUI workflow (kind \"inpaint\"). 什么时候才该用这个工具（0.9.6 真机 m00896 问题②，先看这句再往下看机制）：只有用户明确说「局部重绘」「修脸」「修手」这一类要求，或明确要使用编辑区/蒙版来限定范围时，才调用 comfy_inpaint；用户只是说「重绘图片中的xxx」「去掉图中的xxx」，先调 comfy_edit 做全图编辑 —— **不要**为了能用上 inpaint 去追问用户「xxx 在哪」，也**不要**把 xxx 的位置猜出来、解析出来、替用户画一张遮罩。全图 edit 的效果不满意、或者它对画面其它部分干扰太多时，在【这一轮】给用户的建议里原样加入这句（作为一个选项端出来）：「如果你想更精准地重绘/编辑指定区域，我也可以给你一个编辑区，你（用户）来画出区域后我来执行局部重绘」；用户画好区域（或在蒙版编辑器里保存）之后【直接调这个工具，不带 mask、绝不自己拼蒙版文件名】—— 插件按「这条条目 + 这张原图」从插件蒙版库自动取回那份（库文件名带 sha8，模型无从得知），并在回执里点名它取的是哪个文件；这份取回按【会话】隔离（0.9.11 R4）——同一会话里画过并保存的那份才会命中，别的会话画的那份留在盘上但不会自动用上，回执会点名它、那时你要显式沿用就把它的绝对路径交回来；要让用户给你一张蒙版，唯一正道是带 preview:true 再调一次这个工具 ——【preview:true 会把蒙版编辑器直接长在对话里】（那条回执下面就是那块画布：画、保存、预览都在卡内），用户保存后插件就把它存进蒙版库；只有用户另外给了一张 PNG 的绝对路径或面板已上传的 image_name 时才传 mask。1.0.2 起蒙版的记忆身份是【预览表（预览卡）id】，不是条目名（用户 m00822 的裁定：跨会话隔离留着，但同会话捡回成本太大）：preview:true 那条回执的 summary 与 preview.cardId 都会写明这一发的预览表 id，这张卡上保存的蒙版与之 1:1 —— 同一张卡换条目、换链之后，省掉 mask 调用捡回的是【同一份】，不再因为条目名换了格子而落到「缺少 mask」（真机 m00511 就是这个坑）；要指名复用之前某张预览表的蒙版，交 `mask_from_card: <那张预览表的 id>`，插件按它 1:1 取回，**不必**读目录、**不必** glob（库文件名带 sha8，不是给模型猜的）；同一会话同一张原图上存过多份时，缺省取【最近保存】的那份，并在回执里点名它来自哪张预览表、落盘名挂的是哪条条目、绝对路径在哪，要换一份就交那张卡的 id；跨会话仍然隔离（0.9.11 R4）：别的会话画的那份不会自动用上，回执点名它（含绝对路径），确实要沿用就显式交回；不同原图的蒙版绝不互相命中；显式 mask 绝对路径永远最高优先。The mask is the whole point of this tool and it is MANDATORY: a black/white PNG whose pixel size equals the main image's (white 255 = the region to repaint), read by the plugin through LoadImageMask with channel \"red\" — never through LoadImage's alpha, which in ComfyUI means 1-alpha and silently degrades a no-alpha PNG into a 64×64 all-zero mask (the picture renders and nothing is repainted). Pass `mask` as the absolute path of that PNG, or the path the plugin's mask store handed back (POST /comfyui/inpaint/mask — the in-dialog mask editor saves there; since 0.9.11 R4 that automatic lookup is **session-scoped**: a mask painted in another session stays on disk but is NOT picked up automatically, the receipt names such files and you may pass one of their absolute paths explicitly), or an already-uploaded image_name; when you omit `mask` the plugin looks up the mask it stored for THIS entry + THIS image **in this session** and says so in the receipt, and if there is none the call is refused rather than run without one — and that is exactly when `preview: true` earns its keep: it renders the mask editor right in the conversation, so the user paints it and the plugin stores it. The plugin never scales a mask for you: a size mismatch comes back as a note, and on a strict run it is refused. Landing discipline: only call this tool on an entry whose catalogue row carries [蒙版入口: #<node>.<input>] — that mark means the graph has an input that actually receives a mask (either the plugin-injected #dsh_inpaint_mask or one the author wired). A row carrying [无蒙版入口] cannot repaint: do not call this tool there, tell the user to switch entry or wire a mask source in the editor. Prompt discipline (this is where this kind of workflow gets misunderstood): (1) write the prompt in the shape the entry's own default prompt uses — the board payload returns it as `promptDefault`, the entry's defaults block; keep its language and its structure, do not invent a new template. (2) do NOT write pipeline words such as 「重绘」「修复」「inpaint」「扩图」「局部」「修一修」 — the prompt describes the picture content you want inside the masked area (subject, object, material, lighting), not the plugin operation. 【0.9.10 需求3】 Reference slots work like the ordinary image-edit kind: `image` is the main picture the mask belongs to, `image2`…`image8` are extra reference pictures and only land where that entry reserves them (rows marked [多图输入]); a reference image is a picture you pass, not a workspace chore — pass the absolute path exactly as the user gave it (a tray file or chat attachment counts), never copy, move, rename or re-encode it first. Do NOT invent sizing: `mp` / `width` / `height` only take effect on an entry that binds a size node, and on any other entry the plugin drops them and names that in the receipt — so pass them only when the user explicitly stated that number. `count` 1–4 means how many takes this submission draws (seed increments per take), NOT how many times the masked region is repainted. `preview: true` computes and returns the board payload (source/mask dims, sizeMatch, landing, promptDefault, promptDiscipline) WITHOUT submitting — no files, no runId, no session slot; use it when the user has not yet drawn or confirmed a mask. `strict: true` turns the two soft things into hard errors (no landing, mask/main size mismatch). This tool has no steps/cfg/denoise/debug knobs: the plugin does not tune sampling for you. Same discipline for the knobs this tool does have: pass `seed` and `count` only when the user explicitly stated that exact number in this conversation — never guess, tune, re-roll, or add draws they did not ask for; when omitted the entry's defaults block and the panel settings apply.",
 			parameters: {
 				image: { ...IMAGE_PATH_PARAM, required: true, description: `${IMAGE_PATH_PARAM.description} comfy_inpaint 特有：这是**主图**，蒙版必须与它像素尺寸一致；插件不替你缩放蒙版。` },
 				mask: { type: "string", description: "蒙版，**必填**（缺省时插件会去蒙版库里捞「这条条目 + 这张原图」在【本会话】存下的那份，捞到就用并点名，捞不到就硬错，绝不无蒙版提交）。三种写法：① 黑白 PNG 的绝对路径（白=要重绘，与原图同像素尺寸，无 alpha）；② POST /comfyui/inpaint/mask 落盘后交回来的 path（对话里的蒙版编辑器保存的就是这里；0.9.11 R4 起这份库按【会话】隔离 —— 同一会话画的那份会自动命中，旧会话那张留在盘上但不会自动用上，要沿用就把它当 ① 的绝对路径交回来）；③ 面板已上传图的 image_name。缺省没命中时最省事的出路是带 preview:true 再调一次：那一发把蒙版编辑器直接长在对话里。插件按 LoadImageMask 的 channel=\"red\" 读它——不走 LoadImage 的 alpha（那条路在 ComfyUI 里是 1-alpha，没 alpha 干脆退成 64×64 全 0，等于静默不重绘）。" },
+				/* 1.0.2 t2 (b)：蒙版的记忆身份从「条目 × 原图 × 会话」升级为「预览表 × 原图 × 会话」。
+				   这一枚参数就是用户 m00822 要的那条零成本入口：把之前那张预览表的 id 交回来即可，
+				   不需要读目录、不需要 glob（库文件名带 sha8，本来就不是给模型猜的）。
+				   preview_card_id 是同一枚的别名（模型两种写法都会自然写出来），两者都给时取 mask_from_card。 */
+				mask_from_card: { type: "string", description: "要复用【之前某张预览表（预览卡）】画的那份蒙版时交这一枚：值就是那次 preview:true 回执里写明的预览表 id（summary 与 preview.cardId 都有，形如 `call_…` / `pc-…`；也可以来自 mask 落盘回执的 cardId）。插件按它 1:1 取回那份蒙版，不需要你读目录或 glob。同一张预览表换了条目、换了链，之后交这枚 id 捡回的还是同一份 —— 蒙版与预览表 1:1，不与条目 1:1（0.9.11 的「条目 × 原图 × 会话」格子会在换条目时错位，真机 m00511 就是这个坑：条目 A 画完、换条目 B 说「复用刚才画好的蒙版」却报「缺少 mask」）。省掉 mask 也省掉这一枚时，插件按【同会话 + 同原图】取最近保存的那份并在回执里点名它的预览表 id、条目与绝对路径。跨会话仍不自动命中（0.9.11 R4）；显式 mask 绝对路径永远最高优先。id 找不到时插件会点名这个会话存过蒙版的预览表清单，改交那里面的一串即可。" },
+				preview_card_id: { type: "string", description: "mask_from_card 的别名（同义、同校验、同优先级说明）。两个都交 ⇒ 取 mask_from_card。" },
 				/* 0.9.7 ⑬：必填写在【插件的门】上（lib/runtime.js 的 inpaint-prompt-required 步 + 卡片 HTTP 预检 + 卡片 submit 早退），
 				   不写 schema 的 required: true。实测宿主在 execute 之前按 schema 校参数：一旦写成必填，
 				   连 `preview:true` 那一发只读载荷也被顶回来（"invalid arguments: missing required property \"prompt\""），
@@ -3549,21 +3654,47 @@ export function apply(ctx, config) {
 				const absImage = rawImage === "" ? "" : isAbsolute(rawImage) ? rawImage : resolve(cwdOf, rawImage);
 				let maskValue = typeof args.mask === "string" ? args.mask.trim() : "";
 				const extraNotes = [];
+				/* 1.0.2 t2 (b)：两把「指定蒙版」的键都在手上时才说这句 —— 优先级必须在回执里写明，
+				   不能让用户和模型各猜一份。显式绝对路径永远最高。 */
+				const maskFromCardArg = typeof args.mask_from_card === "string" ? args.mask_from_card : typeof args.preview_card_id === "string" ? args.preview_card_id : "";
 				if (picked.defaulted === true && typeof picked.note === "string" && picked.note !== "") extraNotes.push(picked.note);
 				if (maskValue === "") {
 					/* 卡片在蒙版编辑器里画完先落盘（POST /comfyui/inpaint/mask），工具路只带 workflow/image 时
 					   就该捞回那份 —— 捞不到就硬错：需求② 蒙版必填，「没蒙版也提交」= 静默不重绘。 */
 					/* 0.9.11 R4：捞回按会话隔离（与上面 preview 那一路同一口径，队长裁定 3）。 */
 					const sessionKey = sessionIdOf(exec);
-					const stored = absImage === "" ? null : await readInpaintMask({ storeDir: wfStore.dir, entryName, imagePath: absImage, sessionId: sessionKey });
+					/* 1.0.2 t2 (b)(c)：与 preview 那一路同一套四档（见 pickInpaintCardMask 上面那段纪律）：
+					   点名的预览表 id → 本会话这张图最近那份 → 0.9.11 的「条目 + 原图 + 会话」那一格 →
+					   只点名（别的会话 / 旧命名那份，绝对路径写全）。蒙版必填这一条硬错没松，
+					   只是把「捞得到」的范围按【预览表 + 原图 + 会话】放大，不再按条目名换格子。 */
+					const cardPick = absImage === ""
+						? { stored: null, from: null, candidates: [], recentCards: [], notes: [] }
+						: await pickInpaintCardMask({
+							entryName,
+							absImage,
+							sessionKey,
+							maskFromCard: maskFromCardArg,
+						});
+					extraNotes.push(...cardPick.notes);
+					const stored = cardPick.stored !== null
+						? cardPick.stored
+						: absImage === ""
+							? null
+							: await readInpaintMask({ storeDir: wfStore.dir, entryName, imagePath: absImage, sessionId: sessionKey });
 					if (stored === null) {
 						const foreign = absImage === "" ? [] : await findForeignInpaintMasks({ storeDir: wfStore.dir, entryName, imagePath: absImage, sessionId: sessionKey });
 						throw new Error(`缺少 mask：局部重绘必须带蒙版（黑白 PNG 与原图同像素尺寸、白=要重绘）。最快的一条：带 preview:true 再调一次 comfy_inpaint —— preview:true 会把【蒙版编辑器】直接长在对话里（那张编辑卡：画、存、预览都在卡内），保存后再不带 mask 调 preview 或提交，插件会取回你刚画的那份。也可以传① PNG 的绝对路径、② 蒙版编辑器保存后交回来的 path、③ 面板已上传图的 image_name；也可以先在设置页这条条目的卡片里画一张并保存。插件不回落到条目里原来那条 alpha 链：那条链读到的是 1-alpha，没有 alpha 通道的 PNG 在 ComfyUI 里退成 64×64 全 0，等于静默不重绘。`
 							/* 0.9.11 R4：蒙版按会话隔离之后，「库里明明有东西却没命中」必须当场说清，否则模型会以为插件坏了或去瞎猜路径。 */
-							+ (foreign.length === 0 ? "" : `（注意：本会话没有这张图的蒙版，但库里另有 ${foreign.length} 份【别的会话 / 旧命名】的同条目同原图蒙版，它们不会自动命中 —— ${foreign.map((item) => `${item.path}（${item.mtime}）`).join("；")}。要沿用哪一份就把它的绝对路径原样传给 mask。）`));
+							+ (foreign.length === 0 ? "" : `（注意：本会话没有这张图的蒙版，但库里另有 ${foreign.length} 份【别的会话 / 旧命名】的同条目同原图蒙版，它们不会自动命中 —— ${foreign.map((item) => `${item.path}（${item.mtime}）`).join("；")}。要沿用哪一份就把它的绝对路径原样传给 mask。）`)
+							/* 1.0.2 t2 (d)：同会话别处存过的预览表当场点名（含 id 与绝对路径），模型省掉 glob 这一步。 */
+							+ (cardPick.recentCards.length === 0 ? "" : `（这个会话存过蒙版的预览表，把左边那串交回 mask_from_card 就命中：\n${inpaintMaskCardLines(cardPick.recentCards).join("\n")}）`)
+						);
 					}
 					maskValue = stored.path;
-					extraNotes.push(`这次没带 mask：用的是【本会话】在蒙版编辑器里存下的那份（${stored.path}，${stored.width}×${stored.height}）。要换一张就在蒙版编辑器里重画并保存，或直接传 mask。`);
+					extraNotes.push(inpaintMaskSourceNote(cardPick.from ?? { via: "library", entryName, path: stored.path }));
+					extraNotes.push(`这份蒙版的尺寸：${stored.width}×${stored.height}（与原图不一致时 strict:true 会被拦，插件不替你缩放）。要换一张就在蒙版编辑器里重画并保存，或交 mask / mask_from_card。`);
+				} else if (typeof maskFromCardArg === "string" && maskFromCardArg.trim() !== "") {
+					extraNotes.push("这次同时交了 mask 与 mask_from_card：显式 mask 绝对路径【优先】，插件按 mask 那份跑，mask_from_card 这一发没有用上（要按预览表复用就别交 mask）。");
 				}
 				const result = await runComfyUI(ctx, config, {
 					kind: "inpaint",

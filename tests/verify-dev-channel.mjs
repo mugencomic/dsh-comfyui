@@ -2,8 +2,9 @@
  *
  * 通道的三条硬语义（用户 m00246 裁定，逐条对应用户验收）：
  *   ① 分类清单【显式写死】：edit 一条 image_minimax_h3_image_edit（用户上传的 minimaxH3 非 _home、
- *      可设宽高版）与 upscale 一条 utility_seedvr2_7b_int8_upscale_image_home（用户真机跑通的 SeedVR2
- *      原生模板范例，0.9.9 发版轮从仓库根 workflows/ 移入），其余分类是【空数组 + kindNotes 写「待用户补充」】；
+ *      可设宽高版）、upscale 一条 utility_seedvr2_7b_int8_upscale_image_home（用户真机跑通的 SeedVR2
+ *      原生模板范例，0.9.9 发版轮从仓库根 workflows/ 移入）、1.0.2 增补 inpaint 两条（Qwen-Image-2.1
+ *      局部重绘的 Goohai / Layerstyle 示例链），其余分类是【空数组 + kindNotes 写「待用户补充」】；
  *      不搜索工作区、不自造替代。
  *   ② 判据只有仓库里那一枚 dev/channel.json：生产包不带 dev/（package.json 的 files 白名单没它），
  *      ts 测试的临时复制包也只复制 index.js + lib/ + client/ ⇒ 两种形态下通道是关的，没有用户设置项。
@@ -43,8 +44,15 @@ import { pickWorkflow } from "../lib/pick.js";
 const ROOT = join(import.meta.dirname, "..");
 const DEV_ENTRY = "image_minimax_h3_image_edit";
 const UPSCALE_ENTRY = "utility_seedvr2_7b_int8_upscale_image_home";
+const GOOHAI_ENTRY = "qwen21-inpaint-goohai";
+const LAYERSTYLE_ENTRY = "qwen21-inpaint-layerstyle";
+const INPAINT_ENTRIES = [GOOHAI_ENTRY, LAYERSTYLE_ENTRY];
 const FIXTURE_GRAPH = join(ROOT, "dev", "workflows", "edit", `${DEV_ENTRY}.json`);
 const FIXTURE_UPSCALE_GRAPH = join(ROOT, "dev", "workflows", "upscale", `${UPSCALE_ENTRY}.json`);
+const FIXTURE_INPAINT_GOOHAI_GRAPH = join(ROOT, "dev", "workflows", "inpaint", `${GOOHAI_ENTRY}.json`);
+const FIXTURE_INPAINT_LAYERSTYLE_GRAPH = join(ROOT, "dev", "workflows", "inpaint", `${LAYERSTYLE_ENTRY}.json`);
+const GOOHAI_GRAPH_SHA = "480F5D1F81051BC12CAB84C40F8CE282142AEF4CB6889B1DB1095BEB7BDDCC05";
+const LAYERSTYLE_GRAPH_SHA = "7C12A1A6886CBB8F7D00213AE46E2FDAEB10E7E6B0CD5D26386965255A59D017";
 const FIXTURE_CHANNEL = join(ROOT, "dev", DEV_CHANNEL_FILENAME);
 
 let assertions = 0;
@@ -102,7 +110,7 @@ const repoStoreIndex = join(ROOT, "store", "index.json");
 const repoStoreBefore = existsSync(repoStoreIndex) ? readFileSync(repoStoreIndex, "utf8") : null;
 
 try {
-	/* ── §1 仓库夹具本身：edit + upscale 各一条，其余分类显式留空 ────────────────── */
+	/* ── §1 仓库夹具本身：edit + upscale 各一条、inpaint 两条，其余分类显式留空 ────────── */
 	ok(existsSync(FIXTURE_CHANNEL), `dev/${DEV_CHANNEL_FILENAME} 在仓库里（这条通道的唯一开关）`);
 	const raw = JSON.parse(readFileSync(FIXTURE_CHANNEL, "utf8"));
 	eq(raw.schema, 1, "夹具 schema 标记 = 1");
@@ -112,11 +120,12 @@ try {
 		ok(Array.isArray(raw.kinds[kind]), `kinds.${kind} 是数组（空分类也要写成 []）`);
 		if (kind === "edit") eqJson(raw.kinds[kind], [DEV_ENTRY], `kinds.edit 只有 ${DEV_ENTRY} 这一条`);
 		else if (kind === "upscale") eqJson(raw.kinds[kind], [UPSCALE_ENTRY], `kinds.upscale 只有 ${UPSCALE_ENTRY} 这一条`);
+		else if (kind === "inpaint") eqJson(raw.kinds[kind], INPAINT_ENTRIES, `kinds.inpaint 恰是 1.0.2 的两条示例链（${INPAINT_ENTRIES.join("、")}）`);
 		else eq(raw.kinds[kind].length, 0, `kinds.${kind} 是【空数组】（本轮没这一类，也不去工作区找替代）`);
 	}
 	for (const kind of WORKFLOW_KINDS) ok(typeof raw.kindNotes[kind] === "string" && raw.kindNotes[kind] !== "", `kindNotes.${kind} 写了话`);
-	for (const kind of WORKFLOW_KINDS.filter((k) => k !== "edit" && k !== "upscale")) ok(/待用户补充/.test(raw.kindNotes[kind]), `kindNotes.${kind} 注明「待用户补充」`);
-	eq(raw.entries.length, 2, "entries 恰两条（edit 与 upscale，别的分类没被偷偷补上）");
+	for (const kind of WORKFLOW_KINDS.filter((k) => k !== "edit" && k !== "upscale" && k !== "inpaint")) ok(/待用户补充/.test(raw.kindNotes[kind]), `kindNotes.${kind} 注明「待用户补充」`);
+	eq(raw.entries.length, 4, "entries 恰四条（edit、upscale 与 1.0.2 的 inpaint 两条，别的分类没被偷偷补上）");
 	eq(raw.entries[0].name, DEV_ENTRY, "edit 条目的名字");
 	ok(raw.entries[0].skill === null || raw.entries[0].skill === "" || raw.entries[0].skill === undefined, "夹具条目不带 skill 路径（技能文件属于用户 store，不属于 dev 夹具）");
 	ok(/store\/index\.json/.test(raw.provenance ?? "") && /store\/workflows\/edit\//.test(raw.provenance ?? ""), "provenance 写明元数据与图副本取自本机 store");
@@ -127,12 +136,25 @@ try {
 	ok(raw.entries[1].skill === null || raw.entries[1].skill === "" || raw.entries[1].skill === undefined, "upscale 条目也不带 skill 路径");
 	ok(raw.entries[1].bindings.some((b) => b.node === "66:57" && b.input === "resize_type.multiplier" && b.ph === "target_mult"), "upscale 条目把目标绑在 ResizeImageMaskNode.resize_type.multiplier");
 	ok(/3B639791294DBC8545EB6431119758AB801BCEE0E2ED947A15D91B14B8150A0F/.test(raw.provenance ?? ""), "provenance 写明 upscale 图副本的 SHA256");
+	for (const [index, name, tag, file] of [
+		[2, GOOHAI_ENTRY, "Goohai蒙版处理", `workflows/inpaint/${GOOHAI_ENTRY}.json`],
+		[3, LAYERSTYLE_ENTRY, "Layerstyle蒙版处理", `workflows/inpaint/${LAYERSTYLE_ENTRY}.json`],
+	]) {
+		const row = raw.entries[index];
+		eq(row.name, name, `raw.entries[${index}] 是 inpaint 示例条目 ${name}`);
+		eq(row.kind, "inpaint", `${name} 的 kind = inpaint`);
+		eq(row.file, file, `${name} 的 file 是 dev/ 下的相对路径`);
+		ok(Array.isArray(row.tags) && row.tags.includes(tag), `${name} 的 tags 含「${tag}」`);
+		ok(row.settings === null, `${name} 不钉条目级 settings`);
+		ok(row.skill === null || row.skill === "" || row.skill === undefined, `${name} 不带 skill 路径`);
+	}
+	ok(raw.provenance.includes(GOOHAI_GRAPH_SHA) && raw.provenance.includes(LAYERSTYLE_GRAPH_SHA), "provenance 写明两条 inpaint 图副本的 SHA256");
 
 	const channel = readDevChannel(ROOT, { log: silentLog });
 	eq(channel.enabled, true, "readDevChannel(仓库) → enabled");
 	eq(channel.source, "file", "readDevChannel(仓库) 的 source = file");
 	eqJson(channel.warnings, [], "真夹具读下来【零告警】（ kinds / kindNotes / entries 互相对得上）");
-	eq(channel.names.length, 2, "通道条目两条");
+	eq(channel.names.length, 4, "通道条目四条");
 	const meta = channel.entries[0];
 	eq(meta.kind, "edit", "那条条目 kind = edit（不是 image：可设宽高的 minimaxH3 是编辑条目）");
 	eq(meta.file, `workflows/edit/${DEV_ENTRY}.json`, "夹具条目的 file 是 dev/ 下的相对路径");
@@ -157,6 +179,33 @@ try {
 	const upscaleGraph = JSON.parse(readFileSync(FIXTURE_UPSCALE_GRAPH, "utf8"));
 	ok(isApiGraph(upscaleGraph), "upscale 图副本是 ComfyUI API 格式");
 	eq(sha256(FIXTURE_UPSCALE_GRAPH), "3B639791294DBC8545EB6431119758AB801BCEE0E2ED947A15D91B14B8150A0F", "upscale 图副本 SHA256 与 provenance 一致（= 原根 workflows/ 那份的原样移动）");
+	const goohaiMeta = channel.entries[2];
+	eq(goohaiMeta.name, GOOHAI_ENTRY, "第三条通道条目 = Goohai 局部重绘链");
+	eq(goohaiMeta.kind, "inpaint", "Goohai 条目 kind = inpaint");
+	eq(goohaiMeta.file, `workflows/inpaint/${GOOHAI_ENTRY}.json`, "Goohai 条目的 file 是 dev/ 下的相对路径");
+	eqJson(goohaiMeta.tags, ["Goohai蒙版处理"], "Goohai 条目的链标签随元数据带过来");
+	eq(goohaiMeta.skill, null, "Goohai 通道条目的 skill 归一为 null");
+	ok(goohaiMeta.rewriteBypass && goohaiMeta.rewriteBypass.detected === true && goohaiMeta.rewriteBypass.reason === "rewrite-chain", "Goohai 条目保留 rewriteBypass（#255.prompt 的改写链在提交时旁路）");
+	ok((goohaiMeta.bindings ?? []).some((b) => b.node === "dsh_prompt" && b.input === "value" && b.ph === "prompt"), "Goohai 的 prompt 绑在旁路注入节点 dsh_prompt.value");
+	ok((goohaiMeta.bindings ?? []).some((b) => b.node === "310" && b.input === "image" && b.ph === "image_name"), "Goohai 的 image_name 绑在 #310 LoadImage.image");
+	ok((goohaiMeta.bindings ?? []).some((b) => b.node === "267" && b.input === "noise_seed" && b.ph === "seed"), "Goohai 的 seed 绑在 #267 RandomNoise.noise_seed");
+	const goohaiGraph = JSON.parse(readFileSync(FIXTURE_INPAINT_GOOHAI_GRAPH, "utf8"));
+	ok(isApiGraph(goohaiGraph), "Goohai 图副本是 ComfyUI API 格式");
+	eq(sha256(FIXTURE_INPAINT_GOOHAI_GRAPH), GOOHAI_GRAPH_SHA, "Goohai 图副本 SHA256 与 provenance 一致（= 源文件原样字节复制）");
+	const layerstyleMeta = channel.entries[3];
+	eq(layerstyleMeta.name, LAYERSTYLE_ENTRY, "第四条通道条目 = Layerstyle 局部重绘链");
+	eq(layerstyleMeta.kind, "inpaint", "Layerstyle 条目 kind = inpaint");
+	eq(layerstyleMeta.file, `workflows/inpaint/${LAYERSTYLE_ENTRY}.json`, "Layerstyle 条目的 file 是 dev/ 下的相对路径");
+	eqJson(layerstyleMeta.tags, ["Layerstyle蒙版处理"], "Layerstyle 条目的链标签随元数据带过来");
+	eq(layerstyleMeta.skill, null, "Layerstyle 通道条目的 skill 归一为 null");
+	ok(layerstyleMeta.rewriteBypass && layerstyleMeta.rewriteBypass.detected === true && layerstyleMeta.rewriteBypass.reason === "self-encode", "Layerstyle 条目保留 rewriteBypass（#17.prompt 的自编码提示词在提交时旁路）");
+	ok((layerstyleMeta.bindings ?? []).some((b) => b.node === "3" && b.input === "image" && b.ph === "image_name"), "Layerstyle 的 image_name 绑在 #3 LoadImage.image");
+	ok((layerstyleMeta.bindings ?? []).some((b) => b.node === "20" && b.input === "seed" && b.ph === "seed"), "Layerstyle 的 seed 绑在 #20 KSampler.seed");
+	eq(layerstyleMeta.multiImageInput, true, "Layerstyle 图是多图编辑入口（multiImageInput 随图带过来）");
+	eq(layerstyleMeta.imageSlotMax, 8, "Layerstyle 多图槽上限 = 8");
+	const layerstyleGraph = JSON.parse(readFileSync(FIXTURE_INPAINT_LAYERSTYLE_GRAPH, "utf8"));
+	ok(isApiGraph(layerstyleGraph), "Layerstyle 图副本是 ComfyUI API 格式");
+	eq(sha256(FIXTURE_INPAINT_LAYERSTYLE_GRAPH), LAYERSTYLE_GRAPH_SHA, "Layerstyle 图副本 SHA256 与 provenance 一致（= 源文件原样字节复制）");
 
 	/* ── §2 只读叠加：读得到、写不进去、store 其余照常 ───────────────────────── */
 	const storeDir = mkTemp("dsh-devchan-store-");

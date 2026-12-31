@@ -731,7 +731,13 @@ has(boardDefault.body.notes.join("|"), "排第一", "defaulted 把用了哪条�
 eq(inpaintQueryError(new URL("http://x/?image=a.png", "http://127.0.0.1").searchParams), null, "inpaintQueryError：image 在 ⇒ 通过");
 has(inpaintQueryError(new URL("http://x/", "http://127.0.0.1").searchParams) ?? "", "缺少 image", "inpaintQueryError：缺 image 的中文文案");
 eq(inpaintQueryCwd(new URL(`http://x/?cwd=${encodeURIComponent("relative/path")}`, "http://127.0.0.1").searchParams), "", "查询里的 cwd 只有绝对路径才当基准（相对路径一律空，同扩图口径）");
-eqJson([...INPAINT_QUERY_FIELDS], ["workflow", "image", "mask", "sessionId", "cwd"], "board/mask 查询串字段名单");
+/* 1.0.2 t2 (b)：查询串多收一枚 cardId = 这张预览表自己的 id（board 与 mask GET 用它按 1:1 找回蒙版）。
+   名单加在末尾：前面五把（workflow/image/mask/sessionId/cwd）位置一字不动，老调用点不受影响。 */
+eqJson([...INPAINT_QUERY_FIELDS], ["workflow", "image", "mask", "sessionId", "cwd", "cardId"], "board/mask 查询串字段名单（1.0.2 t2 起含预览表 id）");
+eq(INPAINT_QUERY_FIELDS.includes("cardId"), true, "1.0.2 t2 (b)：cardId 进查询串白名单（不带这一键 ⇒ 行为与 0.9.11 逐字相同）");
+eq(INPAINT_MASK_BODY_FIELDS.includes("cardId"), true, "1.0.2 t2 (a)：蒙版落盘体收 cardId（这张卡 1:1 那份的身份）");
+eq(INPAINT_RUN_FIELDS.includes("cardId"), true, "1.0.2 t2 (b)：提交体收 cardId（只做身份，不进 params、不进 ComfyUI）");
+eq([...INPAINT_RUN_FIELDS].indexOf("cardId"), INPAINT_RUN_FIELDS.length - 1, "cardId 加在提交体名单【末尾】：slice(3,11) 那段 image..image8 的位序不被推移");
 eq(INPAINT_MASK_BODY_FIELDS.includes("cwd"), false, "蒙版体白名单里没有 cwd（elite-client 的体形状对得上）");
 
 console.log("--- 10. 路由：run（码位 + 蒙版必填 + 多图槽透传 + 越界键） ---");

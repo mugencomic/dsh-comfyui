@@ -171,6 +171,7 @@ section("2. 邻域那一套是真的（R6 复用，不是另写一份）");
 const V = evaluate(R6, [
 	"ATTACH_TRAY_SURFACE", "ATTACH_TRAY_ASSET_SURFACE", "ATTACH_TRAY_KINDS", "ATTACH_TRAY_REF_STATES", "ATTACH_TRAY_ITEM_CAP",
 	"ATTACH_TRAY_DRAG_DRIFT_MS", "ATTACH_TRAY_EMPTY_HINT", "ATTACH_TRAY_EXT_KINDS", "attachTrayKindOf", "attachTrayIdOf",
+	"ATTACH_TRAY_INTAKE_MIN_HEIGHT", "attachTrayDragFlightOf", "attachTrayIntakeRootStyleOf", "attachTraySentSplitOf", "comfyUserSeqMaxInSnapshotOf",
 	"attachNoteJoin", "attachTrayItemOf", "attachTrayStoredShapeOf", "attachTrayStorageKeyOf", "attachTraySeqClampOf",
 	"attachTraySerializeOf", "attachTrayLoadOf", "attachTraySaveOf", "attachTrayClearOf", "attachTrayVisibleOf",
 	"ATTACH_TRAY_KEEP_SESSIONS", "attachTrayAtClampOf", "attachTrayKeysOf", "attachTrayAtOf", "attachTrayPruneOf", "attachTrayMarkOf",
@@ -434,10 +435,16 @@ section("7. 收下这一拖：图片入库、音视频只写引用、都不自�
 	eq(got.items[0].thumbObjectUrl, "blob:a.png", "这一刻的预览把手挂上了（不存盘，只为当前这一屏）");
 	eq(got.items[1].kind, "audio", "音频卡片在托盘里");
 	eq(got.items[1].storePath, "", "音频【没有】入库路径");
-	match(got.items[1].note, "不入资产库", "音频卡片把「这一轮不入资产库」说出来，不装作入库了");
+	/* 1.0.2 R5 裁定 N-7：这两枚从 match(note,"不入资产库") 翻成【新串在场 + 旧 debug 串缺席】。
+	   断言没有变弱：note 的整串内容照钉，只是钉的是用户看得懂的那一句；机制话术（服务端只认图片、
+	   「不是图／音／视频」这种分类术语）不再出现在卡片上。失败路径那几枚（:447-451「没有入资产库」/none/造不出引用）一字未动。 */
+	eq(got.items[1].note, "已放进对话框（这一项没有入库）。", "音频卡片端的是用户看得懂的那句（1.0.2 R5：不再印「不入资产库」那串机制话术）");
+	nomatch(got.items[1].note, /不入资产库/, "音频卡片上不再出现「不入资产库」那串 debug 话术");
 	eq(got.items[2].kind, "file", "非三类也是一张卡片");
 	eq(got.items[2].storePath, "", "非三类不上传");
-	match(got.items[2].note, "不入资产库", "非三类也把「没入库、只写引用」说明白（不静默）");
+	eq(got.items[2].note, "已放进对话框的 @ 引用。", "非三类同样只端可读的那句（引用进了对话框这件事照说，不静默）");
+	nomatch(got.items[2].note, /这一项不是图／音／视频/, "非三类的卡片不再印「不是图／音／视频」那句机制话术（R5）");
+	nomatch(got.items[2].note, /不入资产库/, "非三类的卡片也不再印「不入资产库」（R5）");
 	deepEq(insertCalls, ['@"D:\\dl\\a.png"', '@"D:\\dl\\b.mp3"', '@"D:\\dl\\c.txt"'], "三类都写 @ 引用：图片取宿主原图路径，音视频与非三类取宿主本地路径");
 	eq(log.submits, 0, "整拖【一次都没 submit】：发送=写入引用，不自动提交（用户自己按发送）");
 	match(got.summary, "托盘收下 3 项", "回执把收下几项、入库几项、写了几条引用印出来");
@@ -949,13 +956,22 @@ console.log([
 	"OUTSTANDING（这一发证不到，必须真机看）：",
 	"  1) 真宿主是否把 zone={session,input} 交给 conversation.input.dock 席位：props.input.draft / draftRev 实际到位否；",
 	"     不到位时组件会退到 ownerProps.input、useInput 两档，都读不到就只删卡片并把话说明白（桩里已跑过那条降级）。",
-	"  2) 真操作系统的拖拽时序：dragenter/dragleave 在跨元素移动时的抖动、按 Esc 取消拖拽后靠漂移计时（" + V.ATTACH_TRAY_DRAG_DRIFT_MS + "ms）收尾；",
+	"  2) 真操作系统的拖拽时序：dragenter/dragleave 在跨元素移动时的抖动；1.0.2 R3 起那枚计时器是【鼠标停了帽】" +
+		"（" + V.ATTACH_TRAY_DRAG_DRIFT_MS + "ms，每来一发拖拽信号就重新武装），按 Esc 取消拖拽最迟这么多毫秒收掉托盘 —— " +
+		"真拖拽里 dragover 的实际频率、以及手停多久算「停了」合不合手，只有真机能判（桩里钉的是信号序列与帽的取值范围）。",
 	"     真浏览器里 URL.createObjectURL 的缩略图质量与释放时机（桩里只钉了「造把手/只释放 blob:」）。",
-	"  3) 托盘与对话框卡片是否【像素级同宽】、以及「上限对齐输入框文本区」在真宿主令牌下的实际高度（桩只钉了样式字面量用同源令牌）。",
+	"  3) 托盘与对话框卡片是否【像素级同宽】、以及「上限对齐输入框文本区」在真宿主令牌下的实际高度（桩只钉了样式字面量用同源令牌）。" +
+		"1.0.2 R3 的空托盘接收条（minHeight " + V.ATTACH_TRAY_INTAKE_MIN_HEIGHT + "）只在【有文件正在被拖】时出现，" +
+		"它把 composer 那一格顶高多少、与输入框接得顺不顺，也要真机看。",
 	"  4) 真发送事件到达那一刻的清空时机（是否在同屏渲染前）、以及 Ctrl+Z 在真宿主草稿里的实际行为（setDraft 整段替换，已知不能单独撤销那次删除）。",
-	"  5) 音视频这一轮【不入资产库】是真口径还是过渡：入库那一版要另开需求，届时把这条钉翻面。",
+	"  5) 音视频这一轮【不进资产库】仍是产品口径（服务端「收下」那条路只认图片）；1.0.2 R5 起卡片上不再解释机制，" +
+		"只印「已放进对话框（这一项没有入库）。」——真要把音视频也入库时另开需求，届时这条 note 与夹具里的字符串一起翻面。",
 	"  6) 跨会话帽（OBS-01）= 最近 8 格：真机上切过 9 个会话再切回最旧那一格，那张【还没发】的卡片会被剪掉（本机的 TTS 结果、扩图卡都是同一档）。",
 	"     够不够用、要不要给用户一条「清掉所有会话的附件托盘记忆」的出口，请在评审里判一句；桩里只钉了『只剪自己前缀、当前会话不挤掉、旧记录先淘汰』这三条机制。",
 	"  7) 发送那一刻插件完全不在场（另一个窗口发的、或插件装载晚于那一发）：内存与落盘都没有水位，读回来会有一屏旧卡片，",
 	"     直到回合尾哨兵补报才清（同一任务内的下一次 effect，用户点不到；桩里钉的是补报之后卡片清掉 + 水位补落盘）。真机确认这一屏不会闪到可被误点。",
+	"  8) 1.0.2 R4 的【即时通道】假设这一格拿得到会话作用域的标准 props 里的 useConversation（docs/1.0.0-input-chain-recon.md:46 那份 SessionStandardProps），",
+	"     并且那份快照里能枚举到 user 节点（本仓没有宿主源码，判点只按本机实测过的三档形状 duck-type：nodes 可枚举 / snapshot.order / timeline.turnOrder+locations.getTurn）。",
+	"     两档都读不到 ⇒ 交 0、什么都不清，清空退回回合尾哨兵那条老路（回合关闭那一刻，晚于发送当刻）。真机要看的是：点发送的【同一屏】卡片就没了、",
+	"     发送失败或取消那一发不误清、以及发送后又拖进来的那几项留在托盘里（这三条桩里都钉了，钉的是桩快照，不是宿主快照）。",
 ].join("\n"));

@@ -215,14 +215,19 @@ window.__ModuleLoader__.load({
 		   的形式顶在表格上方（产物仍在会话资产里，回合尾的交付块照常列出）。 */
 		/* 0.9.6 需求②（T7/C2）：comfy_inpaint（局部重绘）也会产出媒体文件 —— 模型带着 mask 参数直跑
 		   （preview=false 那一支）时成片落在资产里，应当顶在回合开头的画廊格里，所以进这份名单。
-		   卡片里「提交修改」那条走 POST /comfyui/inpaint/run，不是工具调用，不进画廊（跟扩图同理）。 */
+		   卡片里「提交修改」那条走 POST /comfyui/inpaint/run，不是工具调用（跟扩图同理）。
+		   1.0.2 需求③ (b)（用户 m00511「画廊内没有出现产物」）：后半句【不再成立】——那一发的产物现在【要】进
+		   回合画廊。它没有 tool/call 事件可挂，于是靠两路接回本卡：实时那一路用服务端原样回显的 cardRun 认回
+		   这张卡的 callId（见上面 inpaintRememberCardRunOf），刷新之后那一路读本卡快照里的产物行
+		   （见上面 inpaintPersistedCardRows）。两份都落进【本卡那次 comfy_inpaint 调用】的同一个 call 桶，
+		   所以既不会多出一层画廊，也不会把别的回合的产物吃进来 —— 名单本身一字没动。 */
 		/* 0.9.9 需求②（T4）：comfy_upscale（高清放大）同样只产出图片 —— 一次调用恒一张，成片落在
 		   tmp/<会话>/upscale/ 里，应当顶在回合开头的画廊格里。它没有卡片表单（目标要么在会话里说、
 		   要么在面板那一档设），所以这条只有工具调用一路进画廊。 */
 		const GALLERY_TOOL_NAMES = new Set(["comfy_generate", "comfy_edit", "comfy_outpaint", "comfy_inpaint", "comfy_video", "comfy_upscale"]);
 		/* 0.7.8：客户端自报的版本号，只用于真机诊断（启动时打一行、合成拖动时带上）。
 		   它必须与 package.json 的 version 同步——tests/verify-client-report.mjs 钉着这条。 */
-const CLIENT_DIAG_VERSION = "1.0.1";
+const CLIENT_DIAG_VERSION = "1.0.2";
 		/* 0.7.7 真机诊断：把「客户端自己看到的事实」（本包版本、拖动时那份 File 的 name/type/size）
 		   记到服务端环形表里（GET /comfyui/client-report 读回）。宿主按 File.type 分桶，而 synthetic
 		   File 的 type 在浏览器侧与宿主侧未必一致，只有把实际塞进 DataTransfer 的那份记下来，才能
@@ -919,6 +924,65 @@ const CLIENT_DIAG_VERSION = "1.0.1";
 			const cut = key.indexOf("|");
 			return (cut > 0 ? key.slice(0, cut) : key).trim();
 		};
+		/* ---- 1.0.2 需求③ (b)：卡片「提交修改」那一发认回自己那张预览表 ----
+		   卡片提交走 POST /comfyui/inpaint/run（不是 tool 调用）⇒ 宿主不给它记 tool/call 事件；服务端 /jobs
+		   带回来的那一发里也没有 callId，只有一个 cardRun（0.9.10 起的卡内幂等键，lib/runtime.js 原样回显）。
+		   于是回合画廊【收不到】它：inlineSourceInTurn 规则 4 写着「这一轮已经有带 callId 的证据 ⇒ 不带 callId
+		   的来源一律不收」——用户 m00511 说的「画廊内没有出现产物」正是这一条（另一半「无法展示出蒙版图」住在
+		   卡片自己的取图那一段，见下面 inpaintCardSourceAttemptsOf 与 inpaintBoardSourceReasonOf）。两条腿都在这一处接上：
+		     ① 实时这一发：提交时把 cardRun→callId 记进下面这份进程内索引，画廊按 cardRun 回到本卡那一轮、
+		        落进这张卡自己的 call 桶（pending 占位格因此自动让位，不会多出一层画廊）；
+		     ② 刷新之后：索引是进程内的，刷新就没 ⇒ 本卡快照里另存着产物行（inpaintCardGalleryRowsOf），
+		        摊平成台账行喂给同一个 inlineRoundsFor；那份行里【直接带 callId】，不依赖这份索引。
+		   只有 cardRun 认本插件自己铸的那一枚；模型直跑的 comfy_inpaint（exec.callId 权威）一字不变。 */
+		const INPAINT_CARD_RUN_INDEX_MAX = 64;
+		const inpaintCardRunIndex = new Map();
+		/* 这一枚只给回合画廊那一格的【标签】用：卡片提交没有 tool/call 事件，服务端那条作业行的
+		   toolName 是空串（lib/runtime.js:5715 那枚 exec 名兜底，卡片提交没有 exec）⇒ 不补这一枚，
+		   实时那一帧的画廊标题会是空串 —— inlineRoundsFor 那条标签链是 GALLERY_TOOL_LABELS 查不到就用
+		   round.toolName、再没有才退「生成」，而 ?? 不接空串，空串会一路走到标签位。
+		   刷新之后那份走快照里的持久行，行自己带 toolName（inpaintCardGalleryRowOf）。
+		   这一段不放反引号与直引号：tests/verify-1.0.1-client.mjs 的剥注释器按引号认字符串，
+		   注释体里的反引号会把后面一整段读成字符串，那批「可见文案里没有旧按钮名」的钉就会假红。 */
+		const INPAINT_CARD_RUN_TOOL_NAME = "comfy_inpaint";
+		const inpaintRememberCardRunOf = (cardRun, callId, sessionId, toolName) => {
+			if (typeof cardRun !== "string" || cardRun === "" || typeof callId !== "string" || callId === "") return;
+			inpaintCardRunIndex.set(cardRun, {
+				callId,
+				sessionId: typeof sessionId === "string" ? sessionId : "",
+				toolName: typeof toolName === "string" && toolName !== "" ? toolName : INPAINT_CARD_RUN_TOOL_NAME,
+			});
+			while (inpaintCardRunIndex.size > INPAINT_CARD_RUN_INDEX_MAX) {
+				const oldest = inpaintCardRunIndex.keys().next();
+				if (oldest.done === true) break;
+				inpaintCardRunIndex.delete(oldest.value);
+			}
+		};
+		const inpaintCardRunEntryOf = (cardRun) =>
+			(typeof cardRun === "string" && cardRun !== "" ? inpaintCardRunIndex.get(cardRun) : null) ?? null;
+		const inpaintCardRunCallIdOf = (cardRun) => {
+			const hit = inpaintCardRunEntryOf(cardRun);
+			return hit && typeof hit.callId === "string" ? hit.callId : "";
+		};
+		/* 刷新 / 重进会话之后回合画廊的那一份补集：把本会话各张卡快照里存的产物行摊平成【服务端台账那种行】。
+		   行里带 callId（= 这张预览表那次 comfy_inpaint 调用的 id）⇒ 归轮按 callId 硬命中，不靠时间带；
+		   带 cardRun ⇒ 与实时那份重复时只认一份（见 inlineRoundsFor 里的 seenCardRuns）。 */
+		function inpaintPersistedCardRows(sessionId, turn) {
+			const storage = inpaintCardStorageOf();
+			if (!storage) return [];
+			const sid = typeof sessionId === "string" ? sessionId : "";
+			const rows = [];
+			for (const key of inpaintCardPrefKeysOf(storage)) {
+				if (sid !== "" && !key.startsWith(`${INPAINT_CARD_PREFS_PREFIX}${sid}.`)) continue;
+				const snapshot = inpaintCardPrefsReadOf(storage, key);
+				for (const row of inpaintCardGalleryRowsOf(snapshot)) {
+					if (sid !== "" && row.sessionId !== "" && row.sessionId !== sid) continue;
+					if (typeof turn === "string" && turn !== "" && row.turnId !== "" && row.turnId !== turn) continue;
+					rows.push(row);
+				}
+			}
+			return rows;
+		}
 		/* 一条实时来源 —— SSE 推来的在飞作业，或产物带里已经落定的那一条 —— 归一成同一个形状，
 		归属与成轮只读这些字段。服务端 0.5.0 起把 exec.callId / exec.name 摊进 bus job
 		（lib/runtime.js 的 busJobAttribution），所以 callId 是权威键：docs/0.5.0-host-contract.md
@@ -929,11 +993,20 @@ const CLIENT_DIAG_VERSION = "1.0.1";
 			const attempt = source && source.attempt && typeof source.attempt === "object" ? source.attempt : null;
 			const rawCallId = source ? source.callId : undefined;
 			const rawTurnId = source ? source.turnId : undefined;
+			/* 1.0.2 需求③ (b)：卡片提交那一发只带 cardRun ⇒ 先按索引认回本卡的 callId。 */
+			const rawCardRun = source && typeof source.cardRun === "string" ? source.cardRun : "";
+			const directCallId = rawCallId === undefined || rawCallId === null ? "" : String(rawCallId);
+			const resolvedCallId = rawCardRun === "" ? directCallId : inpaintCardRunCallIdOf(rawCardRun) !== "" ? inpaintCardRunCallIdOf(rawCardRun) : directCallId;
+			/* 同一枚索引也补标签：卡片提交那条作业行自己带的是空 toolName（见上面 INPAINT_CARD_RUN_TOOL_NAME 那段）。 */
+			const cardRunEntry = rawCardRun === "" ? null : inpaintCardRunEntryOf(rawCardRun);
+			const ownToolName = source && typeof source.toolName === "string" ? source.toolName : "";
+			const resolvedToolName = ownToolName !== "" ? ownToolName : cardRunEntry && typeof cardRunEntry.toolName === "string" ? cardRunEntry.toolName : "";
 			return {
 				key: String((source && (source.key ?? source.promptId)) ?? ""),
 				promptId: inlinePromptIdOf(source),
-				callId: rawCallId === undefined || rawCallId === null ? "" : String(rawCallId),
-				toolName: source && typeof source.toolName === "string" ? source.toolName : "",
+				callId: resolvedCallId,
+				cardRun: rawCardRun,
+				toolName: resolvedToolName,
 				origin: source && typeof source.origin === "string" ? source.origin : "",
 				turnId: typeof rawTurnId === "string" ? rawTurnId : Number.isFinite(rawTurnId) ? String(rawTurnId) : "",
 				startedAt: Number(source && source.startedAt) || 0,
@@ -1034,7 +1107,11 @@ const CLIENT_DIAG_VERSION = "1.0.1";
 		每一轮自带 files / total —— 「上一轮的图混进这一轮」在结构上就不可能：一份清单里只有这一轮的
 		文件。files 按 attempt.index 排序，交给 tileSlotsOf(…, true) 就是「落一张顶一格」的原位填充，
 		这就是「有占位格但图不进格」的正解（占位与产物走同一份 attempt 作用域）。 */
-		function inlineRoundsFor(snapshot, node, persisted) {
+		/* 1.0.2 需求③ (b)：第四份来源由调用方给 —— 本会话各张卡快照里存的「卡片提交」产物行
+		   （见下面 inpaintPersistedCardRows：卡片提交走 POST /comfyui/inpaint/run，宿主不给它记 tool 事件，
+		   服务端 /jobs 那份又只在插件进程活着那段时间里可得 ⇒ 这一份是「刷新 / 重进会话后画廊仍有产物」的
+		   唯一持久通道）。不传这个回调的旧调用一字不变。 */
+		function inlineRoundsFor(snapshot, node, persisted, persistedCardProvider) {
 			const turn = Number(node && node.turn);
 			if (!Number.isSafeInteger(turn) || turn < 0) return [];
 			const comfy = node && Array.isArray(node.comfy) ? node.comfy : [];
@@ -1046,16 +1123,20 @@ const CLIENT_DIAG_VERSION = "1.0.1";
 			   产物带排在前面（同一抽它更新），账本兜住掉出产物带窗口（0.9.4 起 25 分钟）的那几张 —— 这就是「图不再一张
 			   一张掉到会话底部」那条修法。persisted 不传的旧调用（0.3.0 起的实时那侧）一字不变。 */
 			const persistedRows = Array.isArray(persisted) ? persisted : [];
+			const cardRows = typeof persistedCardProvider === "function" ? persistedCardProvider() : [];
 			const sources = [];
 			const liveKeys = new Set();
+			const liveCardRuns = new Set();
 			for (const job of jobs) {
 				const source = inlineSourceOf(job, false);
 				const id = source.promptId !== "" ? source.promptId : source.key;
 				if (id !== "") liveKeys.add(id);
+				if (source.cardRun !== "") liveCardRuns.add(source.cardRun);
 				if (source.files.length > 0 || source.running) sources.push(source);
 			}
 			const seenRowKeys = new Set();
-			for (const artifact of [...artifacts, ...persistedRows]) {
+			const seenCardRuns = new Set();
+			for (const artifact of [...artifacts, ...persistedRows, ...cardRows]) {
 				const source = inlineSourceOf(artifact, true);
 				// 同一抽的两条来源（在飞作业 + 产物带）只认作业那条，别把文件数翻倍。比对键用 promptId
 				// （产物带那条只有 jobKey，见上面 inlinePromptIdOf），拿不到才退回整条 key。
@@ -1064,6 +1145,12 @@ const CLIENT_DIAG_VERSION = "1.0.1";
 				// 同一抽在产物带与账本里各有一份：按行 key 只认先出现那条（产物带排前 ⇒ 状态更新）。
 				if (source.key !== "" && seenRowKeys.has(source.key)) continue;
 				if (source.key !== "") seenRowKeys.add(source.key);
+				/* 1.0.2 需求③ (b)：卡片那一发同时来自【服务端 /jobs】与【本卡快照】两份 ⇒ 按 cardRun 只认一份。
+				   同一个桶里的文件是逐来源直接拼的（上面 :1087 那一格不做去重），不补这一刀同一张产物会在画廊里出现两遍。 */
+				if (source.cardRun !== "") {
+					if (liveCardRuns.has(source.cardRun) || seenCardRuns.has(source.cardRun)) continue;
+					seenCardRuns.add(source.cardRun);
+				}
 				if (source.files.length > 0) sources.push(source);
 			}
 			const buckets = new Map();
@@ -1428,6 +1515,11 @@ const CLIENT_DIAG_VERSION = "1.0.1";
 		const INLINE_THUMB_PENDING_NOTE = "缩略副本未就绪：这张先用原图显示，拖拽按副本走（副本没就绪就不拖，不去搬原图），副本一就绪下一帧换过来";
 		// 一次 done 抽张 → 一行持久事实。sessionId / turnId / origin 的归一口径与 merge 里那三行一致
 		// （SSE 载荷里会话字段有 session 与 sessionId 两种写法），否则会话归属会分裂成两套。
+		/* 1.0.2 需求③ (b)：卡片「提交修改」那一发（POST /comfyui/inpaint/run）也要进这份账本 ——
+		   服务端 lib/runtime.js 把 body.cardRun 原样回显到 bus job 上，而这一发没有 exec 作用域 ⇒ job 里
+		   没有 callId。按 cardRun 认回本卡那次预览调用的 callId（inpaintCardRunIndex），这条行才归得进
+		   这张卡所在的回合、落进它自己的 call 桶；认不回来（刷新过、索引没了）就由本卡快照那份补（见
+		   inpaintPersistedCardRows）。callId 是作业自带的（模型直跑那几条工具路）时【不改】它。 */
 		const inlineLedgerRowOf = (job, now) => {
 			if (job === null || typeof job !== "object") return null;
 			if (job.state !== "done") return null;
@@ -1446,7 +1538,8 @@ const CLIENT_DIAG_VERSION = "1.0.1";
 				sessionId: typeof job.session === "string" ? job.session : typeof job.sessionId === "string" ? job.sessionId : "",
 				turnId: job.turnId === undefined || job.turnId === null ? "" : String(job.turnId),
 				origin: typeof job.origin === "string" ? job.origin : "",
-				callId: typeof job.callId === "string" ? job.callId : "",
+				callId: typeof job.callId === "string" && job.callId !== "" ? job.callId : inpaintCardRunCallIdOf(typeof job.cardRun === "string" ? job.cardRun : ""),
+				cardRun: typeof job.cardRun === "string" ? job.cardRun : "",
 				toolName: typeof job.toolName === "string" ? job.toolName : "",
 				startedAt: Number.isFinite(Number(job.startedAt)) ? Number(job.startedAt) : 0,
 				total: attempt ? Number(attempt.total) || 0 : Number(job.total) || 0,
@@ -2707,7 +2800,7 @@ const CLIENT_DIAG_VERSION = "1.0.1";
 		素材版本号：换图（或改了 cards/*.webp 的内容）就把这里 bump 一次，浏览器自然当新资源取。
 		tests/verify-card-art.mjs 断言它等于 package.json 的 version，等于把「发版时别忘」变成断言。
 		路由只读 family 这个 query key，多带一个 v 对它完全透明（那边没动，也不在本轮改动范围内）。 */
-const CARD_ART_ASSET_REV = "1.0.1";
+const CARD_ART_ASSET_REV = "1.0.2";
 		const FAMILY_RULES = [
 			{ family: "index-tts", tokens: [], joinedPrefixes: ["indextts"] },
 			{ family: "minimax-h3", tokens: ["minimax", "hailuo"], joinedPrefixes: ["minimax", "hailuo"] },
@@ -3544,6 +3637,97 @@ const CARD_ART_ASSET_REV = "1.0.1";
 					flash("读取工作流列表失败。", "error");
 				}
 			}, []);
+
+			/* ---- 1.0.2 R2（T5）：局部重绘那一页里，带链标签的卡片抽屉多一颗「换链」（Goohai ⇄ Layerstyle）----
+			   形状照下面 0.9.6 那颗「增链」图案（ref 同步防重入 + 状态只画 busy + 成功才 reload），三处有意的差别：
+			   ① 这一发不带 target：服务端在当前那一套与另一套之间切（少一处会漂的判点，设计文档 §5.2）；
+			   ② 换成功后【不】把按钮收起来：换成功 tags 就换向，那颗按钮跟着指向另一套，用户还得能换回来
+				      （开发通道条目本期没有「撤销覆盖」按钮 —— 再点一次换链就是它的 undo，裁定 N-4 / 开放问题 O-4）；
+			   ③ 三态回执都往抽屉那一行里落一条短回执（成功／本来就是那一套／失败），失败那句必须把服务端中文原话
+				      原样带出来，flash 那条横幅只是它的第二次出现，不是替代。
+			   位置钉同下面那段（0.9.6 t33 真机崩溃）：这三枚 hook 必须留在所有条件 return【之前】、也在
+			   renderCard／renderDrawer 首次调用【之前】——hook 挂在出口之后，进编辑态就少 hook ⇒「Rendered fewer
+			   hooks than were rendered by the previous commit」，整块内嵌设置区被插件的错误边界吞掉；声明留在抽屉
+			   调用之后，点开卡片时 inpaintChainSwitchAvailable 还在 TDZ ⇒ ReferenceError，症状同上。
+			   段位（本任务实测出来的硬约束，别随手挪）：这一整块住在下面那段 0.9.6【之前】。那份的回归网按锚点
+			   切片，两枚终点锚都停在下面那条 `void reload();` 的 useEffect 上（tests/verify-0.9.6-outpaint-chain-ui.mjs
+			   :103-104）——把我这段夹进它那段中间，它的桩求值就会读到我的 useState ⇒「useState is not defined」。
+			   两段各自的边界就是那两条锚，谁挪到谁后面都会撞。回归钉：tests/verify-1.0.2-chain-ui.mjs
+			   （真挂整个工厂体：进／出编辑态两帧 hook 计数相等 + 点卡片出那颗按钮 + 按手势点一遍）。 */
+			const [chainSwitchBusyName, setChainSwitchBusyName] = useState("");
+			const [chainSwitchNotes, setChainSwitchNotes] = useState({}); // entry.name → { text, detail, level }：换链短回执
+			const chainSwitchBusyRef = useRef("");
+			const setChainSwitchNoteFor = (name, note) => setChainSwitchNotes((previous) => ({ ...previous, [name]: note }));
+			const switchInpaintChain = async (entry) => {
+				if (chainSwitchBusyRef.current !== "") return; // 连点两下＝两发 POST：ref 是同步的，只看 busy 状态会写出两发
+				chainSwitchBusyRef.current = entry.name;
+				setChainSwitchBusyName(entry.name);
+				try {
+					const result = await jsonPostStatus(INPAINT_CHAIN_ROUTE, inpaintChainSwitchBodyOf(entry.name));
+					const outcome = inpaintChainSwitchOutcomeOf(result);
+					const note = inpaintChainSwitchNoteOf(outcome, inpaintChainTargetVariantOf(entry));
+					setChainSwitchNoteFor(entry.name, { text: note, detail: inpaintChainSwitchDetailOf(outcome), level: outcome.ok ? "ok" : "error" });
+					flash(`「${entry.name}」${note}`, outcome.ok ? "ok" : "error");
+					// 成功才刷列表：新链标签、绑定变化与「换向后的那颗按钮」都跟着 reload 回来；失败条目一个字节没改，不刷（不假装刷新过）。
+					if (outcome.ok === true) await reload();
+				} catch (error) {
+					// fetch 直接抛（离线、宿主掐连接）也算这一发的失败：走同一条失败回执模板，不吞异常、不留未处理 rejection。
+					const note = `换链失败：${error && error.message ? error.message : String(error)}`;
+					setChainSwitchNoteFor(entry.name, { text: note, detail: note, level: "error" });
+					flash(`「${entry.name}」${note}`, "error");
+				} finally {
+					chainSwitchBusyRef.current = "";
+					setChainSwitchBusyName("");
+				}
+			};
+			const renderInpaintChainAction = (entry) =>
+				h(
+					"button",
+					{
+						type: "button",
+						"data-comfyui-inpaint-chain": entry.name,
+						"aria-label": chainSwitchBusyName === entry.name ? `换链中… ${entry.name}` : inpaintChainSwitchAriaOf(entry),
+						title: inpaintChainSwitchTitleOf(entry),
+						disabled: chainSwitchBusyName !== "",
+						onClick: (event) => {
+							if (event && typeof event.stopPropagation === "function") event.stopPropagation(); // 别把这一发冒泡成「点空白收起抽屉」
+							void switchInpaintChain(entry);
+						},
+						/* 宽度仍取 DRAWER_CHAIN_ICON_BTN_W（24px）：抽屉那一行的最坏情况（store 条目 + 中文 chip + 技能
+						   图案）本来就顶到 236px／240px 最窄列，这一枚要是按文字宽度排，就挤掉旁边那几枚图案。
+						   busy 态只画「…」（与那颗「增链」同一画法），「换链中…」这句放进 aria-label —— 24px 的格子里
+						   塞不下四个汉字，这是刻意的取舍；宽度账钉在 tests/verify-1.0.2-chain-ui.mjs §7。 */
+						style: { ...drawerIconButtonStyle, width: `${DRAWER_CHAIN_ICON_BTN_W}px`, fontSize: "11px", lineHeight: "13px", color: "var(--dsw-alias-state-warn-primary, inherit)", cursor: chainSwitchBusyName === entry.name ? "default" : "pointer" },
+					},
+					chainSwitchBusyName === entry.name ? "…" : INPAINT_CHAIN_SWITCH_LABEL,
+				);
+			/* 短回执落在抽屉那一行的空档【之前】（成功／幂等／失败都落）：那一行是 nowrap + overflow:hidden，
+			   回执排 flex:0 1 auto ⇒ 最窄列里它会被挤成省略号，完整那句仍在上面那条横幅里、服务端原话也在 title。
+			   不能在抽屉下面再加第二行：那一格的高度钉死 DRAWER_ROW_H＝卡片上浮量，tests/verify-drawer-align.mjs
+			   :110/:136 钉死这一格，verify-drawer-tags／verify-drawer-skill 还各自钉住「抽屉下方再挂一层覆盖层」
+			   的全文件计数为 0（两块展开块早已改成网格外 fixed）——多一行就盖住下一行卡片。 */
+			const renderInpaintChainNote = (entry) => {
+				const note = chainSwitchNotes[entry.name];
+				if (note === null || note === undefined || typeof note.text !== "string" || note.text === "") return null;
+				return h(
+					"span",
+					{
+						"data-inpaint-chain-note": note.text,
+						title: note.detail || note.text,
+						style: {
+							flex: "0 1 auto",
+							minWidth: 0,
+							fontSize: "11px",
+							lineHeight: "13px",
+							whiteSpace: "nowrap",
+							overflow: "hidden",
+							textOverflow: "ellipsis",
+							color: note.level === "error" ? "var(--dsw-alias-state-error-primary)" : "var(--dsw-alias-label-secondary, inherit)",
+						},
+					},
+					note.text,
+				);
+			};
 
 			/* ---- 0.9.6 t15 需求① · t27：这一页里「没有外补链」的扩图条目，抽屉里给一颗「增链为扩图」 ------
 			   为什么这个入口得在设置页：外补链是【保存期】增的；保存那一步没成功（图里认不出落点、
@@ -5044,6 +5228,14 @@ const CARD_ART_ASSET_REV = "1.0.1";
 						   renderChainAction 里（这一行只有一次调用、不带任何属性字面量）：上面那几枚图案的读屏动作名与
 						   悬停解释各有计数钉，在这一行里内联多写一枚就会把那些钉搞红。宽度算术见 DRAWER_CHAIN_ICON_BTN_W。 */
 						chainActionAvailable(entry) ? renderChainAction(entry) : null,
+						/* 1.0.2 R2（T5）：局部重绘那一页里、带「Goohai蒙版处理／Layerstyle蒙版处理」标签的条目，
+						   这一行里再多一颗「换链」（目标链写在 aria-label 与 title 里）。跟上面那颗同一条家法：
+						   按钮整块住在 reload 之后、0.9.6 那段【之前】的 renderInpaintChainAction 里（为什么住在那儿见那一段末尾的「段位」注释），这一行只有一次调用、不带任何属性字面量
+						   —— 那几枚图案的读屏动作名与悬停解释各有计数钉（tests/verify-drawer-align.mjs:102/:103），
+						   在这一行里内联多写一枚就会把那些钉搞红。宽度仍取 DRAWER_CHAIN_ICON_BTN_W＝24px（宽度账
+						   tests/verify-1.0.2-chain-ui.mjs §7）：dev 条目这一行没有铅笔／标签／删除／技能四枚，
+						   store 条目有 ⇒ 最坏情况（store + 中文 chip + 技能）就是那 236px／240px 的顶格算术。 */
+						inpaintChainSwitchAvailable(entry) ? renderInpaintChainAction(entry) : null,
 						/* 中文透传收成一枚紧凑 chip（勾选框＋两字），整句解释留在 title —— 语义一条没改，
 						只是不再占一整截宽度（原来「中文透传」四个字＋间距在 240px 列里会挤换行）。 */
 						h(
@@ -5055,6 +5247,9 @@ const CARD_ART_ASSET_REV = "1.0.1";
 							h("input", { type: "checkbox", checked: (zhMap || {})[entry.name] === true, onChange: (event) => saveZh && saveZh(entry.name, event.target.checked) }),
 							"中文",
 						),
+						/* 换链那三态的短回执（成功／本来就是那一套／失败）就落在空档之前：失败那句带服务端中文原话。
+						元素本体同样在 renderInpaintChainNote 里，这一行只有一次调用。 */
+						renderInpaintChainNote(entry),
 						h("span", { style: { flex: "1 1 auto", minWidth: 0 } }),
 						// 提示词技能也从文字链收成图标 chip：点开还是原来那块内联面板（只是它现在浮着展开）
 						entry.source === "store" ? h("button", { type: "button", "aria-label": skill ? `收起 ${entry.name} 的提示词技能` : `${entry.name} 的提示词技能`, title: skill ? "收起提示词技能" : "查看／启用／删除该工作流的提示词技能", onClick: () => void openSkillArea(entry), style: drawerIconButtonStyle, ref: (node) => { skillAnchorRef.current = node; } }, drawerIcon(DRAWER_ICON_PATHS.skill)) : null,
@@ -7813,12 +8008,24 @@ const CARD_ART_ASSET_REV = "1.0.1";
 		   前八格就没人管了（观察 OBS-01）。这一档照本机已有的两处写法收口：
 		   readTtsResult 只留最近 8 条（:11705 起）、扩图卡 OUTPAINT_CARD_PREFS_KEEP = 8（:14885）。 */
 		const ATTACH_TRAY_KEEP_SESSIONS = 8;
-		/* 拖拽漂移的收尾帽：dragover 在真拖拽里每隔几百毫秒会再发一次，所以「最后一次信号 + 这一段时间」
-		   还没人接手就把浮现态收掉 —— 按 Esc 取消拖拽时既没有 dragleave（relatedTarget 为空那一发也不一定来）
-		   也没有 drop，不加这一条托盘会一直杵在那儿（1.0.0 的夹具把捕获相那四类钉成死名单，不能靠加 dragend 补救）。 */
-		const ATTACH_TRAY_DRAG_DRIFT_MS = 1200;
+		/* 拖拽的「鼠标停了帽」（1.0.2 R3 改了语义，名字与值域照旧）：
+		   1.0.1 把它当【拖拽超时】用 —— 只由 onFilesDrag(true) 那一发武装一次，而那一发是边沿触发的
+		   （installAssetTrayFileDropGuard 里 filesDrag 只在值变了才广播），于是真拖拽里 dragover 再密也推不动
+		   这一段时间：手停在半空一秒多，托盘就在拖拽【进行中】收掉（1.0.2 根因 R3-1）。
+		   1.0.2 起这一段时间由【每一次拖拽信号】重新武装：捕获相那四类 dragenter/dragover/dragleave/drop 每一发
+		   都会经 hover() → onSurfaceChange 落到组件（hover() 不去重），所以【手还在动，托盘就不收】；
+		   手真的停住超过这一段时间、或拖拽结束（drop / dragleave 且 relatedTarget 为空）、或换了会话才收。
+		   值从 1200 提到 2500：1200 会被 dragover 之间正常的空档咬断，2500 只在「确实没人再动」时才收，
+		   按 Esc 取消那一发最迟多杵 2.5 秒（1.0.0 的夹具把捕获相那四类钉成死名单，不能靠加 dragend 补救）。 */
+		const ATTACH_TRAY_DRAG_DRIFT_MS = 2500;
 		const ATTACH_TRAY_LS_PREFIX = "dsh-comfyui.attach-tray.v1.";
 		const ATTACH_TRAY_EMPTY_HINT = "把文件拖到这一条里：图片会收进插件资产库，音视频与别的类型只把 @ 引用放进对话框（都不自动发）。";
+		/* 1.0.2 R3：空托盘在「有文件正在被拖」这一刻长成一条接收条 —— 1.0.1 的空态只有一行提示（约 30px 高），
+		   设计里那句「手伸出去要有一块能撒的地方」兑现不了：从输入区上缘外面把文件拖进来，落点根本不在托盘里。
+		   这一段把命中面从一行扩到 132px 高的虚线条，宽度沿用【同一套】composer 令牌（不另拍一个数），
+		   所以视觉上是同一张卡片长高，不是多出一块面板；高亮态仍旧只加内侧 box-shadow（不写 outline，
+		   tests/verify-card-hover-ring.mjs 全文钉 outline 命中为 0）。 */
+		const ATTACH_TRAY_INTAKE_MIN_HEIGHT = "132px";
 		/* 三类判定只看这一份 File 自己报的 MIME 前缀；MIME 为空（Windows 上很常见）才按扩展名兜一次。
 		   扩展名这张表只列【服务端 ingest 按字节认的那几种图片格式】（lib/assets.js：png/jpg/gif/webp/bmp），
 		   svg／tif 这类落进「别的类型」：不去调上传，也就少一次注定 400 的往返。
@@ -8017,10 +8224,35 @@ const CARD_ART_ASSET_REV = "1.0.1";
 				return false;
 			}
 		};
-		/* 托盘该不该在场：有东西 ⇒ 常驻；空但有文件正在被拖 ⇒ 浮现（让人有个能松手的地方）；
-		   两者都没有 ⇒ 整个不渲染（不占布局，这就是「空托盘不显示」）。 */
+		/* 托盘该不该在场：有东西 ⇒ 常驻；空但【有文件正在被拖】⇒ 浮现（让人有个能松手的地方）；
+		   两者都没有 ⇒ 整个不渲染（不占布局，这就是「空托盘不显示」）。
+		   1.0.2 R3：第二个参数从「拖拽漂移帽到没到期」改成「拖拽是否还在进行」——
+		   在场条件一个字没动（items 非空 ∨ 拖拽进行中），动的是【谁把它置真、谁把它置假】：
+		   置真＝拖拽一开始（或指针带着文件悬在接收面上）；置假只有 drop / dragleave(relatedTarget 为空) /
+		   「鼠标停止拖拽」（ATTACH_TRAY_DRAG_DRIFT_MS 到期）/ 换会话这四条，指针离开接收区【不再】单独收起它
+		   （1.0.2 裁定 N-5(3)：拖到一半手离开托盘那一格，不代表拖拽结束）。 */
 		const attachTrayVisibleOf = (items, dragHot) =>
 			(Array.isArray(items) ? items.length > 0 : false) || dragHot === true;
+		/* 1.0.2 R3：拖拽进行状态那台小机器（纯函数，组件与夹具都跑同一份）。
+		   输入是【上一次的状态】+【这一发的信号】，输出是「现在在不在飞」和「要不要重新武装漂移帽」。
+		   信号只有这五种，来源都在既有代码里（不新增 document 监听种类）：
+		     files-drag-on   ← 总闸的 onFilesDrag(true)：拖拽开始（边沿触发，整个拖拽只来一发）
+		     files-drag-off  ← 总闸的 onFilesDrag(false)：drop 或 dragleave 且 relatedTarget 为空 ⇒ 拖拽结束
+		     surface-hot     ← onSurfaceChange(true)：这一发的坐标落在某块接收面里（hover() 逐发广播，不去重）
+		     surface-cool    ← onSurfaceChange(false)：这一发落在接收面外／dragleave 离开
+		     drift-expired   ← 漂移帽到期 = 「鼠标停止拖拽」
+		   为什么 hot 能把在飞态【重新拉起】：onFilesDrag 是边沿触发的，中途漂移帽到期过一次之后，
+		   后续的 dragover 再也不会广播 files-drag-on（总闸里那个布尔还是 true），只有 surface 那一串还在逐发落地；
+		   手又开始动了就该重新在场——这正是 R3 要修的「拖到一半托盘自己消失」。 */
+		const attachTrayDragFlightOf = (prev, signal) => {
+			const was = prev === true;
+			if (signal === "files-drag-on") return { inFlight: true, renew: true };
+			if (signal === "files-drag-off") return { inFlight: false, renew: false };
+			if (signal === "drift-expired") return { inFlight: false, renew: false };
+			if (signal === "surface-hot") return { inFlight: true, renew: true };
+			if (signal === "surface-cool") return { inFlight: was, renew: was };
+			return { inFlight: was, renew: false };
+		};
 		/* 拖进来的这一份 File 在这台机器上的绝对路径：只有桌面端有（宿主自己的加附件也走这一枚，
 		   conversation/src/client/apply.ts:4679 hostPathBridge() → window.__DSH_HOST_PATHS__.pathFor）。
 		   Web 构建里它不存在 ⇒ 交空串，由调用侧决定降级话术；绝不猜、绝不用 blob: 冒充路径。 */
@@ -8090,11 +8322,16 @@ const CARD_ART_ASSET_REV = "1.0.1";
 						}
 					}
 				} else if (kind === "audio" || kind === "video") {
-					note = "音／视频这一轮【不入资产库】（服务端「收下」那条路只认图片；入库另开版本）：这里只把引用放进对话框。";
+					/* 1.0.2 R5：这一句从「写给开发者看的机制说明」改成「写给用户看的事实」。
+					   机制（服务端那条「收下」的路只认图片、入库另开版本）留在代码注释里，
+					   卡片上只说用户需要知道的：引用已经进对话框了、这一项没入库。 */
+					note = "已放进对话框（这一项没有入库）。";
 				} else {
 					/* 图／音／视频之外的类型：一句都不往资产库里送（服务端那条路也不认它），
-					   但卡片留着、引用照写，并把「它为什么没进资产库」写在卡片上 —— 不静默吞文件。 */
-					note = "这一项不是图／音／视频，【不入资产库】：这里只把引用放进对话框。";
+					   但卡片留着、引用照写。1.0.2 R5：卡片上不再印「不是图／音／视频」「不入资产库」
+					   那一串 debug 话术（用户不关心分类机制），只留一条可读的事实：引用在对话框里。
+					   真出问题的路径（造不出引用、没能自动写入、上传失败）另有一整套 note，照旧逐条写明。 */
+					note = "已放进对话框的 @ 引用。";
 				}
 				const pick = attachTrayRefPickOf(storePath, hostPath, d.referenceOf);
 				let refState = "none";
@@ -8291,6 +8528,112 @@ const CARD_ART_ASSET_REV = "1.0.1";
 			box.subs.add(fn);
 			return () => box.subs.delete(fn);
 		};
+		/* 1.0.2 R4：发送【当刻】的即时判据 —— 这份 chat 快照里最大的一条 user/steering seq。
+		   为什么这里要扫全域、不像回合尾哨兵那样按 turnId 取单回合（comfyUserSeqInTurnOf）：
+		   turnTail 结构性地只长在【已关闭】的回合上（docs/0.5.0-host-contract.md:33），真机取证还说过
+		   timeline.turnOrder 要到 turn/end 才登记（见 :11464 那段 F-40 笔记）⇒ 刚发出去、还在飞的那一发
+		   按回合根本读不到，卡片于是活过整回合（这就是 R4 的根因）。seq 单调递增，
+		   所以「本会话最大的 user seq」就是「已经发出去的第几发」，与哨兵交的是同一个量纲。
+		   快照形状只按【本仓已实测过的证据】duck-type，任何一档读不到 ⇒ 交 0（= 什么都不清；
+		   宁可不标记，同「读不动就不动」那条口径）：
+		     ① nodes 自己可枚举：values() 交节点、keys() 交节点键、Symbol.iterator 交 [键,节点] 或节点本身；
+		     ② snapshot.order —— 全会话的节点键序列（宿主 chat store 有这一条，:10943 那条老笔记提到过）；
+		     ③ timeline.turnOrder + locations.getTurn(t) —— 逐回合取键（在飞那一发不在 turnOrder，只当兜底）；
+		     ④ 往下套一层 snapshot.chat / snapshot.conversation（useConversation 交上来的根快照里
+		        可能挂着 chat 那一份）。再深就不猜：交 0，退回合尾哨兵那条老路。
+		   ownSessionId：节点自己报得出会话 id 且不等于本会话 ⇒ 跳过这一条（快照若是全局的，
+		   别拿别人会话的 seq 把本会话的卡片清掉）。节点不报会话 id ⇒ 不去猜，照算。 */
+		const comfyUserSeqMaxInSnapshotOf = (snapshot, ownSessionId, depth = 0) => {
+			if (!snapshot || typeof snapshot !== "object") return 0;
+			const store = snapshot.nodes;
+			const sid = typeof ownSessionId === "string" ? ownSessionId.trim() : "";
+			let maxSeq = 0;
+			const bumpNode = (node) => {
+				if (!comfyUserNodeOf(node)) return;
+				if (sid !== "") {
+					const nodeSid = typeof node.sessionId === "string" ? node.sessionId
+						: (node.data && typeof node.data.sessionId === "string" ? node.data.sessionId : "");
+					if (nodeSid !== "" && nodeSid !== sid) return;
+				}
+				const seq = comfyUserSeqOf(node);
+				if (seq > maxSeq) maxSeq = seq;
+			};
+			const bumpValue = (value) => {
+				if (typeof value !== "string" && typeof value !== "number") return;
+				let node = null;
+				try {
+					node = store.get(value);
+				} catch {
+					node = null;
+				}
+				bumpNode(node);
+			};
+			let enumerated = false;
+			if (store && typeof store.get === "function") {
+				try {
+					if (typeof store.values === "function") {
+						for (const node of store.values()) bumpNode(node);
+						enumerated = true;
+					} else if (typeof store.keys === "function") {
+						for (const key of store.keys()) bumpValue(key);
+						enumerated = true;
+					} else if (typeof store[Symbol.iterator] === "function") {
+						for (const entry of store[Symbol.iterator]()) {
+							if (Array.isArray(entry) && entry.length === 2) bumpNode(entry[1]);
+							else if (typeof entry === "string" || typeof entry === "number") bumpValue(entry);
+							else bumpNode(entry);
+						}
+						enumerated = true;
+					}
+				} catch {
+					enumerated = false;
+				}
+			}
+			if (enumerated !== true && store && Array.isArray(snapshot.order)) {
+				for (const key of snapshot.order) bumpValue(key);
+			}
+			if (enumerated !== true
+				&& snapshot.locations && typeof snapshot.locations.getTurn === "function"
+				&& snapshot.timeline && Array.isArray(snapshot.timeline.turnOrder)) {
+				for (const turnId of snapshot.timeline.turnOrder) {
+					let keys = null;
+					try {
+						keys = snapshot.locations.getTurn(turnId);
+					} catch {
+						keys = null;
+					}
+					if (!Array.isArray(keys)) continue;
+					for (const key of keys) bumpValue(key);
+				}
+			}
+			if (maxSeq === 0 && depth < 1) {
+				for (const nested of [snapshot.chat, snapshot.conversation]) {
+					const inner = comfyUserSeqMaxInSnapshotOf(nested, ownSessionId, depth + 1);
+					if (inner > maxSeq) maxSeq = inner;
+				}
+			}
+			return maxSeq;
+		};
+		/* 1.0.2 R4：发送那一刻【只清已经发出去的那几项】，这一发之后拖进来的留在托盘里。
+		   判据是卡片出生时记下的 addedSeq —— 它是【出生基准】而不是「第几号加进来的」（:7870 那一段：
+		   intake 把当时刻的 max(自己的基准, 盒里已见的 seq) 写进 addedSeq，读不回来则 0），
+		   所以「这一项赶上了 seq 这一发」= addedSeq < seq，「这一发之后才拖进来的」= addedSeq >= seq；
+		   addedSeq 为 0（旧记忆里读回来的、或当时基准就是 0）⇒ 按【更早】处理，照清。
+		   ⚠ 设计文档 §6.2(3) 写的是 filter(it => Number(it.addedSeq) > seq)：那份写法把 addedSeq 当
+		   「加入序号」用，会把【发送之后立刻又拖进来】的那几项一起删掉（它们的 addedSeq 恰等于这一发的 seq），
+		   与 R4 验收「未发送附件保留」相反。这里按现数据语义取「>= 保留」，偏差在 t4 汇报里写明。 */
+		const attachTraySentSplitOf = (items, seq) => {
+			const list = Array.isArray(items) ? items : [];
+			const bound = Number(seq) > 0 ? Number(seq) : 0;
+			const sent = [];
+			const pending = [];
+			for (const it of list) {
+				const born = Number(it && it.addedSeq) > 0 ? Number(it.addedSeq) : 0;
+				if (born < bound) sent.push(it);
+				else pending.push(it);
+			}
+			return { sent, pending };
+		};
 		/* document 捕获相那份总闸（installAssetTrayFileDropGuard）在 1.0.1 起有【两个主人】：
 		   资产托盘那一整块（surface = "tray"）与对话框上方这条附件托盘（surface = ATTACH_TRAY_SURFACE）。
 		   document 上的监听仍然只能有一份（0.9.8 t13 那条排他性、被 tests/verify-1.0.0-assets-followup.mjs 钉着的理由照旧：
@@ -8387,6 +8730,19 @@ const CARD_ART_ASSET_REV = "1.0.1";
 		const attachTrayRootStyleOf = (hot) => (hot === true
 			? { ...ATTACH_TRAY_ROOT_BASE_STYLE, boxShadow: "inset 0 0 0 2px var(--dsw-alias-brand-primary)" }
 			: { ...ATTACH_TRAY_ROOT_BASE_STYLE });
+		/* 1.0.2 R3：空托盘在「有文件正在被拖」这一刻用的那一份根样式 —— 长成一条接收条。
+		   与上面那份【只差两样】：minHeight 从 0 抬到 ATTACH_TRAY_INTAKE_MIN_HEIGHT（命中面从一行提示扩成一条）、
+		   边框改虚线（明示「往这里撒」）。宽度/上限/圆角/背景/内距全部沿用同一份 base，
+		   用的是宿主那几枚 composer 令牌 ⇒ 视觉上还是同一张卡片长高，不是多出一块面板，也不改常态布局。
+		   热态与冷态之间仍旧【只多一层内侧 box-shadow】（不写 outline：全文钉 outline 命中为 0）。
+		   有卡片时不用这一枚：那时托盘是内容撑开的一整块，命中面本来就大。 */
+		const attachTrayIntakeRootStyleOf = (hot) => ({
+			...attachTrayRootStyleOf(hot),
+			minHeight: ATTACH_TRAY_INTAKE_MIN_HEIGHT,
+			borderStyle: "dashed",
+			justifyContent: "center",
+			alignItems: "center",
+		});
 		const attachTrayRowStyleOf = () => ({ display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "stretch" });
 		const attachTrayCardStyleOf = (broken) => ({
 			position: "relative",
@@ -8423,6 +8779,16 @@ const CARD_ART_ASSET_REV = "1.0.1";
 			color: "var(--dsw-alias-text-primary)",
 		});
 		const attachTrayNoteStyleOf = () => ({ fontSize: "11px", lineHeight: "15px", color: "var(--dsw-alias-text-secondary)" });
+		/* 1.0.2 R3：接收条里那句提示（空态 + 正在拖）居中端出来 —— 那一块现在是 132px 高的接收面，
+		   提示贴着顶边坐会让人以为「这条只是原来那行提示」，居中才看得出【这一整块都能撒】。
+		   字号比卡片那行略大一点，其余颜色口径与 attachTrayNoteStyleOf 同源。 */
+		const attachTrayIntakeHintStyleOf = () => ({
+			fontSize: "12px",
+			lineHeight: "18px",
+			textAlign: "center",
+			padding: "0 12px",
+			color: "var(--dsw-alias-text-secondary)",
+		});
 		/* 「坏图兜底」沿用资产托盘那一套（assetMediaFallback），只是这里没有资产库那行 item，
 		   所以造一枚只带 path 的替身 —— 判点 assetMediaBrokenOf(broken, path) 认的就是那个 path。 */
 		const attachTrayFallbackItemOf = (item) => ({
@@ -8452,6 +8818,21 @@ const CARD_ART_ASSET_REV = "1.0.1";
 			// 钩子只在【没有】ownerInput 时才调；props 的形状每次渲染都一样 ⇒ 不会一会儿调一会儿不调（Rules of Hooks）。
 			const hookDraft = ownerInput === null && useInput !== null ? useInput((state) => (state && typeof state.draft === "string" ? state.draft : "")) : "";
 			const draftValue = ownerInput && typeof ownerInput.draft === "string" ? ownerInput.draft : hookDraft;
+			/* 1.0.2 R4：发送【当刻】的即时通道。这一格是 conversation.input.dock 上的 occupant，
+			   会话作用域的标准 props 就是那一份 { useConversation, useInput, inputActions }
+			   （docs/1.0.0-input-chain-recon.md:46）；useConversation 订阅的正是这一发的 chat 快照。
+			   选择器只做一件事：把快照折算成【本会话最大的 user seq】这一个原始值 ⇒ 不会每发快照都重渲染，
+			   只有真出现了更大的一条 user 节点时下面那一发 effect 才跑。
+			   拿不到 useConversation（宿主只给了 useChat，或什么都没给）⇒ 交 0，行为退回 1.0.1：
+			   由回合尾那枚哨兵（ComfySendWatchTurn → comfySendMarkOf）在回合关闭时报进来。
+			   【哨兵那条路一个字没改】：席位契约（conversation.chat.turnTail）照旧，两条路最后走同一段落地。
+			   与上面 useInput 同一档口径：props 的形状每次渲染都一样 ⇒ 不会一会儿调一会儿不调（Rules of Hooks）。 */
+			const useConversation = props && typeof props.useConversation === "function"
+				? props.useConversation
+				: (props && typeof props.useChat === "function" ? props.useChat : null);
+			const storeSeq = useConversation !== null
+				? attachTraySeqClampOf(useConversation((state) => comfyUserSeqMaxInSnapshotOf(state, sessionId)))
+				: 0;
 			const [items, setItems] = useState([]);
 			const [dragHot, setDragHot] = useState(false);
 			const [dragInFlight, setDragInFlight] = useState(false);
@@ -8465,6 +8846,11 @@ const CARD_ART_ASSET_REV = "1.0.1";
 			const itemsOwnerRef = useRef({ sid: "", items: null });
 			const commitItems = (next, sid) => {
 				itemsOwnerRef.current = { sid, items: next };
+				/* 1.0.2 R4：这一份顺手把 itemsRef 也拧到位。即时通道（:8809 那一发）在同一屏里就要读它——
+				   刷新回来那一屏里，读记忆的 setItems 要下一屏才落地，itemsRef 还停在上一屏的空数组上，
+				   「记忆里有卡片 + 快照里已经有更大的一发」这一格就会谁也不清：已发送的那几张要等【下一次】发送才清掉，
+				   正是 OBS-02 要防的那种「已发出去的卡片看起来还没发」的假象。下一屏开头 :8647 照样把它拧回渲染值。 */
+				itemsRef.current = next;
 				setItems(next);
 			};
 			const draftRef = useRef("");
@@ -8472,6 +8858,32 @@ const CARD_ART_ASSET_REV = "1.0.1";
 			const baselineSeqRef = useRef(0);
 			const restoredSessionRef = useRef("");
 			const driftTimerRef = useRef(null);
+			/* 1.0.2 R3：拖拽在飞的那一份状态（判点在纯函数 attachTrayDragFlightOf 里，组件只接线）。
+			   信号只有三种来源，全都出自既有那四类捕获相监听（没有新增监听种类）：
+			     files-drag-on / files-drag-off ← 总闸的 onFilesDrag（边沿触发，整个拖拽各一发）
+			     surface-hot / surface-cool     ← 总闸的 onSurfaceChange（hover() 逐发广播，不去重 = 心跳）
+			   每一发都把「鼠标停了帽」重新武装，所以【手还在动，托盘就不收】；
+			   帽到期（= 手真的停了）、拖拽结束（drop / dragleave 且 relatedTarget 为空）、换会话才收。
+			   走 ref 是因为这一位主人只登记一次（下面那个 effect 依赖 []），闭包里的东西会过期。 */
+			const dragFlightRef = useRef(false);
+			const applyDragSignal = (signal) => {
+				const next = attachTrayDragFlightOf(dragFlightRef.current, signal);
+				dragFlightRef.current = next.inFlight;
+				if (driftTimerRef.current !== null) {
+					clearTimeout(driftTimerRef.current);
+					driftTimerRef.current = null;
+				}
+				if (next.renew === true) {
+					driftTimerRef.current = setTimeout(() => {
+						driftTimerRef.current = null;
+						dragFlightRef.current = false;
+						setDragInFlight(false);
+					}, ATTACH_TRAY_DRAG_DRIFT_MS);
+				}
+				setDragInFlight(next.inFlight);
+			};
+			const dragSignalRef = useRef(applyDragSignal);
+			dragSignalRef.current = applyDragSignal;
 			const trayStorage = () => (typeof window !== "undefined" && window.localStorage ? window.localStorage : null);
 			/* 写入通道两档：props.inputActions（会话作用域槽位的标准 props）优先，
 			   拿不到就用输入桥替这一发存着的那一份（comfyui.input-bridge 同一会话里早就在场）。 */
@@ -8482,6 +8894,15 @@ const CARD_ART_ASSET_REV = "1.0.1";
 			   所以刷新／切会话回来本来就是零张卡片；这一条只兜「发送那一刻插件不在场」那种漏网：
 			   水位读不回来时靠哨兵补报，补报之后卡片照样清掉，同 :8461 那条清空走的是同一段。 */
 			useEffect(() => {
+				/* 换会话（含切到无会话）⇒ 拖拽态归零：上一格里浮起来的托盘不该跟着跨过去，
+				   那一屏的「鼠标停了帽」也不再有人接手（不撤就会在新一格里凭空收一次）。 */
+				if (driftTimerRef.current !== null) {
+					clearTimeout(driftTimerRef.current);
+					driftTimerRef.current = null;
+				}
+				dragFlightRef.current = false;
+				setDragInFlight(false);
+				setDragHot(false);
 				if (sessionId === "") {
 					restoredSessionRef.current = "";
 					setItems([]);
@@ -8525,19 +8946,21 @@ const CARD_ART_ASSET_REV = "1.0.1";
 					surface: ATTACH_TRAY_SURFACE,
 					documentLike: typeof document === "undefined" ? null : document,
 					onFiles: (files) => void runIntakeRef.current(files),
-					onSurfaceChange: (active) => setDragHot(active),
+					onSurfaceChange: (active) => {
+						setDragHot(active === true);
+						/* 1.0.2 R3：这一发同时是「手还在动」的心跳 —— 总闸里的 hover() 对每块收面逐发广播、不去重，
+						   而登记这一层已经按 surface 过滤过（assetDropGuardMountOf），所以到这里的每一发都是【我们这一块】的：
+						   指针带着文件落在接收面上 = hot，离开或落在别处 = cool。
+						   hot 能把在飞态重新拉起，是因为 onFilesDrag 边沿触发：中途帽到期过一次之后，
+						   后续 dragover 再也不会广播 files-drag-on（总闸里那个布尔仍然是 true），
+						   只有这一串还在逐发落地 —— 手又开始动了就该重新在场（R3 要修的正是这个）。
+						   cool 只把帽往后推，不单独收起托盘：指针离开这一格不等于拖拽结束。 */
+						dragSignalRef.current(active === true ? "surface-hot" : "surface-cool");
+					},
 					onFilesDrag: (active) => {
-						if (driftTimerRef.current !== null) clearTimeout(driftTimerRef.current);
-						driftTimerRef.current = null;
-						setDragInFlight(active);
-						/* 漂移收尾：真拖拽里 dragover 每几百毫秒会再来一发，所以每次信号都把帽往后推；
-						   按 Esc 取消那种既不 leave 也不 drop 的漏网，帽到期就自己收掉，托盘不会一直杵着。 */
-						if (active === true) {
-							driftTimerRef.current = setTimeout(() => {
-								driftTimerRef.current = null;
-								setDragInFlight(false);
-							}, ATTACH_TRAY_DRAG_DRIFT_MS);
-						}
+						/* 拖拽开始/结束那两发（与块无关，两家都递）：on 让空托盘浮现，off 收起
+						   —— off 只会来自 drop 或 dragleave 且 relatedTarget 为空（= 真的离开了整块接收面）。 */
+						dragSignalRef.current(active === true ? "files-drag-on" : "files-drag-off");
 					},
 				});
 				return () => {
@@ -8546,23 +8969,47 @@ const CARD_ART_ASSET_REV = "1.0.1";
 					release();
 				};
 			}, []);
-			/* 发送之后清空：证据只有 chat store 里那一条 user 节点（回合尾的哨兵报进来的），不看输入框的变化。
-			   抬基准 ⇒ 只清一次：同一发的重复投递（宿主重渲染、多个 turnTail 同时在场）不会再清第二遍。
-			   水位【先落地再看有没有卡片】（OBS-02）：这一发哪怕此刻托盘是空的（用户先把卡片删干净了才发），
-			   也要把「发到第几号」写进那一格 —— 否则刷新后读回旧记录，已发的卡片会复活成还没发。 */
+			/* 1.0.2 R4：「这一发已经发出去了」落地成【一条】共用路径 —— 回合尾哨兵（1.0.1 那条老路）
+			   与即时通道（useConversation 快照里最大的 user seq）都调这一枚；两条路互为备份，最后同一段落地。
+			   幂等：seq 不超过自己已知的基准 ⇒ 一个字都不动（重复投递、两条路都到，都只落地一次）。
+			   水位【先落地再看有没有卡片】（OBS-02，1.0.1 的纪律照旧）：这一发哪怕此刻托盘是空的，
+			   也要把「发到第几号」写进那一格 —— 否则刷新后读回旧记录，已发的卡片会复活成还没发。
+			   清的范围【只到这一发】：addedSeq < seq 的才是赶上这一发的（判点见 attachTraySentSplitOf）；
+			   发出去之后又拖进来的那几项留在托盘里，撤销 objectURL 也只对真被清的那几项做。
+			   发送失败／被取消 ⇒ chat 里不会出现更大的一条 user 节点 ⇒ 这一枚根本不会被触发（不误清）。 */
+			const settleSentThrough = (seq) => {
+				const value = attachTraySeqClampOf(seq);
+				if (sessionId === "" || value === 0 || value <= baselineSeqRef.current) return false;
+				baselineSeqRef.current = value;
+				attachTrayMarkOf(trayStorage(), sessionId, value);
+				const split = attachTraySentSplitOf(itemsRef.current, value);
+				if (split.sent.length === 0) return true;
+				attachRevokeUrlsOf(split.sent);
+				commitItems(split.pending, sessionId);
+				setTrayNote(split.pending.length > 0
+					? `已发送：这 ${split.sent.length} 项已发出，后面拖进来的仍留在托盘里。资产库与磁盘上的文件一个字没动；那几条 @ 引用已经在发出去的那一发里了。`
+					: "已发送：附件托盘清空。资产库与磁盘上的文件一个字没动；那几条 @ 引用已经在发出去的那一发里了。");
+				return true;
+			};
+			const settleRef = useRef(settleSentThrough);
+			settleRef.current = settleSentThrough;
+			/* 退路（1.0.1 那条老路，一个字没改判点）：回合尾哨兵（ComfySendWatchTurn）报进来的 seq。
+			   宿主没把 useConversation 端给这一格时，清空就靠这一发 —— 在回合关闭的那一刻，晚于发送当刻。
+			   发送之后清空：证据只有 chat store 里那一条 user 节点，不看输入框的变化。 */
 			useEffect(() => {
 				if (sessionId === "") return undefined;
 				return comfySendSubscribeOf(comfySendWatchBox, (sid, seq) => {
 					if (sid !== sessionId) return;
-					if (seq <= baselineSeqRef.current) return;
-					baselineSeqRef.current = seq;
-					attachTrayMarkOf(trayStorage(), sessionId, seq);
-					if (itemsRef.current.length === 0) return;
-					attachRevokeUrlsOf(itemsRef.current);
-					commitItems([], sessionId);
-					setTrayNote("已发送：附件托盘清空。资产库与磁盘上的文件一个字没动；那几条 @ 引用已经在发出去的那一发里了。");
+					settleRef.current(seq);
 				});
 			}, [sessionId]);
+			/* 1.0.2 R4 的正路：发送【当刻】。storeSeq 是选择器折算出来的原始值 ⇒ 只有真出现了更大的一条
+			   user 节点时这一发才跑；它不读回合（turnTail 只长在已关闭的回合上，见 comfyUserSeqMaxInSnapshotOf
+			   那段取证），所以卡片在【点发送的那一刻】就没了，不用等回合关掉。 */
+			useEffect(() => {
+				if (sessionId === "" || storeSeq <= 0) return;
+				settleSentThrough(storeSeq);
+			}, [sessionId, storeSeq]);
 			const runIntake = useCallback(async (fileList) => {
 				const list = Array.from(fileList || []);
 				if (list.length === 0) return;
@@ -8679,6 +9126,12 @@ const CARD_ART_ASSET_REV = "1.0.1";
 			};
 			if (sessionId === "") return null;
 			if (attachTrayVisibleOf(items, dragInFlight) !== true) return null;
+			/* 1.0.2 R3：没有卡片、只因为「有文件正在被拖」才在场 ⇒ 用【接收条】那一份根样式
+			   （minHeight 抬到 ATTACH_TRAY_INTAKE_MIN_HEIGHT + 虚线边框）：这就是扩大后的落点面。
+			   命中判点是 assetDropTargetInTrayOf 里那句 rootEl.contains(target) ⇒ 根长高，命中面就跟着长高，
+			   所以【不另起第二块收面】：同一块挂两个根，hover() 会对同一位主人同时发 hot/cool 打架（1.0.2 裁定 N-5(4)）。
+			   有卡片时仍旧用原来那一份：内容撑开的一整块，命中面本来就够大，常态外观一个字没改。 */
+			const intakeStrip = items.length === 0;
 			return h(
 				"div",
 				{
@@ -8690,16 +9143,16 @@ const CARD_ART_ASSET_REV = "1.0.1";
 					"data-attach-hot": dragHot === true ? "true" : "false",
 					"data-attach-empty": items.length === 0 ? "true" : "false",
 					"aria-label": "对话框上方的附件托盘",
-					style: attachTrayRootStyleOf(dragHot),
+					style: intakeStrip === true ? attachTrayIntakeRootStyleOf(dragHot) : attachTrayRootStyleOf(dragHot),
 				},
 				h(
 					"div",
-					{ style: attachTrayNoteStyleOf() },
+					{ style: intakeStrip === true ? attachTrayIntakeHintStyleOf() : attachTrayNoteStyleOf() },
 					trayNote !== ""
 						? trayNote
 						: items.length === 0
 							? ATTACH_TRAY_EMPTY_HINT
-							: `附件托盘：${items.length} 项（卡片右上角的 × 移除；发出去之后自动清空）`,
+							: `附件托盘：${items.length} 项（卡片右上角的 × 移除；点发送的那一刻，赶上这一发的卡片就地清掉，之后才拖进来的留着）`,
 				),
 				h("div", { style: attachTrayRowStyleOf() }, items.map(cardNodeOf)),
 			);
@@ -11899,6 +12352,11 @@ const CARD_ART_ASSET_REV = "1.0.1";
 				live,
 				nodeData,
 				inlineLedgerRowsFor(inlineArtifactLedger, sessionId, nodeData && nodeData.turn),
+				/* 1.0.2 需求③ (b)：第四路来源 = 本会话各张局部重绘卡快照里的「提交修改」产物行。
+				   卡片提交走 POST /comfyui/inpaint/run，宿主不给它记 tool 事件、服务端 /jobs 那份又只在
+				   插件进程活着时可得 ⇒ 这一路是「刷新 / 重进会话后回合画廊仍有那张产物」的唯一持久通道。
+				   行里带本卡 callId + cardRun：归轮按 callId 硬命中，与实时那一份按 cardRun 只认一份。 */
+				() => inpaintPersistedCardRows(sessionId, nodeData && nodeData.turn),
 			).filter((round) => !(round.failed === true && round.files.length === 0));
 			/* 这一轮的文件集合签名：变了就说明「又落了一张」⇒ 下面那张事实表要重取。
 			   刻意不复用 inlineGalleryRoundFiles 那枚口径 —— 它在渲染器里只许出现两处
@@ -12980,6 +13438,145 @@ const CARD_ART_ASSET_REV = "1.0.1";
 			if (!outcome) return "";
 			if (!outcome.ok) return `增链失败：${outcome.problem || "服务端没有给出原因"}`;
 			return outcome.already ? "这条链本来就有，没有改动图。" : "已完成补链。";
+		};
+		/* ---------------- 1.0.2 R2（T5）：局部重绘「换链」——词汇、判链、回执读法 -------------------
+		   服务端契约（t3 现势，lib/routes/workflows.js 的 POST /comfyui/workflows/inpaint-chain）：
+		   body { name, target?, action?:"reset" }。抽屉里那颗按钮【不带 target】⇒ 服务端在当前那一套与另一套之间
+		   切：客户端少一处会漂的判点（设计文档 §5.2）。action:"reset" 只留在接口层，卡片上没有那颗「撤销换链」
+		   按钮（裁定 N-4 / 开放问题 O-4：开发通道条目要回到原图，再点一次换链就是它的 undo）。
+		   · 真换了一对链 ⇒ 200 { name,kind,switched:true, from,to,chain,tags,notes[],bindings,overridden,graphFile }
+		   · 本来就是那一套 ⇒ 200 { switched:false, alreadyChained:true, … }，服务端一个字节都不写
+		   · 被拒 ⇒ 404 找不到条目 / 400（kind 不支持·认不出是哪套链·目标那套缺节点类·一张图混着两套链·标签满·
+		     与外补链冲突·非开发通道条目要 reset）/ 502 探测不可达 / 500 覆盖记录写不进盘、图不是 API 格式。
+		     sendError 的体是 { error:"中文" }（不是 message）⇒ 失败原因只认服务端那一句，绝不自造替代文案。
+		   列表行只有【带链元数据】时才投影 inpaintChain（storeRow 的条件字段）⇒ 判链的第一判据是 tags，stamp 只补位
+		   （有 stamp 没标签：按钮照样出现，title 里说明缺标签，服务端换链时会把标签补上）。放大链与回补链成对换，
+		   客户端不参与判断（两套链的节点 id 互不相干，换半套必炸 —— 内核 lib/inpaint-chain.js 一条路走到底）。
+		   两串标签与服务端 lib/workflows.js 的 INPAINT_CHAIN_TAGS 逐字一致 ⇒ 两边同串由
+		   tests/verify-1.0.2-chain-ui.mjs §1 钉（读两边源码文本比对，不在这里抄一份内核词表）。
+		   本仓没有 i18n 框架：中文写死在 client/index.js，风格照上面 outpaint 那一族常量。 */
+		const INPAINT_CHAIN_ROUTE = "/comfyui/workflows/inpaint-chain";
+		const INPAINT_CHAIN_TAG_GOOHAI = "Goohai蒙版处理";
+		const INPAINT_CHAIN_TAG_LAYERSTYLE = "Layerstyle蒙版处理";
+		const INPAINT_CHAIN_TAGS = Object.freeze({ goohai: INPAINT_CHAIN_TAG_GOOHAI, layerstyle: INPAINT_CHAIN_TAG_LAYERSTYLE });
+		const INPAINT_CHAIN_VARIANTS = Object.freeze(["goohai", "layerstyle"]);
+		/* 念给人听的那一套叫法（回执、title）与 tags 里那两串【分开】：标签是机器认的键（中间没有空格），
+		   别拿 label 去跟 tags 比对，也别把标签串直接念给用户。 */
+		const INPAINT_CHAIN_VARIANT_LABELS = Object.freeze({ goohai: "Goohai 蒙版处理链", layerstyle: "Layerstyle 蒙版处理链" });
+		const INPAINT_CHAIN_SWITCH_LABEL = "换链";
+		const INPAINT_CHAIN_DEV_NOTE = "（开发通道条目：改动记在覆盖记录里，撤销覆盖就回到原图）";
+		/* 列表行 → 这一条当前算哪一套链的【标签串】。两套标签都命中时先信 stamp.variant（服务端换链时写下的那一份，
+		   比标签更接近图的现势），否则取 tags 里第一个命中的；tags 一个都没命中、只有 stamp ⇒ 用 stamp 补位。
+		   认不出 → null，绝不按节点猜（storeRow 已经把 tags 与 inpaintChain 都摊平了，前端再猜一次就是第二真值）。 */
+		const chainTagOf = (entry) => {
+			if (entry === null || entry === undefined || typeof entry !== "object") return null;
+			const tags = Array.isArray(entry.tags) ? entry.tags : [];
+			const raw = entry.inpaintChain;
+			const stamp = raw !== null && raw !== undefined && typeof raw === "object" ? raw : null;
+			const stampVariant = stamp !== null && INPAINT_CHAIN_TAGS[stamp.variant] !== undefined ? stamp.variant : null;
+			const hits = INPAINT_CHAIN_VARIANTS.filter((variant) => tags.indexOf(INPAINT_CHAIN_TAGS[variant]) >= 0);
+			if (hits.length > 0) return INPAINT_CHAIN_TAGS[hits.indexOf(stampVariant) >= 0 ? stampVariant : hits[0]];
+			return stampVariant === null ? null : INPAINT_CHAIN_TAGS[stampVariant];
+		};
+		const inpaintChainVariantOfTag = (tag) => {
+			for (const variant of INPAINT_CHAIN_VARIANTS) {
+				if (INPAINT_CHAIN_TAGS[variant] === tag) return variant;
+			}
+			return null;
+		};
+		/* 要点去的那一套：按钮不带 target（服务端自己切），客户端只负责把【目标链】写进文案与 title ——
+		   验收点：按钮文案要明确目标链，用户不看抽屉以外任何地方也知道这发要换成什么。 */
+		const inpaintChainTargetVariantOf = (entry) => {
+			const variant = inpaintChainVariantOfTag(chainTagOf(entry));
+			if (variant === "goohai") return "layerstyle";
+			if (variant === "layerstyle") return "goohai";
+			return null;
+		};
+		/* 有链元数据、tags 里却没有链标签（老图、或标签被用户在标签编辑器里删过）：按钮照样出现（服务端换链会把
+		   标签补上），但 title 要把这层不一致讲出来，免得用户以为卡片上少了什么。 */
+		const inpaintChainTagMissingOf = (entry) => {
+			if (entry === null || entry === undefined || typeof entry !== "object") return false;
+			const tags = Array.isArray(entry.tags) ? entry.tags : [];
+			return tags.indexOf(INPAINT_CHAIN_TAG_GOOHAI) < 0 && tags.indexOf(INPAINT_CHAIN_TAG_LAYERSTYLE) < 0 && chainTagOf(entry) !== null;
+		};
+		const inpaintChainSwitchAvailable = (entry) => {
+			if (entry === null || entry === undefined || typeof entry !== "object") return false;
+			if (entry.kind !== "inpaint") return false; // R2 只点名「局部重绘」这一类；edit / outpaint 那些页签不放这颗
+			/* 只有【盘上真有一条目】的行能换：dev 条目由服务端把换链结果写进用户数据区的覆盖记录（设计文档 §4，
+		   dev/ 夹具字节不动），照样可换 ⇒ 这里【不】判 source==="store"，前端不得因为那张「开发通道」只读徽标
+		   就把按钮藏起来或点成失败；内嵌默认／配置文件来源的行没有可改的图（链模板要写进条目那张盘上的图），
+		   给了出路也是假出路 ⇒ 不放。 */
+			if (entry.source !== "dev" && entry.source !== "store") return false;
+			return chainTagOf(entry) !== null;
+		};
+		/* 请求体只有 name：不带 target、不带 action ⇒ 幂等与「切到另一套」都由服务端那一处判（内核已经这么判了，
+		   客户端再传一次就是两个真值，改一边忘另一边就漂）。 */
+		const inpaintChainSwitchBodyOf = (name) => ({
+			name: typeof name === "string" ? name : String(name === null || name === undefined ? "" : name),
+		});
+		const inpaintChainSwitchAriaOf = (entry) => {
+			const target = inpaintChainTargetVariantOf(entry);
+			const tag = target === null ? "另一套蒙版处理链" : INPAINT_CHAIN_TAGS[target];
+			return `换链为 ${tag} ${(entry && entry.name ? entry.name : "").trim()}`.trim();
+		};
+		const inpaintChainSwitchTitleOf = (entry) => {
+			const name = entry && entry.name ? entry.name : "";
+			const target = inpaintChainTargetVariantOf(entry);
+			const label = target === null ? "另一套蒙版处理链" : INPAINT_CHAIN_VARIANT_LABELS[target];
+			const current = chainTagOf(entry) || "认不出是哪一套";
+			const bits = [`点一下把「${name}」的蒙版处理链从「${current}」换成${label}（POST ${INPAINT_CHAIN_ROUTE} 只带条目名：服务端先探这台 ComfyUI 上有没有那一套的节点类，缺就一句中文拒绝、条目一个字节不改；换成功把图、绑定与链标签一起重写，放大链与回补链成对换，不会只换半套）。`];
+			if (entry && entry.source === "dev") bits.push("这是开发通道条目：dev/ 里那份夹具不动，改动记在你数据区的覆盖记录里。");
+			if (inpaintChainTagMissingOf(entry) === true) bits.push("注意：这条的标签里没有链标签，只有插件留下的链元数据 —— 换链时服务端会把标签补上。");
+			return bits.join("");
+		};
+		const inpaintChainSwitchStringsOf = (list) =>
+			Array.isArray(list)
+				? list.filter((text) => typeof text === "string" && text.trim() !== "").map((text) => text.trim())
+				: [];
+		/* 回执读成结构：成功／本来就是那一套／没成 三态。2xx 但既没 switched 也没 alreadyChained ⇒ 按没成处理
+		   （别拿一条看不懂的 200 去骗用户说图换过了）；notes 留着当 detail，不并进正文（正文只认那三态模板）。 */
+		const inpaintChainSwitchOutcomeOf = (result) => {
+			const data = result && typeof result === "object" && result.data && typeof result.data === "object" ? result.data : null;
+			const status = result && typeof result.status === "number" ? result.status : 0;
+			const serverError = data !== null && typeof data.error === "string" ? data.error.trim() : "";
+			const notes = inpaintChainSwitchStringsOf(data === null ? null : data.notes);
+			const already = data !== null && data.alreadyChained === true;
+			const switched = data !== null && data.switched === true;
+			const to = data !== null && INPAINT_CHAIN_TAGS[data.to] !== undefined ? data.to : null;
+			const ok = result !== null && result.ok === true && (switched || already);
+			if (ok) return { ok: true, already, switched, to, notes, overridden: data !== null && data.overridden === true, problem: "" };
+			return {
+				ok: false,
+				already: false,
+				switched: false,
+				to: null,
+				notes,
+				overridden: false,
+				problem: serverError !== "" ? serverError : notes.join("；") || `HTTP ${status}`,
+			};
+		};
+		/* 短回执三态（§5.2 原话）：成功「已换成 <套>。」／幂等「这条已经是 <套>，没有改动。」／
+		   失败「换链失败：<服务端中文原话>」。dev 条目（overridden:true）多缀一句覆盖记录说明。
+		   fallbackTarget：服务端没点名 to 的旧回执（幂等那条本来就带 to，走到这里的是异常形状）用客户端算出的目标补位。 */
+		const inpaintChainSwitchNoteOf = (outcome, fallbackTarget) => {
+			if (!outcome) return "";
+			if (outcome.ok !== true) return `换链失败：${outcome.problem || "服务端没有给出原因"}`;
+			const variant = outcome.to !== null ? outcome.to : INPAINT_CHAIN_TAGS[fallbackTarget] !== undefined ? fallbackTarget : null;
+			const label = variant === null ? "另一套蒙版处理链" : INPAINT_CHAIN_VARIANT_LABELS[variant];
+			const line = outcome.already === true ? `这条已经是 ${label}，没有改动。` : `已换成 ${label}。`;
+			return outcome.overridden === true ? `${line}${INPAINT_CHAIN_DEV_NOTE}` : line;
+		};
+		const inpaintChainSwitchDetailOf = (outcome) => {
+			if (!outcome) return "";
+			if (outcome.ok !== true) {
+				const bits = [`服务端原话：${outcome.problem || "没有给出原因"}`];
+				if (outcome.notes.length > 0) bits.push(`notes：${outcome.notes.join("；")}`);
+				return bits.join("；");
+			}
+			const bits = [];
+			if (outcome.notes.length > 0) bits.push(`服务端说明：${outcome.notes.join("；")}`);
+			if (outcome.overridden === true) bits.push("开发通道条目：dev/ 那份夹具没动，改动记在覆盖记录里");
+			return bits.join("；");
 		};
 		const OUTPAINT_FORM_COUNT_MIN = 1;
 		const OUTPAINT_FORM_COUNT_MAX = 4;
@@ -18840,6 +19437,42 @@ const CARD_ART_ASSET_REV = "1.0.1";
 		   那一份（outpaintResultTextOf / outpaintPayloadFailedText / outpaintResultFailedOf /
 		   outpaintResultCallIdOf，本文件 :714-756）—— 两条路吃的是宿主同一形状的事件流，不另起一份判定。 ---- */
 		const inpaintFormInit = () => ({ turn: null, anchorSeq: null, calls: [] });
+		/* 1.0.2 需求③ (d)：preview 回执里那个【服务端铸的】预览表 id（t2 契约 lib/inpaint.js:445 那套归一化，
+		   宿主那条 call 就是 exec.callId、模型侧没有 callId 时铸 pc-…）。卡片要 Echo 它，而不是自己另铸一枚：
+		   两边各铸 ⇒ 蒙版文件名两边不一致 ⇒ 「同会话同图跨条目捡不回」又以另一种方式回来。
+		   回执原文塞在 tool/result 里（宿主那几条 comfy_* 都这么回）：payload 形状与 content 文本两种都探一遍。 */
+		const inpaintReceiptCardIdOf = (event) => {
+			const data = event && typeof event.data === "object" && event.data !== null ? event.data : null;
+			if (data === null) return "";
+			const direct = inpaintCardIdNormalizeOf(data.cardId);
+			if (direct !== "") return direct;
+			const texts = [];
+			if (typeof data.result === "string") texts.push(data.result);
+			if (typeof data.content === "string") texts.push(data.content);
+			else if (Array.isArray(data.content)) {
+				for (const item of data.content) if (item && typeof item.text === "string") texts.push(item.text);
+			}
+			for (const text of texts) {
+				/* 先按 JSON 解一次（comfy_* 的回执原文多半就是 JSON 串），解不开再按 key 探一次。
+				   这一枚探针【不写引号】：tests/verify-1.0.1-client.mjs 那份剥注释器（codeOnly）不认正则字面量，
+				   正则里出现引号会被它的状态机读成「字符串开始」，之后一整段注释都被当成代码 ——
+				   那批「界面上不该再有旧按钮名」的文案钉就假红了（第一次真机跑就红了两条，实得是两段注释原文）。 */
+				let raw = "";
+				try {
+					const parsed = JSON.parse(text);
+					if (parsed && typeof parsed.cardId === "string") raw = parsed.cardId;
+				} catch {
+					raw = "";
+				}
+				if (raw === "") {
+					const found = /cardId[^\w-]{1,4}([A-Za-z0-9_-]{6,96})/u.exec(text);
+					if (found !== null) raw = found[1];
+				}
+				const normalized = inpaintCardIdNormalizeOf(raw);
+				if (normalized !== "") return normalized;
+			}
+			return "";
+		};
 		function inpaintFormFold(state, event) {
 			const base = state ?? inpaintFormInit();
 			const turn = galleryEventTurn(event);
@@ -18848,11 +19481,18 @@ const CARD_ART_ASSET_REV = "1.0.1";
 			// 用户发言前面，会把编辑器顶到会话顶端。
 			const next = base.turn === null ? { ...base, turn } : base;
 			if (event && event.type === "tool/result") {
-				if (!outpaintResultFailedOf(event)) return next;
 				const callId = outpaintResultCallIdOf(event);
 				const name = event.data && typeof event.data.name === "string" ? event.data.name : "";
 				const hit = (call) =>
 					callId !== "" ? call.callId === callId : call.callId === "" && name === INPAINT_FORM_TOOL_NAME;
+				/* 1.0.2 (d)：成功那次也要过一趟 —— 旧代码在「没失败」那一行就 return 了，服务端铸的 cardId
+				   永远进不了卡片（于是客户端只能拿 callId 顶，两边一旦不同形，1:1 记忆态就散）。
+				   失败谓辞与旧行为一字不动：先收 id，再判失败。 */
+				const receiptCardId = inpaintReceiptCardIdOf(event);
+				if (receiptCardId !== "" && next.calls.some(hit)) {
+					return { ...next, calls: next.calls.map((call) => (hit(call) ? { ...call, cardId: call.cardId || receiptCardId } : call)) };
+				}
+				if (!outpaintResultFailedOf(event)) return next;
 				if (!next.calls.some(hit)) return next;
 				return { ...next, calls: next.calls.map((call) => (hit(call) ? { ...call, failed: true } : call)) };
 			}
@@ -18866,7 +19506,8 @@ const CARD_ART_ASSET_REV = "1.0.1";
 			// 不是 preview 的那一次（缺省 / false / 读不出来）根本不进这份 fold ⇒ 走通用结果视图 + 画廊格。
 			if (inpaintFormPreviewCallOf(argsRaw) !== true) return next;
 			const anchorSeq = next.anchorSeq === null && Number.isFinite(Number(event.seq)) ? Number(event.seq) : next.anchorSeq;
-			return { ...next, anchorSeq, calls: [...next.calls, { callId, argsRaw }] };
+			// cardId 先留空：服务端铸的那一枚在同一回合的 tool/result 里才看得见（inpaintReceiptCardIdOf）。
+			return { ...next, anchorSeq, calls: [...next.calls, { callId, argsRaw, cardId: "" }] };
 		}
 		const inpaintFormNodeValue = (state) => {
 			if (state === null || state === undefined || state.turn === null) return null;
@@ -18976,6 +19617,12 @@ const CARD_ART_ASSET_REV = "1.0.1";
 			if (typeof tile.path === "string" && tile.path !== "") return assetRawSrcOf(tile.path);
 			return "";
 		};
+		/* 1.0.2 需求③ 排查记录（为什么蒙版格【没有】第二条取法）：曾经加过一条「主那条失败就换 path 走
+		   /comfyui/assets/raw」的退路，实测（tests/verify-0.9.7-inpaint-editor.mjs ② 那一条钉）把它否掉了——
+		   蒙版存在插件自己的蒙版库里，不在受管资产根（assets/v1/{tmp,sessions,preview}）之下，那条 raw 路由
+		   本来就取不到它；主那条是插件刚铸的签名票（outpaintSourceTicket），票在就在、票没了两条腿一起断。
+		   ⇒ 重试只是把 data-inpaint-mask-broken 推迟一帧，没有真收益。真正需要第二条腿的是【底图】：
+		   资产回执给的是 assets/v1/... 那种相对路径，见 inpaintCardSourceAttemptsOf。 */
 		const inpaintMaskTileSizeOf = (tile) => {
 			const wide = tile && Number.isFinite(Number(tile.width)) && Number(tile.width) > 0 ? Number(tile.width) : 0;
 			const high = tile && Number.isFinite(Number(tile.height)) && Number(tile.height) > 0 ? Number(tile.height) : 0;
@@ -19030,6 +19677,34 @@ const CARD_ART_ASSET_REV = "1.0.1";
 			const base = `${String(callId || "call").replace(/[^A-Za-z0-9_-]/g, "")}-${String(seq ?? 0).replace(/[^A-Za-z0-9_-]/g, "")}-${String(stamp).replace(/[^A-Za-z0-9_-]/g, "")}`;
 			const trimmed = base.slice(0, 64);
 			return trimmed.length >= 8 ? trimmed : `${trimmed}${"x".repeat(8 - trimmed.length)}`;
+		};
+		/* ---- 1.0.2 用户 m00822：蒙版与【每张预览表】1:1，记忆态按预览表 id 直接复用 ----
+		   服务端那份契约（fix-memory t2，lib/inpaint.js:64-66 + :445，lib/routes/inpaint.js:83/:88）已经把
+		   `cardId` 这个字段名钉死了：查询白名单收 cardId，蒙版落盘白名单收 cardId，run 体收 cardId，
+		   文件名多一段 -c<cardId>，回捡先按 cardId 命中（findInpaintMaskByCardId），再退回同会话同原图枚举。
+		   客户端这里的 id 就是【这张卡那次 comfy_inpaint 调用的 callId】（宿主给的真值，刷新/重进会话都一样），
+		   归一化必须与服务端 inpaintCardIdOf 同形（客户端不能 import 服务端模块，两边各写一遍是这里的既有做法，
+		   同 inpaintPromptSubmitted 那对）：非 [A-Za-z0-9_-] 的连续段换成 "-"，去两端 "-"，截 48，短于 6 视为没有。
+		   认不出 id 的旧调用 ⇒ cardId 交空串 ⇒ 不带这一键 ⇒ 服务端退回 0.9.11 那套（条目+原图），不报错。 */
+		const INPAINT_CARD_ID_MIN_LEN = 6; // 与 lib/inpaint.js:65 同形
+		const INPAINT_CARD_ID_MAX_LEN = 48; // 与 lib/inpaint.js:66 同形
+		/* 与服务端 inpaintCardIdOf（lib/inpaint.js:445）逐条同形：trim ⇒ 非 [A-Za-z0-9_-] 的连续段换成一根连字符 ⇒
+		   去两端连字符 ⇒ 截 48 ⇒ 短于 6 当没有。客户端 import 不到服务端模块，所以两边各写一遍，
+		   由 tests/verify-1.0.2-fix-preview-gallery.mjs §5 逐枚探针对账（两边不同形 = 蒙版文件名两边各一份）。 */
+		const inpaintCardIdNormalizeOf = (value) => {
+			const cut = String(value ?? "")
+				.trim()
+				.replace(/[^A-Za-z0-9_-]+/g, "-")
+				.replace(/^-+|-+$/g, "")
+				.slice(0, INPAINT_CARD_ID_MAX_LEN);
+			return cut.length >= INPAINT_CARD_ID_MIN_LEN ? cut : "";
+		};
+		const inpaintPreviewCardIdOf = (callId, payloadCardId) => {
+			const provided = typeof payloadCardId === "string" ? payloadCardId.trim() : "";
+			// 干净且长度在区间内的 payload id 原样收（服务端铸的那一枚优先，不自己改形）。
+			if (provided.length >= INPAINT_CARD_ID_MIN_LEN && provided.length <= INPAINT_CARD_ID_MAX_LEN && /[^A-Za-z0-9_-]/.test(provided) === false) return provided;
+			// payload 没给 / 脏 ⇒ 退本卡 callId，按服务端那把尺子归一（超长截断，不整枚丢掉）。
+			return inpaintCardIdNormalizeOf(callId);
 		};
 		const inpaintCardPrefKeyOf = (sessionId, callId) => {
 			const sid = sessionId === undefined || sessionId === null ? "" : String(sessionId);
@@ -19100,7 +19775,11 @@ const CARD_ART_ASSET_REV = "1.0.1";
 				out.layersTrimmed = true;
 			}
 			if (fits()) return out;
+			/* 1.0.2 需求③ (b)：超限让位是有顺序的 —— 卡内那一排缩略图（files）先退，
+			   回合画廊的持久来源（galleryRounds）留到最后，因为它一旦没了，刷新之后那一格产物就再也回不来。 */
 			out.files = [];
+			if (fits()) return out;
+			if (Array.isArray(out.galleryRounds) && out.galleryRounds.length > 0) out.galleryRounds = out.galleryRounds.slice(0, 1);
 			return out;
 		};
 		const inpaintCardPrefsWriteOf = (storage, key, snapshot) => {
@@ -19113,27 +19792,75 @@ const CARD_ART_ASSET_REV = "1.0.1";
 				return false;
 			}
 		};
+		/* ---- 1.0.2 需求③ (b)：卡片提交那几发的产物行，存进本卡快照 ----
+		   卡片里「提交修改」走 POST /comfyui/inpaint/run，不是工具调用 ⇒ 宿主不给它记 tool/call 事件；
+		   服务端 /jobs 那份又只在插件进程活着的那段时间里可得。所以「刷新 / 重进会话后回合画廊仍有那张产物」
+		   只能靠这一份本地快照（形状就是回合台账那种行：key / endedAt / workflow / sessionId / callId /
+		   cardRun / files）。行里存 callId（= 本卡那次预览调用的 id）而不是 turnId：归轮那条链按 callId 硬命中，
+		   比时间带稳（见 inlineSourceInTurn 规则 1）。条数封顶，产物路径是字符串，不存字节。 */
+		const INPAINT_CARD_GALLERY_MAX = 6;
+		const inpaintCardGalleryRowOf = ({ cardRun, callId, sessionId, workflow, files, endedAt, toolName }) => ({
+			key: `cardrun|${cardRun}`,
+			cardRun,
+			callId: typeof callId === "string" ? callId : "",
+			sessionId: typeof sessionId === "string" ? sessionId : "",
+			workflow: typeof workflow === "string" ? workflow : "",
+			turnId: "",
+			/* 这一枚只给回合画廊那一格的【标签】用（GALLERY_TOOL_LABELS 认的就是这个名字）。
+			   卡片提交没有 tool/call 事件 ⇒ 不补这一枚，那一格的标题会是空串（inlineRoundsFor 的
+			   `round.toolName ?? "" ?? "生成"` 兜不住空串，?? 不接空串）。归属不看它：callId 才是权威键。 */
+			toolName: typeof toolName === "string" && toolName !== "" ? toolName : INPAINT_FORM_TOOL_NAME,
+			endedAt: Number(endedAt) || 0,
+			files: (Array.isArray(files) ? files : []).filter((file) => typeof file === "string" && file.trim() !== ""),
+		});
+		const inpaintCardGalleryRowsOf = (input) => {
+			const source = input && typeof input === "object" && Array.isArray(input.galleryRounds)
+				? input.galleryRounds
+				: Array.isArray(input)
+					? input
+					: [];
+			const rows = [];
+			for (const row of source) {
+				if (!row || typeof row !== "object") continue;
+				const cardRun = typeof row.cardRun === "string" ? row.cardRun : "";
+				const files = (Array.isArray(row.files) ? row.files : []).filter((file) => typeof file === "string" && file.trim() !== "");
+				if (cardRun === "" || files.length === 0) continue;
+				rows.push(inpaintCardGalleryRowOf({ cardRun, callId: row.callId, sessionId: row.sessionId, workflow: row.workflow, files, endedAt: row.endedAt, toolName: row.toolName }));
+			}
+			return rows.sort((a, b) => b.endedAt - a.endedAt);
+		};
+		/* 新行顶到最前；同一 cardRun 只留一份（重复提交同一幂等键不重复计数）。 */
+		const inpaintCardGalleryMergeOf = (existing, row) => {
+			const rows = inpaintCardGalleryRowsOf(existing);
+			const fresh = row && typeof row === "object" && typeof row.cardRun === "string" && row.cardRun !== "" ? inpaintCardGalleryRowOf(row) : null;
+			const next = fresh === null ? rows : [fresh, ...rows.filter((old) => old.cardRun !== fresh.cardRun)];
+			return next.slice(0, INPAINT_CARD_GALLERY_MAX);
+		};
 
 		/* ---- 请求载荷（逐键按 recon §3.4）---- */
-		const inpaintBoardQueryOf = ({ sessionId, cwd, workflow, image, mask }) => {
+		const inpaintBoardQueryOf = ({ sessionId, cwd, workflow, image, mask, cardId }) => {
 			const query = new window.URLSearchParams();
 			if (workflow) query.set("workflow", workflow);
 			if (image) query.set("image", image);
 			if (mask) query.set("mask", mask);
 			if (sessionId) query.set("sessionId", sessionId);
 			if (cwd) query.set("cwd", cwd);
+			/* 1.0.2 (d)：这张预览表自己的 id（服务端 1.0.2 t2 起查询白名单收这一键）。空 ⇒ 不带，退回 0.9.11 那套。 */
+			if (typeof cardId === "string" && cardId !== "") query.set("cardId", cardId);
 			return query.toString();
 		};
-		const inpaintMaskQueryOf = ({ sessionId, cwd, workflow, image }) => inpaintBoardQueryOf({ sessionId, cwd, workflow, image, mask: "" });
-		const inpaintMaskSaveBodyOf = ({ sessionId, workflow, image }, pngDataUrl) => {
+		const inpaintMaskQueryOf = ({ sessionId, cwd, workflow, image, cardId }) => inpaintBoardQueryOf({ sessionId, cwd, workflow, image, mask: "", cardId });
+		const inpaintMaskSaveBodyOf = ({ sessionId, workflow, image, cardId }, pngDataUrl) => {
 			const base64 = typeof pngDataUrl === "string" ? pngDataUrl.replace(/^data:image\/png;base64,/, "") : "";
 			const body = { workflow, image, pngBase64: base64, overwrite: true };
 			if (sessionId) body.sessionId = sessionId;
+			/* 1.0.2 (d)：落盘按本卡寻址 —— 换条目、换链、换会话之后这张卡捡回的还是自己画的那一份。 */
+			if (typeof cardId === "string" && cardId !== "") body.cardId = cardId;
 			return body;
 		};
 		/* run 体：INPAINT_RUN_FIELDS 那批键 + 裁定 3 的 image2..8。可选键（seed/count/strict/mp/width/height）
 		   只在【那次调用带了值】时才带，不带 = 让服务端走条目/全局默认（纪律：客户端从不替用户测算）。 */
-		const inpaintRunBodyOf = ({ sessionId, cwd, workflow, image }, draft, refs, cardRun) => {
+		const inpaintRunBodyOf = ({ sessionId, cwd, workflow, image }, draft, refs, cardRun, cardId) => {
 			const body = { sessionId, cwd, workflow, image, mask: draft.maskPath };
 			if (typeof draft.prompt === "string" && draft.prompt !== "") body.prompt = draft.prompt;
 			if (typeof draft.negative === "string" && draft.negative !== "") body.negative = draft.negative;
@@ -19151,6 +19878,8 @@ const CARD_ART_ASSET_REV = "1.0.1";
 			}
 			if (draft.strict === true) body.strict = true;
 			if (INPAINT_CARD_RUN_PATTERN.test(String(cardRun || ""))) body.cardRun = cardRun;
+			/* 1.0.2 (d)：提交也按本卡寻址（服务端 validateInpaintRunBody 白名单收 cardId，lib/inpaint.js:985 起）。 */
+			if (typeof cardId === "string" && cardId !== "") body.cardId = cardId;
 			for (const key of inpaintRefSlotKeysOf(refs).map((n) => `image${n}`)) {
 				if (typeof refs[key] === "string" && refs[key] !== "") body[key] = refs[key];
 			}
@@ -19238,6 +19967,169 @@ const CARD_ART_ASSET_REV = "1.0.1";
 				if (typeof source[key] === "string" && source[key] !== "") return source[key];
 			}
 			return "";
+		};
+		/* board 回执里【铸票失败的原因】那一段（lib/inpaint.js:1173-1187 那份形状：source.urlReason / urlReasonText）。
+		   1.0.2 (a)：0.9.11 之前这一份从来没进过卡面 —— 铸不出票 ⇒ sourceUrl=null ⇒ 底图区一片空白，
+		   卡上一个字都不说（s1 那种「局部重绘无法展示出蒙版图」的现场：原图明明在盘上，只是相对路径拼不中 /
+		   扩展名不在白名单 / 超过 32 MiB，三样在卡面上长得一模一样）。这一份只做人话摘要，细节在服务端那句里。 */
+		const inpaintBoardSourceReasonOf = (payload) => {
+			const source = payload && typeof payload === "object" && payload.source && typeof payload.source === "object" ? payload.source : null;
+			if (source === null) return "";
+			const text = typeof source.urlReasonText === "string" ? source.urlReasonText.trim() : "";
+			if (text !== "") return text;
+			const code = typeof source.urlReason === "string" ? source.urlReason.trim() : "";
+			return code === "" || code === "ok" ? "" : `取图失败（${code}）`;
+		};
+		/* 服务端在这张卡上认下的预览表 id（board 载荷顶层 cardId，1.0.2 t2 起在发；旧服务端没有 ⇒ 空串）。
+		   有就照它的来，客户端那份 callId 归一只在它缺席时兜底，两边不会各铸一枚互不认账的 id。 */
+		const inpaintBoardCardIdOf = (payload) => {
+			if (!payload || typeof payload !== "object") return "";
+			for (const candidate of [payload.cardId, payload.mask && payload.mask.cardId]) {
+				if (typeof candidate === "string" && candidate.trim() !== "") return candidate.trim();
+			}
+			return "";
+		};
+		/* (a) 原图的第二条取法。服务端签名票取不到时（票过期、换会话后铸不出、相对路径拼不中），
+		   如果这张原图【本来就是插件自己发的资产】—— 回执上那个 assets/v1/<root>/<sid>/... 的相对串，
+		   或带资产根段的绝对路径 —— 宿主那条只发受管资产根的路由 /comfyui/assets/raw?path= 本来就发它，
+		   于是卡片还能把底图取回来。这里刻意保守：只认带 v1 资产根那几种形状，别的（桌面、别的数据目录）
+		   不硬猜，取不到就按 inpaintCardSourceFailureNoteOf 明说原因。 */
+		const INPAINT_ASSET_IMAGE_PATTERNS = [
+			/^assets[\\/]v1[\\/](?:tmp|preview|sessions)[\\/]/,
+			/[\\/]assets[\\/]v1[\\/](?:tmp|preview|sessions)[\\/]/,
+		];
+		const inpaintAssetServableImageOf = (image) => {
+			const raw = typeof image === "string" ? image.trim() : "";
+			if (raw === "") return false;
+			return INPAINT_ASSET_IMAGE_PATTERNS.some((pattern) => pattern.test(raw));
+		};
+		/* 第三条腿（真机 s1 的根因就压在这一处）：工具回执上的原图路径是【插件数据目录那侧的相对串】——
+		   s1 现场就是 assets\v1\sessions\session-3eac85ce-…\image\qwen2.1---layerstyle-home-1_00007_.png
+		   （实测 32,787,858 字节，没过 33,554,432 那道取图上限 ⇒ 尺寸闸不是凶手，路径才是）。
+		   现成的两条都按【别人的目录】去 resolve：board 路由 resolve(boardCwd, imagePath)（lib/routes/inpaint.js:259）
+		   按那条卡的会话工作区拼、宿主的 /comfyui/assets/raw 也是 resolve(rawPath)（lib/routes/assets.js:963）按进程工作目录拼
+		   ⇒ 同一个相对串两边都拼不中：前者铸不出签名票（source.url 空、board 只说一句「这张原图不在盘上」），
+		   后者直接 400「path must be inside the plugin's tmp or sessions store」。那两处都在别人的 inScope 里，
+		   客户端能补的是【自己把它绝对化】：服务端早就把三份资产根摊平在 GET /comfyui/client-config 的 assetRoots 里
+		   （lib/asset-roots.js:347 assetRootsStatus ⇒ tmpRoot / sessionsRoot / previewRoot 三份绝对路径）。
+		   这一枚把那个相对串按它自己指的那份资产根拼成绝对路径，再交回同一条 /comfyui/assets/raw。 */
+		const INPAINT_ASSET_ROOTS_ROUTE = "/comfyui/client-config";
+		const INPAINT_ASSET_ROOT_KEYS = ["tmpRoot", "sessionsRoot", "previewRoot"];
+		/* 相对串里那一段（tmp / preview / sessions）→ client-config 里对应那份根的键名。
+		   两边不同名：服务端摊平出来的键叫 sessionsRoot，路径里出现的那一段叫 sessions。 */
+		const INPAINT_ASSET_ROOT_SEGMENT_KEYS = { tmp: "tmpRoot", preview: "previewRoot", sessions: "sessionsRoot" };
+		/* 一份会话内取一次的盒子（跟 assetDragLimitsBox 同一类：模块级、不重复请求，也不在客户端猜任何目录）。 */
+		/* subs：同时在跑的卡片不止一张（真机 s1 那一发连着两个 preview ⇒ 两张卡同时在等这份资产根），
+		   所以到手之后要挨个通知，只叫醒「问的那一张」会让另一张永远停在第二条腿上。 */
+		const inpaintAssetRootsBox = { value: null, asked: false, subs: new Set() };
+		const inpaintAssetRootsNotify = () => {
+			for (const sub of inpaintAssetRootsBox.subs) {
+				try {
+					sub();
+				} catch {
+					/* 一张卡自己卸载了，不影响别的卡 */
+				}
+			}
+		};
+		const inpaintAssetRootsFromConfigOf = (payload) => {
+			const envelope = payload && typeof payload === "object" ? payload.assetRoots : null;
+			if (envelope === null || typeof envelope !== "object") return null;
+			const roots = {};
+			for (const key of INPAINT_ASSET_ROOT_KEYS) {
+				const value = typeof envelope[key] === "string" ? envelope[key].trim() : "";
+				if (value !== "") roots[key] = value;
+			}
+			return Object.keys(roots).length === 0 ? null : roots;
+		};
+		/* 交回「相对串里资产根那一段之后」的剩余部分；已经是绝对路径交空串（前两条腿够用，不重复拼）。 */
+		const inpaintAssetRelativeTailOf = (image) => {
+			const raw = typeof image === "string" ? image.trim() : "";
+			if (raw === "") return "";
+			const normalized = raw.replace(/\\/g, "/");
+			if (normalized.startsWith("/") || /^[A-Za-z]:\//.test(normalized)) return "";
+			const marker = normalized.indexOf("assets/v1/");
+			if (marker >= 0) return normalized.slice(marker + "assets/v1/".length);
+			return /^(?:tmp|preview|sessions)\//.test(normalized) ? normalized : "";
+		};
+		const inpaintAssetAbsolutePathOf = (image, roots) => {
+			if (roots === null || typeof roots !== "object") return "";
+			const tail = inpaintAssetRelativeTailOf(image);
+			if (tail === "") return "";
+			const slash = tail.indexOf("/");
+			if (slash <= 0) return "";
+			const key = INPAINT_ASSET_ROOT_SEGMENT_KEYS[tail.slice(0, slash)];
+			const root = key === undefined || typeof roots[key] !== "string" ? "" : roots[key];
+			if (root === "") return "";
+			const rest = tail.slice(slash + 1).replace(/^\/+/, "");
+			if (rest === "") return "";
+			return `${root.replace(/[\\/]+$/, "")}/${rest}`;
+		};
+		const inpaintCardSourceAttemptsOf = (sourceSrc, image, roots = null) => {
+			const attempts = [];
+			if (typeof sourceSrc === "string" && sourceSrc !== "") attempts.push(sourceSrc);
+			if (inpaintAssetServableImageOf(image)) {
+				const alt = assetRawSrcOf(image);
+				if (attempts.includes(alt) === false) attempts.push(alt);
+				const absolute = inpaintAssetAbsolutePathOf(image, roots);
+				if (absolute !== "") {
+					const managed = assetRawSrcOf(absolute);
+					if (attempts.includes(managed) === false) attempts.push(managed);
+				}
+			}
+			return attempts;
+		};
+		/* 常驻那行【只留一枚状态】，跟产物格的「取不到这张」同一类（tests/verify-0.9.6-inpaint-editor.mjs :993
+		   那条「编辑器里没有一句引导文字」的钉，名单里逐条写死的就是这种短状态，不是解释长句）：
+		   原因和办法进可展开的「细节」那层，默认不渲染 ⇒ 卡片上不新增任何一句引导文字。 */
+		const inpaintCardSourceFailureNoteOf = () => "原图在这张卡里取不回来";
+		const inpaintCardSourceFailureDetailOf = (reason, attempts, image) => {
+			const rows = [];
+			const why = typeof reason === "string" && reason.trim() !== "" ? reason.trim() : "服务端这次没交回原图的取图地址（board 载荷里 source.url 是空的）";
+			rows.push(`原图取图原因：${why}`);
+			rows.push(`这条卡试过的取法：${attempts.length > 0 ? attempts.join(" ｜ ") : "一种都没有（board 没给 source.url，这张原图也不在插件受管资产根里）"}`);
+			rows.push("没有底图照样能画蒙版，但「提交修改」会一直禁用（尺寸核对要按原图像素）。");
+			if (inpaintAssetServableImageOf(image) === false) rows.push("这张原图不在插件的受管资产根里，所以 /comfyui/assets/raw 那两条兜底取法没得试：把 image 换成绝对路径，或先在 ComfyUI 面板里把这张图上传一次，再重开这张卡。");
+			else rows.push("原图在插件资产根里，按资产根拼成绝对路径那一条也失败 ⇒ 多半是这张文件已被清走或重命名（资产根在哪：卡片按 /comfyui/client-config 的 assetRoots 现读，不猜目录），重开这张卡再试。");
+			return rows;
+		};
+		/* (c) 卡片提交失败的【真实原因】。服务端那两条失败路径把 ComfyUI 的细节塞在 payload.failures
+		   （lib/runtime.js:2804 每抽一条 {attempt, message}，message 里已带 node_errors 那句 —— 1.0.2 t1 连
+		   presetInputHint 的误报也收掉了）和 payload.error 里；此前卡片只念「提交失败（HTTP 502）」，
+		   而服务端那句把 failures 数组直接 join ⇒ 用户看到的是 [object Object]。
+		   这一份把两种形状都收（failures 条目 / 直接的 node_errors 数组），常驻行只留一句人话，明细进可展开那层。 */
+		const inpaintRunFailureOf = (status, data) => {
+			const payload = data && typeof data === "object" ? data : null;
+			const clean = (value) => String(value ?? "")
+				.replace(/\[object Object\]/g, "")
+				.replace(/[（(]\s*[）)]/g, "")
+				.replace(/[：;，]\s*(?=$)/g, "")
+				.trim();
+			const lines = [];
+			for (const item of payload && Array.isArray(payload.failures) ? payload.failures : []) {
+				if (typeof item === "string") {
+					const text = clean(item);
+					if (text !== "") lines.push(text);
+					continue;
+				}
+				if (!item || typeof item !== "object") continue;
+				const message = clean(item.message !== undefined ? item.message : item.error);
+				if (message === "") continue;
+				const attempt = Number.isFinite(Number(item.attempt)) ? `第 ${Number(item.attempt)} 抽：` : "";
+				lines.push(`${attempt}${message}`);
+			}
+			const nodeErrors = payload ? payload.node_errors || payload.nodeErrors : null;
+			for (const item of Array.isArray(nodeErrors) ? nodeErrors : []) {
+				const text = typeof item === "object" && item !== null
+					? clean(`#${item.node_id !== undefined ? item.node_id : "?"} ${item.type !== undefined ? item.type : "?"}.${item.input !== undefined ? item.input : "?"}：${item.message !== undefined ? item.message : item.details}`)
+					: clean(item);
+				if (text !== "") lines.push(text);
+			}
+			const error = payload && typeof payload.error === "string" ? clean(payload.error) : "";
+			const note = payload && typeof payload.note === "string" ? clean(payload.note) : "";
+			const statusText = status === undefined || status === null || status === 0 ? "?" : status;
+			const summary = error !== "" ? error : lines.length > 0 ? lines[0] : `HTTP ${statusText}（服务端没给原因）`;
+			const detail = Array.from(new Set([...lines, ...(note !== "" ? [note] : [])]));
+			return { blocked: `提交失败（HTTP ${statusText}）：${summary}`, detail };
 		};
 		const inpaintBoardNotesOf = (payload) => (Array.isArray(payload && payload.notes) ? payload.notes.filter((t) => typeof t === "string" && t !== "") : []);
 		/* 0.9.7 ⑪：编辑表下面不再念用户逐字点名的那三句技术说明（蒙版落点戳记 / 带 alpha 通道 / 没点名 workflow
@@ -19604,6 +20496,10 @@ const CARD_ART_ASSET_REV = "1.0.1";
 			   于是用户按完按钮过了一会儿回来看，预览又变回原句 —— 那正是「看不出提示词变没变」的另一半原因。
 			   空串不写键 ⇒ 旧快照（没这个键）读出来就是「没改写过」，不必升级 v、也不必迁移旧快照。 */
 			if (typeof state.refinedPrompt === "string" && state.refinedPrompt !== "") out.refinedPrompt = state.refinedPrompt;
+			/* 1.0.2 需求③ (b)：这张卡提交过的产物行也进快照 —— 卡片里「提交修改」不是工具调用，
+			   宿主不给它记事件，服务端 /jobs 那份又只在插件进程活着时可得；刷新 / 重进会话后回合画廊里
+			   那格产物只能靠这一份。只存路径字符串（不存字节），按 cardRun 去重、封顶几条。 */
+			if (Array.isArray(state.galleryRounds) && state.galleryRounds.length > 0) out.galleryRounds = inpaintCardGalleryRowsOf(state.galleryRounds);
 			return out;
 		};
 		const inpaintSnapshotApplyOf = (snapshot) => {
@@ -20094,6 +20990,8 @@ const CARD_ART_ASSET_REV = "1.0.1";
 						key: call.callId || `inpaint-form-${index}`,
 						phase: "result",
 						callId: call.callId || "",
+						// 服务端在 preview 回执里铸的预览表 id（没有就交空串，卡片退回本卡 callId）。
+						cardId: typeof call.cardId === "string" ? call.cardId : "",
 						block: { kind: "tool-result", call: { name: INPAINT_FORM_TOOL_NAME, argsRaw: call.argsRaw }, content: [] },
 						sessionId,
 						cwd,
@@ -20180,6 +21078,22 @@ const CARD_ART_ASSET_REV = "1.0.1";
 			/* 0.9.7 ⑥：内联画廊里那一格蒙版预览。真值只有两个来源：这次 submit 的落盘回执，
 			   以及刷新后回捡到的那份历史蒙版 / 快照里的 maskPath。不为此新发请求。 */
 			const [maskTile, setMaskTile] = useState(inpaintMaskTileSeedOf(applied));
+			/* 1.0.2 需求③ (c)：蒙版小图的第二条取法。签名票那条取不到（票过期、换会话后铸不出、
+			   文件换了位置）时先退到「这张蒙版本来就是插件资产」那条路，两条都失败才标 broken ——
+			   0.9.11 之前只有一条，空白格什么也不说，这就是「局部重绘无法展示出蒙版图」里能被客户端接住的那一半。 */
+			/* 1.0.2 需求③ (a)：board 回执里铸票失败的原因（source.urlReasonText / urlReasonText）。以前这一份
+			   从没上过卡面：铸不出票 ⇒ 底图区空白 + 提交禁用，一个字都不说。 */
+			const [sourceReason, setSourceReason] = useState("");
+			/* 1.0.2 需求③ (a)：资产根（/comfyui/client-config 的 assetRoots）到手之后要再试一轮取图，
+			   这一枚 tick 就是那轮重试的扳机（不是给用户看的状态）。 */
+			const [assetRootsTick, setAssetRootsTick] = useState(0);
+			/* 1.0.2 需求③/需求② (d)：这张预览表自己的 id。客户端先用 callId 归一化那份（宿主给的真值，
+			   刷新后一样），board 回执若带了服务端认下的那枚就以服务端为准 —— 两边永远同一枚，
+			   不会出现「保存按 A 寻址、回捡按 B 找」。 */
+			// 种子按优先级排：挂载处带来的回执 id（服务端铸的）> 本卡 callId 归一 > 空串（不带这一键）。
+			const cardIdRef = useRef(inpaintPreviewCardIdOf(callId, typeof props.cardId === "string" ? props.cardId : ""));
+			/* 1.0.2 需求③ (b)：本卡提交产物那几行（回合画廊的持久来源），落盘进本卡快照。 */
+			const galleryRowsRef = useRef(inpaintCardGalleryRowsOf(restoredRef.current.snapshot));
 			const [frame, setFrame] = useState({ width: 0, height: INPAINT_FORM_VIEWPORT_H });
 			/* masterBuild：只在【尺寸变了】或【回捡层增减】时整张重建 master；笔迹走增量上画（下面
 			   beginStroke / extendStroke 直接画），displayTick 只负责让绘制 effect 重画一次视口。
@@ -20236,6 +21150,7 @@ const CARD_ART_ASSET_REV = "1.0.1";
 						files,
 						note,
 						refinedPrompt,
+						galleryRounds: galleryRowsRef.current,
 						...(extra && typeof extra === "object" ? extra : {}),
 					});
 					inpaintCardPrefsWriteOf(inpaintCardStorageOf(), cardKey, snapshot);
@@ -20290,7 +21205,7 @@ const CARD_ART_ASSET_REV = "1.0.1";
 				}
 				let cancelled = false;
 				setBoard({ loading: true, error: "", payload: null });
-				const query = inpaintBoardQueryOf({ sessionId, cwd, workflow: workflowArg, image, mask: argsMask });
+				const query = inpaintBoardQueryOf({ sessionId, cwd, workflow: workflowArg, image, mask: argsMask, cardId: cardIdRef.current });
 				window
 					.fetch(`${INPAINT_FORM_BOARD_ROUTE}?${query}`, { cache: "no-store" })
 					.then((response) => response.json().then((body) => ({ status: response && response.status, body })))
@@ -20306,6 +21221,10 @@ const CARD_ART_ASSET_REV = "1.0.1";
 						}
 						boardSettledRef.current = true;
 						setBoard({ loading: false, error: "", payload: body });
+						/* 服务端认下的那枚预览表 id（1.0.2 t2 起在发）：此后保存 / 回捡 / 提交都按它寻址。 */
+						const boardCardId = inpaintBoardCardIdOf(body);
+						if (boardCardId !== "") cardIdRef.current = inpaintPreviewCardIdOf(callId, boardCardId);
+						setSourceReason(inpaintBoardSourceReasonOf(body));
 						const landing = inpaintBoardLandingNoteOf(body);
 						/* 0.9.7 ⑪：board 那份 notes 里三句技术说明（落点戳记 / alpha / 没点名 workflow）不在编辑表
 						   下面念；会出事的那几句照旧念（落点缺失、尺寸不一致、strict、原图或蒙版读不回）。
@@ -20330,28 +21249,87 @@ const CARD_ART_ASSET_REV = "1.0.1";
 				};
 			}, [image, workflowArg, argsMask, sessionId, cwd, boardTick]);
 
-			/* 原图取回来当底图（按原图像素，与蒙版一一对应）。 */
+			/* 1.0.2 需求③ (a) 第三条腿的前置：回执上是「插件数据目录那侧的相对串」时，先现读一次资产根
+			   （GET /comfyui/client-config 的 assetRoots，三份绝对路径），到手才试得出拼成绝对路径那一条。
+			   一份进程内只问一次（盒子 inpaintAssetRootsBox），问到了就存着，问不到下次还有机会再问。
+			   每张卡都把自己挂进 subs：资产根到手那一刻，所有正在等的卡片一起再试一轮。 */
 			useEffect(() => {
-				if (sourceSrc === "") return undefined;
+				const notify = () => setAssetRootsTick((n) => n + 1);
+				inpaintAssetRootsBox.subs.add(notify);
+				if (inpaintAssetRootsBox.value === null && inpaintAssetRootsBox.asked === false && inpaintAssetRelativeTailOf(image) !== "") {
+					inpaintAssetRootsBox.asked = true;
+					void window
+						.fetch(INPAINT_ASSET_ROOTS_ROUTE, { cache: "no-store" })
+						.then((response) => (response && response.ok ? response.json() : null))
+						.then((payload) => {
+							inpaintAssetRootsBox.value = inpaintAssetRootsFromConfigOf(payload);
+							// 载荷里没有 assetRoots（老宿主）⇒ 别把 asked 钉成已问过，下一张卡还该再问一次。
+							if (inpaintAssetRootsBox.value === null) inpaintAssetRootsBox.asked = false;
+							inpaintAssetRootsNotify();
+						})
+						.catch(() => {
+							inpaintAssetRootsBox.value = null;
+							inpaintAssetRootsBox.asked = false;
+						});
+				}
+				return () => {
+					inpaintAssetRootsBox.subs.delete(notify);
+				};
+			}, [image]);
+			/* 原图取回来当底图（按原图像素，与蒙版一一对应）。
+			   1.0.2 需求③ (a)：这里从「一条路、失败就一句模糊话」改成「按顺序试、试完说原因」——
+			   服务端那张签名票排第一（它最准：路径由服务端 resolve 过）；取不到再试插件资产那条路由，
+			   再试按资产根拼成绝对路径那一条（s1 那种相对路径拼不中的现场就是靠这一条救回来的）；
+			   三条都取不到才把 board 说的那句原因端上来，不再用「取图票过期或文件已移动」这一种猜测打发人。 */
+			useEffect(() => {
 				let cancelled = false;
+				const attempts = inpaintCardSourceAttemptsOf(sourceSrc, image, inpaintAssetRootsBox.value);
+			const report = () => {
+				if (cancelled) return;
+				sourceImageRef.current = null;
 				setSourceReady(false);
-				const img = new window.Image();
-				img.onload = () => {
-					if (cancelled) return;
-					sourceImageRef.current = img;
-					setSourceReady(true);
+				/* 常驻那行不覆盖服务端已经说出的那句（board 那句「这张原图不在盘上…」正是原因本身）；
+				   只在常驻行为空时补一枚短状态。原因与办法一律进可展开的「细节」那层。 */
+				setNote((prev) => (typeof prev === "string" && prev.trim() !== "" ? prev : inpaintCardSourceFailureNoteOf()));
+				setNoteDetail((prev) => {
+					const base = Array.isArray(prev) ? prev : [];
+					const merged = [...base];
+					for (const row of inpaintCardSourceFailureDetailOf(sourceReason, attempts, image)) {
+						if (merged.includes(row) === false) merged.push(row);
+					}
+					return merged;
+				});
+			};
+				if (attempts.length === 0) {
+					report();
+					return undefined;
+				}
+				setSourceReady(false);
+				const attempt = (index) => {
+					if (cancelled || index >= attempts.length) {
+						if (!cancelled && index >= attempts.length) report();
+						return;
+					}
+					const img = new window.Image();
+					img.onload = () => {
+						if (cancelled) return;
+						sourceImageRef.current = img;
+						setSourceReady(true);
+						/* 后一条腿救回来了 ⇒ 把前一轮自己写上的那句短状态收掉（只收那一枚，别把 board 那句原因抹了）。 */
+						setNote((prev) => (prev === inpaintCardSourceFailureNoteOf() ? "" : prev));
+					};
+					img.onerror = () => {
+						if (cancelled) return;
+						sourceImageRef.current = null;
+						attempt(index + 1);
+					};
+					img.src = attempts[index];
 				};
-				img.onerror = () => {
-					if (cancelled) return;
-					sourceImageRef.current = null;
-					setSourceReady(false);
-					setNote("原图取不回来（取图票过期或文件已移动），可以重开这张卡重试");
-				};
-				img.src = sourceSrc;
+				attempt(0);
 				return () => {
 					cancelled = true;
 				};
-			}, [sourceSrc]);
+			}, [sourceSrc, image, sourceReason, assetRootsTick]);
 
 			/* 把盘上那张蒙版取回来铺成回捡层（loadMaskLayer 必须先于下面的回捡 effect 声明）。 */
 			const loadMaskLayer = useCallback((url) => {
@@ -20381,7 +21359,7 @@ const CARD_ART_ASSET_REV = "1.0.1";
 				if (image === "" || workflowArg === "") return undefined;
 				if (strokesRef.current.length > 0 || layersRef.current.length > 0 || clearedRef.current === true) return undefined;
 				let cancelled = false;
-				const query = inpaintMaskQueryOf({ sessionId, cwd, workflow: workflowArg, image });
+				const query = inpaintMaskQueryOf({ sessionId, cwd, workflow: workflowArg, image, cardId: cardIdRef.current });
 				window
 					.fetch(`${INPAINT_FORM_MASK_ROUTE}?${query}`, { cache: "no-store" })
 					.then((response) => response.json().then((body) => ({ status: response && response.status, body })))
@@ -20881,7 +21859,9 @@ const CARD_ART_ASSET_REV = "1.0.1";
 				/* 0.9.11 R1：那行回执写的是「还没有提交」，真提交出去了就不该继续挂在卡上。
 				   0.9.11 复测 [1]：撤它的动作已经提到 submit 最前面（早退也要撤），这里不再重复。 */
 				try {
-					const maskBody = inpaintMaskSaveBodyOf({ sessionId, workflow: workflowArg, image }, exported.dataUrl);
+					/* 1.0.2 需求② (d)（用户 m00822）：落盘按【本张预览表】寻址 —— 带 cardId 之后，
+					   同一张卡换条目 / 换链再提交，捡回与覆盖的都是自己那一格画的，不跟别的卡抢同一份文件名。 */
+					const maskBody = inpaintMaskSaveBodyOf({ sessionId, workflow: workflowArg, image, cardId: cardIdRef.current }, exported.dataUrl);
 					const maskSaved = await jsonPostStatus(INPAINT_FORM_MASK_ROUTE, maskBody);
 					const maskPath = maskSaved && maskSaved.data && typeof maskSaved.data.path === "string" ? maskSaved.data.path : "";
 					if (!maskSaved || maskSaved.ok !== true || maskPath === "") {
@@ -20901,6 +21881,10 @@ const CARD_ART_ASSET_REV = "1.0.1";
 					setGalleryBroken({});
 					seqRef.current += 1;
 					const cardRun = inpaintCardRunOf(callId, seqRef.current, Date.now());
+					/* 1.0.2 需求③ (b)：把这一发的幂等键 ↔ 本卡 callId 记进那一小份进程内索引 —— 服务端 /jobs 里
+					   卡片提交那一发没有 callId（它不是工具调用），回合画廊要靠 callId 硬命中才归对回合；
+					   索引活不过刷新，持久的那份在下面写进本卡快照。 */
+					inpaintRememberCardRunOf(cardRun, callId, sessionId);
 					const draft = {
 						maskPath,
 						prompt: effectivePrompt,
@@ -20909,11 +21893,18 @@ const CARD_ART_ASSET_REV = "1.0.1";
 						...(denoiseOut.send === null ? {} : { denoise: denoiseOut.send }),
 						...optional,
 					};
-					const body = inpaintRunBodyOf({ sessionId, cwd, workflow: workflowArg, image }, draft, refs, cardRun);
+					const body = inpaintRunBodyOf({ sessionId, cwd, workflow: workflowArg, image }, draft, refs, cardRun, cardIdRef.current);
 					const run = await jsonPostStatus(INPAINT_FORM_RUN_ROUTE, body);
 					const payload = run && run.data ? run.data : null;
 					if (!run || run.ok !== true) {
-						setNote(`提交失败（HTTP ${run ? run.status : "?"}）：${inpaintFormErrorOf(run ? run.status : 0, payload)}`);
+						/* 1.0.2 需求③ (c)（用户 m00511 的 s2：卡片提交失败只显示 error 文本）：
+						   卡片提交走 HTTP，宿主拿不到失败回执，所以 ComfyUI 那一份真实原因只能由插件念 ——
+						   服务端塞在 payload.failures（每抽一条 {attempt, message}，message 里带 node_errors 那句）
+						   与 payload.error 里；这一份把两种形状都收，明细默认展开（失败这一发用户最需要看见它）。 */
+						const failure = inpaintRunFailureOf(run ? run.status : 0, payload);
+						setNote(failure.blocked);
+						setNoteDetail(failure.detail);
+						if (failure.detail.length > 0) setNoteDetailOpen(true);
 						setBusy(false);
 						return;
 					}
@@ -20933,6 +21924,16 @@ const CARD_ART_ASSET_REV = "1.0.1";
 					const notes = inpaintFormNoteKeepOf(payload && Array.isArray(payload.notes) ? payload.notes : []);
 					setNote(notes.length > 0 ? notes.join("；") : `已提交（蒙版 ${exported.canvas.width}×${exported.canvas.height}）`);
 					clearedRef.current = false;
+					/* 1.0.2 需求③ (b)：产物行落进本卡快照 ⇒ 刷新 / 重进会话后回合画廊里这一格还在
+					   （按 cardRun 去重，重复提交同一幂等键不会多出一格）。 */
+					galleryRowsRef.current = inpaintCardGalleryMergeOf(galleryRowsRef.current, {
+						cardRun,
+						callId,
+						sessionId,
+						workflow: workflowArg,
+						files: nextFiles,
+						endedAt: Date.now(),
+					});
 					writePrefs({ maskPath, files: nextFiles });
 				} catch (error) {
 					setNote(`提交出错：${(error && error.message) || error}`);
@@ -21007,7 +22008,7 @@ const CARD_ART_ASSET_REV = "1.0.1";
 					try {
 						const exported = inpaintExportMaskOf(masterRef.current, size);
 						if (exported.ink === true && exported.dataUrl !== "") {
-							const maskSaved = await jsonPostStatus(INPAINT_FORM_MASK_ROUTE, inpaintMaskSaveBodyOf({ sessionId, workflow: workflowArg, image }, exported.dataUrl));
+							const maskSaved = await jsonPostStatus(INPAINT_FORM_MASK_ROUTE, inpaintMaskSaveBodyOf({ sessionId, workflow: workflowArg, image, cardId: cardIdRef.current }, exported.dataUrl));
 							if (maskSaved && maskSaved.ok === true && maskSaved.data && typeof maskSaved.data.path === "string" && maskSaved.data.path !== "") {
 								/* 1.0.0 t7（收 t9 复核的 (c)）：入栈必须排在换 maskPathRef【之前】。pushHistory 存的
 								   是「改动之前」那四件套（笔迹 / 回捡层 / 清空标记 / 蒙版路径 —— 见 pushHistory 那一段），
@@ -21115,6 +22116,8 @@ const CARD_ART_ASSET_REV = "1.0.1";
 			/* 0.9.7 ⑥⑫：画廊那一格蒙版的取数与尺寸读数、⑫ 的提示词回显（都只读现成的数，不新发请求）。 */
 			const maskTileBrokenKey = maskTile === null ? "" : maskTile.url || maskTile.path;
 			const maskTileSrc = inpaintMaskTileSrcOf(maskTile);
+			/* 1.0.2：蒙版格维持 0.9.7 ② 的语义（取不到就在原位标 broken，不重试）——理由见上面 inpaintMaskTileSrcOf
+			   那段排查记录；这一发的可见性修复走的是【底图取图两条腿】与【提交失败明细】那两条。 */
 			const maskTileDims = inpaintMaskTileSizeOf(maskTile);
 			/* 0.9.10 需求③④：回显的真值是 effectivePrompt —— 「精确描述」改写成功就是改写后的那句，
 			   否则就是那条工具调用带的原句。两者只差一个来源标记（data-inpaint-prompt-source），

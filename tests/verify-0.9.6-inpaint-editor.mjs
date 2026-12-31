@@ -87,6 +87,14 @@ ok(
 /* A2 需要的两个模块级 helper：也按源码原样切（语义不在测试里重抄）。 */
 const TURN_SRC = cut("const galleryEventTurn = (event) => {", "const galleryChunkTool = (event) => {", "galleryEventTurn");
 const TURNSRC = cut("const turnDataOf = (context) => {", "function comfyGalleryDefinition", "turnDataOf");
+/* 1.0.2 需求③ (b)：卡片提交成功后要把这一发的 cardRun→callId 记进那枚模块级索引（它住在 inlineSourceOf
+   旁边，不在编辑器这段切片里）。不递进求值域，卡片在 submit 里会 ReferenceError，第二发 POST 根本发不出去
+   —— 真机现象就是「提交只发了蒙版，产物什么都没出来」。这里同样按锚点切【真代码】进来，不复写一份。 */
+const CARDRUN_SRC = cut("const INPAINT_CARD_RUN_INDEX_MAX = 64;", "function inpaintPersistedCardRows", "cardRun→callId 那枚索引");
+ok(
+	CARDRUN_SRC.includes("inpaintRememberCardRunOf") && CARDRUN_SRC.includes("inpaintCardRunCallIdOf"),
+	"cardRun→callId 切片含 inpaintRememberCardRunOf 与 inpaintCardRunCallIdOf（卡片 submit 调的就是这一份）",
+);
 
 /* ---------- 软件画布：真的像素混合（source-over / destination-out / source-in）---------- */
 const parsePaint = (style) => {
@@ -585,7 +593,7 @@ const instantiate = (opts = {}, regionSrc = REGION_SRC) => {
 		rawCalls.push(file);
 		return `/comfyui/assets/raw?path=${encodeURIComponent(String(file))}`;
 	};
-	const bodySrc = `${BASE_SRC}\n${FAIL_SRC}\n${TURN_SRC}\n${TURNSRC}\n${regionSrc}\n${RETURN_KEYS}`;
+	const bodySrc = `${BASE_SRC}\n${FAIL_SRC}\n${TURN_SRC}\n${TURNSRC}\n${CARDRUN_SRC}\n${regionSrc}\n${RETURN_KEYS}`;
 	const factory = new Function("React", "h", "window", "jsonPostStatus", "assetDisplaySrcOf", "assetRawSrcOf", `"use strict";\n${bodySrc}`);
 	const mod = factory(harness.ReactStub, h, harness.windowStub, jsonPostStatusStub, assetDisplaySrcOfStub, assetRawSrcOfStub);
 	return { mod, harness, postCalls, displayCalls, rawCalls };
@@ -990,7 +998,11 @@ const pointerEvent = (x, y, extra = {}) => ({ clientX: x, clientY: y, pointerId:
 	   本套现有的载荷没有一份会交明细 ⇒ 这一枚此刻是【空转的预 admit】：没有断言靠它变绿，也不是给哪句
 	   长句开口子。「细节」的锚点与语义由 tests/verify-1.0.1-client.mjs 钉死（:192 钉可见文案恰好是
 	   「细节」两个字，锚点 data-inpaint-note-detail-row / -toggle / -detail）。 */
-	const allowed = new Set(["清空蒙版", "提交修改", "精确描述", "画笔半径", "羽化", "蒙版不透明度", "预览蒙版不透明度", "本轮提交用的提示词", "已改写", "（没有：提交会被挡下，插件不替你填）", "取不到这张", "按住鼠标右键拖拽画布", "降噪", "未绑定", "未预填", "这条条目没接降噪", "服务端没交降噪信息", "复位", "细节"]);
+	/* 1.0.2 需求③ (a)：名单里再补一枚【取图失败状态】「原图在这张卡里取不回来」——它跟「取不到这张」是同一类：
+	   一句话说清有一张图没取到，不是解释怎么办的引导长句。真正的原因（board 那句 source.urlReasonText）、
+	   试过哪两条取法、该怎么办，全进可展开的「细节」那层（默认不渲染 ⇒ 不进可见文字判定）。
+	   长句写回常驻行的话，这条名单当场把它当 stray 报出来。 */
+	const allowed = new Set(["清空蒙版", "提交修改", "精确描述", "画笔半径", "羽化", "蒙版不透明度", "预览蒙版不透明度", "本轮提交用的提示词", "已改写", "（没有：提交会被挡下，插件不替你填）", "取不到这张", "原图在这张卡里取不回来", "按住鼠标右键拖拽画布", "降噪", "未绑定", "未预填", "这条条目没接降噪", "服务端没交降噪信息", "复位", "细节"]);
 	const promptEchoTexts = ["data-inpaint-prompt-text", "data-inpaint-prompt-before"]
 		.map((attr) =>
 			withAttr(tree, attr)
@@ -1058,7 +1070,7 @@ const pointerEvent = (x, y, extra = {}) => ({ clientX: x, clientY: y, pointerId:
 	// b. 在原图上涂一笔 → 提交链路真的通（两发：先落盘蒙版，再提交工作流）
 	paint(center, { x: center.x + 12, y: center.y + 6 });
 	t = await clickSubmit();
-	eq(card.inst.postCalls.length, 2, "涂了一笔后提交：两发 POST（POST /comfyui/inpaint/mask 落盘 + POST /comfyui/inpaint/run 提交）");
+	deepEq([card.inst.postCalls.length, card.inst.postCalls.map((p) => p.route).join(",")], [2, card.mod.INPAINT_FORM_MASK_ROUTE + "," + card.mod.INPAINT_FORM_RUN_ROUTE], "涂了一笔后提交：两发 POST（POST /comfyui/inpaint/mask 落盘 + POST /comfyui/inpaint/run 提交）");
 	const maskPost = card.inst.postCalls[0];
 	const runPost = card.inst.postCalls[1];
 	eq(maskPost.route, card.mod.INPAINT_FORM_MASK_ROUTE, "第一发是蒙版落盘");
@@ -1286,9 +1298,20 @@ const submitOn = async (card) => {
 	const OUTPAINT_RE = /(?<![A-Za-z0-9_$.])(OUTPAINT_[A-Za-z0-9_]+|outpaint[A-Za-z0-9_]+)/g;
 	const own = identSet(REGION_SRC, USED_RE);
 	eq(own.size >= 45, true, `切片自带 ${own.size} 个 inpaint 标识符（规模够大，对账才有意义）`);
-	const undefinedOwn = [...own].filter((name) => !new RegExp(`(?<![A-Za-z0-9_$.])(?:const|let|var|function|class)\\s+${name}\\b`).test(codeOnly(REGION_SRC)));
-	eq(undefinedOwn.length, 0, `每个 INPAINT_*/inpaint* 名字都在切片里有定义（不是靠 factory 作用域里某个远处的名字）${undefinedOwn.length ? ` ⇒ 缺：${undefinedOwn.sort().join(", ")}` : ""}`);
-	const provided = `${BASE_SRC}\n${FAIL_SRC}\n${TURN_SRC}\n${TURNSRC}`;
+	const definedRe = (name, src) => new RegExp(`(?<![A-Za-z0-9_$.])(?:const|let|var|function|class)\\s+${name}\\b`).test(codeOnly(src));
+	const definedInRegion = (name) => definedRe(name, REGION_SRC);
+	/* 1.0.2 需求③ (b)：卡片 submit 成功后要调模块级那枚 cardRun→callId 索引（它住在 inlineSourceOf 旁边，
+	   天生不在编辑器这段里）。对账因此照【下面 outpaint 借用那一条】的同口径：借用的名字必须由夹具按锚点切进来的
+	   真代码提供，仍然不许「靠 factory 作用域里某个远处的名字」—— 少了 CARDRUN_SRC 这一段，当场报缺。 */
+	const provided = `${BASE_SRC}\n${FAIL_SRC}\n${TURN_SRC}\n${TURNSRC}\n${CARDRUN_SRC}`;
+	const undefinedOwn = [...own].filter((name) => definedInRegion(name) === false && definedRe(name, provided) === false);
+	eq(undefinedOwn.length, 0, `每个 INPAINT_*/inpaint* 名字要么在切片里自己定义，要么由夹具切进来的那段真代码提供（cardRun→callId 索引）${undefinedOwn.length ? ` ⇒ 缺：${undefinedOwn.sort().join(", ")}` : ""}`);
+	const borrowedOwn = [...own].filter((name) => definedInRegion(name) === false);
+	deepEq(borrowedOwn.sort(), ["inpaintRememberCardRunOf"], "卡片向模块级借的 inpaint 名字只有 inpaintRememberCardRunOf 这一枚（再借一枚就得在这里点名）");
+	// 反向自变异：把借来的那枚定义抹掉 ⇒ 上面那条对账当场报缺（证明放宽只看夹具真切的段，不是放水）。
+	const amputatedCardRun = CARDRUN_SRC.replace("const inpaintRememberCardRunOf =", "// 自变异：抹掉这枚索引的定义");
+	ok(amputatedCardRun !== CARDRUN_SRC, "自变异：能抹掉 inpaintRememberCardRunOf 的定义");
+	deepEq([...own].filter((name) => definedInRegion(name) === false && definedRe(name, amputatedCardRun) === false).sort(), ["inpaintRememberCardRunOf"], "自变异：抹掉那枚定义后对账当场把它报出来（不是数名字糊过去）");
 	const borrowed = [...identSet(REGION_SRC, OUTPAINT_RE)];
 	const notProvided = borrowed.filter((name) => !new RegExp(`(?<![A-Za-z0-9_$.])(?:const|let|var|function|class)\\s+${name}\\b`).test(provided));
 	eq(notProvided.length, 0, `切片借用的 outpaint 谓辞全部由夹具提供（借了 ${borrowed.length} 个：${borrowed.sort().join(", ")}）${notProvided.length ? ` ⇒ 夹具没给：${notProvided.sort().join(", ")}` : ""}`);

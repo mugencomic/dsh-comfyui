@@ -684,7 +684,14 @@ section("§6 卡片提交路的顺序（导出 / POST 之前）");
 	ok(anchor > 0, "定位：局部重绘那族路由常量");
 	const start = src.indexOf("const submit = async () => {", anchor);
 	ok(start > 0, "定位：局部重绘卡片里的 submit 函数（不是扩图卡片那份）");
-	const body = src.slice(start, start + 4200);
+	/* 1.0.2 需求②（t2 蒙版按【预览表】记忆）之后，submit 里排在两次 POST 之前多了「落盘带 cardId」那一段，
+	   整份函数比 0.9.11 长了近一半 ⇒ 原来 start+4200 的固定窗口够不到 run POST，三条定位钉一起假红。
+	   窗口改成按【函数边界】切：到下一份函数 refineDescription 之前为止。钉的语义一个字没动 ——
+	   仍然是「同一个 submit 之内：蒙版 POST 恰一次、run POST 恰一次、prompt 门排在导出与两次 POST 之前」，
+	   而且函数边界比固定字符数更稳（以后函数再长也不会假红，函数里多出第二发 POST 才会红，那正是该红的）。 */
+	const bodyEnd = src.indexOf("const refineDescription = async () => {", start);
+	ok(bodyEnd > start, "定位：submit 之后那份 refineDescription（拿它当窗口右界，不再用固定 4200 字符）");
+	const body = src.slice(start, bodyEnd);
 	eq(countOf(body, "jsonPostStatus(INPAINT_FORM_MASK_ROUTE"), 1, "定位：这份 body 里确实有局部重绘的蒙版 POST（切片抓对了函数）");
 	eq(countOf(body, "jsonPostStatus(INPAINT_FORM_RUN_ROUTE"), 1, "定位：这份 body 里确实有局部重绘的 run POST");
 	/* 0.9.10 需求③④（R4）：这道门读的值从 promptArg 换成了 effectivePrompt（= 卡片上「精确描述」换出来的那句

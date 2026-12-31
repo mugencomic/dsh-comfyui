@@ -445,7 +445,11 @@ const gStart = clientSrc.indexOf("function ComfyInlineGallery(props) {");
 const gEnd = clientSrc.indexOf("function ComfyTurnGallery(");
 ok(gStart >= 0 && gEnd > gStart, "渲染器 ComfyInlineGallery 在 ComfyTurnGallery 之前（同一块区域，测试能切片）");
 const galleryCode = clientSrc.slice(gStart, gEnd);
-ok(/const rounds = inlineRoundsFor\(\s*live,\s*nodeData,\s*inlineLedgerRowsFor\(inlineArtifactLedger, sessionId, nodeData && nodeData\.turn\),\s*\)\.filter\(\(round\) => !\(round\.failed === true && round\.files\.length === 0\)\);/.test(galleryCode), "0.8.6 t5：渲染器每帧现算轮，来源是【三路】——实时作业 + 实时产物带 + 这一回合的持久事实账本（产物带到点不再逐张出局＝用户说的「图掉到会话底部」；那一档 0.9.4 I-c 起是 25 分钟），并仍滤掉「失败且 0 张」的空轮（m03038① 那条没动）");
+/* 1.0.2 需求③ (b)：来源从【三路】升到【四路】——第四路是本会话各张局部重绘卡快照里「提交修改」的产物行
+   （卡片提交走 POST /comfyui/inpaint/run，宿主不给它记 tool 事件，刷新/重进会话后只有这一路能把产物带回回合画廊）。
+   这条钉同时保留 0.8.6 t5 那两件事：账本那一路还在（产物带到点不逐张出局）、滤掉「失败且 0 张」的空轮（m03038①）。 */
+ok(/const rounds = inlineRoundsFor\(\s*live,\s*nodeData,\s*inlineLedgerRowsFor\(inlineArtifactLedger, sessionId, nodeData && nodeData\.turn\),[\s\S]{0,700}?\(\) => inpaintPersistedCardRows\(sessionId, nodeData && nodeData\.turn\),\s*\)\.filter\(\(round\) => !\(round\.failed === true && round\.files\.length === 0\)\);/.test(galleryCode), "1.0.2 需求③ (b)：渲染器每帧现算轮，来源是【四路】——实时作业 + 实时产物带 + 这一回合的持久事实账本 + 局部重绘卡快照里「提交修改」的产物行（inpaintPersistedCardRows），并仍滤掉「失败且 0 张」的空轮（m03038① 那条没动）");
+ok(/inlineLedgerRowsFor\(inlineArtifactLedger, sessionId, nodeData && nodeData\.turn\)/.test(galleryCode), "0.8.6 t5 那一路（持久事实账本）没被第四路顶掉，仍是第三个实参");
 ok(/inlineArtifactLedger = new Map\(\)/.test(clientSrc), "0.8.6 t5：账本是模块级一份（不随渲染器重建而丢，切会话也不会把别的会话的行读进来——按会话/回合过滤在 inlineLedgerRowsFor）");
 eq((galleryCode.match(/inlineLedgerRowsFor\(inlineArtifactLedger/g) || []).length, 1, "0.8.6 t5：只有会话流这一格读账本 ⇒ 输入框上方那条实时带与托盘仍旧按产物带窗口活衰减（那一档 0.9.4 I-c 从 10 分钟抬到 25 分钟 = SINGLE_BAND，但实时语义没放宽到永久）");
 ok(galleryCode.includes("tileSlotsOf({ total: round.total, files: round.files }, true)"), "格子来自 tileSlotsOf(..., true) —— 占位与产物同一 attempt 作用域（就是那条修复）");
@@ -692,5 +696,4 @@ if (failures.length > 0) {
 	process.exit(1);
 }
 console.log("ALL PASS");
-
 

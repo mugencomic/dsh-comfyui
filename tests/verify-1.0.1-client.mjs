@@ -176,7 +176,14 @@ match(CLIENT_SRC, /if \(landing !== ""\) setNote\(landing\);\s*\n\s*else if \(sp
 // 写路径 B：回捡前的尺寸核对（阻断句必须有兜底，不许被折叠成空行）
 match(CLIENT_SRC, /const auditSplit = inpaintFormNoteSplitOf\(inpaintBoardNotesOf\(body\)\);\s*\n\s*setNote\(auditSplit\.blocked\.length > 0 \? auditSplit\.blocked\.join\("；"\) : inpaintLayerSizeNoteOf\(mask, size\)\);/, "回捡这一路：常驻行没有阻断句就用本卡那句尺寸不符（绝不空掉）");
 match(CLIENT_SRC, /setNoteDetail\(auditSplit\.detail\);/, "回捡这一路也把审计细节写进细节格");
-eq((CLIENT_SRC.match(/setNoteDetail\(/g) || []).length, 2, "细节格只有两处写（board GET 与回捡前的尺寸核对），没有第三处在偷偷塞东西");
+/* 1.0.2 需求③ (a)+(c)：细节格从两处写升到四处写，两处新增都【只在失败现场】落笔，不带回任何常驻长句：
+   · 卡片「提交修改」失败（HTTP 4xx/5xx）⇒ 服务端 failures / node_errors 的逐抽明细（原来只有「提交失败（HTTP 502）」，
+     服务端那句 join 还会把数组糊成 [object Object]）；
+   · 原图两条取法都取不到 ⇒ board 说的那句原因 + 试过哪两条取法 + 怎么办（常驻行只留一枚短状态）。
+   计数钉仍按【写点数】数：多一处就得在这里点名一次，不许有第五处偷偷塞东西。 */
+eq((CLIENT_SRC.match(/setNoteDetail\(/g) || []).length, 4, "细节格只有四处写（board GET、回捡前的尺寸核对、卡片提交失败明细、原图取不到明细），没有第五处在偷偷塞东西");
+match(CLIENT_SRC, /setNoteDetail\(failure\.detail\);/, "1.0.2 (c)：卡片提交失败时把服务端 failures / node_errors 明细写进细节格（常驻行仍是一句人话）");
+match(CLIENT_SRC, /setNoteDetail\(\(prev\) => \{[\s\S]{0,320}?inpaintCardSourceFailureDetailOf\(sourceReason, attempts, image\)[\s\S]{0,200}?return merged;[\s\S]{0,40}?\}\);/, "1.0.2 (a)：原图取不到时把原因与取法【并入】细节格（读 prev 再合并，不覆盖 board 那句原因）");
 // 渲染层：常驻行仍然只有一个 note（细节文本绝不塞回它）
 match(CLIENT_SRC, /note === "" \? null : h\("div", \{ "data-inpaint-note": "1", style: INPAINT_FORM_NOTE_STYLE \}, note\),/, "data-inpaint-note 那一行的内容仍是单个 note");
 nomatch(CLIENT_SRC, /"data-inpaint-note": "1"[^\n]*noteDetail/, "细节文本没有被塞进常驻行那个节点");

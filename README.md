@@ -93,7 +93,7 @@ ComfyUI 的任务进度（队列 / 采样步数 / 解码）以进度条形式显
 
 ### 步骤
 
-1. 到本仓库的 [Releases](https://github.com/mugencomic/dsh-comfyui/releases/tag/v1.0.1) 下载 **`mugencomic-dsh-comfyui-1.0.1.tgz`**（已含运行时文件与卡面图，无需 `npm install`）。**`v1.0.1` 已于 2026-12-29 发版**：GitHub Release 与 tag `v1.0.1` 都已上线，npm 上也有同一版（`@mugencomic/dsh-comfyui@1.0.1`），装哪一边拿到的都是同一个包（本版包含你提的六条体验需求：局部重绘蒙版明细收进「细节」、`DrawMaskOnImage` 的蒙版颜色、降噪「复位」、灯箱放大 / 缩小 / 平移 / 复位四件套、产物画廊固定「放进会话流」、对话框上方附件托盘，见 `CHANGELOG.md` 的 1.0.1 段）。要装上一版，用 [v1.0.0](https://github.com/mugencomic/dsh-comfyui/releases/tag/v1.0.0) 的 **`mugencomic-dsh-comfyui-1.0.0.tgz`**（**`v1.0.0` 已于 2026-12-28 发版**）。要装更早的版本，用 [v0.9.10](https://github.com/mugencomic/dsh-comfyui/releases/tag/v0.9.10) 的 `mugencomic-dsh-comfyui-0.9.10.tgz`。
+1. 到本仓库的 [Releases](https://github.com/mugencomic/dsh-comfyui/releases/tag/v1.0.2) 下载 **`mugencomic-dsh-comfyui-1.0.2.tgz`**（已含运行时文件与卡面图，无需 `npm install`）。**`v1.0.2` 已于 2026-12-31 发版**：GitHub Release 与 tag `v1.0.2` 都已上线，npm 上也有同一版（`@mugencomic/dsh-comfyui@1.0.2`），装哪一边拿到的都是同一个包（本版包含两套 Qwen 局部重绘链与「换链」按钮（**开发中功能**）、链标签、附件托盘拖入保持与发送即清、局部重绘的远程报错诊断 / 无扩展名附件上传 / 蒙版按预览表 id 记忆 / 预览卡与画廊修复，见 `CHANGELOG.md` 的 1.0.2 段；已知边界见该段）。要装上一版，用 [v1.0.1](https://github.com/mugencomic/dsh-comfyui/releases/tag/v1.0.1) 的 **`mugencomic-dsh-comfyui-1.0.1.tgz`**（**`v1.0.1` 已于 2026-12-29 发版**）。要装更早的版本，用 [v1.0.0](https://github.com/mugencomic/dsh-comfyui/releases/tag/v1.0.0) 的 `mugencomic-dsh-comfyui-1.0.0.tgz`；再早用 [v0.9.10](https://github.com/mugencomic/dsh-comfyui/releases/tag/v0.9.10) 的 `mugencomic-dsh-comfyui-0.9.10.tgz`。
 2. DSH GUI → **Settings → Plugins → Install from package**，选择该 tgz。
 3. 在插件管理里把 **ComfyUI 工作流**（bundle `@mugencomic/dsh-comfyui`）**启用**（默认装完是关闭的），然后**刷新 GUI 页面**。
 
@@ -101,7 +101,9 @@ ComfyUI 的任务进度（队列 / 采样步数 / 解码）以进度条形式显
 
 源码方式（开发用）：把仓库放到任意目录，在 DSH profile 的 `node_modules/@mugencomic/dsh-comfyui` 上做 `link:` 挂载并执行一次 `pnpm install`（依赖均为已 vendor 的 `@deepseek-ai/*`）。改宿主侧需要重启 / 重载插件，改 `client/index.js` 只需刷新页面。
 
-> **v1.0.1 已发布**（2026-12-29）：GitHub Releases 与 npm 上都有 1.0.1，上面第 1 步给的**可安装包**就是这一版；本地打包同样产出 **`mugencomic-dsh-comfyui-1.0.1.tgz`**。1.0.1 这一轮的更新内容见 `CHANGELOG.md` 的 1.0.1 段，使用手册见 `docs/GUIDE.md`。
+> **v1.0.2 已发布**（2026-12-31）：GitHub Releases 与 npm 上都有 1.0.2，它是当前**最新发布版**，也是上面第 1 步给的**可安装包**。1.0.2 的更新内容见 `CHANGELOG.md` 的 1.0.2 段（换链与链标签标注为**开发中功能**），使用手册见 `docs/GUIDE.md`。
+>
+> **v1.0.1 已发版**（2026-12-29）：GitHub Releases 与 npm 上都有 1.0.1，六条体验需求见 `CHANGELOG.md` 的 1.0.1 段。
 >
 > **v1.0.0 已发版**（2026-12-28：dev 发布提交 `bb2b1e7` + 轻量 tag `v1.0.0` + GitHub Release + npm `@mugencomic/dsh-comfyui@1.0.0`）：如需回退，用 [v1.0.0](https://github.com/mugencomic/dsh-comfyui/releases/tag/v1.0.0) 的 **`mugencomic-dsh-comfyui-1.0.0.tgz`**。
 

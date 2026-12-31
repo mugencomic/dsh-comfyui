@@ -1004,6 +1004,9 @@ section("§15b 卡片这一发【真跑一遍】（0.9.11 R7 · t3 F1：转圈�
 		const seqRef = { current: 0 };
 		const calls = [];
 		const posts = [];
+		/* 1.0.2 需求②（t2：蒙版按【预览表】记忆）：顺手记下每一发的 body，
+		   §15b ③ 拿它在「复制蒙版」那一发上钉 cardId 有没有带上本卡那枚（落盘按卡寻址）。 */
+		const bodies = [];
 		const push = (name, value) => calls.push([name, value]);
 		const env = {
 			get refining() { return st.refining; },
@@ -1031,6 +1034,13 @@ section("§15b 卡片这一发【真跑一遍】（0.9.11 R7 · t3 F1：转圈�
 			strokesRef: { current: [] }, layersRef: { current: [] }, redoRef: { current: [] }, historyRef: { current: [] }, clearedRef: { current: false },
 			refineSeqRef: seqRef,
 			maskPathRef: { current: "" },
+			/* 1.0.2 需求②：refineDescription 成功后落盘那一发现在读这一枚 —— client/index.js:22011 的
+			   inpaintMaskSaveBodyOf meta 带 cardId: cardIdRef.current（与提交那发 :21864 同口径）。
+			   with(env) 里缺这个名字 ⇒ ReferenceError ⇒ 蒙版复制那一发整段被吞 ⇒ 下面 ③ 那六枚钉一起假红
+			   （复制蒙版 1→0、pushHistory 1→0、label undefined、入栈快照 undefined、新路径 ""、writePrefs 2→1）。
+			   这里给固定占位值：只验「发不发、带不带 cardId」，id 的归一口径钉在 lib/inpaint.js 与
+			   tests/verify-1.0.2-fix-preview-gallery.mjs §5 那侧，不在这重复一套。 */
+			cardIdRef: { current: "pc-refine-01" },
 			sessionId: "sess-T", workflowArg: "h3-inpaint", image: "D:/pics/a.png", promptArg: "把背景改成砖墙",
 			INPAINT_REFINE_ROUTE: INPAINT_REFINE_ROUTE_PATH,
 			INPAINT_FORM_MASK_ROUTE: "/comfyui/inpaint/mask",
@@ -1042,11 +1052,11 @@ section("§15b 卡片这一发【真跑一遍】（0.9.11 R7 · t3 F1：转圈�
 			inpaintMaskSaveBodyOf: (meta, url) => ({ ...meta, pngBase64: url }),
 			flushPrefs: () => push("flushPrefs"),
 			writePrefs: (patch) => push("writePrefs", patch),
-			jsonPostStatus: async (path, body) => { posts.push(path); return post(path, body, seqRef); },
+			jsonPostStatus: async (path, body) => { posts.push(path); bodies.push({ path, body }); return post(path, body, seqRef); },
 		};
 		const run = new Function("env", `with (env) {\n${flowBody}\nreturn refineDescription;\n}`)(env);
 		return {
-			run, st, posts, seqRef, env,
+			run, st, posts, bodies, seqRef, env,
 			last: (name) => { for (let i = calls.length - 1; i >= 0; i -= 1) if (calls[i][0] === name) return calls[i][1]; return undefined; },
 			count: (name) => calls.filter((row) => row[0] === name).length,
 			postsTo: (path) => posts.filter((p) => p === path).length,
@@ -1087,6 +1097,15 @@ section("§15b 卡片这一发【真跑一遍】（0.9.11 R7 · t3 F1：转圈�
 		eq(card.last("setRefinedPrompt"), "砖墙背景，夜里侧光打上去", "成功：改写好的那句写回当前编辑区");
 		eq(card.last("setRefineFeedback")?.kind, "ok", "…成功有一行强调回执（旧→新对照在那一行里）");
 		eq(card.postsTo("/comfyui/inpaint/mask"), 1, "…成功后按提交口径复制一次蒙版");
+		/* 1.0.2 需求②（t2）：这一发按【本张预览表】寻址 —— body 里得带 cardId，且就是卡片那枚（这里是桩值）。
+		   少了它，服务端只能退回「条目 + 原图 + 会话」那一格，模型侧「复用刚才画好的蒙版」就接不上（用户 m00511）。
+		   第二条钉的是 cardId 是【加】上去的，旧的寻址三件一件没少（会话隔离与按图寻址都还在那儿）。 */
+		const maskSaveBody = card.bodies.find((row) => row.path === "/comfyui/inpaint/mask")?.body;
+		eq(maskSaveBody?.cardId, "pc-refine-01", "…复制蒙版那一发带的是本卡那枚预览表 id（落盘按卡寻址，不是按条目）");
+		ok(
+			maskSaveBody?.workflow === "h3-inpaint" && maskSaveBody?.image === "D:/pics/a.png" && maskSaveBody?.sessionId === "sess-T",
+			`…那一发的 body 旧的寻址三件（workflow/image/sessionId）一件没少，cardId 是加上去的：${JSON.stringify(maskSaveBody ?? null)}`
+		);
 		/* 0.9.10 轮 F2（真机：「复制到新编辑区」之后「撤销」按钮变灰）在 1.0.0 的收口口径：
 		   蒙版复制成功 ⇒ 换层【之前】必须先 pushHistory 一次，撤销栈不为空 ⇒ 那枚按钮不会变灰，
 		   用户刚画的几笔撤得回来。以前这里是 historyRef.current = []（整栈清掉）。

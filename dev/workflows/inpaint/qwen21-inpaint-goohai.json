@@ -1,0 +1,568 @@
+{
+  "8": {
+    "inputs": {
+      "unet_name": "qwen_image_2.1_turbo_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "UNet加载器",
+      "cnr_id": "comfy-core",
+      "ver": "0.37.0"
+    }
+  },
+  "9": {
+    "inputs": {
+      "clip_name": "qwen3vl_8b_bf16.safetensors",
+      "type": "qwen_image",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "加载CLIP",
+      "cnr_id": "comfy-core",
+      "ver": "0.37.0"
+    }
+  },
+  "10": {
+    "inputs": {
+      "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "加载VAE",
+      "cnr_id": "comfy-core",
+      "ver": "0.37.0"
+    }
+  },
+  "179": {
+    "inputs": {
+      "用户提示词": [
+        "307",
+        0
+      ],
+      "文生图模型": "Qwen-Image-2.1-PE-T2I.Q5_K_S.gguf",
+      "图生图模型": "Qwen-Image-2.1-PE-I2I.Q5_K_S.gguf",
+      "视觉模型": "Qwen-Image-2.1-PE-I2I.mmproj-bf16.gguf",
+      "输出语言": "自动",
+      "透明背景": false,
+      "种子值": 20261209,
+      "种子模式": "固定",
+      "卸载模型": "自动",
+      "图像_01": [
+        "250",
+        0
+      ]
+    },
+    "class_type": "QwenImagePromptOptimizer",
+    "_meta": {
+      "title": "Qwen image 2.1 提示词优化",
+      "aux_id": "goohai/Goohaitools-comfyui",
+      "ver": "83abca47fa10d47a1ffd0c7cb62b7fa2a9dc0ddc"
+    }
+  },
+  "201": {
+    "inputs": {
+      "遮罩填充": true,
+      "扩展系数上": 1.320001220703125,
+      "扩展系数下": 1.379998779296875,
+      "扩展系数左": 1.4000000000000004,
+      "扩展系数右": 1.4000000000000004,
+      "输出尺寸": "原像素",
+      "自定义宽": 1024,
+      "自定义高": 1024,
+      "倍数取整": 0,
+      "图像": [
+        "310",
+        0
+      ],
+      "遮罩": [
+        "310",
+        1
+      ]
+    },
+    "class_type": "GH_MaskCropV2",
+    "_meta": {
+      "title": "孤海-遮罩裁剪V2",
+      "aux_id": "goohai/Goohaitools-comfyui",
+      "ver": "83abca47fa10d47a1ffd0c7cb62b7fa2a9dc0ddc"
+    }
+  },
+  "204": {
+    "inputs": {
+      "透明度": 0.4000000000000001,
+      "遮罩扩展": 0,
+      "模糊半径": 0,
+      "匹配图像大小": true,
+      "背景图": [
+        "201",
+        1
+      ],
+      "覆盖图": [
+        "311",
+        0
+      ],
+      "遮罩": [
+        "201",
+        2
+      ]
+    },
+    "class_type": "GulfSeaImageMergeMask",
+    "_meta": {
+      "title": "孤海-图像合并（遮罩）",
+      "aux_id": "goohai/Goohaitools-comfyui",
+      "ver": "83abca47fa10d47a1ffd0c7cb62b7fa2a9dc0ddc"
+    }
+  },
+  "207": {
+    "inputs": {
+      "限制模式": "长边",
+      "最小尺寸": 768,
+      "最大尺寸": [
+        "288",
+        0
+      ],
+      "整除数": 32,
+      "图像": [
+        "330",
+        0
+      ]
+    },
+    "class_type": "图像缩放范围孤海",
+    "_meta": {
+      "title": "图像缩放（范围）孤海",
+      "aux_id": "goohai/Goohaitools-comfyui",
+      "ver": "83abca47fa10d47a1ffd0c7cb62b7fa2a9dc0ddc"
+    }
+  },
+  "250": {
+    "inputs": {
+      "宽度": [
+        "312",
+        0
+      ],
+      "高度": [
+        "312",
+        1
+      ],
+      "缩放方法": "自定义宽高",
+      "将边缩放到": 1024,
+      "缩放插值": "Lanczos",
+      "缩放模式": "拉伸",
+      "固定方向": "居中",
+      "执行条件": "总是",
+      "填充颜色": "#364254",
+      "整除数": 0,
+      "图像": [
+        "330",
+        0
+      ],
+      "遮罩": [
+        "201",
+        2
+      ]
+    },
+    "class_type": "图像缩放V2_孤海",
+    "_meta": {
+      "title": "图像缩放V2 孤海",
+      "aux_id": "goohai/Goohaitools-comfyui",
+      "ver": "83abca47fa10d47a1ffd0c7cb62b7fa2a9dc0ddc"
+    }
+  },
+  "252": {
+    "inputs": {
+      "遮罩扩展百分比": 4,
+      "遮罩羽化百分比": 5,
+      "颜色还原强度": 1,
+      "接缝": [
+        "201",
+        0
+      ],
+      "裁剪图像": [
+        "256",
+        0
+      ]
+    },
+    "class_type": "GH_CropRestore",
+    "_meta": {
+      "title": "孤海-裁剪恢复",
+      "aux_id": "goohai/Goohaitools-comfyui",
+      "ver": "83abca47fa10d47a1ffd0c7cb62b7fa2a9dc0ddc"
+    }
+  },
+  "255": {
+    "inputs": {
+      "prompt": [
+        "332",
+        0
+      ],
+      "negative_prompt": "",
+      "latent_width": [
+        "250",
+        1
+      ],
+      "latent_height": [
+        "250",
+        2
+      ],
+      "mode": "填充",
+      "ref_image_size": "自动",
+      "clip": [
+        "9",
+        0
+      ],
+      "vae": [
+        "10",
+        0
+      ],
+      "image_01": [
+        "250",
+        0
+      ]
+    },
+    "class_type": "TextEncodeQwenImage21GH",
+    "_meta": {
+      "title": "Qwen Image 2.1 文本编码 GH",
+      "aux_id": "goohai/Goohaitools-comfyui",
+      "ver": "83abca47fa10d47a1ffd0c7cb62b7fa2a9dc0ddc"
+    }
+  },
+  "256": {
+    "inputs": {
+      "samples": [
+        "274",
+        0
+      ],
+      "vae": [
+        "10",
+        0
+      ]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAE解码",
+      "cnr_id": "comfy-core",
+      "ver": "0.37.0"
+    }
+  },
+  "260": {
+    "inputs": {
+      "gh_input_type": "STRING",
+      "Any": [
+        "307",
+        0
+      ]
+    },
+    "class_type": "GoohaiAnyExists",
+    "_meta": {
+      "title": "万能是否存在(GH)",
+      "aux_id": "goohai/Goohaitools-comfyui",
+      "ver": "83abca47fa10d47a1ffd0c7cb62b7fa2a9dc0ddc"
+    }
+  },
+  "267": {
+    "inputs": {
+      "noise_seed": 529607729291999
+    },
+    "class_type": "RandomNoise",
+    "_meta": {
+      "title": "随机噪波",
+      "cnr_id": "comfy-core",
+      "ver": "0.39.0"
+    }
+  },
+  "268": {
+    "inputs": {
+      "sampler_name": "euler_ancestral"
+    },
+    "class_type": "KSamplerSelect",
+    "_meta": {
+      "title": "K采样器选择",
+      "cnr_id": "comfy-core",
+      "ver": "0.39.0"
+    }
+  },
+  "271": {
+    "inputs": {
+      "sigmas": "1.0, 0.978453, 0.954180, 0.926626, 0.895080, 0.845148, 0.704534, 0.414568, 0.150000,0"
+    },
+    "class_type": "ManualSigmas",
+    "_meta": {
+      "title": "自定义Sigmas - 9步（官方为8步）",
+      "cnr_id": "comfy-core",
+      "ver": "0.39.0"
+    }
+  },
+  "274": {
+    "inputs": {
+      "noise": [
+        "267",
+        0
+      ],
+      "guider": [
+        "314",
+        0
+      ],
+      "sampler": [
+        "268",
+        0
+      ],
+      "sigmas": [
+        "271",
+        0
+      ],
+      "latent_image": [
+        "255",
+        2
+      ]
+    },
+    "class_type": "SamplerCustomAdvanced",
+    "_meta": {
+      "title": "自定义采样器（高级）",
+      "cnr_id": "comfy-core",
+      "ver": "0.39.0"
+    }
+  },
+  "277": {
+    "inputs": {
+      "gh_input_type": "STRING",
+      "Any": [
+        "179",
+        0
+      ]
+    },
+    "class_type": "GoohaiDisplayAny",
+    "_meta": {
+      "title": "展示任意 GH",
+      "aux_id": "goohai/Goohaitools-comfyui",
+      "ver": "83abca47fa10d47a1ffd0c7cb62b7fa2a9dc0ddc"
+    }
+  },
+  "288": {
+    "inputs": {
+      "值": 2048,
+      "output_type": "int",
+      "ghs_dom": "2048"
+    },
+    "class_type": "GoohaiUniversalSlider",
+    "_meta": {
+      "title": "最大采样尺寸（长边）",
+      "aux_id": "goohai/Goohaitools-comfyui",
+      "ver": "83abca47fa10d47a1ffd0c7cb62b7fa2a9dc0ddc"
+    }
+  },
+  "307": {
+    "inputs": {
+      "value": ""
+    },
+    "class_type": "PrimitiveStringMultiline",
+    "_meta": {
+      "title": "字符串（多行）清空提示词或禁用本节点为移除 ； 非空提示词为局部重绘",
+      "cnr_id": "comfy-core",
+      "ver": "0.47.0"
+    }
+  },
+  "308": {
+    "inputs": {
+      "value": "移除图像中的绿色区域"
+    },
+    "class_type": "PrimitiveStringMultiline",
+    "_meta": {
+      "title": "字符串（多行）固定提示词：移除图像中的绿色区域",
+      "cnr_id": "comfy-core",
+      "ver": "0.47.0"
+    }
+  },
+  "310": {
+    "inputs": {
+      "image": "clipspace/clipspace-painted-output-1798516780112__ghm-original-red-50-1-0.png [input]"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "加载图像",
+      "cnr_id": "comfy-core",
+      "ver": "0.47.0"
+    }
+  },
+  "311": {
+    "inputs": {
+      "width": 512,
+      "height": 512,
+      "batch_size": 1,
+      "color": 65280
+    },
+    "class_type": "EmptyImage",
+    "_meta": {
+      "title": "空图像",
+      "cnr_id": "comfy-core",
+      "ver": "0.47.0"
+    }
+  },
+  "312": {
+    "inputs": {
+      "image": [
+        "207",
+        0
+      ]
+    },
+    "class_type": "GetImageSize",
+    "_meta": {
+      "title": "获取图像尺寸",
+      "cnr_id": "comfy-core",
+      "ver": "0.47.0"
+    }
+  },
+  "314": {
+    "inputs": {
+      "model": [
+        "331",
+        0
+      ],
+      "conditioning": [
+        "255",
+        0
+      ]
+    },
+    "class_type": "BasicGuider",
+    "_meta": {
+      "title": "基本引导器",
+      "cnr_id": "comfy-core",
+      "ver": "0.39.0"
+    }
+  },
+  "315": {
+    "inputs": {
+      "images": [
+        "252",
+        0
+      ]
+    },
+    "class_type": "PreviewImage",
+    "_meta": {
+      "title": "预览图像",
+      "cnr_id": "comfy-core",
+      "ver": "0.47.0"
+    }
+  },
+  "329": {
+    "inputs": {
+      "gh_input_type": "BOOLEAN",
+      "Any": [
+        "260",
+        1
+      ]
+    },
+    "class_type": "GoohaiDisplayAny",
+    "_meta": {
+      "title": "展示任意 GH",
+      "aux_id": "goohai/Goohaitools-comfyui",
+      "ver": "70b3d878b6ed4c973a5d588cfc53d1e8c49c6897"
+    }
+  },
+  "330": {
+    "inputs": {
+      "switch": [
+        "329",
+        0
+      ],
+      "on_false": [
+        "204",
+        0
+      ],
+      "on_true": [
+        "201",
+        1
+      ]
+    },
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "切换：送模图像（重绘=原图 / 移除=绿色标记）",
+      "cnr_id": "comfy-core",
+      "ver": "0.47.0"
+    }
+  },
+  "331": {
+    "inputs": {
+      "switch": [
+        "329",
+        0
+      ],
+      "on_false": [
+        "8",
+        0
+      ],
+      "on_true": [
+        "8",
+        0
+      ]
+    },
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "切换：LoRA（重绘=一致性 / 移除=万物移除）",
+      "cnr_id": "comfy-core",
+      "ver": "0.47.0"
+    }
+  },
+  "332": {
+    "inputs": {
+      "switch": [
+        "329",
+        0
+      ],
+      "on_false": [
+        "308",
+        0
+      ],
+      "on_true": [
+        "277",
+        0
+      ]
+    },
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "切换：提示词（重绘=优化器 / 移除=固定句）",
+      "cnr_id": "comfy-core",
+      "ver": "0.47.0"
+    }
+  },
+  "341": {
+    "inputs": {
+      "gh_input_type": "IMAGE",
+      "Any": [
+        "250",
+        0
+      ]
+    },
+    "class_type": "GoohaiDisplayAny",
+    "_meta": {
+      "title": "展示任意 GH",
+      "aux_id": "goohai/Goohaitools-comfyui",
+      "ver": "623058dbc2e93637ae35838ecf10797fedc15033"
+    }
+  },
+  "347": {
+    "inputs": {
+      "filename_prefix": "ComfyUI",
+      "images": [
+        "252",
+        0
+      ]
+    },
+    "class_type": "SaveImage",
+    "_meta": {
+      "title": "保存图像"
+    }
+  },
+  "348": {
+    "inputs": {
+      "images": [
+        "204",
+        0
+      ]
+    },
+    "class_type": "PreviewImage",
+    "_meta": {
+      "title": "预览图像"
+    }
+  }
+}

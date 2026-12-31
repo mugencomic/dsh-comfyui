@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "note": "开发通道（0.9.8 需求⑤，t6）：只在仓库开发环境存在的【只读】工作流叠加层。这一枚文件存在 = 通道开；生产包不带 dev/（package.json 的 files 白名单里没有它），正式安装里这条通道不存在。分类清单是【显式写死】的：本轮有 edit 一条（用户上传的 minimaxH3 非 _home、可设宽高版）与 upscale 一条（用户真机跑通的 SeedVR2 原生模板范例），其余分类是空数组并注明待用户补充 —— 不要在这里塞任何\"顺手找到的\"替代品，也不要替用户补类别。",
+  "note": "开发通道（0.9.8 需求⑤，t6）：只在仓库开发环境存在的【只读】工作流叠加层。这一枚文件存在 = 通道开；生产包不带 dev/（package.json 的 files 白名单里没有它），正式安装里这条通道不存在。分类清单是【显式写死】的：edit 一条（用户上传的 minimaxH3 非 _home、可设宽高版）、upscale 一条（用户真机跑通的 SeedVR2 原生模板范例）、1.0.2 增补 inpaint 两条（Qwen-Image-2.1 局部重绘的 Goohai 与 Layerstyle 示例链），其余分类是空数组并注明待用户补充 —— 不要在这里塞任何\"顺手找到的\"替代品，也不要替用户补类别。",
   "baseUrl": "http://127.0.0.1:8188",
   "baseUrlNote": "开发通道启用、且用户在 settings.json 里没显式存过 baseUrl 时用它；用户显式存过的值优先（裁决序见 lib/dev-channel.js 的 withDevBaseUrl）。",
   "entries": [
@@ -125,6 +125,157 @@
       "order": 30,
       "settings": null,
       "skill": null
+    },
+    {
+      "name": "qwen21-inpaint-goohai",
+      "kind": "inpaint",
+      "file": "workflows/inpaint/qwen21-inpaint-goohai.json",
+      "defaults": {},
+      "bindings": [
+        {
+          "node": "dsh_prompt",
+          "input": "value",
+          "ph": "prompt"
+        },
+        {
+          "node": "310",
+          "input": "image",
+          "ph": "image_name"
+        },
+        {
+          "node": "255",
+          "input": "negative_prompt",
+          "ph": "negative"
+        },
+        {
+          "node": "267",
+          "input": "noise_seed",
+          "ph": "seed"
+        }
+      ],
+      "updatedAt": "2026-12-30T02:20:00.000Z",
+      "tags": [
+        "Goohai蒙版处理"
+      ],
+      "order": 40,
+      "settings": null,
+      "rewriteBypass": {
+        "detected": true,
+        "reason": "rewrite-chain",
+        "targets": [
+          {
+            "node": "255",
+            "input": "prompt",
+            "reason": "rewrite-chain",
+            "injected": "dsh_prompt",
+            "chain": [
+              "179",
+              "277",
+              "308",
+              "332"
+            ]
+          }
+        ],
+        "chain": [
+          "179",
+          "277",
+          "308",
+          "332"
+        ],
+        "injected": [
+          "dsh_prompt"
+        ]
+      },
+      "skill": null
+    },
+    {
+      "name": "qwen21-inpaint-layerstyle",
+      "kind": "inpaint",
+      "file": "workflows/inpaint/qwen21-inpaint-layerstyle.json",
+      "defaults": {},
+      "bindings": [
+        {
+          "node": "dsh_prompt",
+          "input": "value",
+          "ph": "prompt"
+        },
+        {
+          "node": "3",
+          "input": "image",
+          "ph": "image_name"
+        },
+        {
+          "node": "17",
+          "input": "negative_prompt",
+          "ph": "negative"
+        },
+        {
+          "node": "20",
+          "input": "seed",
+          "ph": "seed"
+        },
+        {
+          "node": "20",
+          "input": "steps",
+          "ph": "steps"
+        },
+        {
+          "node": "20",
+          "input": "cfg",
+          "ph": "cfg"
+        },
+        {
+          "node": "20",
+          "input": "denoise",
+          "ph": "denoise"
+        },
+        {
+          "node": "8",
+          "input": "fit",
+          "ph": "resize_mode"
+        },
+        {
+          "node": "8",
+          "input": "method",
+          "ph": "resize_algorithm"
+        },
+        {
+          "node": "8",
+          "input": "round_to_multiple",
+          "ph": "resize_multiple_of"
+        },
+        {
+          "node": "8",
+          "input": "scale_to_side",
+          "ph": "resize_scale_side"
+        }
+      ],
+      "updatedAt": "2026-12-30T02:20:00.000Z",
+      "tags": [
+        "Layerstyle蒙版处理"
+      ],
+      "order": 50,
+      "settings": null,
+      "rewriteBypass": {
+        "detected": true,
+        "reason": "self-encode",
+        "targets": [
+          {
+            "node": "17",
+            "input": "prompt",
+            "reason": "self-encode",
+            "injected": "dsh_prompt",
+            "chain": []
+          }
+        ],
+        "chain": [],
+        "injected": [
+          "dsh_prompt"
+        ]
+      },
+      "multiImageInput": true,
+      "imageSlotMax": 8,
+      "skill": null
     }
   ],
   "kinds": {
@@ -132,7 +283,10 @@
     "edit": [
       "image_minimax_h3_image_edit"
     ],
-    "inpaint": [],
+    "inpaint": [
+      "qwen21-inpaint-goohai",
+      "qwen21-inpaint-layerstyle"
+    ],
     "outpaint": [],
     "tts": [],
     "video": [],
@@ -141,13 +295,13 @@
     ]
   },
   "kindNotes": {
-    "image": "待用户补充：本卡只裁定了 edit 与 upscale 两条，未搜索工作区、不自造替代。",
+    "image": "待用户补充：本轮只裁定了 edit、upscale 与 1.0.2 的 inpaint 两条，未搜索工作区、不自造替代。",
     "edit": "本轮唯一一条 = image_minimax_h3_image_edit（用户 2026-12-21 上传的 minimaxH3 编辑图，非 _home、#32 可设宽高）。",
-    "inpaint": "待用户补充。",
+    "inpaint": "1.0.2 局部重绘链示例两条：qwen21-inpaint-goohai（Goohai 蒙版处理 + Qwen-Image-2.1 对象移除与局部重绘）与 qwen21-inpaint-layerstyle（Layerstyle 蒙版处理 + qwen2.1 局部重绘）；均为用户提供工作流的原样字节副本，供换链/自动绑定夹具使用。",
     "outpaint": "待用户补充。",
     "tts": "待用户补充。",
     "video": "待用户补充。",
     "upscale": "utility_seedvr2_7b_int8_upscale_image_home：用户 2026-12-22 真机跑通的 ComfyUI 原生 SeedVR2 模板范例，移入开发通道；自定义节点版范例不随仓保留。"
   },
-  "provenance": "entries[0] 的元数据逐字取自本机 store/index.json 的同名条目；图副本 = 同目录 store/workflows/edit/image_minimax_h3_image_edit.json 的字节级复制（44961 B，SHA256 5F00AAC2CA5F4BC48EE5F8232EBD76B606D27F13821E787550B2423429A59879）。entries[1] 的图副本 = 原包根 workflows/utility_seedvr2_7b_int8_upscale_image_home.json 的原样移动（3901 B，SHA256 3B639791294DBC8545EB6431119758AB801BCEE0E2ED947A15D91B14B8150A0F）。"
+  "provenance": "entries[0] 的元数据逐字取自本机 store/index.json 的同名条目；图副本 = 同目录 store/workflows/edit/image_minimax_h3_image_edit.json 的字节级复制（44961 B，SHA256 5F00AAC2CA5F4BC48EE5F8232EBD76B606D27F13821E787550B2423429A59879）。entries[1] 的图副本 = 原包根 workflows/utility_seedvr2_7b_int8_upscale_image_home.json 的原样移动（3901 B，SHA256 3B639791294DBC8545EB6431119758AB801BCEE0E2ED947A15D91B14B8150A0F）。 entries[2]（qwen21-inpaint-goohai）的图副本 = 用户桌面工作流 Qwen-Image-2.1+对象移除与局部重绘-Goohai.json 的原样字节复制（11433 B，SHA256 480F5D1F81051BC12CAB84C40F8CE282142AEF4CB6889B1DB1095BEB7BDDCC05）。entries[3]（qwen21-inpaint-layerstyle）的图副本 = 用户桌面工作流 qwen2.1-局部重绘-layerstyle.json 的原样字节复制（5084 B，SHA256 7C12A1A6886CBB8F7D00213AE46E2FDAEB10E7E6B0CD5D26386965255A59D017）。"
 }

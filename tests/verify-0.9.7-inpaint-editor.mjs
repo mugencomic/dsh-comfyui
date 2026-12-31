@@ -38,6 +38,12 @@ const FAIL_SRC = cut("const outpaintResultTextOf = (content) => {", "function ou
 const TURN_SRC = cut("const galleryEventTurn = (event) => {", "const galleryChunkTool = (event) => {", "galleryEventTurn");
 const TURN2_SRC = cut("const turnDataOf = (context) => {", "function comfyGalleryDefinition", "turnDataOf");
 const REGION_SRC = cut('const INPAINT_FORM_NODE_KIND = "comfyui-inpaint-form";', "\t\treturn {\n\t\t\t// Fiber-level service dependency:", "inpaint 编辑器整段");
+/* 1.0.2 需求③ (b)：卡片 submit 成功后要调模块级那枚 cardRun→callId 索引（住在 inlineSourceOf 旁边，不在这一段里）。
+   不切进来卡片会 ReferenceError ⇒ 只发得出蒙版那一发、发不出提交那一发（真机就是「提交后什么都没出现」）。
+   按锚点切真代码，不在测试里复写一份语义。 */
+const CARDRUN_SRC = cut("const INPAINT_CARD_RUN_INDEX_MAX = 64;", "function inpaintPersistedCardRows", "cardRun→callId 那枚索引");
+ok("cardRun→callId 切片里有 inpaintRememberCardRunOf（卡片 submit 调的是真那一份）", CARDRUN_SRC.includes("inpaintRememberCardRunOf"), true);
+ok("cardRun→callId 切片里也带 toolName 那一枚默认（卡片提交的作业行没有 exec，标签只能这么补）", CARDRUN_SRC.includes("INPAINT_CARD_RUN_TOOL_NAME"), true);
 ok("卡片本体在同一切片里", REGION_SRC.includes("function ComfyInpaintFormCard(props)"), true);
 ok("0.9.7 ③ 的光标/圆圈纯函数在同一切片里", REGION_SRC.includes("const inpaintCursorOf =") && REGION_SRC.includes("const inpaintBrushRingDiameterOf ="), true);
 ok("0.9.7 ⑧ 的控件子树判定在同一切片里", REGION_SRC.includes("const inpaintControlHostOf ="), true);
@@ -570,7 +576,7 @@ const instantiate = (opts = {}, regionSrc = REGION_SRC) => {
 		rawCalls.push(file);
 		return `/comfyui/assets/raw?path=${encodeURIComponent(String(file))}`;
 	};
-	const bodySrc = `${BASE_SRC}\n${FAIL_SRC}\n${TURN_SRC}\n${TURN2_SRC}\n${regionSrc}\n${RETURN_KEYS}`;
+	const bodySrc = `${BASE_SRC}\n${FAIL_SRC}\n${TURN_SRC}\n${TURN2_SRC}\n${CARDRUN_SRC}\n${regionSrc}\n${RETURN_KEYS}`;
 	let factory;
 	let mod;
 	try {
