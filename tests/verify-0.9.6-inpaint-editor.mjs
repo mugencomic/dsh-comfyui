@@ -12,8 +12,10 @@
  *    摊回覆盖度（与提交口径互逆）。两份不透明度【只影响显示、不参与提交】。空蒙版不提交（mask 必填）。
  * C. 载荷契约：POST /comfyui/inpaint/mask（pngBase64 落盘）→ 拿 path → POST /comfyui/inpaint/run
  *    （run 体只带 path，蒙版绝不进体，体上限 32 KiB）；裁定 3：image2..image8 参考槽随这条调用透传；
- *    裁定 2：inpaint 不吃条目百万像素 ⇒ ENTRY_SETTINGS_KINDS 不加 inpaint，客户端只在【那次调用带了】
- *    seed/count/mp/width/height 时才带这些键。
+ *    裁定 2（0.9.6 旧口径，1.0.3 需求② 已【反转】）：当年 inpaint 不吃条目百万像素 ⇒ ENTRY_SETTINGS_KINDS
+ *    不加 inpaint；1.0.3 起服务端 kindAcceptsEntrySettings / kindTakesEntryMp 含 inpaint（只放 mp 半侧，
+ *    count 仍拒），那张表已加 inpaint —— 见本文件 §7 里那条更新钉与 tests/verify-per-entry-ui.mjs。
+ *    客户端仍然只在【那次调用带了】seed/count/mp/width/height 时才带这些键。
  * 另外 §7/§8 钉需求③（卡面 kind 分类标签已删、tags chips / badges / aria-label 未误删）与词表名单。
  *
  * 离线：不连 ComfyUI、不写盘、不碰仓库里的 client/index.js（反向自变异只在内存里改切片）。
@@ -911,11 +913,15 @@ const pointerEvent = (x, y, extra = {}) => ({ clientX: x, clientY: y, pointerId:
 	const card = await mountEditor();
 	const tree = card.tree;
 	styleOk(tree, "编辑器整棵树");
-	ok(withAttr(tree, "data-inpaint-row").length >= 5, `三行控件 + 降噪行 + 提交行都在（实得 ${withAttr(tree, "data-inpaint-row").map((n) => attrOf(n, "data-inpaint-row")).join("/")}）`);
+	ok(withAttr(tree, "data-inpaint-row").length >= 6, `三行控件 + 降噪行 + 提交行 + 精准描述补充行都在（实得 ${withAttr(tree, "data-inpaint-row").map((n) => attrOf(n, "data-inpaint-row")).join("/")}）`);
 	deepEq(
 		withAttr(tree, "data-inpaint-row").map((node) => attrOf(node, "data-inpaint-row")),
-		["tools", "brush", "color", "denoise", "submit"],
-		"行序 = 图案切换行 → 画笔参数行 → 颜色行 → 降噪行 → 提交行（0.9.11 复测⑦ 用户规格：滑杆「位置在「提交修改」上方」；画布在它们下面）",
+		/* 1.0.3 T6a（t3 需求①）：尾部多一行 "precision" —— 「精准描述补充」那一行【刻意排在提交行之后】
+		   （client/index.js:23745-23769，注释写明「紧挨在『精确描述』按钮所在那一行下面」）。
+		   0.9.11 复测⑦ 那条用户规格一点没动：降噪滑杆仍在「提交修改」【上方】⇒ denoise 排在 submit 之前照旧。
+		   新增的是提行之后的第 6 行，不是插进原来那五行中间。 */
+		["tools", "brush", "color", "denoise", "submit", "precision"],
+		"行序 = 图案切换行 → 画笔参数行 → 颜色行 → 降噪行 → 提交行 →（1.0.3 需求①）精准描述补充行；降噪滑杆仍在「提交修改」上方（0.9.11 复测⑦ 规格未动），precision 只接在 submit 之后",
 	);
 	ok(withAttr(tree, "data-inpaint-viewport").length === 1 && withAttr(tree, "data-inpaint-canvas").length === 1, "下方一枚网格画布视口（拖拽/缩放发生在里面）");
 	/* 0.9.10 需求⑥（R6）：画布【上方】那一行提示 —— 文案按用户原文，全卡片只印一次，DOM 序排在视口之前。 */
@@ -1002,7 +1008,12 @@ const pointerEvent = (x, y, extra = {}) => ({ clientX: x, clientY: y, pointerId:
 	   一句话说清有一张图没取到，不是解释怎么办的引导长句。真正的原因（board 那句 source.urlReasonText）、
 	   试过哪两条取法、该怎么办，全进可展开的「细节」那层（默认不渲染 ⇒ 不进可见文字判定）。
 	   长句写回常驻行的话，这条名单当场把它当 stray 报出来。 */
-	const allowed = new Set(["清空蒙版", "提交修改", "精确描述", "画笔半径", "羽化", "蒙版不透明度", "预览蒙版不透明度", "本轮提交用的提示词", "已改写", "（没有：提交会被挡下，插件不替你填）", "取不到这张", "原图在这张卡里取不回来", "按住鼠标右键拖拽画布", "降噪", "未绑定", "未预填", "这条条目没接降噪", "服务端没交降噪信息", "复位", "细节"]);
+	/* 1.0.3 T6a（t3 需求①）：名单再补一枚【控件名】「精准描述补充」——它是那一行 <label> 里的名字
+	   （client/index.js:23754，同一枚也作 aria-label :23762），与「画笔半径」「羽化」「降噪」同一类控件名，
+	   不是引导长句。那一行的 placeholder（:23760）与 title（:23761）是【输入框自己的属性】，
+	   不落在 textOf 的可见文字判定里 ⇒ 不需要、也没有为它们开口子；需求点名的这两句原文一个字没改，
+	   由 tests/verify-1.0.3-client-precision.mjs 按锚点 data-inpaint-precision 钉死。 */
+	const allowed = new Set(["清空蒙版", "提交修改", "精确描述", "画笔半径", "羽化", "蒙版不透明度", "预览蒙版不透明度", "本轮提交用的提示词", "已改写", "（没有：提交会被挡下，插件不替你填）", "取不到这张", "原图在这张卡里取不回来", "按住鼠标右键拖拽画布", "降噪", "未绑定", "未预填", "这条条目没接降噪", "服务端没交降噪信息", "复位", "细节", "精准描述补充"]);
 	const promptEchoTexts = ["data-inpaint-prompt-text", "data-inpaint-prompt-before"]
 		.map((attr) =>
 			withAttr(tree, attr)
@@ -1343,7 +1354,12 @@ const submitOn = async (card) => {
 	ok(CLIENT_SRC.includes("...badges.map("), "badges（缺占位符 / 要 config / 带 skill）没被顺手删");
 	ok(CLIENT_SRC.includes('const KIND_LABELS = {') && /const KIND_LABELS = \{[\s\S]*?inpaint: "局部重绘";?/.test(CLIENT_SRC), "KIND_LABELS 里加了 inpaint 词条（页签与 aria-label 要用）");
 	ok(/const PH_VOCAB = \[[\s\S]*?"mask_name"/.test(CLIENT_SRC), "PH_VOCAB 加了 mask_name（蒙版绑定的占位符能在绑定行里选到）");
-	ok(/const ENTRY_SETTINGS_KINDS = \[[^\]]*\]/.test(CLIENT_SRC) && !/const ENTRY_SETTINGS_KINDS = \[[^\]]*inpaint[^\]]*\]/.test(CLIENT_SRC), "裁定 2：inpaint 不进条目百万像素名单");
+	/* 1.0.3 T6a（t2 需求②）：这条旧钉是 0.9.6 裁定 2 的形状，1.0.3 需求②【明面反转】它 ——
+	   服务端 lib/settings.js:550-596 的 kindAcceptsEntrySettings / kindTakesEntryMp 现在含 inpaint
+	   （条目档只有 { perWorkflow, mp }，带 count 直接 400「不设抽数」），客户端 ENTRY_SETTINGS_KINDS 同步加了 inpaint。
+	   名单语义由 tests/verify-per-entry-ui.mjs（逐 kind 求值 + payload 不带 count）与
+	   tests/verify-0.9.6-inpaint-server.mjs（服务端那两把门）钉；这里只留【形状】钉：那张表存在且只此一处。 */
+	ok(/const ENTRY_SETTINGS_KINDS = \[[^\]]*\]/.test(CLIENT_SRC), "1.0.3 需求②（反转 0.9.6 裁定 2）：条目级设置那张表里含 inpaint（服务端 kindAcceptsEntrySettings / kindTakesEntryMp 已放开 mp 半侧；count 仍不吃，见 verify-per-entry-ui.mjs）");
 	ok(CLIENT_SRC.includes('["inpaint", "局部重绘"]'), "设置页多出「局部重绘」页签");
 	ok(CLIENT_SRC.includes('tab === "inpaint"'), "inpaint 页签先不渲染条数行（服务端还没有 inpaintCount 键）");
 	ok(CLIENT_SRC.includes('comfy_inpaint: "局部重绘"'), "画廊工具标签表里认得 comfy_inpaint");

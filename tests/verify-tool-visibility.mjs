@@ -161,7 +161,13 @@ eq(countOf(IDX_SRC, 'name: "comfy_generate",'), 1, "comfy_generate 仍注册 1 �
 eq(countOf(IDX_SRC, 'name: "comfy_edit",'), 1, "comfy_edit 仍注册 1 次");
 eq(countOf(IDX_SRC, 'name: "comfy_outpaint",'), 1, "comfy_outpaint 仍注册 1 次");
 eq(countOf(IDX_SRC, 'name: "comfy_video",'), 1, "comfy_video 仍注册 1 次");
-eq(countOf(IDX_SRC, "ctx.tools.register("), 3, "注册点仍是三处（registerComfyTool 里一处 + 两个只读工具各一处）：可见性靠遮罩不靠摘注册");
+	/* 1.0.3 T6a（t5 需求④）：注册点三处→五处，逐处点名——:2946 registerComfyTool 体内一处、:2957 comfy_inspect、
+	   :3023 comfy_tts_form（原有三处），加 compare_image_present 的裸注册 :3117，再加注释 :3111 里对
+	   `ctx.tools.register(defineTool(` 的一次【字面复读】（说明它刻意走 comfy_inspect 那条先例）。本仓库这一条按 raw 计数
+	   （不剥注释；剥注释的口径在别处 stripComments），所以复读要算进来 ⇒ 5。若哪天把那行注释改写掉，这里回到 4 ⇒ 报告写明。
+	   真正的不变量一字未松：compare_image_present 【不进】COMFY_GENERATION_TOOLS / COMFY_GATED_TOOLS、
+	   【不走】registerComfyTool ⇒ :154 那份六件名单与下面 registerComfyTool 计数照旧，常驻注册没被可见性门藏起来。 */
+	eq(countOf(IDX_SRC, "ctx.tools.register("), 5, "注册点五处：registerComfyTool 体内一处 + comfy_inspect + comfy_tts_form + 1.0.3 compare_image_present 裸注册 + index.js:3111 注释里对那行写法的一次复读；可见性靠遮罩不靠摘注册（这条口径没变）");
 eq(countOf(IDX_SRC, "registerComfyTool("), 8, "registerComfyTool 的定义 + 六次调用（0.9.6 需求② 加 comfy_inpaint、0.9.9 需求② 加 comfy_upscale）+ 注释里那处提及都未变（六件生成工具仍走同一条注册路径）");
 	/* 0.9.10 需求③④（R4）加到三处：第三道 guard 只【记账】—— 把这次工具调用属于哪个 agent 写进 refine 账本
 	   （ctx.on 的 agent/created 事件在宿主走 else 分支时一个都没有，refine 那一路没有账本就只会回答「认不出这次

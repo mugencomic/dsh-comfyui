@@ -242,7 +242,13 @@ console.log("--- A3. 探测不可达 ⇒ 不换、不写键、notes 说明（绝
 	eq(r.status, 200, "读不到 /object_info 时保存【不】报错，照常 200");
 	eq(r.body?.inpaintChainResult?.reason, "probe-unreachable", "回执写明探测不可达");
 	has(r.body?.inpaintChainResult?.notes?.[0] ?? r.body?.notes?.[0] ?? JSON.stringify(r.body), "读不到", "notes 里能看到「读不到」的理由");
-	eq(wf.get("save-probe")?.inpaintChain, undefined, "探测不可达 ⇒ 不写链元数据（换错会毁图）");
+	/* 1.0.3 待办①（t2，队长授权的新契约）：「识别」与「可用」拆开 —— 读不到 /object_info 不等于认不出链。
+	   旧口径是这里整支不写键（缺节点机器上的链图永远没有换链按钮）；新口径先写【身份 stamp】
+	   （identified:true, applied:false, swapped:false）并补链标签，换链本身仍要等目标套齐全才做。
+	   所以「不换、图按原样存」这两条（下面 :246 与 §A5 的图核对）一字未动 —— 毁图的防线仍在，
+	   摘掉的只是「连身份都不写」那一半。 */
+	eq(wf.get("save-probe")?.inpaintChain?.identified, true, "1.0.3 待①：探测不可达 ⇒ 仍写链【身份】stamp（identified:true），卡片才有这套链的标签与换链入口");
+	eq(wf.get("save-probe")?.inpaintChain?.applied, false, "负控：身份写了但 applied:false —— 换链这一步仍然没做（缺节点时换错会毁图）");
 	eq(idsWith(wf.graphOf("save-probe"), /^dshic_/).length, 0, "探测不可达 ⇒ 图按原样存");
 	fake.down = false;
 }
@@ -307,9 +313,12 @@ console.log("--- A5. 两套都不齐 ⇒ 不换、不写键、notes 点名两边
 	eq(r.body?.inpaintChainResult?.reason, "both-kits-incomplete", "回执 reason = both-kits-incomplete");
 	has(r.body?.inpaintChainResult?.notes?.[0] ?? "", "GH_MaskCropV2", "notes 点名 goohai 这边缺的类");
 	has(r.body?.inpaintChainResult?.notes?.[0] ?? "", "GrowMaskWithBlur", "notes 点名 layerstyle 那边缺的类");
-	eq(wf.get("save-both-miss")?.inpaintChain, undefined, "两套都不齐 ⇒ 不写链元数据");
+	/* 1.0.3 待①：同一支拆开——两套都不齐也先写身份 stamp（identified:true / applied:false），卡片才有链标签与换链入口。 */
+	eq(wf.get("save-both-miss")?.inpaintChain?.identified, true, "1.0.3 待①：两套都不齐 ⇒ 仍写链【身份】stamp（identified:true）");
+	eq(wf.get("save-both-miss")?.inpaintChain?.applied, false, "负控：applied:false —— 缺节点没装上之前不换链");
 	eq(idsWith(wf.graphOf("save-both-miss"), /^dshic_/).length, 0, "两套都不齐 ⇒ 图按原样存");
-	ok((wf.get("save-both-miss")?.tags ?? []).some((tag) => tag.startsWith("Goohai") || tag.startsWith("Layerstyle")) === false, "两套都不齐 ⇒ 也不补任何链标签");
+	ok((wf.get("save-both-miss")?.tags ?? []).includes(INPAINT_CHAIN_TAGS.goohai), "1.0.3 待①：识别成功就补该套链标签（R2 卡片读的就是这一格）；另一套的标签仍不补");
+	ok((wf.get("save-both-miss")?.tags ?? []).includes(INPAINT_CHAIN_TAGS.layerstyle) === false, "负控：只补图上那一套（goohai）的标签，缺的另一套不补");
 }
 
 console.log("--- A6. 签名不命中的编辑图 / 别的 kind ⇒ 零行为、连键都不加 ---");

@@ -505,7 +505,14 @@ section("7. R5 模型可见面：comfy_inpaint + preview:true ⇒ 对话里长�
 	/* 从 name: "comfy_inspect" 起切：IDX 里「选型纪律」这四个字先出现在一段代码注释里，按它切会切进注释（第一轮就是这么空的）。 */
 	const inspectStart = IDX.indexOf('name: "comfy_inspect"');
 	ok(inspectStart > 0, "comfy_inspect 那段切得出（按 name 定位，不按注释里的词）");
-	const inspectDesc = IDX.slice(inspectStart, inspectStart + 7600);
+	/* 1.0.3 T6a：窗口从 7600 放宽到 9000。t2（需求②）在 comfy_inspect 描述【前段】加的「高清放大判点（0.9.9 需求②）」一段
+	   （kind=upscale / target_mp / target_mult / target_short 那约 1.1K 字符）把中段整体后移，把窗口末尾这两条 0.9.11 钉
+	   （蒙版编辑器、按【会话】隔离）挤出了切片 ⇒ 假红。index.js:2029 那条注释早就预告过这件事（「真要加长这段，请同时把那条钉…」）。
+	   放宽只加尾部余量：两条 needle 仍然必须落在 comfy_inspect 描述体内、且仍在 comfy_inpaint 段起点之前 ⇒ 不是摘断言。 */
+	const inspectWindow = 9000;
+	const inpaintToolStart = IDX.indexOf('name: "comfy_inpaint"');
+	ok(inspectStart + inspectWindow <= inpaintToolStart, `…窗口不越界进 comfy_inpaint 段（inspectStart=${inspectStart} + ${inspectWindow} ≤ ${inpaintToolStart}）`);
+	const inspectDesc = IDX.slice(inspectStart, inspectStart + inspectWindow);
 	has(inspectDesc, "它会把蒙版编辑器直接长在对话里", "comfy_inspect 的选型正典里也写明（模型挑工具前一定会查它）");
 	has(inspectDesc, "按【会话】隔离", "选型正典里也写了会话隔离");
 	const inpaintDesc = IDX.slice(IDX.indexOf('name: "comfy_inpaint"'), IDX.indexOf('name: "comfy_inpaint"') + 12000);

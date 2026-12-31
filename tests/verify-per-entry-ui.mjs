@@ -122,10 +122,15 @@ eq(PURE.ENTRY_MP_STEP, 0.1, "条目 mp 步进 0.1");
 eq(PURE.ENTRY_COUNT_MIN, COUNT_MIN, "条目 count 下限＝服务端 COUNT_MIN（count 仍只有一把尺）");
 eq(PURE.ENTRY_COUNT_MAX, COUNT_MAX, "条目 count 上限＝服务端 COUNT_MAX（mp 放宽不带动 count）");
 eq(PURE.ENTRY_COUNT_STEP, 1, "条目 count 步进＝整数 1");
-eq(PURE.ENTRY_SETTINGS_KINDS, ["image", "edit", "outpaint", "video", "upscale"], "0.9.9 起这五类 kind 有条目级设置（upscale 只放 mp 半侧）");
+/* 1.0.3 T6a（t2 需求②）：inpaint 进这两张表 —— 服务端 lib/settings.js:550-596 的 kindAcceptsEntrySettings /
+   kindTakesEntryMp 已含 inpaint（条目档只有 { perWorkflow, mp } 两键，带 count 直接 400「不设抽数」），
+   客户端这两张 mirror 表同步 ⇒ 名单各多一枚 "inpaint"。原来那两条「inpaint 不在」的旧钉是 0.9.6 裁定 2 的形状，
+   1.0.3 需求② 明面反转它（docs/1.0.3-recon.md 需求②），所以这里按新契约钉：inpaint 在条目级设置名单里、
+   也在无抽数名单里。tts 仍在门外（下面那条负控一字未松）。 */
+eq(PURE.ENTRY_SETTINGS_KINDS, ["image", "edit", "outpaint", "video", "upscale", "inpaint"], "1.0.3 起这六类 kind 有条目级设置（upscale / inpaint 只放 mp 半侧）");
 ok(!PURE.ENTRY_SETTINGS_KINDS.includes("tts"), "tts 不在条目级设置的 kind 名单里（需求⑦＋服务端 tts 一律拒）");
-ok(!PURE.ENTRY_SETTINGS_KINDS.includes("inpaint"), "inpaint 也不在（0.9.6 起就没有它这一格）");
-eq(PURE.ENTRY_NO_COUNT_KINDS, ["video", "upscale"], "不设抽数的只有 video 与 upscale 两类（客户端那张 mirror 表）");
+ok(PURE.ENTRY_SETTINGS_KINDS.includes("inpaint"), "1.0.3 需求②：inpaint 在名单里（反转 0.9.6 裁定 2；条目档只有 mp，没有 count）");
+eq(PURE.ENTRY_NO_COUNT_KINDS, ["video", "upscale", "inpaint"], "不设抽数的只有 video / upscale / inpaint 三类（客户端那张 mirror 表）");
 eq(PURE.ENTRY_UPSCALE_MP_MIN, UPSCALE_MIN_MP, "upscale 的条目 mp 下限＝服务端 UPSCALE_MIN_MP（2K＝2560×1440）");
 eq(PURE.ENTRY_UPSCALE_MP_MAX, UPSCALE_MAX_MP, "upscale 的条目 mp 上限＝服务端 UPSCALE_MAX_MP（ResizeImageMaskNode 的 16.0 节点口径）");
 ok(UPSCALE_MIN_MP > MP_MIN && UPSCALE_MAX_MP > PURE.ENTRY_MP_MAX, "upscale 那把尺比 0.5–4（全局）与 0.5–16（条目）都高出一截，是独立的一把（4K＝8.2944 会被全局尺夹回 4 MP）");
@@ -135,7 +140,16 @@ ok(MP_MAX < UPSCALE_DEFAULT_MP, "（对照）全局那把尺的上限 4 MP 连�
 eq(controlsOf("tts", null, { mp: 1, count: 3 }).show, false, "tts 整块不出（show=false）");
 eq(controlsOf("", null, { mp: 1, count: 3 }).show, false, "未知 kind 整块不出");
 eq(controlsOf(undefined, null, null).show, false, "kind 缺失也不出（脏输入不崩）");
-for (const k of ["image", "edit", "outpaint", "video", "upscale"]) eq(controlsOf(k, null, { mp: 1, count: 3 }).show, true, `${k} 出这一整块`);
+for (const k of ["image", "edit", "outpaint", "video", "upscale", "inpaint"]) eq(controlsOf(k, null, { mp: 1, count: 3 }).show, true, `${k} 出这一整块`);
+
+/* ---------------- 1c) 1.0.3 需求②：inpaint 与 upscale 同形——只有 mp 半侧，抽数那一问整个不存在 ---------------- */
+const ip = controlsOf("inpaint", null, { mp: 1, count: null, source: "global" });
+eq(ip.showCount, false, "inpaint 不出抽数控件（服务端 kindTakesEntryCount 不含它）");
+eq(ip.count, 1, "inpaint 的 count 字段也是 showCount=false 那侧的占位 1（库里存了也不采信）");
+eq(controlsOf("inpaint", { perWorkflow: true, mp: 2, count: 5 }, { mp: 2, count: null }).count, 1, "库里就算存了 count:5，inpaint 也不采信（payload 更不带 count）");
+eq(ip.countFixedText, "该类型不设抽数（恒出 1 张）", "inpaint 的回显借用「不设抽数」那一句（它不是视频重抽），与 upscale 同一句");
+eq(Object.keys(payloadOf("inpaint", { perWorkflow: true, mp: 2, count: 5 }, null)).join(","), "perWorkflow,mp", "inpaint 的 payload 不带 count（服务端对带 count 的 inpaint 条目回 400）");
+eq(controlsOf("inpaint", null, { mp: 1, count: 1, source: "global" }).showMp, true, "inpaint 这一档适用 mp（服务端 settingsEffective.mp 给了数 ⇒ showMp=true，客户端不按 kind 自己推）");
 
 /* ---------------- 1b) 0.9.9 需求②：upscale 只有 mp 半侧，抽数那一问整个不存在 ---------------- */
 const up = controlsOf("upscale", null, { mp: 8.2944, count: null, source: "global" });

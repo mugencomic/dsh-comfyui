@@ -247,7 +247,14 @@ for (const dirty of ["Edit", "EDIT", "editing", null, 0, undefined, 42, {}]) {
 eq(countOf(IDX_SRC, 'export const EDIT_RETRY_NOTE = "'), 1, "EDIT_RETRY_NOTE 的定义只有一处");
 eq(countOf(IDX_SRC, 'kind === "edit" ? EDIT_RETRY_NOTE'), 1, "editRetryNote 的 kind 门只有一处（不存在第二份措辞）");
 eq(countOf(IDX_SRC, "editRetryNote(value.kind)"), 1, "drawSummary 里只调用一次 editRetryNote（多抽也只出现一次）");
-eq(countOf(IDX_SRC, "read_image"), 2, "read_image 指引在 index.js 里只出现在回执短句与系统段两处（注释不复读，避免三处漂移）");
+	/* 1.0.3 T6a（t2 需求⑥「允许大模型读取生成图片」开关）：read_image 的字面从两处变六处，逐处点名——
+	   原有两处不变：回执短句 READ_IMAGES_OFF_NOTE（:2360）与系统段 OFF_SENTENCE（:2844，英文那句 read_image the absolute path…）。
+	   新增四处都在同一族：:1332 Config zod 的 .description（【两次】提到 read_image：一次点工具名、一次点「不要 read_image」）、
+	   :2113 EDIT_RETRY_NOTE 里那句「要看像素就直接 read_image 读…绝对路径」（t10 收口时就在，旧钉当时数的是两处 ⇒ 见下方说明）、
+	   :2354 那段中文注释。按【现状】钉：这一条要防的从来不是「字面出现几次」，而是【散文区不得造出伪产物条目】与
+	   【开关关掉时那句提醒只出现在四件图片工具的回执里】——那两条由上面 :236（read_image 后面不跟路径）与下面 §4/§5 的
+	   行为钉守着，一字未松。措辞漂移的风险由 :239-249 那组 kind 门计数钉兜着（只有一处 editRetryNote 调用）。 */
+	eq(countOf(IDX_SRC, "read_image"), 6, "read_image 在 index.js 里六处：回执短句 + 系统段 + Config zod 描述两处 + EDIT_RETRY_NOTE 一句 + :2354 注释（1.0.3 需求⑥ 的读回通道开关）；散文形态与 kind 门由上面/下面的行为钉守，不靠这条计数");
 
 /* ═══════════════════════════ 3. 非 edit 四 kind 回执：逐字节不变 ═══════════════════════════ */
 

@@ -132,7 +132,10 @@ console.log("--- W1. 源码接线钉 ---");
 	has(src, "async function inpaintChainProbe(config, settings, graph", "inpaintChainProbe 签名收第三参 graph");
 	has(src, "probeInpaintChainKits(chainBaseUrl(config, settings), { graph })", "probe 把 graph 喂进 probeInpaintChainKits");
 	has(src, "objectInfo: probe.objectInfo ?? null", "probe 成功回执带回 objectInfo");
-	eq((src.match(/inpaintChainProbe\(config, settings, graph\)/g) ?? []).length, 2, "两处 probe 调用（保存期 + 手动）都传当前 graph");
+	/* 1.0.3 需求③（t2）新增 POST /workflows/node-check（面板「检测节点可用性」那一发），它复用同一条 inpaintChainProbe
+	   的单次 /object_info 读数、同样把当前 graph 传进去（不另开 fetch，也不留第二道门）。⇒ 现势三处调用。
+	   这条钉的原意是「probe 的每一处都带 graph，没有第 N 处偷偷不传」：三处全部命中同一个字面，原意未松。 */
+	eq((src.match(/inpaintChainProbe\(config, settings, graph\)/g) ?? []).length, 3, "三处 probe 调用（保存期 + 手动换链 + 1.0.3 需求③ node-check）都传当前 graph");
 	eq((src.match(/objectInfo: probe\.objectInfo \}/g) ?? []).length, 2, "两处 swapInpaintChain 调用都传 objectInfo: probe.objectInfo");
 }
 
@@ -162,10 +165,16 @@ console.log("--- W2. 保存期缺 UNET 模型字面量 ⇒ both-kits-incomplete�
 	has(noteText, UNET_LITERAL, "notes 点名缺的模型文件字面量");
 	has(noteText, "模型文件", "notes 说清是「模型文件」缺项");
 	const row = wf.get("wire-save-model");
-	eq(row?.inpaintChain, undefined, "缺模型 ⇒ 不写链元数据");
+	/* 1.0.3 待办①（t2 新契约，队长授权）：「识别」与「可用」拆开 —— 加载器模型字面量缺项属于【可用性】问题，
+	   链身份由图签名说了算、与机器上缺不缺东西无关 ⇒ 现在写 identified:true / applied:false 的身份 stamp
+	   并补该套标签（卡片才有换链入口）。旧口径「连身份都不写」摘掉；毁图防线（下面 :166/:167 图零改动）一字未动。 */
+	eq(row?.inpaintChain?.identified, true, "1.0.3 待①：缺模型 ⇒ 仍写链【身份】stamp（identified:true）");
+	eq(row?.inpaintChain?.applied, false, "负控：applied:false —— 缺模型没补上之前不换链");
 	eq(idsWith(wf.graphOf("wire-save-model"), /^dshic_/).length, 0, "缺模型 ⇒ 图按原样存（无模板节点）");
 	eq(classOf(wf.graphOf("wire-save-model")["201"]), "GH_MaskCropV2", "旧链裁切节点还在（图一个字节没改）");
-	ok((row?.tags ?? []).includes(INPAINT_CHAIN_TAGS.goohai) === false, "缺模型 ⇒ 也不补链标签");
+	/* 同上：识别成功就补【图上那一套】的标签；另一套（layerstyle）仍不补。 */
+	ok((row?.tags ?? []).includes(INPAINT_CHAIN_TAGS.goohai), "1.0.3 待①：缺模型也补图上那套（goohai）的链标签");
+	ok((row?.tags ?? []).includes(INPAINT_CHAIN_TAGS.layerstyle) === false, "负控：目标那一套（layerstyle）缺项 ⇒ 它的标签不补");
 	eq(fake.hits, 1, "保存期只发一发 /object_info");
 }
 

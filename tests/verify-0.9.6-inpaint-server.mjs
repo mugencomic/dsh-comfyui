@@ -1187,13 +1187,24 @@ const config = { ttsCount: 1, editCount: 3, imageCount: 2, outpaintCount: 4 };
 	eq(resolveDrawCount({ ...config, editCount: 9 }, "inpaint", undefined, null), 1, "⑤ 把 editCount 顶到 9 也不影响 inpaint（面板那格对局部重绘没有口径）");
 	eq(resolveDrawCount(config, "inpaint", undefined, { settings: { perWorkflow: true, count: 3 } }), 1, "⑤ 条目级 count 也吃不进 inpaint（入口本身不绑这个槽）");
 	eq(INPAINT_DRAW_COUNT, 1, "⑤ 出口常量 INPAINT_DRAW_COUNT=1 是导出的（回执文案与运行时读同一份，不各写一遍 1）");
-	eq(resolveDrawCount(config, "image", undefined, { settings: { perWorkflow: true, count: 3 } }), 3, "⑤ 护栏：image/edit 那几格梯子一条没动（改的只有 inpaint）");
+	/* 1.0.3 T6a（t2 catalog D）：这条夹具从一开始就【缺 kind 字段】—— effectiveEntrySettings 读 entry?.kind，
+	   空串 ⇒ globalCountSpec("")=null ⇒ count:null ⇒ 回落 imageCount=2。以前 inpaint 被门挡住、恰好没人跑红；
+	   t2 放开 inpaint 的条目 mp 门（count 门照旧关）后，夹具缺陷显形：期望 3 实得 2。按意图修夹具——补 kind:"image"
+	   ⇒ 走 image 那一格梯子、条目 count:3 生效。断言口径一字未松（inpaint 那三条 :1185-:1188 原样保留）。 */
+	eq(resolveDrawCount(config, "image", undefined, { kind: "image", settings: { perWorkflow: true, count: 3 } }), 3, "⑤ 护栏：image/edit 那几格梯子一条没动（改的只有 inpaint）");
 /* 裁定 #2（v1 局部重绘**不吃条目自带的 mp / count**）要在门本身那儿钉，不要在调用结果上猜：
    条目覆盖还得面板的 perWorkflow 开关开着才生效（lib/settings.js:643 的口径），拿 resolveDrawCount 的结果
    当证据会把「面板没开覆盖」误读成「inpaint 被挡住了」。所以这里钉的是四把 kind 门，
-   再钉 inpaint 与 edit 的梯子一格不差（上面那条已钉）—— 两条合起来才是裁定 #2 的落点。 */
+   再钉 inpaint 与 edit 的梯子一格不差（上面那条已钉）—— 两条合起来才是裁定 #2 的落点。
+   ——1.0.3 需求②（t2，队长授权反转）：mp 半侧【翻】、count 半侧照旧 false。inpaint 进条目 mp 白名单
+   （lib/settings.js:643-647 的反转注释写明「1.0.3 需求② 起 inpaint 吃条目 mp」），kindTakesEntryCount 仍不含它 ⇒
+   上面 :1188 那条「条目级 count 吃不进 inpaint」仍是行为证据、一字未动。这里按门各钉各的期望，不是摘断言。 */
+const ENTRY_MP_REVERSED = new Set(["kindAcceptsEntrySettings", "kindTakesEntryMp"]);
 for (const gate of [["kindAcceptsEntrySettings", kindAcceptsEntrySettings], ["kindTakesEntryCount", kindTakesEntryCount], ["kindTakesEntryMp", kindTakesEntryMp]]) {
-	eq(gate[1]("inpaint"), false, `裁定 #2：${gate[0]}("inpaint") 是 false（局部重绘不进条目 mp/count 那几族的白名单）`);
+	const wantInpaint = ENTRY_MP_REVERSED.has(gate[0]);
+	eq(gate[1]("inpaint"), wantInpaint, wantInpaint
+		? `1.0.3 需求②：${gate[0]}("inpaint") 是 true（局部重绘进条目 mp 白名单；count 那族照旧不含它，见上面 :1188 行为钉）`
+		: `裁定 #2 · count 半侧仍成立：${gate[0]}("inpaint") 是 false（局部重绘不进条目 count 白名单）`);
 	eq(gate[1]("edit"), true, `对照：${gate[0]}("edit") 是 true（同一道门对图像编辑是开着的 ⇒ 上面那条 false 是 inpaint 被挡，不是门本身关着）`);
 }
 /* 面板那一侧的读法（不是本卡改的东西，只是把裁定 #2 的后果钉住）：这三把门是 lib/settings.js 唯一的入口，

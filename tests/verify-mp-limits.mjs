@@ -241,7 +241,10 @@ ok(
 	"客户端放大尺的两个常量是单行字面量（verify-per-entry-ui 按单行取它们），区间文案对 upscale 走 mpRange 且额外点名 2K/4K 口径",
 );
 const indexSrc = read("index.js");
-eq(countOf(indexSrc, ".max(MP_MAX)"), 3, "index.js 里三处 .max(MP_MAX) 都还在（imageMp/editMp/videoMp 共用同一个 import 常量）");
+/* 1.0.3 需求②（t2）：Config 多一枚 inpaintMp（局部重绘全局百万像素），它的 zod 链同样夹 MP_MAX ⇒ 三处变四处。
+   这条钉的口径从来是「全局 mp 键没有一处硬编数字、全部共用 import 的 MP_MAX」⇒ 加 kind 时计数跟着走就是机械刷新，
+   断言本身一字未松（下面两枚负控照旧：没有 .max(2.5)、没有 max: 2.5）。 */
+eq(countOf(indexSrc, ".max(MP_MAX)"), 4, "index.js 里四处 .max(MP_MAX) 都还在（imageMp/editMp/videoMp + 1.0.3 需求② 的 inpaintMp，共用同一个 import 常量）");
 ok(!indexSrc.includes(".max(2.5)") && !indexSrc.includes("max: 2.5"), "index.js 没有硬编的 2.5 上限");
 ok(countOf(indexSrc, "0.5–4") >= 2, "index.js 的两处描述文案跟着改成 0.5–4（imageMp 与 videoMp；editMp 那句写「同 imageMp」）");
 const settingsSrc = read("lib/settings.js");

@@ -292,8 +292,12 @@ ok(stepIdx < idxOf("outpaint-params"), "它在 outpaint-params 之前（外补�
 ok(stepIdx < idxOf("draw-count-and-landing"), "它在 draw-count-and-landing 之前（落盘名/计数与缩放无关，顺序不影响 R7）");
 /* 1.0.0 t6 F-T21-1 加了 prepare 末尾那一格（id 见 §8 的钉）⇒ 步数从 29 变 30；
    1.0.0 t8 M4 又加了第二格 `resolve-image-references`（引用换算，必须在读默认宽高与上传之前）⇒ 现势 31。
-   这条钉的原意是「缩放门没有被复制成第二道、也没被塞进提交半边」，那个意思仍由 :294 / :295 两枚守着，这里只把现势数写对。 */
-eq("prepare 步总数现势 31（29 + F-T21-1 的回灌那一步 + 1.0.0 M4 的引用换算那一步；提交半边仍是原样，见下面两枚）", RUN_PREPARE_STEPS.length, 31);
+   这条钉的原意是「缩放门没有被复制成第二道、也没被塞进提交半边」，那个意思仍由 :294 / :295 两枚守着，这里只把现势数写对。
+   ——1.0.3 T6a（t2 需求②）：prepare 又加一格 `inpaint-chain-scale`（局部重绘的条目 mp → 蒙版处理链自带缩放器的数值），
+   摆位就在 size-defaults 之后、upscale-target/resize-bindings 之前 ⇒ 上面三枚摆位钉（:290-:292）一字未动，现势 32。 */
+eq("prepare 步总数现势 32（29 + F-T21-1 的回灌那一步 + 1.0.0 M4 的引用换算那一步 + 1.0.3 需求② 的 inpaint-chain-scale；提交半边仍是原样，见下面两枚）", RUN_PREPARE_STEPS.length, 32);
+ok(idxOf("inpaint-chain-scale") >= 0 && idxOf("inpaint-chain-scale") < stepIdx, "1.0.3 需求②：新增那一步排在缩放门【之前】（它写的是链自带缩放器的档，门校验的仍是同一批节点，不是第二道门）");
+eq('新增那一步全插件只有一格（不复制成两道）', countOf(RT_SRC, 'id: "inpaint-chain-scale"'), 1);
 has("它只在 prepare 半边", PREPARE_SRC, 'id: "resize-bindings"');
 lacks("提交半边没有第二个缩放门", RT_SRC.slice(RT_SRC.indexOf("export const RUN_ATTEMPT_STEPS = [")), "resize-bindings");
 ok(

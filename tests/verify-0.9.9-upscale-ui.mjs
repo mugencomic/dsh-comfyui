@@ -131,16 +131,25 @@ has("页签体：张数行的条件里 upscale 与 inpaint 并列", CLIENT, 'tab
 has("页签体：并列那一支取的是 null（不是渲染一个空控件）", CLIENT, 'tab === "inpaint" || tab === "upscale"\n\t\t\t\t\t\t\t\t\t? null');
 has("页签体：upscale 用目标面积控件，而不是 PixelDefaults", CLIENT, 'tab === "upscale"\n\t\t\t\t\t\t\t\t? h(UpscaleTargetDefaults, { key: "upscale-target", mp: upscaleMp, save, status })');
 has("PixelDefaults 那支仍只管 image/edit/video（upscale 走上面那一支）", CLIENT, ': tab === "image" || tab === "edit" || tab === "video"\n\t\t\t\t\t\t\t\t\t? h(PixelDefaults, {');
-has("读信封的字段清单含 upscaleMp", CLIENT, '"videoDuration", "upscaleMp"]');
+/* 1.0.3 T6a（t2 需求②）：这份读信封清单尾后又接了一枚 inpaintMp（局部重绘的全局 mp），
+   所以「以 ] 收尾」的旧 needle 漂了。本条要钉的是【upscaleMp 在这份清单里】⇒ 按前一枚 + upscaleMp 的字面钉，
+   不锁清单结尾；inpaintMp 自己那枚由 verify-per-entry-ui.mjs / verify-1.0.3-* 那边钉，这里不重复。 */
+has("读信封的字段清单含 upscaleMp", CLIENT, '"videoDuration", "upscaleMp"');
 eq("面板把 upscaleMp 应用到位的次数（两次读信封 + 保存回执各一次）", countOf(CLIENT, "setUpscaleMp("), 3);
 has("面板初值就是 4K 面积", CLIENT, "const [upscaleMp, setUpscaleMp] = useState(8.2944);");
 
 /* ── 6. 「不设抽数」在客户端的形状 ──────────────────────────────────────── */
 section("6. 不设抽数：客户端没有这一项，也不许造键");
-has("条目级设置 kind 名单含 upscale", CLIENT, 'const ENTRY_SETTINGS_KINDS = ["image", "edit", "outpaint", "video", "upscale"];');
-has("无抽数 kind 是一张显式表（video + upscale），不是散落的 !== \"video\"", CLIENT, 'const ENTRY_NO_COUNT_KINDS = ["video", "upscale"];');
+/* 1.0.3 T6a（t2 需求②；服务端 lib/settings.js:550-596 的 kindAcceptsEntrySettings / kindTakesEntryMp 已含 inpaint）：
+   两张名单各多了一枚 "inpaint" ⇒ 逐字整表 needle 漂了。本套件是【upscale 视角】的钉，要钉的是
+   「upscale 在这两张表里」+「无抽数是显式表而不是散落的 !== "video"」⇒ 按 upscale 那一段前缀钉。
+   inpaint 进表由 verify-per-entry-ui.mjs（镜像表逐 kind 求值）与 verify-0.9.6-inpaint-server.mjs（服务端门）钉，不在这儿重复。 */
+has("条目级设置 kind 名单含 upscale", CLIENT, 'const ENTRY_SETTINGS_KINDS = ["image", "edit", "outpaint", "video", "upscale"');
+has("无抽数 kind 是一张显式表（video + upscale + …），不是散落的 !== \"video\"", CLIENT, 'const ENTRY_NO_COUNT_KINDS = ["video", "upscale"');
 eq("无抽数表只此一处定义", countOf(CLIENT, "const ENTRY_NO_COUNT_KINDS ="), 1);
-has("回显文案对 upscale 说「不设抽数」", CLIENT, 'countFixedText: k === "upscale" ? "该类型不设抽数（恒出 1 张）" : "视频重抽固定 1 次"');
+/* 1.0.3 T6a：这一枚三元的判据多并列了一支 k === "inpaint"（inpaint 与 upscale 同一句「不设抽数」）；
+   两句文案本身一字未改 ⇒ 按「upscale 那一支 + 该类型那句」钉，不锁整条三元。 */
+has("回显文案对 upscale 说「不设抽数」（不是视频那句）", CLIENT, 'countFixedText: k === "upscale" || k === "inpaint" ? "该类型不设抽数（恒出 1 张）"');
 for (const [file, src] of LIB_FILES.concat([["index.js", INDEX], ["client/index.js", CLIENT]])) {
 	/* 先把注释剥掉再数：允许注释里点名这个键（解释为什么没有它，客户端 15092-15095 那段就是这么写的），
 	   但不许它作为键名/字段出现在代码里 —— 服务端 UPSCALE_KEYS 只有 upscaleMp 一个键。 */

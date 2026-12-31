@@ -785,8 +785,11 @@ section("2. 挂载冒烟：撤销按钮在清空之前、四行文字标签、�
 	/* 0.9.11 复测⑦（docs/0.9.x-backlog.md:51-52）：这条行序钉【改口径】而不是删 ——
 	   颜色行与提交行之间多了一行「降噪」（用户规格：滑杆「位置在「提交修改」上方」）。
 	   0.9.7 那四行的相对顺序一字未动（tools→brush→color→…→submit），只是在 submit 之前插了一行；
-	   这条钉仍然把整条序列写死，所以将来谁再把降噪行挪到 submit 之后、或再塞别进行，照样当场红。 */
-	listEq("行序不变（图案行 / 画笔行 / 颜色行 / 降噪行 / 提交行）", withAttr(tree, "data-inpaint-row").map((n) => attrOf(n, "data-inpaint-row")), ["tools", "brush", "color", "denoise", "submit"]);
+	   这条钉仍然把整条序列写死，所以将来谁再把降噪行挪到 submit 之后、或再塞别进行，照样当场红。
+	   1.0.3 需求①（t17 修复）：提交行之后多了一行「精准描述补充」（data-inpaint-row="precision"，
+	   单行文本输入框，紧跟在 submit 行下方、只补充不改写原提示词）；0.9.7 那五行的相对顺序
+	   一字未动，这里按同一口径把新行追加到序列末尾。 */
+	listEq("行序不变（图案行 / 画笔行 / 颜色行 / 降噪行 / 提交行 / 精准描述补充行）", withAttr(tree, "data-inpaint-row").map((n) => attrOf(n, "data-inpaint-row")), ["tools", "brush", "color", "denoise", "submit", "precision"]);
 	const undoNodes = withAttr(tree, "data-inpaint-undo");
 	const clearNodes = withAttr(tree, "data-inpaint-clear");
 	ok("⑦ 撤销按钮只有一枚", undoNodes.length, 1);

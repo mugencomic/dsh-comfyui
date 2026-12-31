@@ -970,10 +970,17 @@ section("§I result.imageRefs + 回执那段散文（换过什么、从哪儿换
 	/* 接线：runtime 挂结构化字段、index.js 渲染成散文 —— 分工照 upscale / resize 的先例，两处都源码级钉死。 */
 	has(RUNTIME_SRC, "result.imageRefs = imageRefsProjectionOf(state.imageRefResolved)", "runtime 把换算记录挂成 result.imageRefs（结构化字段，同 result.resizeNodes 的先例）");
 	ok(RUNTIME_SRC.includes("if (Array.isArray(state.imageRefResolved) && state.imageRefResolved.length > 0) {"), "字段只在【真有引用参与】时才挂（否则五份 extras 段序钉与逐字节快照钉会被动）");
-	has(INDEX_SRC, "imageRefFactNote(value)]", "extras 末尾念了这一格（回执文案侧的落点）");
+	/* 1.0.3 T6a：extras 数组【末尾】又接了三格（inpaintChainScaleFactNote / inpaintCompareHintNote / readImagesOffNote，
+	   分别来自 1.0.2 待办①、1.0.3 需求④、1.0.3 需求⑥）⇒ 「紧跟 ]」的旧 needle 漂了两回。本卡要钉的是
+	   【imageRefFactNote 在 extras 里被念到】+【新段接在固定槽位之后、不动那六个位置】：按「调用 + 逗号」钉，
+	   不锁数组收尾；现势的收尾三格由下面 :976 那条（改成逐格点名）钉住。 */
+	has(INDEX_SRC, "imageRefFactNote(value),", "extras 里念了这一格（回执文案侧的落点；1.0.3 之后它后面还接了三格，见下面那条）");
 	eq(codeOccurrences(INDEX_SRC, "imageRefFactNote"), 2, "定义 1 + 调用 1：不在别处再念一遍（两份文案必漂）");
 	/* 新段为什么接在末尾而不是那组固定槽位里：那六个位置被多份套件按整串字面钉着，它们不在本卡 inScope。 */
-	ok(INDEX_SRC.includes("passthroughZhNote(settingsStore, value.workflow, value.kind).trimStart(), imageRefFactNote(value)]"), "新段排在整串末尾（不动那组被字面钉死的固定槽位次序）");
+	/* 1.0.3 T6a：现势的 extras 收尾是六格连排（…passthroughZhNote → imageRefFactNote → inpaintChainScaleFactNote →
+	   inpaintCompareHintNote → readImagesOffNote），逐格点名而不是「紧跟 ]」——那六个固定槽位次序一字未动，
+	   这一点才是这条钉的本意。 */
+	ok(INDEX_SRC.includes("passthroughZhNote(settingsStore, value.workflow, value.kind).trimStart(), imageRefFactNote(value), inpaintChainScaleFactNote(value), inpaintCompareHintNote(value), readImagesOffNote(settingsStore, value.kind)]"), "extras 尾部次序：固定六槽 → passthroughZhNote → imageRefFactNote → inpaintChainScaleFactNote（1.0.2 待①）→ inpaintCompareHintNote（1.0.3 需求④）→ readImagesOffNote（1.0.3 需求⑥）；那组被字面钉死的固定槽位次序没动");
 }
 
 /* 收尾：清临时目录（每个都是 os.tmpdir 下的桩根，删掉不碰真实根）。 */

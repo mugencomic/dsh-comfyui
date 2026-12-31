@@ -153,12 +153,18 @@ const callRefine = async (handler, body, method = "POST") => {
 /* ---------- §1 常量与白名单 ---------- */
 section("§1 常量与白名单");
 {
-	eqJson([...INPAINT_REFINE_FIELDS], ["sessionId", "workflow", "image", "cropPng", "bbox", "currentPrompt", "maskPath"], "refine 的字段白名单就是这 7 枚（多一枚都算越界）");
+	/* 1.0.3 需求③（t3/t4）：白名单从 7 枚长到 11 枚 —— 多了 extraText（「精准描述补充」那格，单行 input）与
+	   sourcePng/sourceWidth/sourceHeight（原图缩略来源三件，服务端据此自己按 bbox 重裁，客户端不再上传第二份 crop）。
+	   「多一枚都算越界」的原意没变：下面 :165 那批负控（mask/prompt/seed/count/mp/width/height/aspectRatio/mode/padsPx）
+	   一字未动 ⇒ 新增的四枚都是【只读描述性】字段，没有一枚是几何或生成参数。 */
+	eqJson([...INPAINT_REFINE_FIELDS], ["sessionId", "workflow", "image", "cropPng", "bbox", "currentPrompt", "maskPath", "extraText", "sourcePng", "sourceWidth", "sourceHeight"], "refine 的字段白名单就是这 11 枚（多一枚都算越界）");
 	eq(Object.isFrozen(INPAINT_REFINE_FIELDS), true, "白名单是 frozen（测试之外也别偷偷加键）");
 	eq(INPAINT_REFINE_PAD_PX, 20, "外扩口径 = recon 需求③ 写的 20px（用户点名的那个数）");
 	eq(INPAINT_REFINE_MAX_PROMPT_CHARS, 4_000, "带上去的原提示词上限");
 	eq(INPAINT_REFINE_MAX_RESULT_CHARS, 1_200, "模型交回的提示词上限（面板与 comfy_inpaint 的 prompt 不被撑爆）");
-	eq(INPAINT_REFINE_BODY_BYTES, 6 * 1024 * 1024, "请求体上限 6 MiB");
+	/* 1.0.3：体上限 6 MiB → 12 MiB。原因是这一发现在除了 cropPng 还要带 sourcePng（原图 base64），一发装两幅图。
+	   下一枚负控照旧钉死「仍低于蒙版上传那一份 16 MiB」⇒ 「这条路不是上传口」的原意未松，只是别把两幅图的量算成一幅。 */
+	eq(INPAINT_REFINE_BODY_BYTES, 12 * 1024 * 1024, "请求体上限 12 MiB（1.0.3 起一发带 cropPng + sourcePng 两幅）");
 	ok(INPAINT_REFINE_BODY_BYTES < 16 * 1024 * 1024, "refine 的体上限【低于】蒙版那一份 16 MiB ⇒ 这条路不是上传口");
 	has(readSrc("lib/inpaint.js"), "16 MiB", "源码里把「低于蒙版那一份 16 MiB」这件事写下来了（不是只靠数字碰巧小）");
 	for (const banned of ["mask", "prompt", "seed", "count", "mp", "width", "height", "aspectRatio", "mode", "padsPx"]) {
@@ -754,13 +760,38 @@ const clientCutLine = CLIENT.match(/^\t*const INPAINT_MASK_ALPHA_CUT = [^;]+;/m)
 const clientPadLine = CLIENT.match(/^\t*const INPAINT_REFINE_PAD_PX = [^;]+;/m)?.[0];
 ok(typeof clientCutLine === "string", "夹到 client 的 INPAINT_MASK_ALPHA_CUT 声明行");
 ok(typeof clientPadLine === "string", "夹到 client 的 INPAINT_REFINE_PAD_PX 声明行");
-const arithStart = CLIENT.indexOf("const inpaintMaskBBoxOf =");
-const arithEnd = CLIENT.indexOf("const inpaintFitZoomOf =");
-ok(arithStart > 0 && arithEnd > arithStart, "夹到 R4 的算术层区域（五枚纯函数连成一段）");
+	const arithStart = CLIENT.indexOf("const inpaintMaskBBoxOf =");
+	const arithEnd = CLIENT.indexOf("const inpaintFitZoomOf =");
+	ok(arithStart > 0 && arithEnd > arithStart, "夹到 R4 的算术层区域（五枚纯函数连成一段）");
+	/* 1.0.3 T6a：§15b 的桩件要跑【卡片里那同一份】refineDescription，而那段现在多调两个自由名
+	   （inpaintRefineSourceThumbOf @client/index.js:21356、inpaintSeedLayerOf @:21209）。with(env) 里给不出名字
+	   ⇒ ReferenceError 被 try/catch 吞掉 ⇒ 下面 §15b 那十几枚行为钉一起假红。所以把这两枚纯函数也从源码切片取进来：
+	   它们都不在原那段算术层窗口里（:21209 / :21356），各自单独切一段，并钉死「切得出」以免锚漂了静默降级成桩。 */
+	const seedLayerStart = CLIENT.indexOf("const inpaintSeedLayerOf =");
+	const seedLayerEnd = CLIENT.indexOf("const inpaintPaintLayerImage =");
+	ok(seedLayerStart > 0 && seedLayerEnd > seedLayerStart, "夹到 client 的 inpaintSeedLayerOf（1.0.3 起 §15b 桩件要用真函数，不是在这儿重写一套）");
+	const sourceThumbStart = CLIENT.indexOf("const inpaintRefineSourceThumbOf =");
+	const sourceThumbEnd = CLIENT.indexOf("const ComfyInpaintToolGlyph =");
+	/* 1.0.3 T6a：整图缩略那枚真函数体内侧的两枚画布助手（client/index.js:20578 / :20594 一带，char 1053317 / 1053548）
+	   以前这一节用不到，现在它是【§15b 全流程】的自由名 ⇒ 也从源码切片切进来（同一份实现，桩件不重写）。
+	   两枚都在 inpaintRefineSourceThumbOf 之前、inpaintSeedLayerOf 之后 ⇒ 单独一段窗口，不与上面几段重叠。 */
+	const canvasHelpersStart = CLIENT.indexOf("const inpaintCanvasOf =");
+	const canvasHelpersEnd = CLIENT.indexOf("const inpaintSeedLayerOf =");
+	ok(canvasHelpersStart > 0 && canvasHelpersEnd > canvasHelpersStart, "切片锚：两枚画布助手（inpaintCanvasOf / inpaintContextOf）切得出（整图缩略的真函数体要用它们）");
+	ok(sourceThumbStart > 0 && sourceThumbEnd > sourceThumbStart, "夹到 client 的 inpaintRefineSourceThumbOf（同上）");
+	/* 这一行【不用单独再喂一遍】：INPAINT_REFINE_SOURCE_MAX_EDGE 本来就落在 arithStart..arithEnd 那段窗口里
+	   （client/index.js:20642，在 inpaintMaskBBoxOf 与 inpaintFitZoomOf 之间），再声明一次就是 SyntaxError。
+	   只钉它确实在窗口内 ⇒ 缩略上限那枚数跟着源码走。 */
+	ok(CLIENT.slice(arithStart, arithEnd).includes("const INPAINT_REFINE_SOURCE_MAX_EDGE ="), "夹到 INPAINT_REFINE_SOURCE_MAX_EDGE（在算术层窗口里，1.0.3 需求① 的整图缩略上限）");
 const A = new Function(
-	`${clientCutLine}\n${clientPadLine}\n${CLIENT.slice(arithStart, arithEnd)}\nreturn { inpaintMaskBBoxOf, inpaintRefineRectOf, inpaintRefineBodyOf, inpaintRefinePromptOf, inpaintRefineNoteOf, INPAINT_MASK_ALPHA_CUT, INPAINT_REFINE_PAD_PX };`,
+	`${clientCutLine}\n${clientPadLine}\n${CLIENT.slice(arithStart, arithEnd)}\n${CLIENT.slice(seedLayerStart, seedLayerEnd)}\n${CLIENT.slice(canvasHelpersStart, canvasHelpersEnd)}\n${CLIENT.slice(sourceThumbStart, sourceThumbEnd)}\nreturn { inpaintMaskBBoxOf, inpaintRefineRectOf, inpaintRefineBodyOf, inpaintRefinePromptOf, inpaintRefineNoteOf, inpaintSeedLayerOf, inpaintRefineSourceThumbOf, inpaintCanvasOf, inpaintContextOf, INPAINT_MASK_ALPHA_CUT, INPAINT_REFINE_PAD_PX };`,
 )();
 eq(A.INPAINT_REFINE_PAD_PX, INPAINT_REFINE_PAD_PX, "漂移钉：卡片那枚外扩口径 == 服务端 INPAINT_REFINE_PAD_PX（两边写歪一点，指令里给模型的位置就跟着歪）");
+/* 切片本身的两枚行为证据（node 里没有 DOM）：取不到源图 ⇒ 走 error:"empty" 那一支、不抛错；
+   inpaintSeedLayerOf 拿服务端回执 + 同尺寸 ⇒ 出层。这两枚只证明「切进来的是能跑的真函数」，
+   完整语义钉在 tests/verify-1.0.2-fix-preview-gallery.mjs（inpaintSeedLayerOf）与 §15b 全流程（sourceThumb）。 */
+eqJson(A.inpaintRefineSourceThumbOf(null, { width: 8, height: 4 }), { error: "empty", dataUrl: "", width: 0, height: 0 }, "切片钉：inpaintRefineSourceThumbOf 切得出可跑的真函数（没有源图 ⇒ empty，不抛）");
+eqJson(A.inpaintSeedLayerOf({ url: "https://x/m.png", width: 8, height: 4 }, { dataUrl: "" }, { width: 8, height: 4 }), { url: "https://x/m.png", width: 8, height: 4, sizeMatch: true }, "切片钉：inpaintSeedLayerOf 切得出可跑的真函数（回执同尺寸 ⇒ 出层）");
 eq(A.INPAINT_MASK_ALPHA_CUT, 128, "外接矩形与提交那侧 inpaintBinaryPixelsOf 同一把阈值（同一份蒙版，两处读数不能打架）");
 const W = 200;
 const H = 100;
@@ -809,7 +840,11 @@ const rgbaPaint = (block) => {
 	eq(body.cropPng.length, PNG_B64.length, "…剥完就是那 60×40 的 PNG");
 	eqJson(body.bbox, { x: 10, y: 10, w: 40, h: 20 }, "bbox 交的是【不带外扩】的外接矩形（外扩只体现在裁块上，服务端在指令里说明）");
 	eq(validateInpaintRefineBody(body)?.error ?? null, null, "硬漂移钉：卡片拼出来的请求体过服务端白名单 ⇒ 不会一按就 400");
-	eq(Object.keys(body).sort().join(","), [...INPAINT_REFINE_FIELDS].sort().join(","), "…键集合与服务端 INPAINT_REFINE_FIELDS 一字不差（多一枚就 400）");
+	/* 1.0.3 T6a：白名单长了 extraText / sourcePng / sourceWidth / sourceHeight 四枚，而这一发只交四个位置参数 ⇒
+	   客户端那几枚【条件键】（client/index.js:20650-20673：没传就不带）不会被带出来。旧口径「与白名单一字不差」
+	   把条件键当成必填键，是钉的口径过时、不是实现漂移。拆成两枚更准的：这一发的实际键集 + 客户端每一枚都在服务端白名单内。 */
+	eq(Object.keys(body).sort().join(","), "bbox,cropPng,currentPrompt,image,maskPath,sessionId,workflow", "…四参调用形状下拼出的就是这七枚（extraText/source* 是条件键，没交就不带）");
+	ok(Object.keys(body).every((key) => INPAINT_REFINE_FIELDS.includes(key)), "…客户端拼出的每一枚都在服务端白名单里（多一枚就 400 的那道防线仍在）");
 	eq(body.currentPrompt, "remove the cat", "…带上去的是那条工具调用原来的句子（不是上一次改写后的，免得 refine 套 refine 越描越偏）");
 	eq(body.maskPath, "inpaint/m.png", "…带回卡片现在挂着的那张蒙版");
 	const bare = A.inpaintRefineBodyOf({ workflow: "w", image: "i" }, { bbox: null, dataUrl: "" }, "", "");
@@ -818,6 +853,12 @@ const rgbaPaint = (block) => {
 	eq(bare.maskPath, undefined, "…卡片还没存过蒙版 ⇒ 不带 maskPath");
 	eqJson(bare.bbox, { x: 0, y: 0, w: 0, h: 0 }, "…crop 没有 bbox 时交全 0，而不是 undefined（JSON 里 undefined 会整键丢掉）");
 	has(validateInpaintRefineBody(bare)?.error ?? "", "缺少 cropPng", "负控：空 dataUrl 服务端会 400 ⇒ 卡片那侧 refineDescription 必须先挡（§15 钉住）");
+	/* 1.0.3 T6a：上面 :807 那一发只交四个位置参数 ⇒ 客户端的条件键（extraText / sourcePng+sourceWidth+sourceHeight，
+	   client/index.js:20650-20673）根本不会被带出来。旧口径「键集合与白名单一字不差」因此变成假红——不是实现漂移。
+	   拆成两枚更准的钉：① 这一发的实际键集（按 :807 的调用形状）；② 客户端拼出的键必须是服务端白名单的【子集】
+	   （多一枚就 400 的那道防线仍在）。条件键本身由 §15b 的 refineDescription 全流程行为钉覆盖。 */
+	eq(Object.keys(body).sort().join(","), "bbox,cropPng,currentPrompt,image,maskPath,sessionId,workflow", "…四参调用形状下拼出的就是这七枚（extraText/source* 是条件键，没传就不带）");
+	ok(Object.keys(body).every((key) => INPAINT_REFINE_FIELDS.includes(key)), "…客户端拼出的每一枚都在服务端白名单里（多一枚就 400 的那道防线）");
 }
 {
 	eq(A.inpaintRefinePromptOf({ ok: true, refinedPrompt: "  a cat sleeping on a sofa  " }), "a cat sleeping on a sofa", "成功读数顺手 trim（前后空格不进输入框）");
@@ -999,6 +1040,12 @@ section("§15b 卡片这一发【真跑一遍】（0.9.11 R7 · t3 F1：转圈�
 	   所以「降级载荷读成空串 ⇒ 走失败分支」这条链是通的，不是我在这里另写一套判定。 */
 	const okPayload = (prompt, model) => ({ status: 200, ok: true, data: { ok: true, refinedPrompt: prompt, model: model ? { model } : null, crop: { width: 44, height: 34 }, bbox: { x: 3, y: 4, w: 4, h: 2 } } });
 	const DEGRADED = { status: 200, ok: true, data: { ok: false, note: "这次会话没有可用的视觉模型（no-model）：精确描述要看得懂图像的那一个" } };
+	/* 1.0.3 T6a（夹具补齐，非摘断言）：卡片那一发在 POST 之前多算一枚【整图缩略】（flow 第 41 行），紧接着第 43 行
+	   无条件把它的读数喂进 inpaintRefineBodyOf。这一枚自由名以前不存在于 flow ⇒ env 里没有它；t3 加上之后
+	   with(env) 认不出 ⇒ ReferenceError 从 refineDescription 抛出（那一行在 try 之外）⇒ §15b 十几枚行为钉一起假红
+	   （降级那发 posts=0、成功支的入栈/落盘/writePrefs/loadMaskLayer 全归零）。桩件怎么接、为什么不能直接接真实现，
+	   写在下面 env 里那一枚的注释上（要点：浏览器主路已由 tests/verify-1.0.3-client-refine-extra.mjs 钉住，
+	   这一节跑的是「整图缩略没取到 ⇒ 只按裁图改，这一发照发」那一支）。 */
 	const makeCard = (post) => {
 		const st = { refining: false, busy: false };
 		const seqRef = { current: 0 };
@@ -1030,7 +1077,7 @@ section("§15b 卡片这一发【真跑一遍】（0.9.11 R7 · t3 F1：转圈�
 			size: { width: 8, height: 4 },
 			masterRef: { current: { canvas: "master" } },
 			sourceReady: true,
-			sourceImageRef: { current: { img: "source" } },
+			sourceImageRef: { current: { img: "source", width: 8, height: 4 } },
 			strokesRef: { current: [] }, layersRef: { current: [] }, redoRef: { current: [] }, historyRef: { current: [] }, clearedRef: { current: false },
 			refineSeqRef: seqRef,
 			maskPathRef: { current: "" },
@@ -1047,7 +1094,41 @@ section("§15b 卡片这一发【真跑一遍】（0.9.11 R7 · t3 F1：转圈�
 			inpaintRefineBodyOf: A.inpaintRefineBodyOf,
 			inpaintRefinePromptOf: A.inpaintRefinePromptOf,
 			inpaintRefineNoteOf: A.inpaintRefineNoteOf,
-			inpaintRefineCropOf: () => ({ rect: { width: 44, height: 34 }, dataUrl: "data:image/png;base64,AAAA" }),
+			/* 1.0.3 T6a（t3 需求①）：卡片那一发在 POST 之前多算一枚【整图缩略】（client/index.js:23045，flow 内第 41 行），
+			   紧接着 :23047 无条件把它的读数喂进 inpaintRefineBodyOf。这一枚自由名以前【不存在】于 flow ⇒ 这一节的
+			   env 里没有它；t3 加上之后 with(env) 认不出 ⇒ ReferenceError 从 refineDescription 抛出（那一行在 try 之外，
+			   挂在 await 上）⇒ §15b 十几枚行为钉一起假红（降级那发 posts=0、成功支的入栈/落盘/writePrefs/loadMaskLayer
+			   全归零）。下面那一枚桩件说明为什么这一枚【不能】接 §13 的真实现。 */
+			/* 裁块那一枚仍是桩件（1.0.2 起就是）：这一节要钉的是【收尾与落盘】，不是裁图算术 ——
+			   裁块的语义钉在 §13/§14（切片真函数）。补一枚远小于任何上界的字节数即可：夹具补齐，不是摘断言——
+			   「裁块失败或过大 ⇒ refineGuard 五条前置各调一次」那条源码钉（本文件 :1020 countOf=5）一字未动。 */
+			inpaintRefineCropOf: () => ({ error: null, bbox: { x: 10, y: 10, w: 40, h: 20 }, rect: { x: 6, y: 6, width: 44, height: 34 }, dataUrl: "data:image/png;base64,AAAA" }),
+			inpaintSeedLayerOf: A.inpaintSeedLayerOf,
+			/* ——为什么这一枚【不是】接 §13 那份真实现（t14 披露）：真 inpaintRefineSourceThumbOf 体内侧调的是卡片
+			   作用域的 inpaintCanvasOf → window.document.createElement；with(env) 只能盖住 flow 里写出的名字，
+			   node 也没有 document ⇒ 那份真实现在 node 里【必然】抛 ReferenceError。浏览器主路（画得出 ⇒ error:null、
+			   sourcePng 三键一起带）已经由 tests/verify-1.0.3-client-refine-extra.mjs 那侧钉住；这一节要跑的是卡片注释里
+			   那条「整图缩略没取到：裁图仍在，这一发照发」的行为路径 ⇒ 桩件交 error:"pixels"（正是真函数在拿不到画布时
+			   【自己交回】的那一枚值，见它源码里 `if (!ctx) return { error: "pixels", … }`），于是卡片走 flow 第 42 行
+			   那句降级进度话、随后照常发这一发 ⇒ 下面「降级文案」与全部收尾钉都跑在真机那条路上。
+			   「没有源图 / 尺寸读不回来 ⇒ error:"empty"」那一支仍由上面 §13 的切片钉（:793 A.inpaintRefineSourceThumbOf(null, …)）
+			   用【真实现】守着：两条合起来才是这一枚函数的完整覆盖面，没有摘断言。 */
+			inpaintRefineSourceThumbOf: (img, size) => (img && size && Number(size.width) > 0 && Number(size.height) > 0
+				? { error: "pixels", dataUrl: "", width: 0, height: 0 }
+				: { error: "empty", dataUrl: "", width: 0, height: 0 }),
+			/* 1.0.3 T6a（t3 需求①，同 §7 :812 那枚拆口径的披露）：卡片第 43 行现在多交两枚 ——
+			   precisionNoteRef.current（「精准描述补充」那一句）与整图缩略读数。桩件这一节【没有】DOM 画布 ⇒
+			   缩略必然取不到 ⇒ inpaintRefineBodyOf 交回的键集只有七枚（不带 extraText / sourcePng / sourceWidth /
+			   sourceHeight）。这不是断言松掉：那四枚条件键的存在性与上限钉在【服务端】§4/§5（未知字段族、12MiB 上界）
+			   与浏览器侧 tests/verify-1.0.3-client-refine-extra.mjs；这一节要跑的是收尾链，缩略取不到不拦那一发。 */
+			/* 1.0.3 需求①：那一发还多读一枚「精准描述补充」的具（precisionNoteRef，卡片上那行单行 input）。
+			   with(env) 里认不出它 ⇒ ReferenceError 被 try/catch 吞 ⇒ §15b 整节假红。桩件给空串 = 用户没补充，
+			   走「不带 extraText 键」那一支（卡片 :23047 交的是 precisionNoteRef.current）；带补充那一条的行为钉
+			   在 tests/verify-1.0.3-client-refine-extra.mjs 那侧，不在这儿重复一套。 */
+			precisionNoteRef: { current: "" },
+			/* :23119 的就地换层链（0.9.11 D1）：seedLayer 出层后调 loadMaskLayer(url)。桩件里没有画布可铺，
+			   只记「调没调到、交的是哪一层的 url」—— 该不该出层由上面那枚真 inpaintSeedLayerOf 决定，不在这儿判定。 */
+			loadMaskLayer: (url) => push("loadMaskLayer", url),
 			inpaintExportMaskOf: () => ({ ink: true, dataUrl: "data:image/png;base64,BBBB" }),
 			inpaintMaskSaveBodyOf: (meta, url) => ({ ...meta, pngBase64: url }),
 			flushPrefs: () => push("flushPrefs"),

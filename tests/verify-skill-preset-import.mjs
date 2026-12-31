@@ -83,9 +83,11 @@ const SETTINGS_SRC = readFileSync(join(ROOT, "lib", "settings.js"), "utf8");
 /* ---------- 0. 源码头：路由形状与超时上限 ---------- */
 {
 	/* 0.9.6 T3：workflows 族多了一条 POST /comfyui/workflows/outpaint-chain（普通编辑图增链为扩图），12 → 13；
-	   1.0.2 R1：再加一条 POST /comfyui/workflows/inpaint-chain（两套 Qwen 蒙版处理链互换），13 → 14。
-	   这条钉与 tests/verify-stream-safety.mjs 的 ROUTE_COUNTS / 边界计数一起同步。 */
-	eq(countOf(WF_ROUTE_SRC, "guardedRegister(webServer, {"), 14, "workflows 路由族共 14 条注册（0.8.6 的 preset 探测 + import-preset 两条，0.9.6 再加 POST /comfyui/workflows/outpaint-chain 一条，1.0.2 再加 POST /comfyui/workflows/inpaint-chain 一条）");
+	   1.0.2 R1：再加一条 POST /comfyui/workflows/inpaint-chain（两套 Qwen 蒙版处理链互换），13 → 14；
+	   1.0.3 T6a（t2 需求③）：再加一条 POST /comfyui/workflows/node-check（工作流「缺哪些节点包」体检，
+	   lib/routes/workflows.js:1539-1541），14 → 15。
+	   这条钉与 tests/verify-stream-safety.mjs 的 ROUTE_COUNTS / 边界计数 / 总数一起同步。 */
+	eq(countOf(WF_ROUTE_SRC, "guardedRegister(webServer, {"), 15, "workflows 路由族共 15 条注册（0.8.6 的 preset 探测 + import-preset 两条，0.9.6 再加 POST /comfyui/workflows/outpaint-chain 一条，1.0.2 再加 POST /comfyui/workflows/inpaint-chain 一条，1.0.3 需求③ 再加 POST /comfyui/workflows/node-check 一条）");
 	eq(countOf(WF_ROUTE_SRC, "webServer.register("), 0, "没有一处直连 webServer.register（都走 guardedRegister 的崩溃边界）");
 	includes(WF_ROUTE_SRC, "AbortSignal.timeout(", "拉取用 AbortSignal.timeout，没有裸 fetch 挂死主进程");
 	includes(WF_ROUTE_SRC, "15_000", "超时上限写死 15s（契约：HTTP 超时 ≤15s）");

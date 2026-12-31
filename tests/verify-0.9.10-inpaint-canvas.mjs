@@ -103,8 +103,18 @@ const pinLayoutPick = (src) => countOf(src, LAYOUT_PICK) === 1;
    本条需求真正的不变量从来不是【全文件只注册一次 wheel】，而是【只挂在画布元素上、window/document 上一处都不挂】
    ⇒ 画布外的滚轮照旧滚会话。window / document 那两枚负控一字未松（下面 §2/§5 都还在数）。
    改动逐条披露：pinNonPassiveAttach / pinElementScoped / removeEventListener 计数 / GUARD_EL 计数 / §5 的 MINE 名单。 */
+/* 1.0.3 T6a（t5 需求④ 对比视图）再加一处：对比框 handleBoxWheel（client/index.js:21703 声明、:21718 注册、
+   :21719 摘证，挂在 boxRef 那枚元素上）。本 suite 的口径是【全文件计数】⇒ 这一处必须一起数进来：
+   addEventListener("wheel" 两处→三处、removeEventListener("wheel" 两处→三处、{ passive: false } 字面按代码数两处→三处。
+   真正的不变量一字未松：window / document 上仍零处（§2/§5 那两条负控原样在），且 §5 的外来行白名单只多这一枚
+   handler 名；§6 自变异①-⑥ 全部照旧会红（下面已复跑）。对比区不做滚轮【缩放画布内容】以外的其它事：它跟视口/扩图
+   一样是「元素级 + 非 passive + preventDefault」，所以归本套件数，不该另开一份只数两处的口径。 */
 const WHEEL_OUTPAINT_ADD = 'el.addEventListener("wheel", onCanvasWheel, { passive: false });';
-const pinNonPassiveAttach = (src) => countOf(src, ADD_CALL) === 1 && countOf(src, "{ passive: false }") === 2 && countOf(src, WHEEL_OUTPAINT_ADD) === 1;
+/* { passive: false } 这一枚按【代码】数，不按注释数：对比区 :21702 那条中文说明里也带这个字面（0.9.11 复测② 当年
+   踩过同一坑，见下面 :126 那段注释），剥注释的口径与 §5/§6-⑤ 用的是同一对正则。 */
+const CODE_ONLY = (src) => src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+const WHEEL_COMPARE_ADD = 'node.addEventListener("wheel", handleBoxWheel, { passive: false });';
+const pinNonPassiveAttach = (src) => countOf(src, ADD_CALL) === 1 && countOf(CODE_ONLY(src), "{ passive: false }") === 3 && countOf(src, WHEEL_OUTPAINT_ADD) === 1;
 const pinHandlerContract = (src) => {
 	const body = handlerBody(src);
 	return body.includes("event.preventDefault()") && body.includes("event.stopPropagation()") && body.includes("applyWheelZoom(event)");
@@ -121,7 +131,13 @@ const pinNoDeps = (src) => {
 };
 const pinElementScoped = (src) => {
 	const body = effectBody(src);
-	return body.includes("const el = viewportRef.current;") && countOf(src, 'el.addEventListener("wheel"') === 2 && countOf(src, 'addEventListener("wheel"') === 2 && countOf(src, 'window.addEventListener("wheel"') === 0 && countOf(src, 'document.addEventListener("wheel"') === 0;
+	return body.includes("const el = viewportRef.current;")
+		&& countOf(src, 'el.addEventListener("wheel"') === 2 /* 视口 + 扩图（对比区挂的是 boxRef，字面是 node.） */
+		&& countOf(src, WHEEL_COMPARE_ADD) === 1
+		/* 注册字面按【代码】数：对比区 :21702 那条中文说明里也写了 addEventListener("wheel"（与 { passive: false }
+		   同一个坑，见下面 :126 那段注释），拿原始源码数会把注释算成一处挂载。剥注释后恰好三处。 */
+		&& countOf(CODE_ONLY(src), 'addEventListener("wheel"') === 3 /* 三处元素级：局部重绘视口 / 扩图画布 / 对比框 */
+		&& countOf(src, 'window.addEventListener("wheel"') === 0 && countOf(src, 'document.addEventListener("wheel"') === 0;
 };
 /* 这一枚按【代码】数，不按注释数：0.9.11 复测② 在扩图卡里写的根因说明会提到那个合成属性的名字，
    数原始源码会把注释当代码（假红）。产品侧也顺手把那两处注释里的字面 token 换成中文说法，两边都干净；
@@ -158,6 +174,9 @@ ok(pinNonPassiveAttach(SRC), `注册调用恰好一处且带 { passive: false }�
 ok(pinHandlerContract(SRC), "handler 体里 preventDefault + stopPropagation + 调用缩放处理，三件事都在（少了 preventDefault 就还是会把会话滚走）");
 ok(pinGuardsOnce(SRC), "两件事各带一次判空（假 DOM 桩 / 非标准事件不该把 handler 炸掉）；只在 handler 体内数，别的卡片里也有同名判空");
 ok(pinElementScoped(SRC), `监听只挂在视口元素上（全文件 el.addEventListener("wheel" 恰好【两处】= 局部重绘视口 + 扩图画布，两个挂载都在 0.9.11 复测② 收口；window / document 上零处）⇒ 画布【外】的滚轮一个字节都没被动，照常滚会话（实得 viewport=${countOf(SRC, 'addEventListener("wheel"')} / window=${countOf(SRC, 'window.addEventListener("wheel"')} / document=${countOf(SRC, 'document.addEventListener("wheel"')})`);
+/* 1.0.3 T6a：上面那句「两处」的措辞到 t5 之后是【三处】（对比框那一枚挂 boxRef，字面 node. 前缀）。
+   下面这条把它按元素级逐条数清楚，实得计数也在这条里报，免得上一句的中文说明漂走。 */
+ok(countOf(CODE_ONLY(SRC), 'addEventListener("wheel"') === 3 && countOf(SRC, WHEEL_COMPARE_ADD) === 1, `全文件元素级 wheel 注册恰好【三处】= 局部重绘视口 :22747 + 扩图画布 :16963 + 对比视图 :21718（t5 需求④），且对比那一处的注册写法逐字钉住；window / document 仍零处（按代码数实得 ${countOf(CODE_ONLY(SRC), 'addEventListener("wheel"')}）`);
 ok(!/\{\s*passive:\s*false\s*,\s*capture/.test(SRC) && !/addEventListener\("wheel",[^\n]*,\s*true\s*\)/.test(SRC), "注册不带 capture（捕获阶段抢在宿主之前、把别人的滚动挡掉不是本条需求要的）");
 ok(countOf(regionOf(SRC), "inpaintZoomStepOf(") === 2 && countOf(SRC, "const inpaintZoomStepOf = (view, frame, size, direction) => {") === 1, "滚轮与 +/- 按钮共用同一套缩放纯函数（卡片里调用恰好 2 处 + 纯函数定义恰好 1 处）⇒ 搬监听没搬出第二套缩放算法");
 ok(countOf(SRC, "window.setTimeout(() => writePrefs(), 400)") === 2, "滚轮仍走原来那档 400ms 偏好防抖（与另一处调用者同源，不是新写一份）");
@@ -167,9 +186,13 @@ section("3. R5：cleanup 必定摘掉监听；effect 不给 deps（每轮先摘�
 ok(pinCleanup(SRC), `effect 返回 cleanup，且 cleanup 里真的摘掉 wheel 监听（注册在 return 之前）⇒ 组件销毁时监听不残留（实得 remove=${countOf(SRC, REMOVE_CALL)}）`);
 	/* 0.9.11 复测②：两处【元素级】注册（视口 / 扩图画布）⇒ 摘听证的调用也各一处，配成一对。
 	   真正的口径是「每条注册都有自己的摘证」，不是「全文件只摘一次」：数一下就是 2 配 2。 */
-	ok(countOf(SRC, 'removeEventListener("wheel"') === 2 && countOf(SRC, REMOVE_CALL) === 1 && countOf(SRC, 'if (typeof el.removeEventListener === "function") el.removeEventListener("wheel", onCanvasWheel);') === 1, "每条元素级 wheel 注册都配一条摘证（视口一条 + 扩图画布一条）⇒ 组件销毁时监听不残留（实得 remove=" + countOf(SRC, 'removeEventListener("wheel"') + "）");
+	/* 1.0.3 T6a：三处元素级注册 ⇒ 摘证也三条，2 配 2 改成 3 配 3；对比区那条是 :21719 的
+	   return () => node.removeEventListener("wheel", handleBoxWheel);（写法与视口那条不同形，所以按自己的字面单独数）。 */
+	ok(countOf(SRC, 'removeEventListener("wheel"') === 3 && countOf(SRC, REMOVE_CALL) === 1 && countOf(SRC, 'if (typeof el.removeEventListener === "function") el.removeEventListener("wheel", onCanvasWheel);') === 1 && countOf(SRC, 'return () => node.removeEventListener("wheel", handleBoxWheel);') === 1, "每条元素级 wheel 注册都配一条摘证（视口 + 扩图画布 + 对比框）⇒ 组件销毁时监听不残留（实得 remove=" + countOf(SRC, 'removeEventListener("wheel"') + "）");
 	ok(pinNoDeps(SRC), "effect 调用不带 deps 数组 ⇒ 每次渲染先 remove 再 add：handler 永远闭包到当下的 view / frame / size（不会拿旧倍率算新倍率），也不会同时挂上两条");
-	ok(countOf(SRC, GUARD_EL) === 2, "元素不在 / 桩上没有 addEventListener 时直接返回 undefined（不炸渲染，也不留半条监听）：两处注册各带一条同样的判空（实得 2 = 视口 + 扩图画布）");
+	/* 1.0.3 T6a：对比区那条判空写的是 node 版（:21700），字面与 el 版不同 ⇒ GUARD_EL 仍是两处，
+	   但「每条注册都有自己的判空」这条口径要按三处数：补一枚 node 版计数。 */
+	ok(countOf(SRC, GUARD_EL) === 2 && countOf(SRC, 'if (!node || typeof node.addEventListener !== "function") return undefined;') === 1, "元素不在 / 桩上没有 addEventListener 时直接返回 undefined（不炸渲染，也不留半条监听）：三处注册各带一条判空（el 版两处 = 视口 + 扩图画布；node 版一处 = 对比框 :21700）");
 ok(pinNoSyntheticWheel(SRC), `负控：client/index.js 里 onWheel 全局零命中（合成属性与原生监听并存 = 一条死路径 + 漏 stopPropagation 就双缩放 ⇒ 单一来源是硬要求；实得 ${countOf(SRC, "onWheel")}）`);
 ok(countOf(SRC, '"data-inpaint-viewport": "1",') === 1 && countOf(regionOf(SRC), "ref: viewportRef,") >= 1, "挂监听靠的就是视口那个 ref（没有第二条隐藏元素被挂）");
 
@@ -196,13 +219,19 @@ section("5. 全文件 wheel 注册只有【画布元素】那两处：视口 / �
 	/* 0.9.11 复测②（backlog:45）把局部重绘那对写法【照搬】到扩图画布 ⇒ 带 wheel 的代码行从一处变两处。
 	   这里把扩图那一对的三个标识符列进白名单（outpaintWheelLayoutEffect / onCanvasWheel + 共用的 "wheel" 字面量），
 	   外来行仍然必须为零 ⇒ 仍然没有任何 window / document 级或第三处卡内的滚轮代码。 */
-	const MINE = ["wheelLayoutEffect", "applyWheelZoom", "onViewportWheel", '"wheel"', "outpaintWheelLayoutEffect", "onCanvasWheel"];
+	/* 1.0.3 T6a（t5 需求④）：对比视图自己也挂了一枚滚轮缩放 —— client/index.js:21703 handleBoxWheel（:21718 注册、
+	   :21719 摘证），元素级 + 非 passive + preventDefault，跟上面两处同一族 ⇒ 白名单只多这一枚 handler 名。
+	   它命名成 handleBoxWheel（不叫 onWheel）正是为了避开下面 §6-⑤ 那条「合成 onWheel 属性零命中」的硬负控：
+	   对比区走原生 addEventListener + preventDefault（:21702 注释写明），两条负控一字未松。 */
+	const MINE = ["wheelLayoutEffect", "applyWheelZoom", "onViewportWheel", '"wheel"', "outpaintWheelLayoutEffect", "onCanvasWheel", "handleBoxWheel"];
 	const foreign = wheelish.filter((line) => !MINE.some((k) => line.includes(k)));
 	ok(wheelish.length >= 4, `代码里带 wheel 的行都在（实得 ${wheelish.length} 行：处理函数 + effect 选择 + 注册 + 摘除）`);
-	ok(foreign.length === 0, `每一条 wheel 代码行都归属那【两条】画布元素级监听（局部重绘视口 + 扩图画布；卡片之外、画布之外的滚轮照旧滚会话；外来行：${JSON.stringify(foreign.slice(0, 3))}）`);
+	ok(foreign.length === 0, `每一条 wheel 代码行都归属那【三处】元素级监听（局部重绘视口 + 扩图画布 + 对比框；除此之外没有任何 window / document 级或第四处卡内滚轮代码；外来行：${JSON.stringify(foreign.slice(0, 3))}）`);
 	/* 新增的两处扩图 wheel 代码必须【成对】：注册一条、摘证一条、判空一条 —— 少一条就是半条监听留在页面上。 */
 	ok(countOf(CODE, "onCanvasWheel") === 3, `扩图那一对的 onCanvasWheel 恰好出现三处（声明 + 注册 + 摘证；实得 ${countOf(CODE, "onCanvasWheel")}）`);
 	ok(countOf(CODE, "outpaintWheelLayoutEffect") === 2, `扩图那对 effect 的选型与调用各一处（实得 ${countOf(CODE, "outpaintWheelLayoutEffect")}）`);
+	/* 1.0.3 T6a：对比框那一枚同样【成对】：声明 + 注册 + 摘证 = 三处，少一条就是半条监听留在页面上。 */
+	ok(countOf(CODE, "handleBoxWheel") === 3, `对比视图的 handleBoxWheel 恰好出现三处（声明 :21703 + 注册 :21718 + 摘证 :21719；实得 ${countOf(CODE, "handleBoxWheel")}）`);
 }
 
 /* ---------- §6 自变异：把修好的几条各改坏一次，验针真的会红 ---------- */

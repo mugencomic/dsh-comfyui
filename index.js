@@ -106,6 +106,14 @@ import { outpaintSourceUrl, rankOutpaintEntries, registerOutpaintRoutes, resolve
    （lib/data-dir.js 的 MIGRATABLE_ITEMS 里 `store` 是整目录递归拷，不需要单开一项）。 */
 import { registerInpaintRoutes, resolveInpaintEntry } from "./lib/routes/inpaint.js";
 import { INPAINT_NO_LANDING_MARK, findForeignInpaintMasks, findInpaintMaskByCardId, findSessionInpaintMasksForImage, inpaintCardIdOf, inpaintCardIdRejection, inpaintMaskCandidateLines, inpaintMaskCardLines, inpaintMaskSourceNote, inpaintLandingMark, inpaintLandingReport, inpaintPreviewPayload, listInpaintMaskCards, readInpaintMask, withInpaintDenoiseBinding, withMaskColorBinding } from "./lib/inpaint.js";
+/* 1.0.3 需求④ compare_image_present：取图解析族与生成工具的 image 参数【同源】（lib/runtime.js 的
+   resolveImageReferenceValue / imageReferenceMissMessage，不另写一套解析）；尺寸读 lib/pixels.js 的文件头尺；
+   取流票复用扩图那条签名路由 outpaintSourceTicket（密钥持久化 ⇒ 刷新/重开可恢复）。这几个名字另起独立
+   import 行，上面既有 import 行一字不动（有字面钉）。statSync 只为读字节数，单独一行不改 node:fs 那行。 */
+import { resolveImageReferenceValue, imageReferenceMissMessage } from "./lib/runtime.js";
+import { readImageDimsHead } from "./lib/pixels.js";
+import { outpaintSourceTicket, outpaintSourceReasonText } from "./lib/routes/outpaint.js";
+import { statSync } from "node:fs";
 /* 0.5.0 TTS 表单 (t2): the voice roster (lib/voices.js) is the single source for both the read-only
    comfy_tts_form tool and GET /comfyui/tts/voices, and ttsFormPayloadOf is the single payload builder
    for both — a tool result and a panel fetch that disagree about the roster is the failure mode this
@@ -1312,6 +1320,16 @@ export const Config = z.object({
 		.max(MULT_MAX)
 		.default(32)
 		.description("Alignment step (integer 1–256, default 32) for the automatic width/height of comfy_edit; 1 disables alignment. Non-integers fall back to 32."),
+	inpaintMp: z
+		.number()
+		.min(MP_MIN)
+		.max(MP_MAX)
+		.default(1)
+		.description("1.0.3 需求②: default SAMPLING area for comfy_inpaint (kind=inpaint), in megapixels (0.5–4, default 1.0 = one million pixels). It only lands on entries carrying the plugin's mask-processing chain tag (Goohai蒙版处理 / Layerstyle蒙版处理): the run converts it into that chain's own scaler input — Goohai 图像缩放范围孤海.最大尺寸 (sampling LONG EDGE, derived from the main image's aspect ratio) or LayerStyle ImageScaleByAspectRatio V2.scale_to_length (kilo-pixels of total area). An inpaint entry without that chain has no scaler to write, so the run says so honestly and leaves the graph untouched. A per-workflow 「为该工作流单独设置」 mp overrides this global; an explicit `mp` argument overrides both. This is the sampling budget of the masked repaint, not a finished-picture target like upscaleMp."),
+	allowReadImages: z
+		.boolean()
+		.default(true)
+		.description("1.0.3 需求⑥: whether the LLM may read the generated picture files itself (read_image on the absolute paths the receipt prints). Default true. When the user turns it OFF, the four picture tools (comfy_generate / comfy_edit / comfy_outpaint / comfy_inpaint) append one reminder to the receipt telling the model not to read_image this run's output — the user has decided to judge the result by eye. The files are still delivered to the user as usual; this only gates the model's own read-back channel, not delivery."),
 	imageSizeMode: z
 		.union([z.const("auto"), z.const("ask")])
 		.default("auto")
@@ -2309,6 +2327,39 @@ export function imageRefFactNote(value) {
 	return receiptProseFlat(`引用换算：${rows.join("；")}。要复制完整路径请回插件托盘那一行（这段把路径折平是为了不出伪产物）。`);
 }
 
+/* 1.0.3 需求②：局部重绘的采样尺寸事实段（与上面几枚事实段同一族）。只有 inpaint-chain-scale 那一步真认出了
+   链并写了值（或诚实点名没落点）时才有内容；普通没有蒙版处理链的局部重绘条目（skippedReason=no-chain/mixed-chains）
+   恒空串 ⇒ 那一发回执字节一字不变。notes 里只有数字与节点 id，没有文件路径，不需要折平。 */
+export function inpaintChainScaleFactNote(value) {
+	if (value === null || typeof value !== "object") return "";
+	if (value.kind !== "inpaint") return "";
+	const scale = value.inpaintChainScale;
+	if (scale === null || typeof scale !== "object") return "";
+	if (scale.skippedReason === "no-chain" || scale.skippedReason === "mixed-chains") return "";
+	const notes = Array.isArray(value.inpaintChainScaleNotes) ? value.inpaintChainScaleNotes.filter((note) => typeof note === "string" && note !== "") : [];
+	if (notes.length === 0) return "";
+	return `局部重绘采样尺寸：${notes.join("；")}。`;
+}
+
+/* 1.0.3 需求④：局部重绘跑完，提醒模型可以把原图与这一发交给对比工具，让用户在对话区直观比对。
+   只对 kind=inpaint 开口（其余 kind 恒空串 ⇒ 回执字节不变）；它是一句散文段，挂在 extras 末尾，
+   不碰 Saved: 行。对比工具本身常驻注册、不进可见性门，所以这句提醒随时可兑现。 */
+export function inpaintCompareHintNote(value) {
+	if (value === null || typeof value !== "object") return "";
+	if (value.kind !== "inpaint") return "";
+	return "想让用户直观对比原图与这一发的结果，可以调用 compare_image_present（imageA / imageB 各传一张图的绝对路径或托盘引用），插件会在对话区画出可拖动分界的对比区，不必你自己读图。";
+}
+
+/* 1.0.3 需求⑥：「允许大模型读取生成图片」关闭时，四项图片工具（image/edit/outpaint/inpaint）的回执
+   末尾追加这一句提醒；开启（默认）时恒空串 ⇒ 老回执逐字节不变。只关模型自己 read_image 这条通道，
+   产物照常交付给用户（内联附件与 Saved: 路径都不动）。store 没有这枚 resolver（旧桩）时也不附加。 */
+export function readImagesOffNote(settingsStore, kind) {
+	if (!["image", "edit", "outpaint", "inpaint"].includes(kind)) return "";
+	if (typeof settingsStore?.resolveAllowReadImages !== "function") return "";
+	if (settingsStore.resolveAllowReadImages() !== false) return "";
+	return "（设置「允许大模型读取生成图片」已关闭）不要再对这一发的产物调用 read_image；要看像素请让用户在对话里说。";
+}
+
 /* 1.0.0 t6 F-T13-1（backlog §0.9.10 P3「模型没法直接给缩放值」）：0.9.10 把七枚 `{{resize_*}}` 的
    支持面、窗口校验、过期行点名、未绑点名全都备好了（lib/runtime.js 的 resize-bindings 那一步 +
    上面那枚回执侧 resize 事实段的投影），但【工具侧没有入口】——`resize_*` 在 index.js 里零命中，
@@ -2457,7 +2508,7 @@ export function drawSummary(value, store = wfStoreOf(), settingsStore = settings
 	   ⚠ 这段注释刻意不写出那两个函数名：verify-0.9.10-client-resize-vocab.mjs 与
 	   verify-rebuilt-gallery-contract.mjs 按【整文件出现次数】钉着「定义一处 + 调用一处」，注释里再写一遍
 	   就把那两枚计数钉顶红 —— 那两枚计数钉不分注释还是代码，写法就是「别在注释里重复端函数名」。 */
-	const extras = [pickNote, aspectNote, drawn, failed, previewNote, editNote, outpaintFactNote(value), upscaleFactNote(value), resizeFactNote(value), note, delivery, passthroughZhNote(settingsStore, value.workflow, value.kind).trimStart(), imageRefFactNote(value)].filter((segment) => segment !== "");
+	const extras = [pickNote, aspectNote, drawn, failed, previewNote, editNote, outpaintFactNote(value), upscaleFactNote(value), resizeFactNote(value), note, delivery, passthroughZhNote(settingsStore, value.workflow, value.kind).trimStart(), imageRefFactNote(value), inpaintChainScaleFactNote(value), inpaintCompareHintNote(value), readImagesOffNote(settingsStore, value.kind)].filter((segment) => segment !== "");
 	const receipt = `ComfyUI workflow "${value.workflow}" (${value.kind}) finished. Saved: ${value.files.join(", ")}`;
 	/* seed 留档 (t1): the Seeds: line goes on the line AFTER Saved:, never glued to it — the client
 	 * anchors `finished\. Saved:` to end-of-line (parseSavedPaths) so the Saved: line itself has to
@@ -2907,7 +2958,7 @@ export function apply(ctx, config) {
 		defineTool({
 			name: "comfy_inspect",
 			description:
-				"Read-only capability query — what your ComfyUI configuration actually accepts, before you call a comfy_* tool. 参考图生图先当编辑（0.9.8 需求②，这条决定的是你传哪个 kind，先看完再选参数）：用户给了一张参考图（托盘里的文件、聊天附件、或他写出的路径）又说「生成一张xxx图」「做一张xxx」「参考这张图生成xxx」这类话，那是一次【图像编辑】，不是文生图 —— 请查 kind=\"edit\"，并用 comfy_edit 执行，把那张参考图原样传成 `image`；**不要**查 kind=\"image\"，更不要先枚举、列举 kind=image 的文生图条目再从中挑一个。只有用户明确表示不用那张参考图、只要纯文生图，才走 kind=\"image\" + comfy_generate。这条判点在决定 `kind` 参数【之前】就要成立，没有思考过程的那一发也一样。 高清放大判点（0.9.9 需求②）：用户说的是「把这张图高清化 / 放大 / 超分 / 放大修复 / 出一版 4K 的」，要的仍是【同一张图、更大更清楚】，那才是 kind=\"upscale\" + comfy_upscale —— 别拿 comfy_edit 的重绘代替放大（那会改内容），也不是 comfy_outpaint（那是往外加边）。这份查询会告诉你本机到底有没有 kind=upscale 的条目、以及它接没接插件给的目标：条目 slots 里出现 target_mp / target_mult / target_short，就说明这条会把面板/工具说的目标写进图（target_mp=目标面积、target_mult=每边倍率、target_short=目标短边像素）；三个都没有就是目标写死在工作流里，comfy_upscale 说的目标不会生效（回执会点名）。 Returns the stored workflow entries (filter with `kind` and/or an exact `workflow` name) in selection order, each with name, kind, family, the TAGS the user attached to it, the placeholders it binds (slots + the uncapped slotNames), its pinned defaults, order, tags and twoPass; an entry that carries a prompt SKILL also reports `skill` (store-relative) and `skillPath` (absolute) — when either is present, read that file with the read tool BEFORE calling the matching comfy_* tool and fold its style/composition/negative requirements into the prompt; for kind=tts each entry also carries `languages` (the languages its engine node can actually speak) and `languageCodes`; `autoDefaults` names each queried kind's ★ entry, i.e. what an omitted `workflow` resolves to. It never contacts ComfyUI's queue, draws nothing and writes nothing, so it is cheap and safe. Use it FIRST and often: since 0.8.1 this query is the ONLY place your stored workflow entries, their prompt-skill file paths and their zh-passthrough state are ever shown to you — the standing system prompt no longer carries the catalogue, the skill list or the passthrough declaration, so before a successful comfy_inspect you have no entry names at all. It answers which slots an entry accepts, so call this instead of guessing an entry name or a parameter it does not bind. Each entry line also carries that entry's own pixel/draw override (`settingsRaw`) and the number a run of it will actually use (`settingsEffective`), plus `rewriteBypass` when the author wired a prompt-rewrite chain the plugin cuts at submit time. An entry marked `multiImageInput:true` is a multi-image edit workflow: it accepts up to `imageSlotMax` pictures, passed as image, image2…image8 (placeholders image_name…image_name8), and the plugin wires them to the graph's images.image_N slots in that order — the first picture is always the main one (MOSS numbers from image_0, MiniMax/Qwen from image_1). Reading is repeatable and side-effect-free: call it again after the user edits the panel (↑/↓ order, tags, per-entry mp/count, passthrough checkboxes) and the answer follows. Selection rule: `tags` are author metadata for you to read — the plugin NEVER matches your prompt text against entry names or tags, and an omitted `workflow` always runs that kind's ★ entry (smallest order), so when a different entry fits the request in meaning you have to name it explicitly with `workflow`. For TTS: call comfy_inspect with kind=\"tts\" FIRST, read `languages` off each entry, and only then call comfy_tts_form with a language some entry actually supports; if no entry supports the user's language, say so and do not call comfy_tts_form for that language. Reading does not translate: when the text you are about to read is not written in the language you will pass, translate it yourself before calling comfy_tts_form — the form (and IndexTTS) never translates for you. Each entry also carries settingsRaw — that entry's OWN megapixel / draw-count override, null when it follows the global panel settings — and settingsEffective {mp, count, source}: the numbers a run of THIS entry will actually use, so read them instead of guessing an entry's pixel budget or draw count. A null mp means that kind has no megapixel figure at all (outpaint sizes off the input image plus its own expansion; tts has no pixels), so never pass, infer or advertise a megapixel budget for such an entry — the catalogue and this render line likewise print no `mp=` for it. An entry whose author wired a prompt-rewrite pipeline onto the prompt input (TextGenerate / StringReplace / JsonExtractString / ComfySwitchNode …) carries `rewriteBypass` (the detector answer: which node/input, the node ids that get cut, the injection id) plus `rewriteBypassNote`, and its catalogue line carries [含改写链，运行时旁路]: the plugin cuts that chain before submitting and hangs a `{{prompt}}` string node straight on the conditioning node, so the user's text reaches the model unmodified — there is nothing for you to switch off, and such an entry is not a reason to pick another one. TOOL VISIBILITY (0.7.1 需求②): this is the ONLY comfy tool the host shows you by default — comfy_generate / comfy_edit / comfy_inpaint / comfy_outpaint / comfy_video are hidden from your tool list until this tool has returned once, and comfy_tts_form stays hidden until your call covered TTS (kind=\"tts\", or omit `kind` to cover every kind). Once this tool returns, the unlocked tools appear in your NEXT step, never inside the current one: the host re-assembles the tool list per request, so asking for them in the same step as this call cannot work. Correct order is always comfy_inspect → next step → that kind's generation tool. If a generation tool is missing from your list right now, that means you have not inspected yet — call this tool; it does NOT mean ComfyUI lacks that capability, and there is nothing for the user to enable. An inpaint entry also reports `inpaintLanding` — where a mask enters that graph, rendered on the entry line as ` [蒙版入口: #2.masks]` or ` [无蒙版入口]`. `detected:true` (with `node`/`input`, and `injected:true` when the LoadImageMask is the plugin's own) means comfy_inpaint can run on that entry; `detected:false` means the graph has no mask consumer at all, so a run would be refused with 422 — do NOT call comfy_inpaint there, tell the user the entry needs a mask input wired in the editor instead. `inpaintLandingNote` carries the mask contract (black/white PNG, white = repaint read through channel red, same pixel size as the main image, passed via `mask`). 选型纪律（0.9.8 需求③ 起，这一段是三类图像工具的【选型正典】—— comfy_edit / comfy_inpaint / comfy_outpaint 怎么选只在这里写全，各工具自己的描述只留一条自己的边界）：「改一下这张图」「重绘图片中的xxx」「去掉图中的xxx」「把它换成xxx」→ comfy_edit（kind=\"edit\"，全图编辑是默认路径）；「扩一点边 / 补一点背景」→ comfy_outpaint；kind=inpaint 的条目**不是**「重绘」的默认入口 —— 只有用户明确说「局部重绘」「修脸」「修手」这类要求，或已经明确要用编辑区/蒙版来限定范围时，才把它当候选；用户说「重绘图片中的xxx」「去掉图中的xxx」这种普通说法，先调 comfy_edit 做全图编辑，不要为了用上 inpaint 去追问「xxx 在哪」，也不要自己猜位置、解析坐标去替用户造遮罩。全图 edit 的效果不满意、或对画面其它部分干扰太多时，在【这一轮】给用户的建议里原样加入这句：「如果你想更精准地重绘/编辑指定区域，我也可以给你一个编辑区，你（用户）来画出区域后我来执行局部重绘」。用户画好并保存区域之后，直接调 comfy_inpaint：不带 mask、绝不自己拼蒙版文件名 —— 插件按「这条条目 + 这张原图」从插件蒙版库自动取回那份蒙版，回执点名所用文件（库文件名带 sha8，模型拿不到也不必猜）；这份取回按【会话】隔离（0.9.11 R4）——旧会话画的那份留在库里但不会自动命中，回执会点名它，要沿用就显式交它的绝对路径；库里本会话没有时，该发的那一发是 preview:true ——【它会把蒙版编辑器直接长在对话里】（回执下面就是那块画布），用户画完保存、插件落盘，下一次调用就取回它（0.9.11 R5）；只有用户另给 PNG 绝对路径或面板已上传的 image_name 时才传 mask。 v1.0.1 R2 的标记颜色读数：带 ph=mask_color 那一行绑定的条目会额外带（kind=inpaint 且图里是用 DrawMaskOnImage 把蒙版画到图上 ⇒ 插件自动绑上；别的 kind 只有面板手绑才有这一行） `maskColor` = {value, source, node, input, bindingSource}（那一格交不出颜色时另有 detail 与那一格自己的文本）与 `maskColorNote`，渲染行上也打成 mask_color=(值) source=来源（那一行绑定是插件读侧按图补的，还会多打一个 binding=backfilled）。source 只有两档给得出颜色：entry-defaults = 面板钉上的条目默认值 mask_color（运行期经既有绑定通道写进那一格，会覆盖图里原来的 color）、graph-literal = 那一格自己写的 color 字面 —— 那是【这条条目自己】当前用的标记色，插件不挑颜色，也不拿节点自带的默认色当读数。第三档 cell-unusable 不是颜色而是状态，那一行在回执上打成 mask_color=(状态=cell-unusable:状态名[ 实写=\"那一格自己的文本\"] 位置=#节点.输入)：那一格空着 / 那一格写的是数字或布尔（non-string：那一格要的是字符串颜色，读数会带上它自己的拼法，如 实写=\"5\"，绝不说成「空的」） / 写的是非法串 / 写的是 {{...}} 占位符 / 由上游连线供给 / 绑定指向的节点已不在图里 / 面板钉进去的东西本身不是颜色（pinned-unparsable：不会退回图里的颜色 —— 但落点按钉法分两种：钉的是空串或非字符串时插件挡在写绑定值之前；钉的是非空、却不是颜色的字符串时插件【原样写下去】（它只挡空串/非字符串，不替节点验颜色），报错的是 DrawMaskOnImage 那个节点本身，在 ComfyUI 侧）—— `maskColorNote` 会说清是哪一种以及怎么修。它是读数：帮你看懂条目自带的提示词在说哪个颜色（例如提示词写「移除蓝色区域」而图里的 color 是 0, 0, 255），以及判断改色该改哪里；这个字段是【绑定门控】的 —— 条目没有那一行 mask_color 绑定、也按图补不出来时就整个不下发，面板钉的 mask_color 默认值也不会被当成在读的值（运行期是靠绑定行才写值的）。binding=backfilled / bindingSource=「backfilled」 是说那一行是插件读侧补的：面板绑定表里还看不见它，要改它请把这条重新绑定 / 重存一次。slots 里出现 mask_color 只代表那一格有【绑定】：没有任何 comfy_* 工具收 mask_color 参数，别在调用里传它，也不要把插件的任何说明读成「插件推荐的色」—— 颜色永远来自这条工作流自己。",
+				"Read-only capability query — what your ComfyUI configuration actually accepts, before you call a comfy_* tool. 参考图生图先当编辑（0.9.8 需求②，这条决定的是你传哪个 kind，先看完再选参数）：用户给了一张参考图（托盘里的文件、聊天附件、或他写出的路径）又说「生成一张xxx图」「做一张xxx」「参考这张图生成xxx」这类话，那是一次【图像编辑】，不是文生图 —— 请查 kind=\"edit\"，并用 comfy_edit 执行，把那张参考图原样传成 `image`；**不要**查 kind=\"image\"，更不要先枚举、列举 kind=image 的文生图条目再从中挑一个。只有用户明确表示不用那张参考图、只要纯文生图，才走 kind=\"image\" + comfy_generate。这条判点在决定 `kind` 参数【之前】就要成立，没有思考过程的那一发也一样。 高清放大判点（0.9.9 需求②）：用户说的是「把这张图高清化 / 放大 / 超分 / 放大修复 / 出一版 4K 的」，要的仍是【同一张图、更大更清楚】，那才是 kind=\"upscale\" + comfy_upscale —— 别拿 comfy_edit 的重绘代替放大（那会改内容），也不是 comfy_outpaint（那是往外加边）。这份查询会告诉你本机到底有没有 kind=upscale 的条目、以及它接没接插件给的目标：条目 slots 里出现 target_mp / target_mult / target_short，就说明这条会把面板/工具说的目标写进图（target_mp=目标面积、target_mult=每边倍率、target_short=目标短边像素）；三个都没有就是目标写死在工作流里，comfy_upscale 说的目标不会生效（回执会点名）。 Returns the stored workflow entries (filter with `kind` and/or an exact `workflow` name) in selection order, each with name, kind, family, the TAGS the user attached to it, the placeholders it binds (slots + the uncapped slotNames), its pinned defaults, order, tags and twoPass; an entry that carries a prompt SKILL also reports `skill` (store-relative) and `skillPath` (absolute) — when either is present, read that file with the read tool BEFORE calling the matching comfy_* tool and fold its style/composition/negative requirements into the prompt; for kind=tts each entry also carries `languages` (the languages its engine node can actually speak) and `languageCodes`; `autoDefaults` names each queried kind's ★ entry, i.e. what an omitted `workflow` resolves to. It never contacts ComfyUI's queue, draws nothing and writes nothing, so it is cheap and safe. Use it FIRST and often: since 0.8.1 this query is the ONLY place your stored workflow entries, their prompt-skill file paths and their zh-passthrough state are ever shown to you — the standing system prompt no longer carries the catalogue, the skill list or the passthrough declaration, so before a successful comfy_inspect you have no entry names at all. It answers which slots an entry accepts, so call this instead of guessing an entry name or a parameter it does not bind. Each entry line also carries that entry's own pixel/draw override (`settingsRaw`) and the number a run of it will actually use (`settingsEffective`), plus `rewriteBypass` when the author wired a prompt-rewrite chain the plugin cuts at submit time. An entry marked `multiImageInput:true` is a multi-image edit workflow: it accepts up to `imageSlotMax` pictures, passed as image, image2…image8 (placeholders image_name…image_name8), and the plugin wires them to the graph's images.image_N slots in that order — the first picture is always the main one (MOSS numbers from image_0, MiniMax/Qwen from image_1). Reading is repeatable and side-effect-free: call it again after the user edits the panel (↑/↓ order, tags, per-entry mp/count, passthrough checkboxes) and the answer follows. Selection rule: `tags` are author metadata for you to read — the plugin NEVER matches your prompt text against entry names or tags, and an omitted `workflow` always runs that kind's ★ entry (smallest order), so when a different entry fits the request in meaning you have to name it explicitly with `workflow`. For TTS: call comfy_inspect with kind=\"tts\" FIRST, read `languages` off each entry, and only then call comfy_tts_form with a language some entry actually supports; if no entry supports the user's language, say so and do not call comfy_tts_form for that language. Reading does not translate: when the text you are about to read is not written in the language you will pass, translate it yourself before calling comfy_tts_form — the form (and IndexTTS) never translates for you. Each entry also carries settingsRaw — that entry's OWN megapixel / draw-count override, null when it follows the global panel settings — and settingsEffective {mp, count, source}: the numbers a run of THIS entry will actually use, so read them instead of guessing an entry's pixel budget or draw count. A null mp means that kind has no megapixel figure at all (outpaint sizes off the input image plus its own expansion; tts has no pixels), so never pass, infer or advertise a megapixel budget for such an entry — the catalogue and this render line likewise print no `mp=` for it. inpaint DOES carry an mp (1.0.3 需求②): it is the SAMPLING area of the masked repaint, but it only lands on entries carrying the plugin's mask-processing chain tag (Goohai蒙版处理 / Layerstyle蒙版处理) — the run converts it into that chain's scaler input (Goohai 图像缩放范围孤海.最大尺寸 long edge / LayerStyle ImageScaleByAspectRatio V2.scale_to_length kilo-pixels). An inpaint entry without that chain has no scaler to write, so the run says so honestly and leaves the graph untouched; the `mp=` figure still describes the budget the entry would use once it has a chain. An entry whose author wired a prompt-rewrite pipeline onto the prompt input (TextGenerate / StringReplace / JsonExtractString / ComfySwitchNode …) carries `rewriteBypass` (the detector answer: which node/input, the node ids that get cut, the injection id) plus `rewriteBypassNote`, and its catalogue line carries [含改写链，运行时旁路]: the plugin cuts that chain before submitting and hangs a `{{prompt}}` string node straight on the conditioning node, so the user's text reaches the model unmodified — there is nothing for you to switch off, and such an entry is not a reason to pick another one. TOOL VISIBILITY (0.7.1 需求②): this is the ONLY comfy tool the host shows you by default — comfy_generate / comfy_edit / comfy_inpaint / comfy_outpaint / comfy_video are hidden from your tool list until this tool has returned once, and comfy_tts_form stays hidden until your call covered TTS (kind=\"tts\", or omit `kind` to cover every kind). Once this tool returns, the unlocked tools appear in your NEXT step, never inside the current one: the host re-assembles the tool list per request, so asking for them in the same step as this call cannot work. Correct order is always comfy_inspect → next step → that kind's generation tool. If a generation tool is missing from your list right now, that means you have not inspected yet — call this tool; it does NOT mean ComfyUI lacks that capability, and there is nothing for the user to enable. An inpaint entry also reports `inpaintLanding` — where a mask enters that graph, rendered on the entry line as ` [蒙版入口: #2.masks]` or ` [无蒙版入口]`. `detected:true` (with `node`/`input`, and `injected:true` when the LoadImageMask is the plugin's own) means comfy_inpaint can run on that entry; `detected:false` means the graph has no mask consumer at all, so a run would be refused with 422 — do NOT call comfy_inpaint there, tell the user the entry needs a mask input wired in the editor instead. `inpaintLandingNote` carries the mask contract (black/white PNG, white = repaint read through channel red, same pixel size as the main image, passed via `mask`). 选型纪律（0.9.8 需求③ 起，这一段是三类图像工具的【选型正典】—— comfy_edit / comfy_inpaint / comfy_outpaint 怎么选只在这里写全，各工具自己的描述只留一条自己的边界）：「改一下这张图」「重绘图片中的xxx」「去掉图中的xxx」「把它换成xxx」→ comfy_edit（kind=\"edit\"，全图编辑是默认路径）；「扩一点边 / 补一点背景」→ comfy_outpaint；kind=inpaint 的条目**不是**「重绘」的默认入口 —— 只有用户明确说「局部重绘」「修脸」「修手」这类要求，或已经明确要用编辑区/蒙版来限定范围时，才把它当候选；用户说「重绘图片中的xxx」「去掉图中的xxx」这种普通说法，先调 comfy_edit 做全图编辑，不要为了用上 inpaint 去追问「xxx 在哪」，也不要自己猜位置、解析坐标去替用户造遮罩。全图 edit 的效果不满意、或对画面其它部分干扰太多时，在【这一轮】给用户的建议里原样加入这句：「如果你想更精准地重绘/编辑指定区域，我也可以给你一个编辑区，你（用户）来画出区域后我来执行局部重绘」。用户画好并保存区域之后，直接调 comfy_inpaint：不带 mask、绝不自己拼蒙版文件名 —— 插件按「这条条目 + 这张原图」从插件蒙版库自动取回那份蒙版，回执点名所用文件（库文件名带 sha8，模型拿不到也不必猜）；这份取回按【会话】隔离（0.9.11 R4）——旧会话画的那份留在库里但不会自动命中，回执会点名它，要沿用就显式交它的绝对路径；库里本会话没有时，该发的那一发是 preview:true ——【它会把蒙版编辑器直接长在对话里】（回执下面就是那块画布），用户画完保存、插件落盘，下一次调用就取回它（0.9.11 R5）；只有用户另给 PNG 绝对路径或面板已上传的 image_name 时才传 mask。 v1.0.1 R2 的标记颜色读数：带 ph=mask_color 那一行绑定的条目会额外带（kind=inpaint 且图里是用 DrawMaskOnImage 把蒙版画到图上 ⇒ 插件自动绑上；别的 kind 只有面板手绑才有这一行） `maskColor` = {value, source, node, input, bindingSource}（那一格交不出颜色时另有 detail 与那一格自己的文本）与 `maskColorNote`，渲染行上也打成 mask_color=(值) source=来源（那一行绑定是插件读侧按图补的，还会多打一个 binding=backfilled）。source 只有两档给得出颜色：entry-defaults = 面板钉上的条目默认值 mask_color（运行期经既有绑定通道写进那一格，会覆盖图里原来的 color）、graph-literal = 那一格自己写的 color 字面 —— 那是【这条条目自己】当前用的标记色，插件不挑颜色，也不拿节点自带的默认色当读数。第三档 cell-unusable 不是颜色而是状态，那一行在回执上打成 mask_color=(状态=cell-unusable:状态名[ 实写=\"那一格自己的文本\"] 位置=#节点.输入)：那一格空着 / 那一格写的是数字或布尔（non-string：那一格要的是字符串颜色，读数会带上它自己的拼法，如 实写=\"5\"，绝不说成「空的」） / 写的是非法串 / 写的是 {{...}} 占位符 / 由上游连线供给 / 绑定指向的节点已不在图里 / 面板钉进去的东西本身不是颜色（pinned-unparsable：不会退回图里的颜色 —— 但落点按钉法分两种：钉的是空串或非字符串时插件挡在写绑定值之前；钉的是非空、却不是颜色的字符串时插件【原样写下去】（它只挡空串/非字符串，不替节点验颜色），报错的是 DrawMaskOnImage 那个节点本身，在 ComfyUI 侧）—— `maskColorNote` 会说清是哪一种以及怎么修。它是读数：帮你看懂条目自带的提示词在说哪个颜色（例如提示词写「移除蓝色区域」而图里的 color 是 0, 0, 255），以及判断改色该改哪里；这个字段是【绑定门控】的 —— 条目没有那一行 mask_color 绑定、也按图补不出来时就整个不下发，面板钉的 mask_color 默认值也不会被当成在读的值（运行期是靠绑定行才写值的）。binding=backfilled / bindingSource=「backfilled」 是说那一行是插件读侧补的：面板绑定表里还看不见它，要改它请把这条重新绑定 / 重存一次。slots 里出现 mask_color 只代表那一格有【绑定】：没有任何 comfy_* 工具收 mask_color 参数，别在调用里传它，也不要把插件的任何说明读成「插件推荐的色」—— 颜色永远来自这条工作流自己。",
 			parameters: {
 				kind: { type: "string", description: "Restrict to one kind: image / edit / inpaint / outpaint / tts / video / upscale. Omit for every kind. An unknown kind is an error, not an empty list." },
 				workflow: { type: "string", description: 'Exact stored entry name to describe (e.g. "krea2-t2i"). Omit to list every entry of the queried kind(s) in selection order (★ first).' },
@@ -3052,6 +3103,72 @@ export function apply(ctx, config) {
 				   validates them again before a single clip is queued. */
 				if (Object.keys(givenParams).length > 0) payload.params = givenParams;
 				return payload;
+			},
+		}),
+	);
+
+	/* 1.0.3 需求④：compare_image_present —— 把两张图交给对话区画一个可拖动分界的对比区。
+	   【常驻注册】：刻意走 comfy_inspect 那条裸注册先例（ctx.tools.register(defineTool(...))），
+	   绝不进 registerComfyTool —— 那个包装器会把调用快照成「最后一次可重抽调用」，重抽按钮就会指向一次对比；
+	   也绝不进 COMFY_GENERATION_TOOLS / COMFY_GATED_TOOLS，否则 comfy_inspect 之前它会被可见性门藏起来
+	   （那正是「常驻」的反面）。它不提交、不跑图、不产文件，只读两张已在盘的图并铸取流票。
+	   取图口径与生成工具 image 参数完全同源（resolveImageReferenceValue）；裸 image_name（ComfyUI 上传名）
+	   契约上排除：本插件没有 name→本地文件 的反查，传进来直接报错并给出可用的三种形态。 */
+	ctx.tools.register(
+		defineTool({
+			name: "compare_image_present",
+			description:
+				"Present two pictures side by side as an interactive compare region in the conversation (A left, B right, a draggable vertical divider, wheel zoom). Use it to let the USER visually compare an original against a result (e.g. before/after an inpaint or edit) instead of reading the pixels yourself. It submits nothing, draws nothing and writes nothing — it only reads two already-on-disk images and mints signed fetch URLs, so it is cheap and always available (no comfy_inspect needed first). Both parameters are required and take the SAME forms as the generation tools' image argument: an absolute path, a tray reference (@\"<absolute path>\"), or a content identity (asset:<fingerprint>). A bare ComfyUI upload name (image_name) is NOT accepted — this plugin has no name→local-file reverse lookup; pass an absolute path / tray reference / asset: fingerprint instead. The payload carries each side's path, signed url, pixel size and byte count, plus a frame sized to the larger of the two; the client renders the pixels from those urls. If a file is replaced between compares its old url stops working (the ticket binds size+mtime) — just call this tool again.",
+			parameters: {
+				imageA: { type: "string", description: "Left picture: absolute path, tray reference (@\"<absolute path>\"), or asset:<fingerprint>. Required. A bare ComfyUI image_name is refused." },
+				imageB: { type: "string", description: "Right picture: same forms as imageA. Required." },
+			},
+			output: {
+				schema: { type: "json" },
+				/* 只出一个 text 块：第一行是载荷 JSON（客户端对比组件从 content[].text 解 {a,b,frame}），
+				   随后是中文摘要。刻意【不】再塞两张 attachment image block —— 像素由客户端组件从 url 画，
+				   重复内联会白烧 token，也会和「允许读取图片」开关的语义混在一起。 */
+				render: (_args, value) => [{
+					type: "text",
+					text: [
+						JSON.stringify(value),
+						`对比区已备好：A ${value?.a?.width ?? "?"}×${value?.a?.height ?? "?"}，B ${value?.b?.width ?? "?"}×${value?.b?.height ?? "?"}，外框取两侧较大值 ${value?.frame?.width ?? "?"}×${value?.frame?.height ?? "?"}。`,
+						"要在对话里看对比，直接调本工具，插件会在聊天区画对比区。",
+					].join("\n"),
+				}],
+			},
+			isConcurrencySafe: () => true,
+			async execute(args, exec) {
+				const sessionId = sessionIdOf(exec);
+				const cwd = sessionCwdOf(exec) ?? null;
+				const sessionCwd = cwd ?? process.cwd();
+				const side = (raw, label) => {
+					if (typeof raw !== "string" || raw.trim() === "") {
+						throw new Error(`compare_image_present 的 ${label} 没给：两张图都要传（绝对路径、托盘引用 @"<绝对路径>" 或 asset:<指纹>）。`);
+					}
+					const resolved = resolveImageReferenceValue(raw, { sessionCwd, sessionId, roots: assetRoots() });
+					if (resolved.ok === false) throw new Error(imageReferenceMissMessage(raw, resolved.reason, sessionId));
+					if (!isAbsolute(resolved.value)) {
+						throw new Error(`compare_image_present 的 ${label}「${String(raw).trim()}」像是 ComfyUI 的上传名（image_name），不是可定位的本地文件：本插件没有 name→本地文件 的反查。请改传绝对路径、托盘引用（@"<绝对路径>"）或 asset:<指纹>。`);
+					}
+					const ticket = outpaintSourceTicket({ image: resolved.value, sessionId, cwd });
+					if (ticket.code !== "ok") {
+						throw new Error(`compare_image_present 的 ${label} 取流票没铸成：${outpaintSourceReasonText(ticket.code, ticket.detail)}${typeof ticket.note === "string" ? ticket.note : ""}`);
+					}
+					const dims = readImageDimsHead(ticket.abs);
+					if (dims === null) throw new Error(`compare_image_present 的 ${label} 尺寸读不出来（${ticket.abs}）：文件可能损坏或不是图片。`);
+					let bytes = 0;
+					try {
+						bytes = statSync(ticket.abs).size;
+					} catch {
+						bytes = 0;
+					}
+					return { path: ticket.abs, url: ticket.url, code: ticket.code, width: dims.width, height: dims.height, bytes };
+				};
+				const a = side(args?.imageA, "imageA");
+				const b = side(args?.imageB, "imageB");
+				const frame = { width: Math.max(a.width, b.width), height: Math.max(a.height, b.height) };
+				return { ok: true, a, b, frame, note: "票据绑文件大小与修改时间：同一张图被替换后旧对比会失效，重新调一次本工具即可。" };
 			},
 		}),
 	);
@@ -3622,7 +3739,7 @@ export function apply(ctx, config) {
 				image6: { ...IMAGE_PATH_PARAM, description: "第六张参考图（同 image2 的生效条件）。" },
 				image7: { ...IMAGE_PATH_PARAM, description: "第七张参考图（同 image2 的生效条件）。" },
 				image8: { ...IMAGE_PATH_PARAM, description: "第八张参考图（同 image2 的生效条件）。" },
-				mp: { type: "number", description: "百万像素预算 0.1–4。**只有这条条目把尺寸绑到了尺寸节点上才生效**（0.9.6 captain 裁定 2：局部重绘 v1 不吃条目自带的百万像素设置），否则插件把它丢掉并在回执里点名。用户没明说尺寸就不要传。" },
+				mp: { type: "number", description: "采样百万像素预算 0.5–4（1.0.3 需求②）。**只对带插件蒙版处理链标签（Goohai蒙版处理 / Layerstyle蒙版处理）的条目生效**：插件按 mp 换算成链里缩放节点的输入（Goohai 图像缩放范围孤海.最大尺寸 = 采样长边，按主图宽高比折算；LayerStyle ImageScaleByAspectRatio V2.scale_to_length = 千像素面积），运行期自动写入，无需你介入。没有那条链的条目没有落点，插件不写并在回执里诚实点名。省略时按条目级 settings.mp 或全局 inpaintMp（缺省 1）。用户没明说尺寸就不要传。" },
 				width: { type: "integer", description: "目标宽（像素）。生效条件与 mp 同一条（条目绑了尺寸节点才生效）。用户没明说就不要传。" },
 				height: { type: "integer", description: "目标高（像素）。生效条件与 mp 同一条（条目绑了尺寸节点才生效）。用户没明说就不要传。" },
 				count: { type: "integer", description: "同一次提交抽几张（1–4，种子逐张递增），不是把蒙版区域重绘几遍。**0.9.7 起缺省恒为 1 张**（lib/runtime.js 的 INPAINT_DRAW_COUNT）：局部重绘的作业形状是「这一张图的这一块区域」，一次提交只发一次 ComfyUI 任务、出一张图；面板的「编辑张数」(editCount) 与条目级 count 对局部重绘【都不生效】，别再跟用户说「默认跟着编辑张数走」。只有用户在这轮对话里明说了要几张，才传这个参数（1–4）；没明说就省略，插件按 1 张。" },

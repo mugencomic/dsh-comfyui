@@ -227,7 +227,7 @@ window.__ModuleLoader__.load({
 		const GALLERY_TOOL_NAMES = new Set(["comfy_generate", "comfy_edit", "comfy_outpaint", "comfy_inpaint", "comfy_video", "comfy_upscale"]);
 		/* 0.7.8：客户端自报的版本号，只用于真机诊断（启动时打一行、合成拖动时带上）。
 		   它必须与 package.json 的 version 同步——tests/verify-client-report.mjs 钉着这条。 */
-const CLIENT_DIAG_VERSION = "1.0.2";
+		const CLIENT_DIAG_VERSION = "1.0.3";
 		/* 0.7.7 真机诊断：把「客户端自己看到的事实」（本包版本、拖动时那份 File 的 name/type/size）
 		   记到服务端环形表里（GET /comfyui/client-report 读回）。宿主按 File.type 分桶，而 synthetic
 		   File 的 type 在浏览器侧与宿主侧未必一致，只有把实际塞进 DataTransfer 的那份记下来，才能
@@ -2800,7 +2800,7 @@ const CLIENT_DIAG_VERSION = "1.0.2";
 		素材版本号：换图（或改了 cards/*.webp 的内容）就把这里 bump 一次，浏览器自然当新资源取。
 		tests/verify-card-art.mjs 断言它等于 package.json 的 version，等于把「发版时别忘」变成断言。
 		路由只读 family 这个 query key，多带一个 v 对它完全透明（那边没动，也不在本轮改动范围内）。 */
-const CARD_ART_ASSET_REV = "1.0.2";
+const CARD_ART_ASSET_REV = "1.0.3";
 		const FAMILY_RULES = [
 			{ family: "index-tts", tokens: [], joinedPrefixes: ["indextts"] },
 			{ family: "minimax-h3", tokens: ["minimax", "hailuo"], joinedPrefixes: ["minimax", "hailuo"] },
@@ -3081,12 +3081,16 @@ const CARD_ART_ASSET_REV = "1.0.2";
 		const ENTRY_COUNT_MAX = 8;
 		const ENTRY_COUNT_STEP = 1;
 		// 服务端 lib/settings.js 里可吃条目级设置的 kind 同集合。
-		const ENTRY_SETTINGS_KINDS = ["image", "edit", "outpaint", "video", "upscale"];
+		/* 1.0.3 需求②（反转 0.9.6 裁定 2）：inpaint 进这张表 —— 服务端 kindAcceptsEntrySettings /
+		   kindTakesEntryMp 已含 inpaint，条目级 mp 窗口沿用 ENTRY_MP_MIN..ENTRY_MP_MAX（0.5–16）。 */
+		const ENTRY_SETTINGS_KINDS = ["image", "edit", "outpaint", "video", "upscale", "inpaint"];
 		/* 0.9.9 需求②：这一类【不设抽数】。upscale 与 video 同形 —— 服务端 kindTakesEntryCount 不含
 		upscale，lib/runtime.js 的 UPSCALE_DRAW_COUNT=1 连条目级 count 都不读，所以这一档压根没有
 		count 这个键。以前「无抽数」只有 video 一个例外，散在三处 `k !== "video"`；现在摊成一张表，
-		下一类无抽数 kind 只改这里。 */
-		const ENTRY_NO_COUNT_KINDS = ["video", "upscale"];
+		下一类无抽数 kind 只改这里。
+		1.0.3 需求②：inpaint 也不设抽数 —— 服务端 normalizeEntrySettings 对 inpaint 条目带 count 直接拒
+		（「不设抽数」），条目档只有 { perWorkflow, mp } 两键，客户端这张镜像表同步加上。 */
+		const ENTRY_NO_COUNT_KINDS = ["video", "upscale", "inpaint"];
 		/* 0.9.9 需求②：upscale 那一档的 mp 不是「生图分辨率」那把尺，而是【放大完成后的面积】，
 		窗口与 lib/pixels.js 的 UPSCALE_MIN_MP/MAX 同源（3.6864 = 2K 2560×1440，16.777 = 4096×4096，
 		即 ResizeImageMaskNode 的 16.0 节点-MP）。服务端 lib/settings.js 的 normalizeEntrySettings 对
@@ -3124,8 +3128,9 @@ const CARD_ART_ASSET_REV = "1.0.2";
 				mp: Number.isFinite(mpPick) ? mpPick : null,
 				count: showCount ? (Number.isFinite(countPick) ? countPick : 1) : 1,
 				/* 「没有抽数」这一栏在回显里要说清是【这一类不设抽数】还是【视频重抽固定 1 次】——
-				   两句是不同的事实，别把 upscale 念成视频。老服务端/老调用方没这个字段时按视频那句兜底。 */
-				countFixedText: k === "upscale" ? "该类型不设抽数（恒出 1 张）" : "视频重抽固定 1 次",
+				   两句是不同的事实，别把 upscale 念成视频。老服务端/老调用方没这个字段时按视频那句兜底。
+				   1.0.3 需求②：inpaint 与 upscale 同一句（服务端对 inpaint 条目带 count 也是「不设抽数」那条拒）。 */
+				countFixedText: k === "upscale" || k === "inpaint" ? "该类型不设抽数（恒出 1 张）" : "视频重抽固定 1 次",
 				source: eff.source === "entry" ? "entry" : "global",
 			};
 		};
@@ -3199,7 +3204,8 @@ const CARD_ART_ASSET_REV = "1.0.2";
 			if (c.showMp === false) {
 				const altCountKnown = !(c.count === null || c.count === undefined) && Number.isFinite(Number(c.count));
 				const altCount = altCountKnown ? String(Number(c.count)) : "未设置";
-				return c.showCount === false ? `该类型不适用百万像素 · 视频重抽固定 1 次${tail}` : `该类型不适用百万像素 · 重抽 ${altCount} 次${tail}`;
+				/* 1.0.3 需求②：不设抽数的那几类各念各的那句（upscale / inpaint 不借用视频那句），没给文案时才退回视频那句。 */
+				return c.showCount === false ? `该类型不适用百万像素 · ${typeof c.countFixedText === "string" && c.countFixedText !== "" ? c.countFixedText : "视频重抽固定 1 次"}${tail}` : `该类型不适用百万像素 · 重抽 ${altCount} 次${tail}`;
 			}
 			if (c.showCount === false) return `百万像素 ${mpText} MP · ${typeof c.countFixedText === "string" && c.countFixedText !== "" ? c.countFixedText : "视频重抽固定 1 次"}${tail}`;
 			const countKnown = !(c.count === null || c.count === undefined) && Number.isFinite(Number(c.count));
@@ -4657,7 +4663,9 @@ const CARD_ART_ASSET_REV = "1.0.2";
 											},
 											style: { ...inputStyle, width: "64px", opacity: entryControls.enabled ? 1 : 0.6 },
 										})
-									: h("span", { style: { ...labelStyle, opacity: 0.8 } }, "视频重抽固定 1 次（服务端按 kind 定，条目改不了）"),
+									/* 1.0.3 需求②：不设抽数的那一类念自己那句（video 仍是「视频重抽固定 1 次」，upscale / inpaint 是
+								   「该类型不设抽数（恒出 1 张）」），都带同一句尾注；文案只在 perEntryControlsOf 一处定义。 */
+								: h("span", { style: { ...labelStyle, opacity: 0.8 } }, `${typeof entryControls.countFixedText === "string" && entryControls.countFixedText !== "" ? entryControls.countFixedText : "视频重抽固定 1 次"}（服务端按 kind 定，条目改不了）`),
 								entryCountError ? h("span", { style: { ...labelStyle, color: "var(--dsw-alias-state-error-primary)" } }, entryCountError) : null,
 								entryControls.enabled
 									? h("span", { style: { ...labelStyle, opacity: 0.75 } }, entryControls.showMp === false ? `这一档不适用百万像素；重抽 ${ENTRY_COUNT_MIN}–${ENTRY_COUNT_MAX} 的整数，失焦或回车才存，打字途中不写入` : `百万像素 ${ENTRY_MP_MIN}–${ENTRY_MP_MAX}（按 ${ENTRY_MP_STEP} 步进）、重抽 ${ENTRY_COUNT_MIN}–${ENTRY_COUNT_MAX} 的整数；失焦或回车才存，打字途中不写入`)
@@ -5652,6 +5660,103 @@ const CARD_ART_ASSET_REV = "1.0.2";
 				readout.text,
 			);
 		}
+		/* ---- 1.0.3 需求⑥（用户：通用设置里加一枚「允许大模型读取生成图片」的开关，默认开） ------------------
+		 设置键 allowReadImages（服务端 t4 同步进 FLAT_STORE_KEYS / 信封 / zod 默认 true，这里只认这一个键名）。
+		 读法与服务端解析器【同口径】：stored.allowReadImages !== false ⇒ 开。信封里没有这个键（旧服务端、
+		 或刚装好从没写过）也按「开」显示 —— 需求写的就是默认开，绝不把「读不到」显示成「关」。
+		 写入只发这一键（POST /comfyui/settings 是补丁式合并，照两档时间窗那条通道）；服务端拒绝这一键时
+		 POST 不成功并带中文原因，这一行把那句原样转述、不假装保存成功。
+		 照两档时间窗的先例做成模块级、自持状态的一行组件：GeneralPanel 的函数签名与调用点字面量被既有测试钉死，
+		 这里【不改】它的参数表，只在它里面多挂一行。 ---- */
+		const COMFY_ALLOW_READ_IMAGES_KEY = "allowReadImages";
+		const COMFY_ALLOW_READ_IMAGES_LABEL = "允许大模型读取生成图片";
+		const COMFY_ALLOW_READ_IMAGES_HINT = "关掉后，插件会在四项生成工具的回执里提醒模型不要再对这一发的产物调用读取图片；生成图仍照常交付给你看。";
+		/* 纯函数：从 GET /comfyui/settings 的信封里读这一键。三态 true / false / null（信封里没有这个键）。 */
+		const comfyAllowReadImagesOf = (payload) => {
+			const stored = payload && payload.stored && typeof payload.stored === "object" ? payload.stored : null;
+			if (!stored || typeof stored[COMFY_ALLOW_READ_IMAGES_KEY] !== "boolean") return null;
+			return stored[COMFY_ALLOW_READ_IMAGES_KEY] !== false;
+		};
+		/* 纯函数：把 POST 的回执翻成一行用户能读的话；成功返回空串（不啰嗦）。 */
+		const comfyAllowReadImagesSaveNoteOf = (posted) => {
+			if (!posted) return "没保存上（网络中断）：这一键仍是上一次保存的值";
+			if (posted.ok === true) return "";
+			const reason = posted.data && typeof posted.data.error === "string" && posted.data.error !== "" ? posted.data.error : "服务端没收下这一键";
+			return `没保存上（HTTP ${posted.status}）：${reason}；这一键仍是上一次保存的值`;
+		};
+		function ComfyAllowReadImagesRow() {
+			const { useEffect, useState } = React;
+			const [checked, setChecked] = useState(true); // 默认开：信封读回来之前就按需求显示「开」
+			const [status, setStatus] = useState(""); // "" | saving | saved | error
+			const [note, setNote] = useState("");
+			const [explicit, setExplicit] = useState(false); // 信封里真的有这一键（没写过的按默认显示）
+			useEffect(() => {
+				let cancelled = false;
+				void window
+					.fetch("/comfyui/settings", { cache: "no-store" })
+					.then((response) => (response && response.ok ? response.json() : Promise.reject(new Error(`HTTP ${response ? response.status : 0}`))))
+					.then((payload) => {
+						if (cancelled) return;
+						const value = comfyAllowReadImagesOf(payload);
+						if (value === null) return; // 信封里没这一键 ⇒ 保持默认「开」
+						setChecked(value);
+						setExplicit(true);
+					})
+					.catch(() => {
+						if (cancelled) return;
+						setNote("读不到当前设置（/comfyui/settings 没应答）：这一行先按默认「开」显示；拨动开关会按你拨的那一档保存。");
+					});
+				return () => {
+					cancelled = true;
+				};
+			}, []);
+			const toggle = (next) => {
+				setChecked(next);
+				setExplicit(true);
+				setStatus("saving");
+				setNote("");
+				void jsonPostStatus("/comfyui/settings", { [COMFY_ALLOW_READ_IMAGES_KEY]: next })
+					.then((posted) => {
+						const problem = comfyAllowReadImagesSaveNoteOf(posted);
+						if (problem !== "") {
+							setStatus("error");
+							setNote(problem);
+							return;
+						}
+						setStatus("saved");
+					})
+					.catch(() => {
+						setStatus("error");
+						setNote(comfyAllowReadImagesSaveNoteOf(null));
+					});
+			};
+			return h(
+				"label",
+				{
+					"data-comfyui-allow-read-images": checked === true ? "on" : "off",
+					"data-comfyui-allow-read-images-explicit": explicit === true ? "1" : "0",
+					style: { display: "flex", flexDirection: "column", gap: "2px", cursor: "pointer", margin: 0, padding: 0 },
+				},
+				h(
+					"span",
+					{ style: { display: "inline-flex", alignItems: "center", gap: "6px" } },
+					h("input", {
+						type: "checkbox",
+						"data-allow-read-images": "1",
+						checked: checked === true,
+						disabled: status === "saving",
+						"aria-label": COMFY_ALLOW_READ_IMAGES_LABEL,
+						onChange: (event) => toggle(event.target.checked === true),
+						style: { margin: 0 },
+					}),
+					h("span", { style: { ...labelStyle, color: "var(--dsw-alias-label-primary)" } }, COMFY_ALLOW_READ_IMAGES_LABEL),
+					status === "saving" ? h("span", { style: labelStyle }, "保存中…") : null,
+					status === "saved" ? h("span", { "data-allow-read-images-saved": "1", style: labelStyle }, "已保存") : null,
+				),
+				h("span", { style: { ...labelStyle, whiteSpace: "pre-wrap", wordBreak: "break-word" } }, `${COMFY_ALLOW_READ_IMAGES_HINT}${explicit === true ? "" : "（当前按默认：开）"}`),
+				note !== "" ? h("span", { "data-allow-read-images-note": "1", style: { ...labelStyle, color: "var(--dsw-alias-state-error-primary)" } }, note) : null,
+			);
+		}
 		/* ---- 0.9.5 #20（用户 m00001）：通用设置里的【两档作业时间窗】，单位＝分钟 ------------------
 		服务端那一半（t2）已经把设置做成两枚整数分钟键（键名见下面那枚 TIMEOUT_BAND_KEYS，只此一处），
 		默认值与毫秒换算都在服务端一处（lib/settings.js）；读写走插件自己的 GET/POST /comfyui/settings
@@ -5982,6 +6087,9 @@ const CARD_ART_ASSET_REV = "1.0.2";
 					h("input", { type: "checkbox", checked: saveCopies === true, onChange: (event) => changeSaveCopies(event.target.checked) }),
 					h("span", { style: { display: "flex", flexDirection: "column", gap: "2px" } }, "让 ComfyUI 在自己的 output 目录留一份副本", h("span", { style: labelStyle }, "默认不勾选：中间物只进 ComfyUI 的 temp 目录（随启停清理）。音频在 temp 里一律是 FLAC 128k。latent 不受影响，仍留在 output。")),
 				),
+				/* 1.0.3 需求⑥：「允许大模型读取生成图片」开关紧挨着上面那枚布尔开关（同一页、同一类控件）。
+				   同样是模块级自持状态的组件（自己 GET/POST /comfyui/settings），理由同下面两档时间窗那段。 */
+				h(ComfyAllowReadImagesRow),
 				/* 0.9.5 #20（用户 m00001）：两档作业时间窗（分钟）也挂在这一页。理由同上——GeneralPanel
 				的签名与调用点字面量被 tests/verify-client-settings-io.mjs 钉死，不能加参数，所以两行
 				走模块级那块自持状态的组件（它们自己 GET/POST /comfyui/settings）。宿主通用设置页那份
@@ -5998,6 +6106,64 @@ const CARD_ART_ASSET_REV = "1.0.2";
 				h(SettingsIoRow),
 				h("span", { style: { ...labelStyle, color: status === "error" ? "var(--dsw-alias-state-error-primary)" : labelStyle.color } }, statusText),
 				h("span", { style: labelStyle }, "工作流 JSON 上传与参数绑定见各 kind 分页；占位符 {{ph}} 机制对所有存储条目通用。"),
+			);
+		}
+
+		/* 1.0.3 需求②：局部重绘页签的全局【采样百万像素】控件（settings.inpaintMp，0.5–4，步进 0.1，缺省 1）。
+		   只对【带插件蒙版处理链标签】的局部重绘条目生效（服务端运行期 inpaint-chain-scale 步按它改写链上
+		   的图像缩放节点；无链标签的条目按工作流自带字面值走，不受这把尺影响）。窗口与 lib/settings.js 的
+		   INPAINT_KEYS[0]（MP_MIN..MP_MAX）同源 —— 越窗的值服务端会 400，滑杆这里先挡住。
+		   没有 multiple（局部重绘的输出尺寸由原图决定，对齐乘数没有意义），所以不复用 PixelDefaults
+		   （它的 mpKey 按 kind 三选一，塞 inpaint 会误落到 videoMp）。 */
+		const INPAINT_GLOBAL_MP_MIN = 0.5;
+		const INPAINT_GLOBAL_MP_MAX = 4;
+		const INPAINT_GLOBAL_MP_STEP = 0.1;
+		const INPAINT_GLOBAL_MP_FALLBACK = 1;
+		const inpaintGlobalMpOf = (value) => {
+			const n = Number(value);
+			if (!Number.isFinite(n) || n <= 0) return INPAINT_GLOBAL_MP_FALLBACK;
+			return Math.min(INPAINT_GLOBAL_MP_MAX, Math.max(INPAINT_GLOBAL_MP_MIN, Math.round(n * 10) / 10));
+		};
+		function InpaintPixelDefaults({ mp, save, status }) {
+			const { useState } = React;
+			const [mpLocal, setMpLocal] = useState(inpaintGlobalMpOf(mp));
+			const commitMp = () => {
+				const next = inpaintGlobalMpOf(mpLocal);
+				setMpLocal(next);
+				if (next !== Number(mp)) save({ inpaintMp: next });
+			};
+			const side = Math.round(Math.sqrt(mpLocal * 1e6));
+			return h(
+				"fieldset",
+				{ "data-inpaint-mp-row": "1", style: { border: "1px solid var(--dsw-alias-border-l1)", borderRadius: "8px", padding: "8px 12px", display: "flex", flexDirection: "column", gap: "6px" } },
+				h("legend", { style: { ...labelStyle, paddingInline: "4px" } }, "局部重绘采样尺寸（百万像素，仅带链标签条目生效）"),
+				h(
+					"div",
+					{ style: { display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" } },
+					h("input", {
+						"data-inpaint-mp-range": "1",
+						type: "range",
+						min: String(INPAINT_GLOBAL_MP_MIN),
+						max: String(INPAINT_GLOBAL_MP_MAX),
+						step: String(INPAINT_GLOBAL_MP_STEP),
+						value: mpLocal,
+						"aria-label": "局部重绘采样百万像素",
+						onChange: (event) => setMpLocal(Number(event.target.value)),
+						onPointerUp: commitMp,
+						onKeyUp: commitMp,
+						style: { flex: "1 1 220px", maxWidth: "360px" },
+					}),
+					h("span", { "data-inpaint-mp-readout": "1", style: { color: "var(--dsw-alias-label-primary)", fontSize: "13px", whiteSpace: "nowrap" } }, `${Number(mpLocal).toFixed(1)} MP（≈${side}×${side}）`),
+					h("span", { style: labelStyle }, "百万像素"),
+				),
+				h("span", { style: labelStyle }, "只对带插件蒙版处理链标签的局部重绘条目生效（服务端按它改写链上的图像缩放节点）；无链标签的条目按工作流自带值走，显式传 mp 的那次调用不受影响。"),
+				status === "saving"
+					? h("span", { style: labelStyle }, "保存中…")
+					: status === "saved"
+						? h("span", { style: labelStyle }, "已保存 ✓")
+						: status === "error"
+							? h("span", { style: { color: "var(--dsw-alias-state-error-primary)" } }, "保存失败，请检查数值")
+							: null,
 			);
 		}
 
@@ -7865,6 +8031,30 @@ const CARD_ART_ASSET_REV = "1.0.2";
 				}
 			};
 		};
+		/* 1.0.3 需求7（用户：上传非图片时那一行红字取消）：非图片那一项的中性说明。只说事实（不是图片、
+		   没上传、没入库）与出路（音视频走宿主自己的文件附件），不解释服务端机制、不出现「失败」字样。
+		   两条既有钉（tests/verify-1.0.0-assets-followup.mjs）仍要成立：note 含「没有上传」与
+		   「音视频请用宿主自己的文件附件」。 */
+		const ASSET_INGEST_SKIPPED_NOTE = "不是图片，没有上传、没有入库（音视频请用宿主自己的文件附件）";
+		const assetIngestSkippedNoteOf = (file) => ASSET_INGEST_SKIPPED_NOTE;
+		/* 1.0.3 需求7：一批收下的总结句（纯函数）。口径：
+		   · 一张都没收到 ⇒ 「没收到任何文件」；
+		   · 收下的张数只数 ok===true 的；真失败 = ok!==true 且不是 skipped；
+		   · 有真失败才写「N 张没成：…」（那是真出错，照旧要醒目）；只有跳过项 ⇒ 「M 项不是图片，没有入库。」；
+		   · 一句都不提服务端怎么认字节、也不把跳过说成失败。 */
+		const assetIngestReportNoteOf = (outcomes, failed, skipped) => {
+			const list = Array.isArray(outcomes) ? outcomes : [];
+			const bad = Array.isArray(failed) ? failed : list.filter((o) => o.ok !== true && o.skipped !== true);
+			const passed = Array.isArray(skipped) ? skipped : list.filter((o) => o.skipped === true);
+			const received = list.filter((o) => o.ok === true).length;
+			if (list.length === 0) return "没收到任何文件";
+			const skippedLine = passed.length > 0 ? `${passed.length} 项不是图片，没有入库。` : "";
+			if (bad.length === 0) {
+				if (received === 0) return `没有收到图片${skippedLine === "" ? "" : `：${skippedLine}`}`;
+				return `已收下 ${received} 张（字节未改）${skippedLine === "" ? "" : `；${skippedLine}`}`;
+			}
+			return `收下 ${received} 张，${bad.length} 张没成：${bad.map((f) => `${f.name || "?"}（${f.note || f.reason}）`).join("；")}${skippedLine === "" ? "" : `；${skippedLine}`}`;
+		};
 		/* 一次收下多张：串行，不并行。理由是字节：四张 4K PNG 并行读进内存 = 一次性 60 MB 起，
 		   而 base64 还会再膨胀 4/3；串行让峰值只有一份，界面上一张一张报也更好读。 */
 		const assetIngestFilesOf = async (files, deps) => {
@@ -7881,13 +8071,19 @@ const CARD_ART_ASSET_REV = "1.0.2";
 				const name = file && typeof file.name === "string" ? file.name : "";
 				try {
 					/* 需求3：类型不对就在【上传之前】挡掉，并在这一项的 note 里说清「没上传」。
-					   这一项的字节数因此是真实的（它压根没出门），不是猜的。 */
+					   这一项的字节数因此是真实的（它压根没出门），不是猜的。
+					   1.0.3 需求7（用户：上传非图片时那一行红字取消）：非图片【不是失败】，是「没进门」的中性说明 ——
+					   这一项打上 skipped:true，报告里按「跳过」计、不按「没成」计，托盘上也不走红字那一路。
+					   reason 仍写 "unsupported-type"（tests/verify-1.0.0-assets-followup.mjs 钉着这枚字面量），
+					   新增的 skipped 才是「中性」的判据。文案只说事实（不是图片、没上传、没入库）与出路，
+					   不解释服务端机制，也不说「失败」。 */
 					if (assetIngestMimeAcceptedOf(file) !== true) {
 						outcomes.push({
 							name,
 							ok: false,
+							skipped: true,
 							reason: "unsupported-type",
-							note: `不是插件收的类型（收到「${String(file?.type ?? "") || "空"}」；「收下」只存【图片】原图给 ComfyUI 当输入，音视频请用宿主自己的文件附件），这一项【没有上传】，它的字节没动`,
+							note: assetIngestSkippedNoteOf(file),
 						});
 						continue;
 					}
@@ -7929,11 +8125,16 @@ const CARD_ART_ASSET_REV = "1.0.2";
 					outcomes.push({ name, ok: false, reason: "threw", note: error && error.message ? error.message : String(error) });
 				}
 			}
-			const failed = outcomes.filter((o) => o.ok !== true);
+			/* 1.0.3 需求7：真失败 = ok!==true 且【不是】被跳过的那一项。非图片（skipped）不计入「没成」。
+			   只有非图片被跳过、没有真失败 ⇒ 这一批 ok:true（没有任何东西出错，只是没东西可收）。 */
+			const failed = outcomes.filter((o) => o.ok !== true && o.skipped !== true);
+			const skipped = outcomes.filter((o) => o.skipped === true);
 			return {
 				ok: outcomes.length > 0 && failed.length === 0,
 				outcomes,
-				note: outcomes.length === 0 ? "没收到任何文件" : failed.length === 0 ? `已收下 ${outcomes.length} 张（字节未改）` : `收下 ${outcomes.length - failed.length} 张，${failed.length} 张没成：${failed.map((f) => `${f.name || "?"}（${f.note || f.reason}）`).join("；")}`,
+				failedCount: failed.length,
+				skippedCount: skipped.length,
+				note: assetIngestReportNoteOf(outcomes, failed, skipped),
 			};
 		};
 		/* FileReader 兜底：老宿主里 File 可能没有 arrayBuffer()。没有 FileReader 就明说，不猜。 */
@@ -9318,7 +9519,7 @@ const CARD_ART_ASSET_REV = "1.0.2";
 			fields.baseUrl = (stored && stored.baseUrl) || "";
 			fields.effectiveBaseUrl = effective.baseUrl || "";
 			fields.position = effective.progressPosition || "below";
-			for (const key of ["saveCopies", "imageMp", "imageMultiple", "editMp", "editMultiple", "videoMp", "videoMultiple", "videoDuration", "upscaleMp"]) {
+			for (const key of ["saveCopies", "imageMp", "imageMultiple", "editMp", "editMultiple", "videoMp", "videoMultiple", "videoDuration", "upscaleMp", "inpaintMp"]) {
 				if (effective[key] !== undefined) fields[key] = effective[key];
 			}
 			const counts = {};
@@ -10891,12 +11092,13 @@ const CARD_ART_ASSET_REV = "1.0.2";
 							h("span", { style: { fontWeight: 600, color: ingestReport.ok === false ? "var(--dsw-alias-state-error-primary)" : "var(--dsw-alias-label-primary)" } }, assetIngestNoticeTextOf(ingestReport)),
 							/* 逐条说明：`assetIngestFilesOf` 交回的是 outcomes（走服务端那一条），
 							   没有会话 id 那一条自己搭的是 results。两边都读，用户才真的看到「哪一项为什么没收下」。
-							   被类型/体积挡下来的那些【一个字节都没上传】，note 里那句是真的。 */
+							   被类型/体积挡下来的那些【一个字节都没上传】，note 里那句是真的。
+							   1.0.3 需求7：非图片那一项（skipped）用中性灰、不走红字 —— 它不是失败，只是没进门。 */
 							...(Array.isArray(ingestReport.results) ? ingestReport.results : Array.isArray(ingestReport.outcomes) ? ingestReport.outcomes : []).map((one) =>
 								h(
 									"div",
-									{ key: `${one.name}:${one.path || ""}`, style: { display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "center" } },
-									h("span", { style: { color: one.ok ? "var(--dsw-alias-label-secondary)" : "var(--dsw-alias-state-error-primary)" } }, one.ok ? `${one.name}：${one.deduped ? "已经收过同一张（去重，没多存）" : "已收下"}${one.extAdjusted && one.ext ? "（扩展名按字节改成 ." + one.ext + "）" : ""}` : `${one.name}：${one.note || "没收下"}`),
+									{ key: `${one.name}:${one.path || ""}`, "data-asset-ingest-row": one.ok ? "ok" : one.skipped === true ? "skipped" : "failed", style: { display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "center" } },
+									h("span", { "data-asset-ingest-skipped": one.skipped === true ? "1" : "0", style: { color: one.ok || one.skipped === true ? "var(--dsw-alias-label-secondary)" : "var(--dsw-alias-state-error-primary)" } }, one.ok ? `${one.name}：${one.deduped ? "已经收过同一张（去重，没多存）" : "已收下"}${one.extAdjusted && one.ext ? "（扩展名按字节改成 ." + one.ext + "）" : ""}` : `${one.name}：${one.note || "没收下"}`),
 									one.ok && one.path
 										? h(
 												"code",
@@ -19019,6 +19221,191 @@ const CARD_ART_ASSET_REV = "1.0.2";
 			return h("div", { style: ttsFormShellStyle, "data-comfyui-tts-form": TTS_FORM_TOOL_KEY }, ...rows);
 		}
 
+		/* ---- 1.0.3 需求③（用户：局部重绘分类设置页顶部一枚「一键检测当前 ComfyUI 是否安装 Goohai/LayerStyle 所需节点」的按钮） ----
+		 路由：POST /comfyui/workflows/node-check（服务端 t2；body {}，可选 {graph}）。回执（docs/1.0.3-recon.md §3）：
+		   { ok, definitive, baseUrl, kits, projects:[{key:"goohai"|"layerstyle"|"kjnodes", label, repoUrl, requiredClasses, missing, installed}],
+		     coreMissing:[…], instructionText, note }
+		   · ComfyUI 不可达 ⇒ HTTP 502 + definitive:false —— 【不判缺】，只说「没连上」；装好没装好只由用户再点一次按钮来判（不轮询）。
+		   · 可达 ⇒ ok:true，三个项目都齐也照样回 projects[].installed:true（要显示绿勾，不能只报缺失）。
+		   · instructionText 是服务端拼好的整段（当前地址 + 三个仓库地址 + 「装在 ComfyUI 那台机器上」；非本机地址再追加「服务不在本地」那句），
+		     客户端只负责展示与复制，绝不自己拼第二份地址清单（那会是第二个真源）。
+		   · 复制走本文件既有的 assetPathRefCopyClickOf（异步 clipboard API，失败再退 execCommand）；两条都不行就选中只读框里的
+		     全文并说明「按 Ctrl+C 复制」，不假装已复制。 ---- */
+		const INPAINT_NODE_CHECK_ROUTE = "/comfyui/workflows/node-check";
+		const INPAINT_NODE_CHECK_BUTTON_TEXT = "检测局部重绘所需节点";
+		const INPAINT_NODE_CHECK_COPY_TEXT = "复制指令";
+		/* 项目 key ⇒ 兜底名（服务端 projects[].label 优先；这里只在服务端没给 label 时顶上）。 */
+		const INPAINT_NODE_CHECK_PROJECT_LABELS = { goohai: "Goohai 工具箱", layerstyle: "LayerStyle", kjnodes: "KJNodes" };
+		const INPAINT_NODE_CHECK_COPY_FAILED_NOTE = "复制没成功：指令全文已经选中，按 Ctrl+C（Mac 上 ⌘C）复制即可。";
+		/* 纯函数：baseUrl 的 host 是不是本机（127.0.0.1 / localhost / [::1] / 空）。只用于「非本机」那句提示的展示判定。 */
+		const inpaintNodeCheckLocalHostOf = (baseUrl) => {
+			const raw = typeof baseUrl === "string" ? baseUrl.trim() : "";
+			if (raw === "") return true;
+			try {
+				const host = new URL(raw).hostname.toLowerCase();
+				return host === "" || host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
+			} catch {
+				return false;
+			}
+		};
+		/* 纯函数：把一次检测的回执翻成视图读数。三态：
+		     tone "ok"      可达且三个项目都装齐（绿勾）
+		     tone "missing" 可达但缺东西（列缺哪个项目 / 哪些自带节点）
+		     tone "unknown" 没连上 / definitive:false / 载荷形状不对（不判缺）
+		   任一字段缺失都按「不知道」处理，绝不把读不到渲染成「缺失」。 */
+		const inpaintNodeCheckViewOf = (status, data) => {
+			const payload = data && typeof data === "object" ? data : null;
+			const okStatus = status === undefined || status === null || (status >= 200 && status < 300);
+			const definitive = payload !== null && payload.definitive === true && okStatus && payload.ok !== false;
+			const projectsRaw = definitive && Array.isArray(payload.projects) ? payload.projects : [];
+			const projects = projectsRaw.map((one) => {
+				const key = one && typeof one.key === "string" ? one.key : "";
+				const missing = one && Array.isArray(one.missing) ? one.missing.filter((c) => typeof c === "string" && c !== "") : [];
+				return {
+					key,
+					label: one && typeof one.label === "string" && one.label !== "" ? one.label : INPAINT_NODE_CHECK_PROJECT_LABELS[key] || key,
+					repoUrl: one && typeof one.repoUrl === "string" ? one.repoUrl : "",
+					missing,
+					installed: definitive && one && one.installed === true,
+				};
+			});
+			const coreMissing = definitive && Array.isArray(payload.coreMissing) ? payload.coreMissing.filter((c) => typeof c === "string" && c !== "") : [];
+			const allInstalled = definitive && projects.length > 0 && projects.every((p) => p.installed === true) && coreMissing.length === 0;
+			const baseUrl = payload && typeof payload.baseUrl === "string" ? payload.baseUrl : "";
+			const instruction = payload && typeof payload.instructionText === "string" ? payload.instructionText : "";
+			const serverNote = payload && typeof payload.note === "string" ? payload.note : "";
+			const unreachableNote = payload && typeof payload.error === "string" && payload.error !== "" ? payload.error : serverNote;
+			const missingProjects = projects.filter((p) => p.installed !== true);
+			let tone = "unknown";
+			let summary = "";
+			if (allInstalled) {
+				tone = "ok";
+				summary = `已检测 ${baseUrl === "" ? "当前 ComfyUI" : baseUrl}：局部重绘所需的第三方节点与自带节点都齐了。`;
+			} else if (definitive) {
+				tone = "missing";
+				const parts = missingProjects.map((p) => `${p.label}（缺 ${p.missing.length} 个节点）`);
+				if (coreMissing.length > 0) parts.push(`ComfyUI 自带节点（缺 ${coreMissing.length} 个）`);
+				summary = `已检测 ${baseUrl === "" ? "当前 ComfyUI" : baseUrl}：${parts.length > 0 ? `还缺 ${parts.join("、")}` : "没有读回任何项目的安装情况"}。`;
+			} else {
+				tone = "unknown";
+				summary = unreachableNote !== "" ? `没检测成：${unreachableNote}` : `没检测成（HTTP ${status === undefined || status === null ? "?" : status}）：没连上 ComfyUI 的 /object_info，这次不判断装没装；连上之后再点一次。`;
+			}
+			return {
+				tone,
+				definitive,
+				allInstalled,
+				baseUrl,
+				local: inpaintNodeCheckLocalHostOf(baseUrl),
+				projects,
+				coreMissing,
+				instruction,
+				summary,
+				note: serverNote,
+			};
+		};
+		function ComfyInpaintNodeCheckRow() {
+			const { useRef, useState } = React;
+			const [checking, setChecking] = useState(false);
+			const [view, setView] = useState(null);
+			const [error, setError] = useState("");
+			const [copyNote, setCopyNote] = useState("");
+			const instructionRef = useRef(null);
+			const runCheck = () => {
+				if (checking === true) return; // in-flight 防抖：一次没回之前再点不发第二发
+				setChecking(true);
+				setError("");
+				setCopyNote("");
+				setView(null);
+				void jsonPostStatus(INPAINT_NODE_CHECK_ROUTE, {})
+					.then((posted) => {
+						setView(inpaintNodeCheckViewOf(posted ? posted.status : 0, posted ? posted.data : null));
+					})
+					.catch(() => {
+						setError("没检测成（请求发不出去）：插件服务没有应答，这次不判断装没装；稍后再点一次。");
+					})
+					.finally(() => setChecking(false));
+			};
+			const copyInstruction = async () => {
+				const text = view && typeof view.instruction === "string" ? view.instruction : "";
+				if (text === "") return;
+				setCopyNote("");
+				const copied = await assetPathRefCopyClickOf(text);
+				if (copied.ok === true) {
+					setCopyNote("已复制到剪贴板。");
+					return;
+				}
+				const node = instructionRef.current;
+				if (node && typeof node.select === "function") {
+					try {
+						node.focus();
+						node.select();
+						if (typeof node.setSelectionRange === "function") node.setSelectionRange(0, text.length);
+					} catch {
+						/* 选中失败也不抛：下面那句照样告诉用户怎么办 */
+					}
+				}
+				setCopyNote(INPAINT_NODE_CHECK_COPY_FAILED_NOTE);
+			};
+			const projectRow = (project) =>
+				h(
+					"div",
+					{ key: `node-check-project-${project.key}`, "data-node-check-project": project.key, "data-node-check-installed": project.installed === true ? "1" : "0", style: { display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "baseline" } },
+					h("span", { "data-node-check-icon": project.installed === true ? "ok" : "missing", "aria-hidden": "true", style: { color: project.installed === true ? "var(--dsw-alias-state-success-primary, inherit)" : "var(--dsw-alias-state-error-primary)", fontWeight: 700 } }, project.installed === true ? "✓" : "✗"),
+					h("span", { style: { ...labelStyle, color: "var(--dsw-alias-label-primary)" } }, project.installed === true ? `${project.label}：已安装` : `${project.label}：缺 ${project.missing.length} 个节点${project.missing.length > 0 ? `（${project.missing.join("、")}）` : ""}`),
+					project.repoUrl !== "" ? h("a", { href: project.repoUrl, target: "_blank", rel: "noreferrer", style: { ...labelStyle, wordBreak: "break-all" } }, project.repoUrl) : null,
+				);
+			const instruction = view && typeof view.instruction === "string" ? view.instruction : "";
+			return h(
+				"fieldset",
+				{ "data-node-check": "1", style: { border: "1px solid var(--dsw-alias-border-l1)", borderRadius: "8px", padding: "8px 12px", margin: 0, display: "flex", flexDirection: "column", gap: "6px" } },
+				h("legend", { style: { ...labelStyle, paddingInline: "4px" } }, "局部重绘所需节点"),
+				h(
+					"div",
+					{ style: { display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" } },
+					h(
+						"button",
+						{ type: "button", "data-node-check-button": "1", disabled: checking === true, "aria-busy": checking === true ? "true" : "false", title: "向当前 ComfyUI 读一次节点清单，看局部重绘链要用的 Goohai / LayerStyle / KJNodes 节点装没装；装好之后要再点一次才会更新", onClick: runCheck, style: { ...buttonStyle, fontSize: "12px", padding: "3px 10px" } },
+						checking === true ? "检测中…" : INPAINT_NODE_CHECK_BUTTON_TEXT,
+					),
+					h("span", { style: labelStyle }, "检查当前 ComfyUI 是否装了局部重绘链所需的 Goohai / LayerStyle / KJNodes 节点（只读一次节点清单，不会安装任何东西）。"),
+				),
+				error !== "" ? h("span", { "data-node-check-error": "1", style: { ...labelStyle, color: "var(--dsw-alias-state-error-primary)" } }, error) : null,
+				view
+					? h(
+							"div",
+							{ "data-node-check-result": view.tone, role: "status", "aria-live": "polite", style: { display: "flex", flexDirection: "column", gap: "4px" } },
+							h("span", { "data-node-check-summary": "1", style: { ...labelStyle, color: view.tone === "ok" ? "var(--dsw-alias-state-success-primary, inherit)" : view.tone === "missing" ? "var(--dsw-alias-state-error-primary)" : labelStyle.color } }, view.summary),
+							...view.projects.map(projectRow),
+							view.definitive === true
+								? h(
+										"div",
+										{ "data-node-check-core": view.coreMissing.length > 0 ? "missing" : "ok", style: { display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "baseline" } },
+										h("span", { "aria-hidden": "true", style: { color: view.coreMissing.length > 0 ? "var(--dsw-alias-state-error-primary)" : "var(--dsw-alias-state-success-primary, inherit)", fontWeight: 700 } }, view.coreMissing.length > 0 ? "✗" : "✓"),
+										h("span", { style: labelStyle }, view.coreMissing.length > 0 ? `ComfyUI 自带节点缺 ${view.coreMissing.length} 个（${view.coreMissing.join("、")}）—— 这几类是 ComfyUI 自带节点，缺失请升级 ComfyUI。` : "ComfyUI 自带节点齐全。"),
+									)
+								: null,
+							view.definitive === true && view.local !== true
+								? h("span", { "data-node-check-nonlocal": "1", style: { ...labelStyle, color: "var(--dsw-alias-state-warn-primary, inherit)" } }, "这个地址不是本机：插件没法替你在这台机器上安装，请到运行该 ComfyUI 的设备上装（服务不在本地）。")
+								: null,
+							view.note !== "" ? h("span", { style: labelStyle }, view.note) : null,
+							instruction !== ""
+								? h(
+										"div",
+										{ style: { display: "flex", flexDirection: "column", gap: "4px" } },
+										h("textarea", { ref: instructionRef, "data-node-check-instruction": "1", readOnly: true, rows: 7, value: instruction, onFocus: (event) => event.target.select(), style: { ...inputStyle, fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace", fontSize: "11px", lineHeight: "16px", whiteSpace: "pre", resize: "vertical" } }),
+										h(
+											"div",
+											{ style: { display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" } },
+											h("button", { type: "button", "data-node-check-copy": "1", onClick: () => { void copyInstruction(); }, style: { ...buttonStyle, fontSize: "12px", padding: "3px 10px" } }, INPAINT_NODE_CHECK_COPY_TEXT),
+											copyNote !== "" ? h("span", { "data-node-check-copy-note": "1", style: labelStyle }, copyNote) : null,
+										),
+									)
+								: null,
+						)
+					: null,
+			);
+		}
+
 		function ComfySettings() {
 			const { useEffect, useRef, useState } = React;
 			const [tab, setTab] = useState("general");
@@ -19044,6 +19431,10 @@ const CARD_ART_ASSET_REV = "1.0.2";
 			   缺省就是 4K UHD 的面积 8.2944；服务端 view().upscaleMp 一定给数（fallback 同源），
 			   这里的首值只在校准信封到之前兜一下 UI。 */
 			const [upscaleMp, setUpscaleMp] = useState(8.2944);
+		/* 1.0.3 需求②：局部重绘那一档的全局【采样百万像素】（settings.inpaintMp，0.5–4）。
+		   服务端 view().inpaintMp 一定给数（fallback 1）；这里的首值只在校准信封到之前兜一下 UI。
+		   走与 upscaleMp 同一条先例（0.9.9）：state 放在这段、首屏 GET 与 save() 回显各补一行。 */
+		const [inpaintMp, setInpaintMp] = useState(1);
 			const [counts, setCounts] = useState({ image: 1, edit: 1, outpaint: 1, tts: 1 });
 			// 条目级 zh-passthrough：effective.passthroughZh 整表快照（条目名→布尔；没有这一行＝关）。
 			// 面板不再读取任何 legacy kind 级键（每个 kind 一枚布尔）——回退链在服务端。
@@ -19085,6 +19476,7 @@ const CARD_ART_ASSET_REV = "1.0.2";
 							if (payload.effective.videoMultiple !== undefined) setVideoMultiple(payload.effective.videoMultiple);
 							if (payload.effective.videoDuration !== undefined) setVideoDuration(payload.effective.videoDuration);
 							if (payload.effective.upscaleMp !== undefined) setUpscaleMp(payload.effective.upscaleMp);
+							if (payload.effective.inpaintMp !== undefined) setInpaintMp(payload.effective.inpaintMp);
 							const nextCounts = {};
 							for (const kind of ["image", "edit", "outpaint", "tts"]) {
 								const value = payload.effective[`${kind}Count`];
@@ -19135,6 +19527,7 @@ const CARD_ART_ASSET_REV = "1.0.2";
 							if (payload.effective.videoMultiple !== undefined) setVideoMultiple(payload.effective.videoMultiple);
 							if (payload.effective.videoDuration !== undefined) setVideoDuration(payload.effective.videoDuration);
 							if (payload.effective.upscaleMp !== undefined) setUpscaleMp(payload.effective.upscaleMp);
+							if (payload.effective.inpaintMp !== undefined) setInpaintMp(payload.effective.inpaintMp);
 							const nextCounts = {};
 							for (const kind of ["image", "edit", "outpaint", "tts"]) {
 								const value = payload.effective[`${kind}Count`];
@@ -19218,6 +19611,7 @@ const CARD_ART_ASSET_REV = "1.0.2";
 							if (fields.videoMultiple !== undefined) setVideoMultiple(fields.videoMultiple);
 							if (fields.videoDuration !== undefined) setVideoDuration(fields.videoDuration);
 							if (fields.upscaleMp !== undefined) setUpscaleMp(fields.upscaleMp);
+							if (fields.inpaintMp !== undefined) setInpaintMp(fields.inpaintMp);
 							if (fields.counts !== undefined) setCounts((current) => ({ ...current, ...fields.counts }));
 							if (fields.source !== undefined) setSource(fields.source);
 							applyZhEnvelope(payload && payload.effective);
@@ -19232,6 +19626,9 @@ const CARD_ART_ASSET_REV = "1.0.2";
 				"div",
 				{ style: { display: "flex", flexDirection: "column", gap: "10px", padding: "12px 0" } },
 				h("h3", { style: { margin: 0, fontSize: "14px", color: "var(--dsw-alias-label-primary)" } }, "ComfyUI 设置"),
+				/* 1.0.3 需求③：顶部一枚「检测局部重绘所需节点」（recon §3：插在 tab 条上面 —— 换到「局部重绘」分页时它就在页面最顶上，
+				   而且检测结果与安装指令换分页也不该消失）。它只读一次节点清单、不装东西、不轮询。 */
+				h(ComfyInpaintNodeCheckRow),
 				h(
 					"div",
 					{ role: "tablist", style: { display: "flex", gap: "2px", borderBottom: "1px solid var(--dsw-alias-border-l1)", flexWrap: "wrap" } },
@@ -19291,7 +19688,9 @@ const CARD_ART_ASSET_REV = "1.0.2";
 											save,
 											status,
 										})
-									: null,
+									: tab === "inpaint"
+										? h(InpaintPixelDefaults, { key: "inpaint-mp", mp: inpaintMp, save, status })
+										: null,
 							// 条目级「中文透传」勾选框在各条目卡片里：zhMap 取自 settings GET 信封的
 							// effective.passthroughZh，写入复用同一个 settings POST 通道（整表替换）。
 							h(WorkflowPanel, { key: tab, kind: tab, zhMap, zhStatus, saveZh: saveZhEntry }),
@@ -20234,17 +20633,42 @@ const CARD_ART_ASSET_REV = "1.0.2";
 		};
 		/* 请求体：字段白名单与服务端 lib/inpaint.js 的 INPAINT_REFINE_FIELDS 一字对齐（多一个键服务端就 400）。
 		   cropPng 交裸 base64（服务端 decodeInpaintCrop 两种形状都剥，但裸的省一截 URL 长度）。
-		   currentPrompt 交的是【那条工具调用带的原句】，不是上一次改写后的结果 —— 免得 refine 套 refine 越描越偏。 */
-		const inpaintRefineBodyOf = (context, crop, currentPrompt, maskPath) => {
+		   currentPrompt 交的是【那条工具调用带的原句】，不是上一次改写后的结果 —— 免得 refine 套 refine 越描越偏。
+		   1.0.3 需求①：多两个可选字段（没内容就【不带键】，旧服务端 / 旧测试按 7 键白名单照样过）：
+		     extraText  = 「精准描述补充」输入框那一句（用户额外强调或补充的效果；trim 后封顶 INPAINT_REFINE_EXTRA_MAX_CHARS）
+		     sourcePng / sourceWidth / sourceHeight = 整图缩略（长边 ≤ INPAINT_REFINE_SOURCE_MAX_EDGE，裸 base64 + 缩略图像素尺寸）
+		                  —— 裁图只给模型看「那一块画面」，整图只补风格与光影（recon §1 定案）。 */
+		const INPAINT_REFINE_EXTRA_MAX_CHARS = 2000;
+		const INPAINT_REFINE_SOURCE_MAX_EDGE = 1024;
+		/* 裸 base64：认 data:image/png;base64, 与 data:image/jpeg;base64, 两种前缀（缩略图按原图走 PNG）。 */
+		const inpaintRefinePngBase64Of = (dataUrl) => (typeof dataUrl === "string" ? dataUrl.replace(/^data:image\/png;base64,/i, "").replace(/^data:image\/jpeg;base64,/i, "") : "");
+		/* 「精准描述补充」的归一（纯函数）：trim 后非空才交，超过上限截断（输入框自己也限了同样长度，这里是最后一道闸）。 */
+		const inpaintRefineExtraTextOf = (value) => {
+			const text = typeof value === "string" ? value.trim() : "";
+			return text.length > INPAINT_REFINE_EXTRA_MAX_CHARS ? text.slice(0, INPAINT_REFINE_EXTRA_MAX_CHARS) : text;
+		};
+		const inpaintRefineBodyOf = (context, crop, currentPrompt, maskPath, extraText, source) => {
 			const body = {
 				workflow: (context && typeof context.workflow === "string") ? context.workflow : "",
 				image: (context && typeof context.image === "string") ? context.image : "",
-				cropPng: crop && typeof crop.dataUrl === "string" ? crop.dataUrl.replace(/^data:image\/png;base64,/i, "") : "",
+				cropPng: inpaintRefinePngBase64Of(crop && crop.dataUrl),
 				bbox: crop && crop.bbox ? { x: crop.bbox.x, y: crop.bbox.y, w: crop.bbox.w, h: crop.bbox.h } : { x: 0, y: 0, w: 0, h: 0 },
 			};
 			if (context && typeof context.sessionId === "string" && context.sessionId !== "") body.sessionId = context.sessionId;
 			if (typeof currentPrompt === "string" && currentPrompt !== "") body.currentPrompt = currentPrompt;
 			if (typeof maskPath === "string" && maskPath !== "") body.maskPath = maskPath;
+			const extra = inpaintRefineExtraTextOf(extraText);
+			if (extra !== "") body.extraText = extra;
+			/* 整图缩略三键要么一起带、要么一起不带（t17 修复 / t8 F5）：缩略字节为空、或宽高不是都 >0，就整键省略，
+			   让服务端走 crop-only 那一条 —— 绝不把 sourceWidth/sourceHeight = 0 发出去吃 400。 */
+			const sourcePng = source ? inpaintRefinePngBase64Of(source.dataUrl) : "";
+			const sourceWidth = source ? (Number.isFinite(Number(source.width)) && Number(source.width) > 0 ? Math.trunc(Number(source.width)) : 0) : 0;
+			const sourceHeight = source ? (Number.isFinite(Number(source.height)) && Number(source.height) > 0 ? Math.trunc(Number(source.height)) : 0) : 0;
+			if (sourcePng !== "" && sourceWidth > 0 && sourceHeight > 0) {
+				body.sourcePng = sourcePng;
+				body.sourceWidth = sourceWidth;
+				body.sourceHeight = sourceHeight;
+			}
 			return body;
 		};
 		/* 回执读数（纯函数）：成功就交出改写后的那句；失败 / 空 / 形状不对 ⇒ 空串，调用方【保持原提示词不动】。 */
@@ -20496,11 +20920,34 @@ const CARD_ART_ASSET_REV = "1.0.2";
 			   于是用户按完按钮过了一会儿回来看，预览又变回原句 —— 那正是「看不出提示词变没变」的另一半原因。
 			   空串不写键 ⇒ 旧快照（没这个键）读出来就是「没改写过」，不必升级 v、也不必迁移旧快照。 */
 			if (typeof state.refinedPrompt === "string" && state.refinedPrompt !== "") out.refinedPrompt = state.refinedPrompt;
+			/* 1.0.3 需求①：「精准描述补充」那行字也进本卡快照（按预览表 id 存）—— 切页 / 重进会话回来，输入框里还是那句话。
+			   空串不写键 ⇒ 旧快照读出来就是「没填」，不必升级 v。 */
+			if (typeof state.precisionNote === "string" && state.precisionNote.trim() !== "") out.precisionNote = state.precisionNote.trim();
+			/* 1.0.3 待办②：画廊那格「蒙版预览」的记忆 —— 只存盘上路径 + 像素尺寸 + 存盘时间（不存票：票会过期），
+			   回来时按这张卡的 id 向服务端重新取票（见 ComfyInpaintFormCard 里的蒙版预览回捡）。 */
+			if (state.maskPreview && typeof state.maskPreview.path === "string" && state.maskPreview.path !== "") {
+				out.maskPreview = {
+					path: state.maskPreview.path,
+					width: Number.isFinite(Number(state.maskPreview.width)) && Number(state.maskPreview.width) > 0 ? Math.trunc(Number(state.maskPreview.width)) : 0,
+					height: Number.isFinite(Number(state.maskPreview.height)) && Number(state.maskPreview.height) > 0 ? Math.trunc(Number(state.maskPreview.height)) : 0,
+					updatedAt: Number.isFinite(Number(state.maskPreview.updatedAt)) && Number(state.maskPreview.updatedAt) > 0 ? Math.trunc(Number(state.maskPreview.updatedAt)) : 0,
+				};
+			}
 			/* 1.0.2 需求③ (b)：这张卡提交过的产物行也进快照 —— 卡片里「提交修改」不是工具调用，
 			   宿主不给它记事件，服务端 /jobs 那份又只在插件进程活着时可得；刷新 / 重进会话后回合画廊里
 			   那格产物只能靠这一份。只存路径字符串（不存字节），按 cardRun 去重、封顶几条。 */
 			if (Array.isArray(state.galleryRounds) && state.galleryRounds.length > 0) out.galleryRounds = inpaintCardGalleryRowsOf(state.galleryRounds);
 			return out;
+		};
+		/* 1.0.3 待办②（纯函数）：快照里那一格「蒙版预览」的读法 —— 只认 {path,width,height,updatedAt}，path 为空 / 形状不对 ⇒ null。
+		   故意不读任何 url：票会过期，回来时按本卡 id 向服务端重新取（见 ComfyInpaintFormCard 的蒙版预览回捡）。 */
+		const inpaintMaskPreviewOfSnapshot = (value) => {
+			if (!value || typeof value !== "object") return null;
+			const path = typeof value.path === "string" ? value.path : "";
+			if (path === "") return null;
+			const side = (n) => (Number.isFinite(Number(n)) && Number(n) > 0 ? Math.trunc(Number(n)) : 0);
+			const stamp = Number(value.updatedAt);
+			return { path, width: side(value.width), height: side(value.height), updatedAt: Number.isFinite(stamp) && stamp > 0 ? Math.trunc(stamp) : 0 };
 		};
 		const inpaintSnapshotApplyOf = (snapshot) => {
 			const base = inpaintControlStateOf(snapshot);
@@ -20514,6 +20961,9 @@ const CARD_ART_ASSET_REV = "1.0.2";
 				files: Array.isArray(src.files) ? src.files.filter((f) => typeof f === "string" && f !== "").slice(0, INPAINT_CARD_FILES_KEEP) : [],
 				note: typeof src.note === "string" ? src.note : "",
 				refinedPrompt: typeof src.refinedPrompt === "string" ? src.refinedPrompt : "",
+				/* 1.0.3 需求①：输入框回显那句补充；1.0.3 待办②：蒙版预览只记盘上路径 + 尺寸（票不进快照，回来重新取）。 */
+				precisionNote: typeof src.precisionNote === "string" ? src.precisionNote : "",
+				maskPreview: inpaintMaskPreviewOfSnapshot(src.maskPreview),
 			};
 		};
 
@@ -20900,6 +21350,34 @@ const CARD_ART_ASSET_REV = "1.0.2";
 			}
 			return { error: null, bbox, rect, dataUrl };
 		};
+		/* 1.0.3 需求①：整图缩略（给模型补「风格与光影」的那张；裁图只负责那一块画面内容）。
+		   长边压到 INPAINT_REFINE_SOURCE_MAX_EDGE 以内，短边按原图比例等比缩；不裁、不变形、不带蒙版。
+		   返回 { error, dataUrl, width, height }：error=null | "empty"（没原图 / 没尺寸）| "pixels"（建画布或 drawImage 取不到）。 */
+		const inpaintRefineSourceThumbOf = (sourceImage, size, maxEdge = INPAINT_REFINE_SOURCE_MAX_EDGE) => {
+			const none = { error: "empty", dataUrl: "", width: 0, height: 0 };
+			if (!sourceImage || !size || Number(size.width) <= 0 || Number(size.height) <= 0) return none;
+			const limit = Number.isFinite(Number(maxEdge)) && Number(maxEdge) > 0 ? Math.trunc(Number(maxEdge)) : INPAINT_REFINE_SOURCE_MAX_EDGE;
+			const longEdge = Math.max(Number(size.width), Number(size.height));
+			const scale = longEdge > limit ? limit / longEdge : 1;
+			const width = Math.max(1, Math.round(Number(size.width) * scale));
+			const height = Math.max(1, Math.round(Number(size.height) * scale));
+			const out = inpaintCanvasOf(width, height);
+			const ctx = inpaintContextOf(out);
+			if (!ctx) return { error: "pixels", dataUrl: "", width: 0, height: 0 };
+			try {
+				ctx.drawImage(sourceImage, 0, 0, width, height);
+			} catch {
+				return { error: "pixels", dataUrl: "", width: 0, height: 0 };
+			}
+			let dataUrl = "";
+			try {
+				dataUrl = typeof out.toDataURL === "function" ? out.toDataURL("image/png") : "";
+			} catch {
+				dataUrl = "";
+			}
+			if (dataUrl === "") return { error: "pixels", dataUrl: "", width: 0, height: 0 };
+			return { error: null, dataUrl, width, height };
+		};
 
 		/* ---- 图标（SVG，全部不带文字）---- */
 		const ComfyInpaintToolGlyph = (tool) =>
@@ -20941,6 +21419,501 @@ const CARD_ART_ASSET_REV = "1.0.2";
 				{ viewBox: "0 0 20 20", width: "16", height: "16", fill: "none", stroke: "currentColor", strokeWidth: "1.6", "aria-hidden": "true" },
 				h("path", { d: "M4.5 9.5 H13 A4 4 0 0 1 13 17.5 H8.5 M7.2 6.2 L4.2 9.5 L7.2 12.6", strokeLinecap: "round", strokeLinejoin: "round" }),
 			);
+
+		/* ---- 1.0.3 需求④：compare_image_present 的 A2 两半（与局部重绘编辑器同款，独立 kind / key）。
+		   服务端（index.js 的 compare_image_present）只回一个 text 块：首行是载荷 JSON
+		   {ok:true, a:{path,url,width,height,bytes}, b:{…}, frame:{width,height}, note}，其后两行中文摘要。
+		   客户端 fold 按 callId 记下每次调用的载荷（从 tool/result 的 result / message.content / content[].text
+		   的首个 JSON 行解出来），渲染器把每份载荷画成一个可交互对比区 ComfyImageCompare；失败那次不出区。
+		   两张图的 url 是 outpaintSourceTicket 铸的签名票（密钥持久化）⇒ 刷新 / 重开会话时宿主重放事件流，
+		   同一 url 仍取得到图，对比区随之恢复；客户端不另存任何状态。
+		   1.0.3 需求⑤：蒙版编辑表里的「对比」按钮直接挂同一个 ComfyImageCompare（原图 = 卡片底图，
+		   成果 = 最后一张产物），不合成工具调用、不走 sendUserMessage（recon §5 已排除这两条）。 ---- */
+		const COMPARE_NODE_KIND = "comfyui-compare";
+		const COMPARE_TOOL_NAME = "compare_image_present";
+		const COMPARE_ANCHOR_OFFSET = 0.04; // 0.02 画廊 / 0.025 TTS 表 / 0.03 扩图表 / 0.035 蒙版编辑器 / 0.04 对比区
+		const COMPARE_ZOOM_MIN = 0.2;
+		const COMPARE_ZOOM_MAX = 8;
+		const COMPARE_ZOOM_STEP = 1.25;
+		const COMPARE_DIVIDER_DEFAULT = 50; // 百分比：分界默认在正中
+		const COMPARE_DIVIDER_KEY_STEP = 2;
+		const COMPARE_DIVIDER_KEY_STEP_LARGE = 10;
+		const COMPARE_PAN_EDGE_SLACK_PX = 48;
+		const compareFormInit = () => ({ turn: null, anchorSeq: null, calls: [] });
+		/* 文本里首个以 { 开头的行按 JSON 解；解出来带 a、b 两边才算载荷，其余一律 null。 */
+		const comparePayloadOfText = (text) => {
+			if (typeof text !== "string" || text === "") return null;
+			for (const line of text.split("\n")) {
+				const trimmed = line.trim();
+				if (trimmed === "" || trimmed.charAt(0) !== "{") continue;
+				try {
+					const parsed = JSON.parse(trimmed);
+					if (parsed !== null && typeof parsed === "object" && parsed.a !== undefined && parsed.b !== undefined) return parsed;
+				} catch {
+					// 首个 JSON 形状的行解不开 ⇒ 这段文本没有载荷
+				}
+				return null;
+			}
+			return null;
+		};
+		const compareSideOf = (side) => {
+			if (side === null || typeof side !== "object") return null;
+			const url = typeof side.url === "string" ? side.url : "";
+			if (url === "") return null;
+			const width = Math.trunc(Number(side.width));
+			const height = Math.trunc(Number(side.height));
+			return {
+				path: typeof side.path === "string" ? side.path : "",
+				url,
+				width: Number.isFinite(width) && width > 0 ? width : 0,
+				height: Number.isFinite(height) && height > 0 ? height : 0,
+			};
+		};
+		/* 载荷整形：ok!==false、两边都有 url；frame 取两边宽高的较大值（服务端已给，缺了就地算）。
+		   两边宽高都读不到 ⇒ frame 0×0 ⇒ 渲染器按真图加载后的原始尺寸补（不拿 0 去画）。 */
+		const comparePayloadNormalizeOf = (payload) => {
+			if (payload === null || typeof payload !== "object" || payload.ok === false) return null;
+			const a = compareSideOf(payload.a);
+			const b = compareSideOf(payload.b);
+			if (a === null || b === null) return null;
+			const frameRaw = payload.frame && typeof payload.frame === "object" ? payload.frame : {};
+			const frameWidth = Math.trunc(Number(frameRaw.width));
+			const frameHeight = Math.trunc(Number(frameRaw.height));
+			const width = Math.max(a.width, b.width, Number.isFinite(frameWidth) && frameWidth > 0 ? frameWidth : 0);
+			const height = Math.max(a.height, b.height, Number.isFinite(frameHeight) && frameHeight > 0 ? frameHeight : 0);
+			return { a, b, frame: { width, height }, note: typeof payload.note === "string" ? payload.note : "" };
+		};
+		const comparePayloadOfEvent = (event) => {
+			const data = event && typeof event.data === "object" && event.data !== null ? event.data : null;
+			if (data === null) return null;
+			const texts = [];
+			if (typeof data.result === "string") texts.push(data.result);
+			const message = data.message && typeof data.message === "object" ? data.message : null;
+			const content = message && message.content !== undefined ? message.content : data.output === undefined ? data.content : data.output;
+			if (typeof content === "string") texts.push(content);
+			else if (Array.isArray(content)) {
+				for (const item of content) {
+					if (item !== null && typeof item === "object" && typeof item.text === "string") texts.push(item.text);
+				}
+			}
+			for (const text of texts) {
+				const payload = comparePayloadNormalizeOf(comparePayloadOfText(text));
+				if (payload !== null) return payload;
+			}
+			return null;
+		};
+		/* fold：tool/call 只收本工具；tool/result 不带工具名，按 callId 落（没 callId 的那次按名字 + 唯一空位落）；
+		   失败那次标 failed（不出区）；载荷解析成功才写 payload。回合身份沿用 galleryEventTurn。 */
+		function compareFormFold(state, event) {
+			const base = state ?? compareFormInit();
+			const turn = galleryEventTurn(event);
+			if (turn === null) return base;
+			const next = base.turn === null ? { ...base, turn } : base;
+			const type = event && typeof event.type === "string" ? event.type : "";
+			if (type === "tool/result") {
+				const callId = outpaintResultCallIdOf(event);
+				const name = event && event.data && typeof event.data.name === "string" ? event.data.name : "";
+				const hit = (call) => (callId !== "" ? call.callId === callId : call.callId === "" && name === COMPARE_TOOL_NAME);
+				if (!next.calls.some(hit)) return next;
+				if (outpaintResultFailedOf(event) === true) {
+					return { ...next, calls: next.calls.map((call) => (hit(call) ? { ...call, failed: true } : call)) };
+				}
+				const payload = comparePayloadOfEvent(event);
+				if (payload === null) return next;
+				return { ...next, calls: next.calls.map((call) => (hit(call) ? { ...call, payload } : call)) };
+			}
+			if (type !== "tool/call") return next;
+			const callName = event && event.data && typeof event.data.name === "string" ? event.data.name : "";
+			if (callName !== COMPARE_TOOL_NAME) return next;
+			const newCallId = outpaintResultCallIdOf(event);
+			if (newCallId !== "" && next.calls.some((call) => call.callId === newCallId)) return next;
+			const anchorSeq = next.anchorSeq === null && Number.isFinite(Number(event.seq)) ? Number(event.seq) : next.anchorSeq;
+			return { ...next, anchorSeq, calls: [...next.calls, { callId: newCallId, payload: null, failed: false }] };
+		}
+		const compareFormNodeValue = (state) => {
+			if (!state || state.turn === null) return null;
+			const calls = (Array.isArray(state.calls) ? state.calls : []).filter((call) => call && call.failed !== true);
+			if (calls.length === 0) return null;
+			const anchorSeq = Number.isFinite(Number(state.anchorSeq)) ? Number(state.anchorSeq) : 0;
+			return { turn: state.turn, anchorSeq, calls };
+		};
+		const compareFormMaterialized = new WeakMap();
+		function comfyCompareFormDefinition() {
+			const match = (event) => {
+				const type = event ? event.type : "";
+				// 与局部重绘编辑器同一条纪律：从 turn/start 就认领这个回合（否则 location 落在 step 上、节点不 materialize）；
+				// tool/result 不带工具名，先收下、由 compareFormFold 按 callId 落。
+				if (type !== "turn/start" && type !== "turn/end" && type !== "tool/call" && type !== "tool/result") return null;
+				if (type === "tool/call") {
+					const name = event.data && typeof event.data.name === "string" ? event.data.name : "";
+					if (name !== COMPARE_TOOL_NAME) return null;
+				}
+				const turn = galleryEventTurn(event);
+				if (turn === null) return null;
+				try {
+					window.__dshComfyCompareFormMatch = (window.__dshComfyCompareFormMatch ?? 0) + 1;
+					window.__dshComfyCompareFormLastMatchType = type;
+				} catch {
+					// 诊断写入失败不影响匹配
+				}
+				return { id: String(turn), role: "start" };
+			};
+			return {
+				kind: COMPARE_NODE_KIND,
+				target: "chat",
+				match,
+				start: (_context, matched) => compareFormFold(compareFormInit(), matched.event),
+				update: (context, matched) => compareFormFold(context.state, matched.event),
+				buildLocationData: (context, scope) => {
+					if (scope !== "turn") return null;
+					const value = compareFormNodeValue(context.state);
+					return value === null ? null : { kind: "turn", turn: value.turn, key: COMPARE_NODE_KIND, value };
+				},
+				buildViewNode: (context) => {
+					try {
+						window.__dshComfyCompareFormBuild = (window.__dshComfyCompareFormBuild ?? 0) + 1;
+					} catch {
+						// 诊断写入失败不影响构建
+					}
+					const { location, store } = turnDataOf(context);
+					const published = store ? store.get(COMPARE_NODE_KIND) : undefined;
+					const value = published === undefined || published === null ? null : published;
+					if (value === null) {
+						if (compareFormMaterialized.get(context) !== true) return null;
+						return {
+							key: context.key,
+							kind: COMPARE_NODE_KIND,
+							id: context.id,
+							target: "chat",
+							anchorSeq: COMPARE_ANCHOR_OFFSET,
+							location: location ?? { kind: "unresolved" },
+							visibility: "hidden",
+							groupTree: "turn",
+							data: null,
+						};
+					}
+					compareFormMaterialized.set(context, true);
+					return {
+						key: context.key,
+						kind: COMPARE_NODE_KIND,
+						id: context.id,
+						target: "chat",
+						anchorSeq: value.anchorSeq + COMPARE_ANCHOR_OFFSET,
+						location,
+						visibility: "visible",
+						groupTree: "turn",
+						data: value,
+					};
+				},
+			};
+		}
+		/* ---- 需求④ / ⑤ 共用的那一个对比区组件 ----
+		   外框按两图长宽的较大值（frame）定尺寸（受 100% 宽度上限约束）；两张图叠放在同一个 stage 里（各自 contain 居中）；
+		   分界是一条屏幕空间的垂直线：左边露出图 A（整张在底下），右边露出图 B（按 stage 坐标 clip 掉分界左侧）；
+		   拖分界 = 改比例；拖分界以外 = 平移（随 zoom 夹住不让内容整块拖出框）；框内滚轮 = 以鼠标为锚缩放，
+		   wheel 监听按 { passive:false } 挂并 preventDefault（对话区不跟着滚），卸载时移除；「重置视图」回到适配。
+		   frame 未知（卡片那条路产物尺寸不知道）时按真图加载后的原始尺寸补齐。 ---- */
+		const comparePanClampOf = (pan, zoom, boxW, boxH) => {
+			const maxX = Math.max(0, boxW * zoom - boxW) + COMPARE_PAN_EDGE_SLACK_PX;
+			const maxY = Math.max(0, boxH * zoom - boxH) + COMPARE_PAN_EDGE_SLACK_PX;
+			return {
+				x: Math.min(COMPARE_PAN_EDGE_SLACK_PX, Math.max(-maxX, pan.x)),
+				y: Math.min(COMPARE_PAN_EDGE_SLACK_PX, Math.max(-maxY, pan.y)),
+			};
+		};
+		const compareDividerNextOf = (divider, delta) => Math.min(100, Math.max(0, Math.round((divider + delta) * 100) / 100));
+		const compareClipLeftOf = (divider, pan, zoom, boxW) => {
+			if (!(boxW > 0)) return 0;
+			return Math.min(boxW, Math.max(0, ((boxW * divider) / 100 - pan.x) / zoom));
+		};
+		function ComfyImageCompare(props) {
+			const { useCallback, useEffect, useRef, useState } = React;
+			const a = props && props.a && typeof props.a === "object" ? props.a : null;
+			const b = props && props.b && typeof props.b === "object" ? props.b : null;
+			const note = props && typeof props.note === "string" ? props.note : "";
+			const origin = props && typeof props.origin === "string" ? props.origin : "tool";
+			const givenFrame = props && props.frame && typeof props.frame === "object" ? props.frame : null;
+			const [divider, setDivider] = useState(COMPARE_DIVIDER_DEFAULT);
+			const [zoom, setZoom] = useState(1);
+			const [pan, setPan] = useState({ x: 0, y: 0 });
+			const [boxW, setBoxW] = useState(0);
+			const [frame, setFrame] = useState(
+				givenFrame && Number(givenFrame.width) > 0 && Number(givenFrame.height) > 0
+					? { width: Math.trunc(Number(givenFrame.width)), height: Math.trunc(Number(givenFrame.height)) }
+					: null,
+			);
+			const boxRef = useRef(null);
+			const dragRef = useRef(null);
+			const viewRef = useRef({ zoom: 1, pan: { x: 0, y: 0 }, divider: COMPARE_DIVIDER_DEFAULT });
+			viewRef.current = { zoom, pan, divider };
+			/* frame 未知：按真图加载后的原始尺寸补（两边取较大值），补不到就保持占位高度、不乱画。 */
+			useEffect(() => {
+				if (frame !== null) return undefined;
+				let cancelled = false;
+				const sizes = {
+					a: { width: Number(a && a.width) || 0, height: Number(a && a.height) || 0 },
+					b: { width: Number(b && b.width) || 0, height: Number(b && b.height) || 0 },
+				};
+				const settle = () => {
+					if (cancelled) return;
+					const width = Math.max(sizes.a.width, sizes.b.width);
+					const height = Math.max(sizes.a.height, sizes.b.height);
+					if (width > 0 && height > 0) setFrame({ width, height });
+				};
+				const probe = (side, slot) => {
+					if (!side || (side.width > 0 && side.height > 0)) return;
+					const image = new window.Image();
+					image.onload = () => {
+						sizes[slot] = { width: image.naturalWidth, height: image.naturalHeight };
+						settle();
+					};
+					image.onerror = () => {};
+					image.src = side.url;
+				};
+				probe(a, "a");
+				probe(b, "b");
+				settle();
+				return () => {
+					cancelled = true;
+				};
+			}, [a, b, frame]);
+			/* 外框实际宽度（clip 换算与平移夹取都要它）：挂上量一次 + 尺寸变化跟着量。 */
+			useEffect(() => {
+				const node = boxRef.current;
+				if (!node || typeof node.getBoundingClientRect !== "function") return undefined;
+				const measure = () => {
+					const rect = node.getBoundingClientRect();
+					setBoxW(rect.width > 0 ? rect.width : 0);
+				};
+				measure();
+				if (typeof ResizeObserver === "function") {
+					const observer = new ResizeObserver(measure);
+					observer.observe(node);
+					return () => observer.disconnect();
+				}
+				window.addEventListener("resize", measure);
+				return () => window.removeEventListener("resize", measure);
+			}, [frame]);
+			/* 滚轮缩放：以鼠标为锚；监听【非 passive】并 preventDefault ⇒ 对话区不跟着滚；卸载即移除。 */
+			useEffect(() => {
+				const node = boxRef.current;
+				if (!node || typeof node.addEventListener !== "function") return undefined;
+				/* 命名故意不叫 onWheel：0.9.10 需求⑤ 留了「全文件合成 onWheel 属性零命中」的硬负控（蒙版画布不做滚轮缩放），
+				   这里走的是原生 addEventListener("wheel", …, { passive: false }) + preventDefault —— 对话区不被滚走的唯一可靠写法。 */
+				const handleBoxWheel = (event) => {
+					event.preventDefault();
+					const rect = node.getBoundingClientRect();
+					if (rect.width <= 0 || rect.height <= 0) return;
+					const view = viewRef.current;
+					const px = event.clientX - rect.left;
+					const py = event.clientY - rect.top;
+					const factor = event.deltaY < 0 ? COMPARE_ZOOM_STEP : 1 / COMPARE_ZOOM_STEP;
+					const nextZoom = Math.min(COMPARE_ZOOM_MAX, Math.max(COMPARE_ZOOM_MIN, view.zoom * factor));
+					if (nextZoom === view.zoom) return;
+					const sx = (px - view.pan.x) / view.zoom;
+					const sy = (py - view.pan.y) / view.zoom;
+					setZoom(nextZoom);
+					setPan(comparePanClampOf({ x: px - sx * nextZoom, y: py - sy * nextZoom }, nextZoom, rect.width, rect.height));
+				};
+				node.addEventListener("wheel", handleBoxWheel, { passive: false });
+				return () => node.removeEventListener("wheel", handleBoxWheel);
+			}, []);
+			const boxRectOf = useCallback(() => {
+				const node = boxRef.current;
+				return node && typeof node.getBoundingClientRect === "function" ? node.getBoundingClientRect() : null;
+			}, []);
+			/* 拖分界：按指针落在框内的横向百分比改 divider。 */
+			const onHandlePointerDown = useCallback(
+				(event) => {
+					if (event.button !== undefined && event.button !== 0) return;
+					const rect = boxRectOf();
+					if (!rect || rect.width <= 0) return;
+					event.preventDefault();
+					event.stopPropagation();
+					dragRef.current = { kind: "divider", pointerId: event.pointerId };
+					const node = boxRef.current;
+					if (node && typeof node.setPointerCapture === "function" && event.pointerId !== undefined) node.setPointerCapture(event.pointerId);
+					setDivider(Math.min(100, Math.max(0, ((event.clientX - rect.left) / rect.width) * 100)));
+				},
+				[boxRectOf],
+			);
+			/* 拖分界以外 = 平移：记起点与起始 pan，随指针位移（指针捕获挂在框上，出框也不丢）。 */
+			const onBoxPointerDown = useCallback(
+				(event) => {
+					if (event.button !== undefined && event.button !== 0) return;
+					const rect = boxRectOf();
+					if (!rect) return;
+					event.preventDefault();
+					dragRef.current = { kind: "pan", pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, pan: viewRef.current.pan };
+					const node = boxRef.current;
+					if (node && typeof node.setPointerCapture === "function" && event.pointerId !== undefined) node.setPointerCapture(event.pointerId);
+				},
+				[boxRectOf],
+			);
+			const onBoxPointerMove = useCallback(
+				(event) => {
+					const drag = dragRef.current;
+					if (!drag) return;
+					const rect = boxRectOf();
+					if (!rect || rect.width <= 0) return;
+					if (drag.kind === "divider") {
+						setDivider(Math.min(100, Math.max(0, ((event.clientX - rect.left) / rect.width) * 100)));
+						return;
+					}
+					const view = viewRef.current;
+					const next = comparePanClampOf({ x: drag.pan.x + (event.clientX - drag.startX), y: drag.pan.y + (event.clientY - drag.startY) }, view.zoom, rect.width, rect.height);
+					setPan(next);
+				},
+				[boxRectOf],
+			);
+			const onBoxPointerUp = useCallback((event) => {
+				const drag = dragRef.current;
+				if (!drag) return;
+				dragRef.current = null;
+				const node = boxRef.current;
+				if (node && typeof node.releasePointerCapture === "function" && event.pointerId !== undefined) {
+					try {
+						node.releasePointerCapture(event.pointerId);
+					} catch {
+						// 指针早已释放：无妨
+					}
+				}
+			}, []);
+			const onHandleKeyDown = useCallback((event) => {
+				const key = event.key;
+				if (key !== "ArrowLeft" && key !== "ArrowRight" && key !== "Home" && key !== "End") return;
+				event.preventDefault();
+				event.stopPropagation();
+				if (key === "Home") setDivider(0);
+				else if (key === "End") setDivider(100);
+				else {
+					const step = event.shiftKey ? COMPARE_DIVIDER_KEY_STEP_LARGE : COMPARE_DIVIDER_KEY_STEP;
+					setDivider((current) => compareDividerNextOf(current, key === "ArrowLeft" ? -step : step));
+				}
+			}, []);
+			const resetView = useCallback(() => {
+				setZoom(1);
+				setPan({ x: 0, y: 0 });
+			}, []);
+			const boxH = frame && frame.width > 0 ? (boxW * frame.height) / frame.width : 0;
+			/* 分界在 stage 坐标里的横坐标（stage 尺寸 = 框尺寸，再经 translate/scale 变到屏幕）⇒ 图 B 从这里往右才露出。 */
+			const clipLeft = compareClipLeftOf(divider, pan, zoom, boxW);
+			const zoomReadout = zoom >= 10 ? `${zoom.toFixed(0)}×` : `${zoom.toFixed(2)}×`;
+			return h(
+				"div",
+				{ "data-comfyui-compare": origin, "data-compare-frame": frame ? `${frame.width}×${frame.height}` : "", style: { display: "flex", flexDirection: "column", gap: "6px", width: frame ? `${frame.width}px` : "100%", maxWidth: "100%", boxSizing: "border-box" } },
+				h(
+					"div",
+					{
+						ref: boxRef,
+						"data-compare-box": "1",
+						style: {
+							position: "relative",
+							width: "100%",
+							maxWidth: "100%",
+							aspectRatio: frame ? `${frame.width} / ${frame.height}` : undefined,
+							height: frame ? undefined : 320,
+							overflow: "hidden",
+							borderRadius: "8px",
+							border: "1px solid var(--dsw-alias-border-l1)",
+							background: "var(--dsw-alias-bg-layer-2)",
+							cursor: "grab",
+							userSelect: "none",
+							touchAction: "none",
+							boxSizing: "border-box",
+						},
+						onPointerDown: onBoxPointerDown,
+						onPointerMove: onBoxPointerMove,
+						onPointerUp: onBoxPointerUp,
+						onPointerCancel: onBoxPointerUp,
+					},
+					h(
+						"div",
+						{ "data-compare-stage": "1", style: { position: "absolute", inset: 0, transformOrigin: "0 0", transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`, pointerEvents: "none" } },
+						h("img", { "data-compare-side": "a", src: a ? a.url : "", alt: "图 A", draggable: false, loading: "lazy", style: { position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "contain", objectPosition: "center", display: "block" } }),
+						h("img", { "data-compare-side": "b", src: b ? b.url : "", alt: "图 B", draggable: false, loading: "lazy", style: { position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "contain", objectPosition: "center", display: "block", clipPath: `inset(0 0 0 ${clipLeft}px)` } }),
+					),
+					h(
+						"div",
+						{
+							"data-compare-handle": "1",
+							role: "separator",
+							"aria-orientation": "vertical",
+							"aria-label": "对比分界：左图 A、右图 B；按左右方向键移动",
+							"aria-valuemin": 0,
+							"aria-valuemax": 100,
+							"aria-valuenow": Math.round(divider),
+							"aria-valuetext": `图 A ${Math.round(divider)}%`,
+							tabIndex: 0,
+							title: "拖动改变左右比例；左右方向键微调（按住 Shift 大步）",
+							style: { position: "absolute", top: 0, bottom: 0, left: `${divider}%`, width: 0, cursor: "ew-resize", touchAction: "none" },
+							onPointerDown: onHandlePointerDown,
+							onKeyDown: onHandleKeyDown,
+						},
+						h("div", { "data-compare-handle-bar": "1", style: { position: "absolute", top: 0, bottom: 0, left: -1, width: 2, background: "var(--dsw-alias-brand-primary)", boxShadow: "0 0 0 1px rgba(0,0,0,0.25)" } }),
+						h("div", { "data-compare-handle-grip": "1", style: { position: "absolute", top: "50%", left: "50%", width: 22, height: 22, marginLeft: -11, marginTop: -11, borderRadius: "50%", background: "var(--dsw-alias-brand-primary)", color: "#fff", fontSize: 10, lineHeight: "22px", textAlign: "center", fontWeight: 700, pointerEvents: "none" } }, "⇔"),
+					),
+					h("span", { "data-compare-tag": "a", style: { position: "absolute", top: 6, left: 6, padding: "1px 6px", borderRadius: 6, background: "rgba(0,0,0,0.45)", color: "#fff", fontSize: 11, pointerEvents: "none" } }, "A"),
+					h("span", { "data-compare-tag": "b", style: { position: "absolute", top: 6, right: 6, padding: "1px 6px", borderRadius: 6, background: "rgba(0,0,0,0.45)", color: "#fff", fontSize: 11, pointerEvents: "none" } }, "B"),
+				),
+				h(
+					"div",
+					{ "data-compare-toolbar": "1", style: { display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap", fontSize: "12px", color: "var(--dsw-alias-label-secondary)" } },
+					h("button", { type: "button", "data-compare-reset": "1", onClick: resetView, style: { ...INPAINT_FORM_BUTTON_STYLE, fontSize: "11px", padding: "2px 8px" }, title: "缩放与平移回到适配外框" }, "重置视图"),
+					h("span", { "data-compare-zoom": zoomReadout }, `缩放 ${zoomReadout}`),
+					h("span", { "data-compare-divider": Math.round(divider) }, `分界 ${Math.round(divider)}%`),
+					note !== "" ? h("span", { "data-compare-note": "1", style: { color: "var(--dsw-alias-label-secondary)", whiteSpace: "pre-wrap", wordBreak: "break-word" } }, note) : null,
+				),
+			);
+		}
+		class ComfyCompareBoundary extends ComfyBoundaryBase {
+			constructor(props) {
+				super(props);
+				this.state = { error: null };
+			}
+			static getDerivedStateFromError(error) {
+				return { error: error || new Error("compare view render failed") };
+			}
+			componentDidCatch(error) {
+				try {
+					window.__dshComfyCompareError = error;
+				} catch {
+					// 诊断写入失败不影响聊天
+				}
+			}
+			render() {
+				const error = this.state ? this.state.error : null;
+				if (!error) return this.props.children;
+				return h(
+					"div",
+					{ "data-comfyui-compare-error": "1", style: { ...INPAINT_FORM_CARD_STYLE, borderColor: "var(--dsw-alias-state-error-primary)" } },
+					h("div", { style: { fontWeight: 600, color: "var(--dsw-alias-state-error-primary)" } }, "对比区渲染失败（已隔离，不影响对话）"),
+					h("div", null, String((error && error.message) || error)),
+					h("div", { style: { opacity: 0.7 } }, "完整堆栈见 Console：__dshComfyCompareError"),
+				);
+			}
+		}
+		/* A2 渲染器：node.data = { turn, anchorSeq, calls:[{callId,payload}] }，每份载荷一个对比区；
+		   载荷还没到（工具在跑）的那条显示一行等待说明；失败的那条 fold 里已剔除。 */
+		function ComfyCompareFormNode(props) {
+			const node = props && props.node ? props.node : null;
+			const value = node && node.data ? node.data : null;
+			const calls = value && Array.isArray(value.calls) ? value.calls : [];
+			if (calls.length === 0) return null;
+			return h(
+				"div",
+				{ "data-comfyui-compare-form": value.turn, style: { display: "flex", flexDirection: "column", gap: "10px", maxWidth: "min(760px, 100%)", boxSizing: "border-box" } },
+				calls.map((call, index) =>
+					call && call.payload && typeof call.payload === "object"
+						? h(ComfyCompareBoundary, { key: call.callId || `compare-form-${index}` }, h(ComfyImageCompare, { origin: "tool", callId: call.callId || "", a: call.payload.a, b: call.payload.b, frame: call.payload.frame, note: call.payload.note }))
+						: h(
+								"div",
+								{ key: call.callId || `compare-form-${index}`, "data-comfyui-compare-pending": "1", style: { ...INPAINT_FORM_CARD_STYLE, color: "var(--dsw-alias-label-secondary)" } },
+								"对比区准备中…（等 compare_image_present 回执）",
+							),
+				),
+			);
+		}
 
 		function ComfyInpaintFormCardSafe(props) {
 			return h(ComfyInpaintFormBoundary, null, h(ComfyInpaintFormCard, props));
@@ -21075,9 +22048,44 @@ const CARD_ART_ASSET_REV = "1.0.2";
 			const denoiseView = inpaintDenoiseViewOf(board.payload);
 			/* 0.9.7 ⑤：画廊某一格取不到图时（票过期 / 文件被移走）就地标 broken，别让整排缩略图一起没。 */
 			const [galleryBroken, setGalleryBroken] = useState({});
+			/* 1.0.3 需求⑤：「对比」按钮的展开态 —— 只在本卡至少有一张修改后成果（files.length > 0）时才给按钮，
+			   点了就在画廊行下面挂同一个 ComfyImageCompare（原图 = 卡片底图，成果 = 最后一张产物）；
+			   不合成工具调用、不走 sendUserMessage（recon §5 定案）。再点一次收起。 */
+			const [compareOpen, setCompareOpen] = useState(false);
 			/* 0.9.7 ⑥：内联画廊里那一格蒙版预览。真值只有两个来源：这次 submit 的落盘回执，
 			   以及刷新后回捡到的那份历史蒙版 / 快照里的 maskPath。不为此新发请求。 */
-			const [maskTile, setMaskTile] = useState(inpaintMaskTileSeedOf(applied));
+			const [maskTile, setMaskTileState] = useState(inpaintMaskTileSeedOf(applied));
+			const [maskPreviewMissing, setMaskPreviewMissing] = useState(false);
+			const [maskPreviewBusy, setMaskPreviewBusy] = useState(false);
+			/* 1.0.3 待办②：蒙版预览的【记忆】只记盘上路径 + 像素尺寸 + 存盘时间（票不记 —— 票会过期，这正是刷新后那格
+			   变空白的原因）。刷新 / 切会话回来时卡片按本卡 id 向服务端重新取一张票（见下面「蒙版预览回捡」那段 effect），
+			   取不到就明说「不在这台机器上」并给一枚「刷新小图」，不再是一格空白。这枚 ref 跟 maskTile 同步，
+			   写快照时从这里读（writePrefs 的闭包不必依赖 maskTile 的更新时序）。 */
+			const maskPreviewRef = useRef(applied.maskPreview);
+			const setMaskTile = useCallback((tile) => {
+				setMaskTileState(tile);
+				if (tile !== null) setMaskPreviewMissing(false);
+				const path = tile && typeof tile.path === "string" ? tile.path : "";
+				maskPreviewRef.current =
+					path === ""
+						? null
+						: {
+								path,
+								width: tile && Number.isFinite(Number(tile.width)) && Number(tile.width) > 0 ? Math.trunc(Number(tile.width)) : 0,
+								height: tile && Number.isFinite(Number(tile.height)) && Number(tile.height) > 0 ? Math.trunc(Number(tile.height)) : 0,
+								updatedAt: Date.now(),
+							};
+			}, []);
+			/* 1.0.3 需求①：「精准描述补充」那一行（默认空）。随「精确描述」一起提交（extraText），并进本卡快照
+			   （precisionNote，按预览表 id 存）—— 切页 / 重进会话回来输入框里还是那句话。 */
+			const [precisionNote, setPrecisionNote] = useState(applied.precisionNote);
+			const precisionNoteRef = useRef(applied.precisionNote);
+			const changePrecisionNote = (value) => {
+				const next = typeof value === "string" ? value.slice(0, INPAINT_REFINE_EXTRA_MAX_CHARS) : "";
+				precisionNoteRef.current = next;
+				setPrecisionNote(next);
+				writePrefs({ precisionNote: next });
+			};
 			/* 1.0.2 需求③ (c)：蒙版小图的第二条取法。签名票那条取不到（票过期、换会话后铸不出、
 			   文件换了位置）时先退到「这张蒙版本来就是插件资产」那条路，两条都失败才标 broken ——
 			   0.9.11 之前只有一条，空白格什么也不说，这就是「局部重绘无法展示出蒙版图」里能被客户端接住的那一半。 */
@@ -21151,6 +22159,10 @@ const CARD_ART_ASSET_REV = "1.0.2";
 						note,
 						refinedPrompt,
 						galleryRounds: galleryRowsRef.current,
+						/* 1.0.3 需求① / 待办②：那行补充与蒙版预览的记忆都走 ref（与上面那几枚 ref 同一条纪律：
+						   闭包里读到的永远是最新值，不必把它们加进依赖表）。 */
+						precisionNote: precisionNoteRef.current,
+						maskPreview: maskPreviewRef.current,
 						...(extra && typeof extra === "object" ? extra : {}),
 					});
 					inpaintCardPrefsWriteOf(inpaintCardStorageOf(), cardKey, snapshot);
@@ -21405,6 +22417,45 @@ const CARD_ART_ASSET_REV = "1.0.2";
 					cancelled = true;
 				};
 			}, [image, workflowArg, sessionId, cwd, loadMaskLayer, size]);
+
+			/* ---- 1.0.3 待办②：蒙版预览回捡 -------------------------------------------------------------
+			   现象：刷新 / 切会话回来，画廊那格「蒙版」变空白或「取不到」。原因：那格只认一张【票】（提交回执或回捡里的 url），
+			   票进了快照但会过期，快照里又没有第二条腿（1.0.2 需求③ (c) 那条按路径取的路实测取不到 —— 蒙版库不在资产根下）。
+			   修法（recon §9）：快照改记【盘上路径 + 尺寸】（maskPreview，见 inpaintSnapshotOf），卡回来时按【本卡 id】向服务端
+			   重新取一张票 —— 与上面那段「历史蒙版回捡」是同一条路由、同一枚 cardId，只是不走「铺进画布」那条（画布上的笔迹
+			   快照里已经有了）。取不到（换过 ComfyUI / 删过文件 / 票铸不出）就明说，并给一枚「刷新小图」按同一发请求再试；
+			   绝不自己拼文件名、绝不把「取不到」说成「没有蒙版」。只在画布【非空】时才发（画布为空那条由上面的回捡 effect 自己
+			   顺带把小图也点亮，两段不重复发）。 */
+			const rehydrateMaskPreview = useCallback(() => {
+				if (image === "" || workflowArg === "") return Promise.resolve();
+				setMaskPreviewBusy(true);
+				setMaskPreviewMissing(false);
+				const query = inpaintMaskQueryOf({ sessionId, cwd, workflow: workflowArg, image, cardId: cardIdRef.current });
+				return window
+					.fetch(`${INPAINT_FORM_MASK_ROUTE}?${query}`, { cache: "no-store" })
+					.then((response) => response.json().then((body) => ({ status: response && response.status, body })))
+					.then(({ status, body }) => {
+						const mask = status >= 200 && status < 300 ? inpaintServerMaskOf(body) : null;
+						if (mask === null || mask.url === "") {
+							/* 蒙版在库里但铸不出票 ⇒ 同样算「这台机器上展示不了」（文件在，票没有）；一格不空白：说明句顶上。 */
+							setMaskPreviewMissing(true);
+							return;
+						}
+						/* 只换那一格小图的票与尺寸；maskPathRef 故意【不碰】—— 画布清空之后它是空的，回捡小图不该把
+						   「上次落盘的那张」悄悄又挂回提交/refine 的 maskPath 上（那是提交语义，不是预览语义）。 */
+						setMaskTile({ url: mask.url, path: mask.path, width: mask.width, height: mask.height });
+					})
+					.catch(() => setMaskPreviewMissing(true))
+					.finally(() => setMaskPreviewBusy(false));
+			}, [image, workflowArg, sessionId, cwd, setMaskTile]);
+			useEffect(() => {
+				if (!applied.maskPreview || applied.maskPreview.path === "") return undefined;
+				/* 画布为空 ⇒ 上面那段回捡 effect 会发同一发并把小图点亮；这里只补它【不发】的那一半。 */
+				if (strokesRef.current.length === 0 && layersRef.current.length === 0 && clearedRef.current !== true) return undefined;
+				if (maskPreviewRef.current === null) maskPreviewRef.current = applied.maskPreview;
+				void rehydrateMaskPreview();
+				return undefined;
+			}, [applied.maskPreview, rehydrateMaskPreview]);
 
 			/* ---- 视口尺寸实测（宽度随卡片走，不在 JS 里硬编像素）---- */
 			useEffect(() => {
@@ -21731,7 +22782,10 @@ const CARD_ART_ASSET_REV = "1.0.2";
 				setRefinedPrompt("");
 				setRefineFeedback(null);
 				setDisplayTick((n) => n + 1);
-				writePrefs({ cleared: true, strokes: [], layers: [], maskPath: "", refinedPrompt: "" });
+				/* 1.0.3 待办②：蒙版都清了，画廊那格「蒙版预览」与它的记忆（maskPreview）一起撤 —— 与清空后刷新回来的样子一致。 */
+				setMaskTile(null);
+				setMaskPreviewMissing(false);
+				writePrefs({ cleared: true, strokes: [], layers: [], maskPath: "", refinedPrompt: "", maskPreview: null });
 			};
 			const undo = () => {
 				/* 0.9.7 ⑦：撤销按【步】走 —— 一笔是一步，「清空蒙版」也是一步（连同那之前捡回的回捡层一起还原）。
@@ -21871,7 +22925,8 @@ const CARD_ART_ASSET_REV = "1.0.2";
 					}
 					maskPathRef.current = maskPath;
 					/* 0.9.7 ⑥：这一发的蒙版刚落盘，回执里带着 path/宽高和（能铸票时的）url ⇒ 画廊当场多一格。
-					   0.9.7 ⑤：产物换了 ⇒ 上一轮的「取不到」标记跟着清掉，不然新产物会被旧标记压住。 */
+					   0.9.7 ⑤：产物换了 ⇒ 上一轮的「取不到」标记跟着清掉，不然新产物会被旧标记压住。
+					   1.0.3 待办②：这一发同时把「盘上路径 + 尺寸」记进本卡快照（setMaskTile 顺带写 maskPreviewRef）。 */
 					setMaskTile({
 						url: maskSaved.data && typeof maskSaved.data.url === "string" ? maskSaved.data.url : "",
 						path: maskPath,
@@ -21984,7 +23039,12 @@ const CARD_ART_ASSET_REV = "1.0.2";
 				setRefineFeedback({ kind: "progress", text: `正在按蒙版那一小块改写提示词（裁块 ${cropNote}）：这一步只问这次会话的模型、不跑图。本地模型可能要几十秒，请等这一行给出结果。` });
 				flushPrefs();
 				try {
-					const posted = await jsonPostStatus(INPAINT_REFINE_ROUTE, inpaintRefineBodyOf({ sessionId, workflow: workflowArg, image }, cropped, promptArg, maskPathRef.current));
+					/* 1.0.3 需求①：随请求一起交的还有「精准描述补充」那一句（extraText）与整图缩略（sourcePng：裁图给模型看那一块
+					   画面内容，整图只补风格与光影）。缩略取不到不拦这一发 —— 裁图仍在，补不上整图只是少一层参照；
+					   补充那一句为空就不带键（服务端按「用户没有补充」走）。 */
+					const sourceThumb = inpaintRefineSourceThumbOf(sourceImageRef.current, size);
+					if (sourceThumb.error !== null) setRefineFeedback({ kind: "progress", text: `正在按蒙版那一小块改写提示词（裁块 ${cropNote}）：整图缩略没取到，这次只按裁图改。本地模型可能要几十秒，请等这一行给出结果。` });
+					const posted = await jsonPostStatus(INPAINT_REFINE_ROUTE, inpaintRefineBodyOf({ sessionId, workflow: workflowArg, image }, cropped, promptArg, maskPathRef.current, precisionNoteRef.current, sourceThumb.error === null ? sourceThumb : null));
 					if (seq !== refineSeqRef.current) return;
 					const payload = posted && posted.data ? posted.data : null;
 					const refined = inpaintRefinePromptOf(payload);
@@ -22119,6 +23179,8 @@ const CARD_ART_ASSET_REV = "1.0.2";
 			/* 1.0.2：蒙版格维持 0.9.7 ② 的语义（取不到就在原位标 broken，不重试）——理由见上面 inpaintMaskTileSrcOf
 			   那段排查记录；这一发的可见性修复走的是【底图取图两条腿】与【提交失败明细】那两条。 */
 			const maskTileDims = inpaintMaskTileSizeOf(maskTile);
+			/* 1.0.3 待办②：那一格「取不到」= 没票可取，或票上的图加载失败（onError 记在 galleryBroken 里）。 */
+			const maskTileBroken = maskTileSrc === "" || galleryBroken[maskTileBrokenKey] === true;
 			/* 0.9.10 需求③④：回显的真值是 effectivePrompt —— 「精确描述」改写成功就是改写后的那句，
 			   否则就是那条工具调用带的原句。两者只差一个来源标记（data-inpaint-prompt-source），
 			   免得用户以为卡片上自己有个提示词输入框。 */
@@ -22369,10 +23431,11 @@ const CARD_ART_ASSET_REV = "1.0.2";
 											key: "mask-tile",
 											"data-inpaint-mask-tile": "1",
 											"data-inpaint-mask-size": maskTileDims,
+											"data-inpaint-mask-missing": maskTileBroken === true && maskPreviewMissing === true ? "1" : "0",
 											title: `本次提交给 ComfyUI 的蒙版${maskTileDims === "" ? "" : `（${maskTileDims}）`}：白=要重绘的那块`,
 											style: INPAINT_FORM_MASK_TILE_STYLE,
 										},
-										maskTileSrc === "" || galleryBroken[maskTileBrokenKey] === true
+										maskTileBroken
 											? h("span", { key: "mask-broken", "data-inpaint-mask-broken": "1", style: INPAINT_FORM_MASK_BROKEN_STYLE }) // 0.9.7 反馈轮 ②：虚线空位，一个字都不打（broken 状态仍在属性上，排查靠它）
 											: h("img", {
 													key: "mask-thumb",
@@ -22383,7 +23446,27 @@ const CARD_ART_ASSET_REV = "1.0.2";
 													style: INPAINT_FORM_MASK_THUMB_STYLE,
 													onError: () => setGalleryBroken((current) => (current[maskTileBrokenKey] === true ? current : { ...current, [maskTileBrokenKey]: true })),
 												}),
-										h("span", { key: "mask-caption", "data-inpaint-mask-caption": "1", style: INPAINT_FORM_MASK_CAPTION_STYLE }, maskTileDims === "" ? "蒙版" : `蒙版 ${maskTileDims}`),
+										/* 1.0.3 待办②：取不到票 / 票过期时不再只是一格空白 —— 一枚「刷新小图」（按本卡 id 重新取票，同一发请求）。
+										   t17 修复（t8 F3）：说明句只留给 missing 态（按本卡 id 回捡过、服务端确实给不出这张蒙版 ⇒ 换过 ComfyUI 或删过文件）；
+										   broken 态（票在、图加载失败，或还没回捡过）caption 照 0.9.7 口径仍写「蒙版 W×H」，只多一枚刷新按钮，不写字。 */
+										maskTileBroken
+											? h("span", { key: "mask-caption", "data-inpaint-mask-caption": "1", "data-inpaint-mask-caption-kind": maskPreviewMissing === true ? "missing" : "broken", style: INPAINT_FORM_MASK_CAPTION_STYLE }, maskPreviewMissing === true ? "蒙版不在这台机器上（换过 ComfyUI 或删过文件）" : maskTileDims === "" ? "蒙版" : `蒙版 ${maskTileDims}`)
+											: h("span", { key: "mask-caption", "data-inpaint-mask-caption": "1", "data-inpaint-mask-caption-kind": "ok", style: INPAINT_FORM_MASK_CAPTION_STYLE }, maskTileDims === "" ? "蒙版" : `蒙版 ${maskTileDims}`),
+										maskTileBroken
+											? h(
+													"button",
+													{
+														key: "mask-refresh",
+														type: "button",
+														"data-inpaint-mask-refresh": "1",
+														disabled: maskPreviewBusy === true || image === "" || workflowArg === "",
+														title: "按这张卡的 id 向插件重新取一次蒙版预览（换回原来的 ComfyUI 或把文件放回去之后再点）",
+														onClick: () => { void rehydrateMaskPreview(); },
+														style: { ...INPAINT_FORM_BUTTON_STYLE, fontSize: "11px", padding: "1px 6px" },
+													},
+													maskPreviewBusy === true ? "刷新中…" : "刷新小图",
+												)
+											: null,
 									),
 							/* 0.9.7 ⑤：这一排的数据源是回执里的路径（不是资产行）⇒ 走 assetRawSrcOf，
 							   0.9.6 在这里喂给 assetDisplaySrcOf 一个字符串，取回来的是空 path，缩略图一格都不出。
@@ -22404,6 +23487,17 @@ const CARD_ART_ASSET_REV = "1.0.2";
 						)
 					: null,
 				note === "" ? null : h("div", { "data-inpaint-note": "1", style: INPAINT_FORM_NOTE_STYLE }, note),
+				/* 1.0.3 需求⑤：对比区（与对话里 compare_image_present 那个是【同一个】 ComfyImageCompare）。
+				   左 = 这张卡的底图（sourceSrc：与画布同一张原图），右 = 本卡最后一张产物（files 末项，走 assetRawSrcOf）。
+				   两边尺寸这里不知道 ⇒ frame 交 0×0，组件按真图加载后的原始尺寸补；外框取两侧较大值（recon §4）。
+				   wrapper 上的 onPointerDown 先 stopPropagation：卡片上挂着的画笔处理器不该在这一块误起一笔。 */
+				compareOpen === true && files.length > 0
+					? h(
+							"div",
+							{ "data-inpaint-compare-region": "1", onPointerDown: (event) => event.stopPropagation(), style: { maxWidth: "100%", overflow: "hidden" } },
+							h(ComfyCompareBoundary, { key: "inpaint-compare" }, h(ComfyImageCompare, { origin: "inpaint-card", a: { url: sourceSrc, path: image, width: size ? size.width : 0, height: size ? size.height : 0 }, b: { url: assetRawSrcOf(files[files.length - 1]), path: files[files.length - 1], width: 0, height: 0 }, frame: { width: 0, height: 0 } })),
+						)
+					: null,
 				/* 1.0.1 需求①（R1）：捡回 / 审计那一层 —— 【默认不渲染】，点这一枚「细节」才展开。
 				   常驻行只留会阻断、或会改变「提交的是哪一份」的那几句；0.9.11 那一大段旧蒙版枚举
 				   （库里另有几份 · 各自字节与 mtime · 旧命名还是别的会话 · 怎么沿用其中一份）落在这里，
@@ -22626,6 +23720,51 @@ const CARD_ART_ASSET_REV = "1.0.2";
 							style: { ...INPAINT_FORM_SUBMIT_STYLE, ...(ready ? null : INPAINT_FORM_DISABLED_STYLE) },
 						},
 						busy === true ? "…" : "提交修改",
+					),
+					/* 1.0.3 需求⑤：「对比」排在「提交修改」旁边，只在这张卡至少有一张修改后成果时才出现（没成果没东西可比，
+					   按钮整个不渲染、不是灰着）。点一下在画廊行下面展开对比区（原图 = 底图，成果 = 最后一张产物），
+					   再点收起。onPointerDown 自己 stopPropagation —— 不让这张卡上挂着的画笔处理器误起一笔。 */
+					files.length > 0
+						? h(
+								"button",
+								{
+									"data-inpaint-compare": "1",
+									"data-inpaint-compare-open": compareOpen === true ? "true" : "false",
+									type: "button",
+									title: "把原图与最后一张成果并排对比：中间一条分界可拖（左原图、右成果），框内滚轮缩放、拖空白处平移",
+									"aria-label": compareOpen === true ? "收起原图与成果的对比" : "对比原图与最后一张成果",
+									"aria-pressed": compareOpen === true ? "true" : "false",
+									onPointerDown: (event) => event.stopPropagation(),
+									onClick: () => setCompareOpen((open) => open !== true),
+									style: { ...INPAINT_FORM_BUTTON_STYLE, ...(compareOpen === true ? { borderColor: "var(--dsw-alias-brand-primary)", color: "var(--dsw-alias-brand-primary)" } : null) },
+								},
+								compareOpen === true ? "收起对比" : "对比",
+							)
+						: null,
+				),
+				/* 1.0.3 需求①：「精准描述补充」—— 一行高的文本输入框，紧挨在「精确描述」按钮所在那一行【下面】。
+				   默认空；按「精确描述」时随请求一起交给服务端（extraText，见 inpaintRefineBodyOf）；按本卡（预览表）id 进
+				   快照（precisionNote），切页 / 重进会话回来原样回显。placeholder 原文由需求给定，一个字不改。 */
+				h(
+					"div",
+					{ "data-inpaint-row": "precision", style: { ...INPAINT_FORM_ROW_STYLE, alignItems: "stretch" } },
+					h(
+						"label",
+						{ style: { display: "flex", flexDirection: "column", gap: "4px", flex: "1 1 240px", minWidth: 0 } },
+						h("span", { style: INPAINT_FORM_NOTE_STYLE }, "精准描述补充"),
+						h("input", {
+							type: "text",
+							"data-inpaint-precision": "1",
+							value: precisionNote,
+							maxLength: INPAINT_REFINE_EXTRA_MAX_CHARS,
+							placeholder: "使用精准描述时，在这里额外强调或补充你想要的效果",
+							title: "按「精确描述」时会连同这句一起交给模型（留空则不带）；这句话按这张预览表记住，切页或重进会话回来还在",
+							"aria-label": "精准描述补充",
+							onChange: (event) => changePrecisionNote(event.target.value),
+							/* 样式照模块级 inputStyle 的 token 原样写一份（这一段是自包含切片：卡片只能用本段的 INPAINT_FORM_* 常量，
+						   见 tests/verify-0.9.6-inpaint-editor.mjs §0 的切片法 —— 引模块级 inputStyle 会在那套挂载里 ReferenceError）。 */
+						style: { padding: "6px 8px", borderRadius: "6px", border: "1px solid var(--dsw-alias-border-l1)", background: "var(--dsw-alias-bg-layer-1)", color: "var(--dsw-alias-label-primary)", fontSize: "12px", boxSizing: "border-box", flex: "1 1 auto", minWidth: 0 },
+						}),
 					),
 				),
 			);
@@ -23050,10 +24189,42 @@ const CARD_ART_ASSET_REV = "1.0.2";
 								);
 								return unregister;
 							});
+							/* 1.0.3 需求④：compare_image_present 对比区的 A2 两半，第五对注册（排在局部重绘编辑器之后、
+							   与它同款但独立 kind/key）；回执里两图的签名票由服务端持久化密钥铸成 ⇒ 刷新 / 重开会话后
+							   宿主重放事件流，同一份载荷再画一次对比区即恢复，客户端不另存状态。 */
+							const compareDefinition = comfyCompareFormDefinition();
+							const disposeCompareDefinition = uiConversation.events.register({
+								kind: compareDefinition.kind,
+								target: compareDefinition.target,
+								match: {
+									"turn/start": compareDefinition.match,
+									"turn/end": compareDefinition.match,
+									"tool/call": compareDefinition.match,
+									// 失败那次标 failed ⇒ 不出对比区（与局部重绘编辑器同一条闸）
+									"tool/result": compareDefinition.match,
+								},
+								start: compareDefinition.start,
+								update: compareDefinition.update,
+								buildLocationData: compareDefinition.buildLocationData,
+								buildViewNode: compareDefinition.buildViewNode,
+							});
+							const disposeCompareRenderer = slots.inject("conversation.chat.node", () => {
+								const unregister = slots.register(
+									{
+										name: "conversation.chat.node",
+										key: COMPARE_NODE_KIND,
+										inject: (sessionId) => (typeof sessionId === "string" && sessionId !== "" ? { sessionId } : {}),
+									},
+									ComfyCompareFormNode,
+								);
+								return unregister;
+							});
 							setInlineGalleryRegistered(true);
 							return () => {
 								setInlineGalleryRegistered(false);
-								// 逆序拆：后装的局部重绘编辑器先退，别把别人的订阅链打断
+								// 逆序拆：最后装的对比区最先退（1.0.3 需求④），再是局部重绘编辑器……
+								if (typeof disposeCompareRenderer === "function") disposeCompareRenderer();
+								if (typeof disposeCompareDefinition === "function") disposeCompareDefinition();
 								if (typeof disposeInpaintRenderer === "function") disposeInpaintRenderer();
 								if (typeof disposeInpaintDefinition === "function") disposeInpaintDefinition();
 								if (typeof disposeOutpaintRenderer === "function") disposeOutpaintRenderer();

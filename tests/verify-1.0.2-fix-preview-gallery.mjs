@@ -584,7 +584,10 @@ try {
 	srcMatch(/\[sourceSrc, image, sourceReason, assetRootsTick\]/, "§7 取图那条 effect 的依赖里挂着扳机（不然重试不会发生）");
 	srcMatch(/setNote\(\(prev\) => \(prev === inpaintCardSourceFailureNoteOf\(\) \? "" : prev\)\)/, "§7 后一条腿救回来后收掉自己那句短状态（不覆盖 board 已经说出的原因）");
 	srcMatch(/cardId:\s*cardIdRef\.current/, "§7 卡片各处（board/mask/run/落盘）都带本卡 id");
-	eq([...CLIENT_SRC.matchAll(/cardId:\s*cardIdRef\.current/g)].length, 4, "§7 带名的四处分明（board query / mask query / submit 落盘 / 精确描述后重新落盘）—— 少一处就是那条路还在按条目寻址");
+	/* 1.0.3 T6a：第四处变第五处 —— t5 需求④ 的对比视图那一发也要按本卡寻址（client/index.js:22437 一带，
+	   rehydrateMaskPreview 之外的第二枚 inpaintMaskQueryOf 调用：卡片重新拉蒙版预览给对比区）。
+	   口径不变：带名处只多不少 ⇒ 少一处就是那条路还在按条目寻址；这里数的是现势五处，逐处点名。 */
+	eq([...CLIENT_SRC.matchAll(/cardId:\s*cardIdRef\.current/g)].length, 5, "§7 带名的五处分明（board query / mask query / 重新拉蒙版预览（1.0.3 t5 对比区）/ submit 落盘 / 精确描述后重新落盘）—— 少一处就是那条路还在按条目寻址");
 	srcMatch(/inpaintRunBodyOf\(\{[^}]*\},\s*draft,\s*refs,\s*cardRun,\s*cardIdRef\.current\)/, "§7 run body 也带本卡 id（这一枚是位置参数，不带键名）");
 	srcMatch(/cardId:\s*typeof call\.cardId === "string" \? call\.cardId : ""/, "§7 渲染处把回执里那枚 id 交给这一张卡");
 	srcMatch(/const cardIdRef = useRef\(inpaintPreviewCardIdOf\(callId,\s*typeof props\.cardId === "string" \? props\.cardId : ""\)\);/, "§7 卡片的 id 种子优先用服务端铸的那一枚");
